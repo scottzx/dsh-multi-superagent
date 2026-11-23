@@ -1,0 +1,2412 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>一芥智能 · Multi-Superagents 产品与技术方案介绍</title>
+  <style>
+    :root {
+      --bg-canvas: #f8fafc;
+      --bg-card: #ffffff;
+      --bg-subtle: #f1f5f9;
+      --ink-primary: #0f172a;
+      --ink-secondary: #475569;
+      --ink-muted: #64748b;
+      --border-hairline: #e2e8f0;
+      --border-strong: #cbd5e1;
+
+      --blue-600: #2563eb;
+      --blue-700: #1d4ed8;
+      --blue-50: #eff6ff;
+      --blue-100: #dbeafe;
+      --blue-200: #bfdbfe;
+
+      --cyan-600: #0284c7;
+      --cyan-50: #f0f9ff;
+      --cyan-200: #bae6fd;
+
+      --indigo-600: #4f46e5;
+      --indigo-50: #eef2ff;
+      --indigo-200: #c7d2fe;
+
+      --teal-600: #0d9488;
+      --teal-50: #f0fdfa;
+      --teal-200: #99f6e4;
+
+      --amber-600: #d97706;
+      --amber-50: #fffbeb;
+      --amber-200: #fde68a;
+
+      --rose-600: #e11d48;
+      --rose-50: #fff1f2;
+      --rose-200: #fecdd3;
+
+      --shadow-sm: 0 2px 10px rgba(15, 23, 42, 0.04);
+      --shadow-md: 0 10px 30px rgba(15, 23, 42, 0.06);
+
+      --font-sans: 'PingFang SC', 'Hiragino Sans GB', 'SF Pro Display', 'Inter', -apple-system, BlinkMacSystemFont, 'Microsoft YaHei', sans-serif;
+    }
+
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+    }
+
+    html, body {
+      font-family: var(--font-sans);
+      color: var(--ink-primary);
+      background: #e2e8f0;
+      -webkit-font-smoothing: antialiased;
+      -moz-osx-font-smoothing: grayscale;
+      print-color-adjust: exact;
+      -webkit-print-color-adjust: exact;
+    }
+
+    .deck {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      gap: 28px;
+      padding: 28px 0 48px;
+    }
+
+    .slide {
+      position: relative;
+      width: 1280px;
+      height: 720px;
+      background: var(--bg-canvas);
+      overflow: hidden;
+      box-shadow: 0 24px 64px rgba(15, 23, 42, 0.16);
+      display: flex;
+      flex-direction: column;
+      isolation: isolate;
+    }
+
+    .slide::before {
+      content: '';
+      position: absolute;
+      inset: 0;
+      background-image:
+        radial-gradient(circle at 92% 8%, rgba(37, 99, 235, 0.075), transparent 36%),
+        radial-gradient(circle at 8% 92%, rgba(2, 132, 199, 0.065), transparent 38%),
+        linear-gradient(to right, rgba(148, 163, 184, 0.07) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(148, 163, 184, 0.07) 1px, transparent 1px);
+      background-size: 100% 100%, 100% 100%, 40px 40px, 40px 40px;
+      z-index: -1;
+      pointer-events: none;
+    }
+
+    .slide-inner {
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      padding: 34px 52px 24px;
+      height: 100%;
+    }
+
+    .slide-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-start;
+      margin-bottom: 18px;
+      flex-shrink: 0;
+    }
+
+    .header-left {
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .eyebrow {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.12em;
+      text-transform: uppercase;
+      color: var(--blue-600);
+    }
+
+    .eyebrow-dot {
+      width: 6px;
+      height: 6px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, var(--blue-600), var(--cyan-600));
+    }
+
+    .slide-title {
+      font-size: 27px;
+      font-weight: 700;
+      line-height: 1.24;
+      letter-spacing: -0.02em;
+      color: var(--ink-primary);
+    }
+
+    .slide-subtitle {
+      font-size: 13.5px;
+      color: var(--ink-secondary);
+      line-height: 1.45;
+    }
+
+    .header-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 6px 14px;
+      border-radius: 999px;
+      background: rgba(255, 255, 255, 0.9);
+      border: 1px solid var(--border-hairline);
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--ink-secondary);
+      box-shadow: var(--shadow-sm);
+      white-space: nowrap;
+    }
+
+    .header-badge strong {
+      color: var(--blue-600);
+    }
+
+    .slide-footer {
+      margin-top: auto;
+      padding-top: 12px;
+      border-top: 1px solid rgba(226, 232, 240, 0.85);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      flex-shrink: 0;
+    }
+
+    .footer-brand {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      color: var(--ink-secondary);
+    }
+
+    .footer-mark {
+      width: 8px;
+      height: 8px;
+      border-radius: 2px;
+      background: linear-gradient(135deg, var(--blue-600), var(--cyan-600));
+    }
+
+    .page-num {
+      font-variant-numeric: tabular-nums;
+      font-weight: 700;
+      color: var(--ink-secondary);
+      letter-spacing: 0.06em;
+    }
+
+    .page-num span {
+      color: var(--ink-muted);
+      font-weight: 500;
+    }
+
+    .pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+
+    .pill-blue { background: var(--blue-50); color: var(--blue-700); border: 1px solid var(--blue-200); }
+    .pill-cyan { background: var(--cyan-50); color: var(--cyan-600); border: 1px solid var(--cyan-200); }
+    .pill-indigo { background: var(--indigo-50); color: var(--indigo-600); border: 1px solid var(--indigo-200); }
+    .pill-teal { background: var(--teal-50); color: var(--teal-600); border: 1px solid var(--teal-200); }
+    .pill-amber { background: var(--amber-50); color: var(--amber-600); border: 1px solid var(--amber-200); }
+
+    /* ============================================================
+       SLIDE 1: COVER
+    ============================================================ */
+    .slide-cover {
+      background: linear-gradient(135deg, #ffffff 0%, #f8fafc 46%, #eef5ff 100%);
+    }
+
+    .slide-cover::before {
+      background-image:
+        radial-gradient(circle at 75% 45%, rgba(37, 99, 235, 0.11), transparent 44%),
+        radial-gradient(circle at 18% 85%, rgba(14, 165, 233, 0.08), transparent 40%),
+        linear-gradient(to right, rgba(148, 163, 184, 0.06) 1px, transparent 1px),
+        linear-gradient(to bottom, rgba(148, 163, 184, 0.06) 1px, transparent 1px);
+      background-size: 100% 100%, 100% 100%, 44px 44px, 44px 44px;
+    }
+
+    .cover-layout {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1.08fr 0.92fr;
+      align-items: center;
+      gap: 32px;
+      padding: 46px 56px 30px;
+    }
+
+    .cover-left {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      z-index: 2;
+    }
+
+    .cover-top-tags {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      margin-bottom: 24px;
+    }
+
+    .brand-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 15px;
+      border-radius: 999px;
+      background: #0f172a;
+      color: #ffffff;
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+    }
+
+    .brand-chip-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: #38bdf8;
+    }
+
+    .track-chip {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      padding: 7px 14px;
+      border-radius: 999px;
+      background: var(--blue-50);
+      border: 1px solid var(--blue-200);
+      color: var(--blue-700);
+      font-size: 12.5px;
+      font-weight: 700;
+    }
+
+    .cover-title {
+      font-size: 56px;
+      font-weight: 800;
+      line-height: 1.08;
+      letter-spacing: -0.03em;
+      color: var(--ink-primary);
+      margin-bottom: 16px;
+    }
+
+    .cover-title .accent {
+      color: #2563eb;
+    }
+
+    .cover-subtitle {
+      font-size: 22px;
+      font-weight: 600;
+      color: #1e293b;
+      line-height: 1.4;
+      margin-bottom: 16px;
+    }
+
+    .cover-desc {
+      font-size: 14.5px;
+      line-height: 1.75;
+      color: var(--ink-secondary);
+      max-width: 540px;
+      margin-bottom: 30px;
+    }
+
+    .cover-pillars {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+      width: 100%;
+      max-width: 565px;
+      margin-bottom: 28px;
+    }
+
+    .cover-pillar {
+      background: rgba(255, 255, 255, 0.92);
+      border: 1px solid var(--border-hairline);
+      border-radius: 12px;
+      padding: 13px 14px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .cover-pillar-title {
+      font-size: 13.5px;
+      font-weight: 700;
+      color: var(--ink-primary);
+      margin-bottom: 5px;
+    }
+
+    .cover-pillar-sub {
+      font-size: 11.8px;
+      color: var(--ink-muted);
+      line-height: 1.45;
+    }
+
+    .cover-meta {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      font-size: 12.5px;
+      color: var(--ink-muted);
+      padding-top: 14px;
+      border-top: 1px solid var(--border-hairline);
+      width: 100%;
+      max-width: 565px;
+    }
+
+    .cover-meta strong {
+      color: var(--ink-secondary);
+      font-weight: 600;
+    }
+
+    .cover-right {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      height: 100%;
+    }
+
+    .cover-visual-frame {
+      position: relative;
+      width: 520px;
+      height: 454px;
+      border-radius: 26px;
+      overflow: hidden;
+      background: #f4f8ff;
+      border: 1px solid rgba(255, 255, 255, 0.95);
+      box-shadow:
+        0 28px 60px rgba(37, 99, 235, 0.13),
+        0 6px 18px rgba(15, 23, 42, 0.05);
+    }
+
+    .cover-visual-frame img {
+      width: 100%;
+      height: 100%;
+      object-fit: cover;
+      object-position: center;
+      display: block;
+    }
+
+    .floating-tag {
+      position: absolute;
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 13px;
+      border-radius: 12px;
+      background: rgba(255, 255, 255, 0.95);
+      border: 1px solid rgba(226, 232, 240, 0.95);
+      box-shadow: 0 10px 24px rgba(15, 23, 42, 0.08);
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink-primary);
+    }
+
+    .floating-tag .dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+    }
+
+    .ft-1 { top: 22px; left: 22px; }
+    .ft-2 { bottom: 22px; right: 22px; }
+
+    /* ============================================================
+       SLIDE 2: ARCHITECTURE EVOLUTION
+    ============================================================ */
+    .p2-top {
+      display: grid;
+      grid-template-columns: 312px 46px 1fr;
+      align-items: stretch;
+      gap: 14px;
+      margin-bottom: 18px;
+    }
+
+    .legacy-card {
+      background: #f8fafc;
+      border: 1px dashed #cbd5e1;
+      border-radius: 16px;
+      padding: 18px 20px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .section-tag {
+      display: inline-flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 11.5px;
+      font-weight: 700;
+      padding: 4px 10px;
+      border-radius: 999px;
+      width: fit-content;
+      margin-bottom: 12px;
+    }
+
+    .tag-muted {
+      background: #e2e8f0;
+      color: #475569;
+    }
+
+    .tag-blue {
+      background: var(--blue-50);
+      color: var(--blue-700);
+      border: 1px solid var(--blue-200);
+    }
+
+    .legacy-box {
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 12px;
+      padding: 14px;
+      text-align: center;
+      margin-bottom: 12px;
+    }
+
+    .legacy-box-title {
+      font-size: 14.5px;
+      font-weight: 700;
+      color: #334155;
+      margin-bottom: 4px;
+    }
+
+    .legacy-box-sub {
+      font-size: 11.5px;
+      color: var(--ink-muted);
+    }
+
+    .pain-list {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+    }
+
+    .pain-list li {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      font-size: 12.5px;
+      line-height: 1.48;
+      color: var(--ink-secondary);
+    }
+
+    .pain-icon {
+      flex-shrink: 0;
+      width: 16px;
+      height: 16px;
+      border-radius: 50%;
+      background: var(--rose-50);
+      color: var(--rose-600);
+      font-size: 11px;
+      font-weight: 800;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      margin-top: 2px;
+    }
+
+    .evolve-arrow {
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+    }
+
+    .evolve-circle {
+      width: 38px;
+      height: 38px;
+      border-radius: 50%;
+      background: linear-gradient(135deg, var(--blue-600), var(--cyan-600));
+      color: #fff;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      box-shadow: 0 8px 18px rgba(37, 99, 235, 0.28);
+    }
+
+    .evolve-label {
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--blue-600);
+      letter-spacing: 0.04em;
+      white-space: nowrap;
+    }
+
+    .arch-card {
+      background: #ffffff;
+      border: 1.5px solid var(--blue-200);
+      border-radius: 16px;
+      padding: 18px 22px;
+      box-shadow: var(--shadow-md);
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+    }
+
+    .tiers-stack {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .tier-row {
+      display: grid;
+      grid-template-columns: 168px 1fr;
+      align-items: center;
+      gap: 14px;
+      padding: 11px 14px;
+      border-radius: 12px;
+      border: 1px solid var(--border-hairline);
+    }
+
+    .tier-lead { background: linear-gradient(90deg, #eff6ff 0%, #f8fbff 100%); border-color: var(--blue-200); }
+    .tier-spec { background: linear-gradient(90deg, #eef2ff 0%, #fafbff 100%); border-color: var(--indigo-200); }
+    .tier-work { background: linear-gradient(90deg, #f0fdfa 0%, #f8fffd 100%); border-color: var(--teal-200); }
+
+    .tier-badge {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+    }
+
+    .tier-name {
+      font-size: 14px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .tier-lead .tier-name { color: var(--blue-700); }
+    .tier-spec .tier-name { color: var(--indigo-600); }
+    .tier-work .tier-name { color: var(--teal-600); }
+
+    .tier-role-sub {
+      font-size: 11.5px;
+      color: var(--ink-muted);
+      font-weight: 500;
+    }
+
+    .tier-detail {
+      font-size: 12.8px;
+      line-height: 1.5;
+      color: var(--ink-primary);
+    }
+
+    .spec-chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 6px;
+    }
+
+    .spec-chip {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 9px;
+      border-radius: 999px;
+      background: #ffffff;
+      border: 1px solid var(--indigo-200);
+      color: var(--indigo-600);
+    }
+
+    .p2-bottom {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px;
+      flex: 1;
+    }
+
+    .value-card {
+      background: #ffffff;
+      border: 1px solid var(--border-hairline);
+      border-radius: 14px;
+      padding: 18px 20px 15px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .value-accent-bar {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 3.5px;
+    }
+
+    .bar-blue { background: linear-gradient(90deg, var(--blue-600), var(--cyan-600)); }
+    .bar-indigo { background: linear-gradient(90deg, var(--indigo-600), var(--blue-600)); }
+    .bar-teal { background: linear-gradient(90deg, var(--teal-600), var(--cyan-600)); }
+
+    .value-head {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .value-icon {
+      width: 34px;
+      height: 34px;
+      border-radius: 9px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .value-title {
+      font-size: 15.5px;
+      font-weight: 700;
+      color: var(--ink-primary);
+    }
+
+    .value-desc {
+      font-size: 13px;
+      line-height: 1.65;
+      color: var(--ink-secondary);
+      flex: 1;
+    }
+
+    .value-foot {
+      padding-top: 10px;
+      border-top: 1px dashed var(--border-hairline);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 11.5px;
+      font-weight: 600;
+    }
+
+    /* ============================================================
+       SLIDE 3: ISOLATION & ASYNC ORCHESTRATION
+    ============================================================ */
+    .p3-grid {
+      display: grid;
+      grid-template-columns: 1fr 1.06fr;
+      gap: 22px;
+      flex: 1;
+      min-height: 0;
+    }
+
+    .panel-box {
+      background: #ffffff;
+      border: 1px solid var(--border-hairline);
+      border-radius: 16px;
+      padding: 20px 22px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+    }
+
+    .panel-heading {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 14px;
+      padding-bottom: 10px;
+      border-bottom: 1px solid var(--bg-subtle);
+    }
+
+    .panel-heading h3 {
+      font-size: 16.5px;
+      font-weight: 700;
+      color: var(--ink-primary);
+    }
+
+    .specialist-cards {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+
+    .sp-mini {
+      border: 1px solid var(--border-hairline);
+      border-radius: 12px;
+      padding: 12px;
+      background: linear-gradient(180deg, #ffffff 0%, #f8fafc 100%);
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+    }
+
+    .sp-mini-top {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .avatar {
+      width: 26px;
+      height: 26px;
+      border-radius: 7px;
+      color: #fff;
+      font-size: 12px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .av-blue { background: var(--blue-600); }
+    .av-indigo { background: var(--indigo-600); }
+    .av-teal { background: var(--teal-600); }
+
+    .sp-mini-name {
+      font-size: 13px;
+      font-weight: 700;
+      color: var(--ink-primary);
+    }
+
+    .sp-meta {
+      font-size: 11.2px;
+      color: var(--ink-secondary);
+      line-height: 1.5;
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 8px;
+      padding: 7px 8px;
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+    }
+
+    .sp-meta-row {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .sp-meta-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .iso-points {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      flex: 1;
+      justify-content: center;
+    }
+
+    .iso-item {
+      display: flex;
+      align-items: flex-start;
+      gap: 11px;
+      padding: 10px 12px;
+      border-radius: 11px;
+      background: #f8fafc;
+      border: 1px solid var(--border-hairline);
+    }
+
+    .iso-num {
+      width: 22px;
+      height: 22px;
+      border-radius: 6px;
+      background: var(--blue-600);
+      color: #fff;
+      font-size: 11.5px;
+      font-weight: 700;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      margin-top: 1px;
+    }
+
+    .iso-text strong {
+      display: block;
+      font-size: 13.5px;
+      color: var(--ink-primary);
+      margin-bottom: 2px;
+    }
+
+    .iso-text span {
+      font-size: 12.2px;
+      line-height: 1.48;
+      color: var(--ink-secondary);
+    }
+
+    .async-steps {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      flex: 1;
+    }
+
+    .async-step {
+      display: grid;
+      grid-template-columns: 36px 1fr;
+      gap: 12px;
+      align-items: start;
+      padding: 11px 14px;
+      border-radius: 12px;
+      border: 1px solid var(--border-hairline);
+      background: #ffffff;
+    }
+
+    .async-step.highlight {
+      background: linear-gradient(90deg, #eff6ff 0%, #f0f9ff 100%);
+      border-color: var(--blue-200);
+    }
+
+    .step-badge {
+      width: 34px;
+      height: 34px;
+      border-radius: 10px;
+      background: var(--blue-50);
+      color: var(--blue-700);
+      border: 1px solid var(--blue-200);
+      font-size: 13px;
+      font-weight: 800;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .async-step.highlight .step-badge {
+      background: var(--blue-600);
+      color: #ffffff;
+      border-color: var(--blue-600);
+    }
+
+    .step-content h4 {
+      font-size: 14px;
+      font-weight: 700;
+      color: var(--ink-primary);
+      margin-bottom: 3px;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+
+    .step-content p {
+      font-size: 12.3px;
+      line-height: 1.5;
+      color: var(--ink-secondary);
+    }
+
+    .philosophy-strip {
+      margin-top: 12px;
+      padding: 12px 16px;
+      border-radius: 12px;
+      background: linear-gradient(135deg, #0f172a 0%, #1e3a8a 100%);
+      color: #ffffff;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+    }
+
+    .philosophy-strip strong {
+      font-size: 13.8px;
+      color: #38bdf8;
+      white-space: nowrap;
+    }
+
+    .philosophy-strip span {
+      font-size: 12.2px;
+      color: #e2e8f0;
+      line-height: 1.35;
+      white-space: nowrap;
+    }
+
+    /* ============================================================
+       SLIDE 4: CONTROLLED GROUP CHAT + REAL SCREENSHOT
+    ============================================================ */
+    .p4-layout {
+      display: grid;
+      grid-template-columns: 386px 1fr;
+      gap: 22px;
+      flex: 1;
+      min-height: 0;
+    }
+
+    .guardrails-col {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .guard-intro {
+      padding: 12px 15px;
+      border-radius: 12px;
+      background: var(--blue-50);
+      border: 1px solid var(--blue-200);
+      font-size: 12.6px;
+      line-height: 1.55;
+      color: #1e3a8a;
+      font-weight: 500;
+    }
+
+    .guard-card {
+      background: #ffffff;
+      border: 1px solid var(--border-hairline);
+      border-radius: 14px;
+      padding: 14px 16px;
+      box-shadow: var(--shadow-sm);
+      flex: 1;
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 5px;
+    }
+
+    .guard-top {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .guard-idx {
+      width: 24px;
+      height: 24px;
+      border-radius: 7px;
+      font-size: 12px;
+      font-weight: 800;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .gi-1 { background: var(--blue-50); color: var(--blue-700); border: 1px solid var(--blue-200); }
+    .gi-2 { background: var(--indigo-50); color: var(--indigo-600); border: 1px solid var(--indigo-200); }
+    .gi-3 { background: var(--teal-50); color: var(--teal-600); border: 1px solid var(--teal-200); }
+
+    .guard-title {
+      font-size: 14.5px;
+      font-weight: 700;
+      color: var(--ink-primary);
+    }
+
+    .guard-desc {
+      font-size: 12.3px;
+      line-height: 1.54;
+      color: var(--ink-secondary);
+      padding-left: 34px;
+    }
+
+    .shot-col {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      min-height: 0;
+    }
+
+    .browser-window {
+      flex: 1;
+      background: #ffffff;
+      border: 1px solid #cbd5e1;
+      border-radius: 14px;
+      box-shadow: var(--shadow-md);
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .browser-bar {
+      height: 30px;
+      background: #f1f5f9;
+      border-bottom: 1px solid #e2e8f0;
+      padding: 0 14px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      flex-shrink: 0;
+    }
+
+    .traffic-lights {
+      display: flex;
+      gap: 6px;
+    }
+
+    .tl { width: 9px; height: 9px; border-radius: 50%; }
+    .tl-r { background: #fb7185; }
+    .tl-y { background: #fbbf24; }
+    .tl-g { background: #34d399; }
+
+    .browser-url {
+      background: #ffffff;
+      border: 1px solid #e2e8f0;
+      border-radius: 6px;
+      padding: 2px 14px;
+      font-size: 11px;
+      color: var(--ink-muted);
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    }
+
+    .browser-tag {
+      font-size: 10.5px;
+      font-weight: 700;
+      color: var(--teal-600);
+      background: var(--teal-50);
+      border: 1px solid var(--teal-200);
+      padding: 2px 8px;
+      border-radius: 999px;
+    }
+
+    .shot-viewport {
+      flex: 1;
+      display: flex;
+      background: #ffffff;
+      overflow: hidden;
+      position: relative;
+    }
+
+    .shot-sidebar-pane {
+      width: 150px;
+      height: 100%;
+      overflow: hidden;
+      position: relative;
+      border-right: 1px solid #e2e8f0;
+      flex-shrink: 0;
+      background: #fafafa;
+    }
+
+    .shot-sidebar-pane img {
+      position: absolute;
+      top: 0;
+      left: 0;
+      width: 1345px;
+      height: auto;
+      max-width: none;
+    }
+
+    .shot-main-pane {
+      flex: 1;
+      height: 100%;
+      overflow: hidden;
+      position: relative;
+      background: #ffffff;
+    }
+
+    .shot-main-pane img {
+      position: absolute;
+      top: -2px;
+      left: -471px;
+      width: 1344px;
+      height: auto;
+      max-width: none;
+    }
+
+    .shot-captions {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 10px;
+      flex-shrink: 0;
+    }
+
+    .shot-cap {
+      background: #ffffff;
+      border: 1px solid var(--border-hairline);
+      border-radius: 10px;
+      padding: 8px 11px;
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      font-size: 11.4px;
+      color: var(--ink-secondary);
+    }
+
+    .cap-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    /* ============================================================
+       SLIDE 5: END-TO-END RESUME SCENARIO (5-STEP WORKFLOW)
+    ============================================================ */
+    .p5-trigger-bar {
+      display: grid;
+      grid-template-columns: auto 1fr auto;
+      align-items: center;
+      gap: 16px;
+      background: linear-gradient(90deg, #eff6ff 0%, #ffffff 55%, #f0f9ff 100%);
+      border: 1px solid var(--blue-200);
+      border-radius: 14px;
+      padding: 12px 18px;
+      margin-bottom: 14px;
+    }
+
+    .trigger-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      background: var(--blue-600);
+      color: #ffffff;
+      padding: 6px 12px;
+      border-radius: 9px;
+      font-size: 12px;
+      font-weight: 700;
+      white-space: nowrap;
+    }
+
+    .trigger-quote {
+      font-size: 13.5px;
+      font-weight: 600;
+      color: var(--ink-primary);
+    }
+
+    .trigger-lead-note {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--blue-700);
+      background: #ffffff;
+      border: 1px solid var(--blue-200);
+      padding: 5px 11px;
+      border-radius: 999px;
+      white-space: nowrap;
+    }
+
+    .pipeline-stage {
+      display: grid;
+      grid-template-columns: 1fr 22px 1fr 22px 1fr 22px 1fr 22px 1fr;
+      align-items: stretch;
+      gap: 0;
+      margin-bottom: 12px;
+      flex: 1;
+    }
+
+    .stage-card {
+      background: #ffffff;
+      border: 1px solid var(--border-hairline);
+      border-radius: 15px;
+      padding: 15px 14px 13px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .stage-card.featured {
+      border-color: var(--cyan-200);
+      background: linear-gradient(180deg, #f0f9ff 0%, #ffffff 42%);
+    }
+
+    .stage-top-bar {
+      position: absolute;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 4px;
+    }
+
+    .st-1 { background: #2563eb; }
+    .st-2 { background: #0284c7; }
+    .st-3 { background: #4f46e5; }
+    .st-4 { background: #7c3aed; }
+    .st-5 { background: #0d9488; }
+
+    .stage-num-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      margin-bottom: 10px;
+      margin-top: 2px;
+    }
+
+    .stage-step {
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      color: var(--ink-muted);
+    }
+
+    .stage-role {
+      font-size: 10.8px;
+      font-weight: 700;
+      padding: 3px 8px;
+      border-radius: 999px;
+    }
+
+    .sr-1 { background: var(--blue-50); color: var(--blue-700); }
+    .sr-2 { background: var(--cyan-50); color: var(--cyan-600); }
+    .sr-3 { background: var(--indigo-50); color: var(--indigo-600); }
+    .sr-4 { background: #f5f3ff; color: #6d28d9; }
+    .sr-5 { background: var(--teal-50); color: var(--teal-600); }
+
+    .stage-title {
+      font-size: 15.5px;
+      font-weight: 700;
+      color: var(--ink-primary);
+      margin-bottom: 8px;
+      line-height: 1.3;
+    }
+
+    .stage-desc {
+      font-size: 12px;
+      line-height: 1.56;
+      color: var(--ink-secondary);
+      margin-bottom: 10px;
+    }
+
+    .stage-bullets {
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      margin-bottom: auto;
+      padding: 8px 9px;
+      border-radius: 9px;
+      background: #f8fafc;
+      border: 1px solid #f1f5f9;
+      font-size: 11.2px;
+      color: var(--ink-secondary);
+    }
+
+    .stage-bullets li {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .sb-dot {
+      width: 5px;
+      height: 5px;
+      border-radius: 50%;
+      flex-shrink: 0;
+    }
+
+    .stage-output {
+      margin-top: 10px;
+      padding-top: 9px;
+      border-top: 1px dashed var(--border-hairline);
+      font-size: 11.3px;
+      font-weight: 600;
+      color: var(--ink-primary);
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .stage-output .out-tag {
+      font-size: 10px;
+      font-weight: 700;
+      padding: 2px 6px;
+      border-radius: 4px;
+      background: var(--bg-subtle);
+      color: var(--ink-muted);
+    }
+
+    .stage-arrow {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      color: #94a3b8;
+    }
+
+    .p5-support-row {
+      display: grid;
+      grid-template-columns: 1.35fr 1fr;
+      gap: 14px;
+      margin-bottom: 12px;
+    }
+
+    .support-bar {
+      background: #ffffff;
+      border: 1px solid var(--border-hairline);
+      border-radius: 12px;
+      padding: 11px 15px;
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .support-icon {
+      width: 32px;
+      height: 32px;
+      border-radius: 8px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+
+    .support-body strong {
+      display: block;
+      font-size: 12.8px;
+      color: var(--ink-primary);
+      margin-bottom: 2px;
+    }
+
+    .support-body span {
+      font-size: 11.6px;
+      color: var(--ink-secondary);
+    }
+
+    .p5-value-strip {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+    }
+
+    .p5-val {
+      background: linear-gradient(180deg, #f8fafc 0%, #f1f5f9 100%);
+      border: 1px solid var(--border-hairline);
+      border-radius: 11px;
+      padding: 10px 14px;
+      display: flex;
+      align-items: center;
+      gap: 10px;
+    }
+
+    .p5-val-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--blue-600);
+      flex-shrink: 0;
+    }
+
+    .p5-val strong {
+      font-size: 12.8px;
+      color: var(--ink-primary);
+      margin-right: 4px;
+    }
+
+    .p5-val span {
+      font-size: 12px;
+      color: var(--ink-secondary);
+    }
+
+    /* ============================================================
+       SLIDE 6: ECOSYSTEM & TOKEN GOING GLOBAL
+    ============================================================ */
+    .token-banner {
+      background: linear-gradient(120deg, #0f172a 0%, #1e3a8a 58%, #0369a1 100%);
+      border-radius: 15px;
+      padding: 16px 22px;
+      color: #ffffff;
+      display: grid;
+      grid-template-columns: auto 1fr;
+      align-items: center;
+      gap: 20px;
+      margin-bottom: 16px;
+      box-shadow: 0 12px 28px rgba(30, 58, 138, 0.18);
+    }
+
+    .token-pill {
+      display: flex;
+      flex-direction: column;
+      align-items: flex-start;
+      padding-right: 20px;
+      border-right: 1px solid rgba(255, 255, 255, 0.22);
+      white-space: nowrap;
+    }
+
+    .token-pill-en {
+      font-size: 10px;
+      font-weight: 700;
+      letter-spacing: 0.14em;
+      text-transform: uppercase;
+      color: #7dd3fc;
+      margin-bottom: 2px;
+    }
+
+    .token-pill-zh {
+      font-size: 21px;
+      font-weight: 800;
+      letter-spacing: 0.02em;
+      color: #ffffff;
+    }
+
+    .token-thesis {
+      font-size: 13.3px;
+      line-height: 1.6;
+      color: #e2e8f0;
+    }
+
+    .token-thesis strong {
+      color: #ffffff;
+      font-weight: 700;
+    }
+
+    .eco-grid {
+      display: grid;
+      grid-template-columns: 1fr 1fr 1fr;
+      gap: 14px;
+      margin-bottom: 8px;
+    }
+
+    .eco-card {
+      background: #ffffff;
+      border: 1px solid var(--border-hairline);
+      border-radius: 15px;
+      padding: 17px 18px;
+      box-shadow: var(--shadow-sm);
+      display: flex;
+      flex-direction: column;
+      gap: 9px;
+      position: relative;
+      overflow: hidden;
+    }
+
+    .eco-card.core-project {
+      border: 1.8px solid var(--blue-600);
+      background: linear-gradient(180deg, #eff6ff 0%, #ffffff 36%);
+      box-shadow: 0 10px 26px rgba(37, 99, 235, 0.12);
+    }
+
+    .eco-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .eco-layer {
+      font-size: 11px;
+      font-weight: 700;
+      padding: 3px 9px;
+      border-radius: 999px;
+    }
+
+    .eco-name {
+      font-size: 17.5px;
+      font-weight: 800;
+      color: var(--ink-primary);
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .eco-role {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--ink-secondary);
+    }
+
+    .eco-desc {
+      font-size: 12.4px;
+      line-height: 1.58;
+      color: var(--ink-secondary);
+    }
+
+    .eco-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: auto;
+      padding-top: 4px;
+    }
+
+    .eco-tag {
+      font-size: 11px;
+      font-weight: 600;
+      padding: 3px 8px;
+      border-radius: 6px;
+      background: #f8fafc;
+      border: 1px solid var(--border-hairline);
+      color: var(--ink-secondary);
+    }
+
+    .eco-bridge-row {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 14px;
+      margin-bottom: 8px;
+    }
+
+    .eco-bridge-item {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 6px;
+      font-size: 11px;
+      font-weight: 700;
+      color: var(--cyan-600);
+    }
+
+    .mcp-base {
+      background: linear-gradient(90deg, #f0f9ff 0%, #ffffff 45%, #eef2ff 100%);
+      border: 1.5px solid var(--cyan-200);
+      border-radius: 15px;
+      padding: 16px 20px;
+      display: grid;
+      grid-template-columns: 270px 1fr;
+      align-items: center;
+      gap: 22px;
+      margin-bottom: 14px;
+      box-shadow: var(--shadow-sm);
+    }
+
+    .mcp-left {
+      border-right: 1px solid var(--cyan-200);
+      padding-right: 18px;
+    }
+
+    .mcp-title {
+      font-size: 17.5px;
+      font-weight: 800;
+      color: var(--ink-primary);
+      margin: 6px 0 3px;
+    }
+
+    .mcp-sub {
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--cyan-600);
+    }
+
+    .mcp-pillars {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 12px;
+    }
+
+    .mcp-item {
+      background: rgba(255, 255, 255, 0.94);
+      border: 1px solid var(--border-hairline);
+      border-radius: 10px;
+      padding: 11px 13px;
+    }
+
+    .mcp-item strong {
+      display: block;
+      font-size: 12.8px;
+      color: var(--ink-primary);
+      margin-bottom: 4px;
+    }
+
+    .mcp-item span {
+      font-size: 11.6px;
+      line-height: 1.48;
+      color: var(--ink-secondary);
+    }
+
+    .loop-bar {
+      background: #ffffff;
+      border: 1px solid var(--border-hairline);
+      border-radius: 11px;
+      padding: 10px 16px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-size: 12px;
+    }
+
+    .loop-label {
+      font-weight: 700;
+      color: var(--blue-700);
+      background: var(--blue-50);
+      padding: 3px 10px;
+      border-radius: 6px;
+      white-space: nowrap;
+    }
+
+    .loop-flow {
+      display: flex;
+      align-items: center;
+      gap: 7px;
+      color: var(--ink-secondary);
+      flex-wrap: nowrap;
+      font-weight: 500;
+    }
+
+    .loop-flow b {
+      color: var(--ink-primary);
+      font-weight: 700;
+    }
+
+    .loop-sep {
+      color: var(--blue-600);
+      font-weight: 800;
+    }
+
+    @page {
+      size: 1280px 720px;
+      margin: 0;
+    }
+
+    @media print {
+      html, body {
+        width: 1280px;
+        height: auto;
+        background: #ffffff;
+        margin: 0;
+        padding: 0;
+      }
+
+      .deck {
+        display: block;
+        padding: 0;
+        gap: 0;
+      }
+
+      .slide {
+        width: 1280px;
+        height: 720px;
+        box-shadow: none;
+        margin: 0;
+        page-break-after: always;
+        break-after: page;
+        page-break-inside: avoid;
+        break-inside: avoid;
+      }
+
+      .slide:last-child {
+        page-break-after: auto;
+        break-after: auto;
+      }
+    }
+  </style>
+</head>
+<body>
+  <main class="deck">
+
+    <!-- SLIDE 1: COVER -->
+    <section class="slide slide-cover">
+      <div class="cover-layout">
+        <div class="cover-left">
+          <div class="cover-top-tags">
+            <span class="brand-chip"><span class="brand-chip-dot"></span>一芥智能</span>
+            <span class="track-chip">AI + 出海赛道</span>
+          </div>
+
+          <h1 class="cover-title"><span class="accent">Multi-</span>Superagents</h1>
+          <p class="cover-subtitle">常驻本地的多职能数字员工团队</p>
+          <p class="cover-desc">
+            基于开源 Superagent 研究原型深度演进，将“单一总管”升级为可分工、会协作、防失控的多智能体团队——让数字员工像真实项目组一样持续运转，把等待留在后台，把结果带回给人。
+          </p>
+
+          <div class="cover-pillars">
+            <div class="cover-pillar">
+              <div class="cover-pillar-title">多职能协同</div>
+              <div class="cover-pillar-sub">Lead 统筹，专职分工交付</div>
+            </div>
+            <div class="cover-pillar">
+              <div class="cover-pillar-title">可控防失控</div>
+              <div class="cover-pillar-sub">精准点名唤醒，熔断人在场</div>
+            </div>
+            <div class="cover-pillar">
+              <div class="cover-pillar-title">生态赋能出海</div>
+              <div class="cover-pillar-sub">四位一体，助力 Token 出海</div>
+            </div>
+          </div>
+
+          <div class="cover-meta">
+            <span>团队：<strong>一芥智能</strong></span>
+            <span>|</span>
+            <span>核心理念：<strong>少占注意力，多交结果</strong></span>
+            <span>|</span>
+            <span>开源可审计 · 本地可常驻</span>
+          </div>
+        </div>
+
+        <div class="cover-right">
+          <div class="cover-visual-frame">
+            <img src="./cover-hero.jpg" alt="Multi-Superagents 多智能体协同主视觉" />
+            <div class="floating-tag ft-1">
+              <span class="dot" style="background:#2563eb;"></span>
+              Lead + 多领域专家协同网络
+            </div>
+            <div class="floating-tag ft-2">
+              <span class="dot" style="background:#0d9488;"></span>
+              7×24 常驻运行 · 赋能全球交付
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SLIDE 2: ARCHITECTURE EVOLUTION -->
+    <section class="slide">
+      <div class="slide-inner">
+        <header class="slide-header">
+          <div class="header-left">
+            <div class="eyebrow"><span class="eyebrow-dot"></span>01 / Architecture Evolution</div>
+            <h2 class="slide-title">架构演进：从“单核总管”到“多职能数字员工团队”</h2>
+            <p class="slide-subtitle">在原版研究原型之上进行增量架构升级，打破单一会话瓶颈，为复杂业务与跨市场出海提供清晰组织力</p>
+          </div>
+          <div class="header-badge">Fork 核心设计 · <strong>三层组织架构</strong></div>
+        </header>
+
+        <div class="p2-top">
+          <div class="legacy-card">
+            <div>
+              <div class="section-tag tag-muted">演进前 · 原版单核模式</div>
+              <div class="legacy-box">
+                <div class="legacy-box-title">单一总管 Agent</div>
+                <div class="legacy-box-sub">所有请求、决策与汇报挤在同一会话</div>
+              </div>
+              <ul class="pain-list">
+                <li><span class="pain-icon">!</span><span><strong>上下文拥挤：</strong>所有业务与任务汇聚一点，易成决策瓶颈</span></li>
+                <li><span class="pain-icon">!</span><span><strong>缺乏专业分工：</strong>难同时胜任调研、策划、研发与视觉设计</span></li>
+                <li><span class="pain-icon">!</span><span><strong>渠道强绑定：</strong>默认绑定单一仓库与平台，跨市场复用难</span></li>
+              </ul>
+            </div>
+          </div>
+
+          <div class="evolve-arrow">
+            <div class="evolve-circle">
+              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M5 12h14"/><path d="m12 5 7 7-7 7"/>
+              </svg>
+            </div>
+            <span class="evolve-label">Fork 升级</span>
+          </div>
+
+          <div class="arch-card">
+            <div class="section-tag tag-blue">演进后 · Multi-Superagents 三层协作架构</div>
+            <div class="tiers-stack">
+              <div class="tier-row tier-lead">
+                <div class="tier-badge">
+                  <div class="tier-name">Lead · 负责人</div>
+                  <div class="tier-role-sub">唯一准入与收口权威</div>
+                </div>
+                <div class="tier-detail">
+                  统一承接外部需求，决策“接不接、派给谁、何时交付”，并对全轮成果负责收口汇报。
+                </div>
+              </div>
+
+              <div class="tier-row tier-spec">
+                <div class="tier-badge">
+                  <div class="tier-name">Specialists · 领域专家</div>
+                  <div class="tier-role-sub">常驻多职能数字员工</div>
+                </div>
+                <div class="tier-detail">
+                  各自拥有独立会话、领域知识与工作目录，可在群聊与私聊中协商分工、接力推进。
+                  <div class="spec-chips">
+                    <span class="spec-chip">调研专家</span>
+                    <span class="spec-chip">产品 / 策略专家</span>
+                    <span class="spec-chip">研发专家</span>
+                    <span class="spec-chip">设计专家</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="tier-row tier-work">
+                <div class="tier-badge">
+                  <div class="tier-name">Workers · 执行工单</div>
+                  <div class="tier-role-sub">有界授权的落地执行器</div>
+                </div>
+                <div class="tier-detail">
+                  由专家在任务授权边界内按需委派，专注具体编码、文档或物料交付，干完即回传结果。
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="p2-bottom">
+          <div class="value-card">
+            <div class="value-accent-bar bar-blue"></div>
+            <div class="value-head">
+              <div class="value-icon" style="background:var(--blue-50); color:var(--blue-600);">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 2v20"/><path d="M2 12h20"/><circle cx="12" cy="12" r="9"/></svg>
+              </div>
+              <div class="value-title">零侵入平滑兼容</div>
+            </div>
+            <div class="value-desc">
+              团队能力采用完全增量设计：不组建团队时无损运行原版单 Agent 链路，随业务复杂度演进平滑扩展为多专家小队。
+            </div>
+            <div class="value-foot" style="color:var(--blue-700);">
+              <span>增量架构演进</span>
+              <span class="pill pill-blue" style="padding:2px 8px;font-size:10.5px;">升级零成本</span>
+            </div>
+          </div>
+
+          <div class="value-card">
+            <div class="value-accent-bar bar-indigo"></div>
+            <div class="value-head">
+              <div class="value-icon" style="background:var(--indigo-50); color:var(--indigo-600);">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+              </div>
+              <div class="value-title">权责清晰，收口即收权</div>
+            </div>
+            <div class="value-desc">
+              每一次分工、对话与委派均沉淀为可审计记录；团队任务一经“收口”，对应临时委派授权自动失效，守住安全底线。
+            </div>
+            <div class="value-foot" style="color:var(--indigo-600);">
+              <span>边界清晰可追溯</span>
+              <span class="pill pill-indigo" style="padding:2px 8px;font-size:10.5px;">安全可控</span>
+            </div>
+          </div>
+
+          <div class="value-card">
+            <div class="value-accent-bar bar-teal"></div>
+            <div class="value-head">
+              <div class="value-icon" style="background:var(--teal-50); color:var(--teal-600);">
+                <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><circle cx="12" cy="12" r="10"/><path d="M2 12h20"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+              </div>
+              <div class="value-title">渠道解耦，换市场不重构</div>
+            </div>
+            <div class="value-desc">
+              解除 GitHub、飞书强依赖，按专家独立绑定仓库与协作工具；数据与钥匙留在本地，切入新国家或业务线只改规则不改架构。
+            </div>
+            <div class="value-foot" style="color:var(--teal-600);">
+              <span>数据留在本地机器</span>
+              <span class="pill pill-teal" style="padding:2px 8px;font-size:10.5px;">面向出海</span>
+            </div>
+          </div>
+        </div>
+
+        <footer class="slide-footer">
+          <div class="footer-brand"><span class="footer-mark"></span>一芥智能 · Multi-Superagents</div>
+          <div class="page-num">02 <span>/ 06</span></div>
+        </footer>
+      </div>
+    </section>
+
+    <!-- SLIDE 3: ISOLATION & ASYNC ORCHESTRATION -->
+    <section class="slide">
+      <div class="slide-inner">
+        <header class="slide-header">
+          <div class="header-left">
+            <div class="eyebrow"><span class="eyebrow-dot"></span>02 / Isolation &amp; Orchestration</div>
+            <h2 class="slide-title">分工与编排：独立工作空间 + 非阻塞长程执行</h2>
+            <p class="slide-subtitle">让每位数字员工各守专业阵地、按依赖有序接力，在后台持续推进复杂目标而不占用人的注意力</p>
+          </div>
+          <div class="header-badge">工作方式 · <strong>异步并行调度</strong></div>
+        </header>
+
+        <div class="p3-grid">
+          <div class="panel-box">
+            <div class="panel-heading">
+              <h3>每位专家独立成军（环境与人设隔离）</h3>
+              <span class="pill pill-indigo">一专家一空间</span>
+            </div>
+
+            <div class="specialist-cards">
+              <div class="sp-mini">
+                <div class="sp-mini-top">
+                  <span class="avatar av-blue">产</span>
+                  <span class="sp-mini-name">产品专家</span>
+                </div>
+                <div class="sp-meta">
+                  <div class="sp-meta-row"><span class="sp-meta-dot" style="background:var(--blue-600);"></span>独立产品目录</div>
+                  <div class="sp-meta-row"><span class="sp-meta-dot" style="background:var(--cyan-600);"></span>需求拆解简报</div>
+                  <div class="sp-meta-row"><span class="sp-meta-dot" style="background:var(--indigo-600);"></span>调研 / 规划技能</div>
+                </div>
+              </div>
+              <div class="sp-mini">
+                <div class="sp-mini-top">
+                  <span class="avatar av-indigo">研</span>
+                  <span class="sp-mini-name">开发专家</span>
+                </div>
+                <div class="sp-meta">
+                  <div class="sp-meta-row"><span class="sp-meta-dot" style="background:var(--blue-600);"></span>独立代码仓库</div>
+                  <div class="sp-meta-row"><span class="sp-meta-dot" style="background:var(--cyan-600);"></span>工程规范简报</div>
+                  <div class="sp-meta-row"><span class="sp-meta-dot" style="background:var(--indigo-600);"></span>编码 / 测试技能</div>
+                </div>
+              </div>
+              <div class="sp-mini">
+                <div class="sp-mini-top">
+                  <span class="avatar av-teal">设</span>
+                  <span class="sp-mini-name">设计专家</span>
+                </div>
+                <div class="sp-meta">
+                  <div class="sp-meta-row"><span class="sp-meta-dot" style="background:var(--blue-600);"></span>独立物料目录</div>
+                  <div class="sp-meta-row"><span class="sp-meta-dot" style="background:var(--cyan-600);"></span>视觉走查简报</div>
+                  <div class="sp-meta-row"><span class="sp-meta-dot" style="background:var(--indigo-600);"></span>版式 / 审校技能</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="iso-points">
+              <div class="iso-item">
+                <div class="iso-num">1</div>
+                <div class="iso-text">
+                  <strong>专属工作目录绑定</strong>
+                  <span>专家可直连各自负责的业务目录或独立沙箱空间，彻底告别多任务共用目录导致的上下文串台。</span>
+                </div>
+              </div>
+              <div class="iso-item">
+                <div class="iso-num">2</div>
+                <div class="iso-text">
+                  <strong>“活的”岗位说明书与技能装配</strong>
+                  <span>每位专家拥有独立人设简报与专属技能集，支持在线随时调整并自带并发防覆盖保护，下轮任务即刻生效。</span>
+                </div>
+              </div>
+              <div class="iso-item">
+                <div class="iso-num">3</div>
+                <div class="iso-text">
+                  <strong>全员群机制：即注即派，零配置摩擦</strong>
+                  <span>系统内置常驻全员群，新专家一经注册自动入队，负责人无需手工建群即可随时点将派活。</span>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="panel-box">
+            <div class="panel-heading">
+              <h3>像真实项目组一样排期与长程推进</h3>
+              <span class="pill pill-blue">非阻塞闭环</span>
+            </div>
+
+            <div class="async-steps">
+              <div class="async-step">
+                <div class="step-badge">01</div>
+                <div class="step-content">
+                  <h4>明确分工、依赖与交付物 <span class="pill pill-cyan" style="padding:2px 8px;font-size:10.5px;">自动防死锁</span></h4>
+                  <p>负责人提出任务分工、前后依赖顺序与预期交付物清单；派发阶段自动检测循环依赖，发现死锁环立刻告警，绝不空等卡死。</p>
+                </div>
+              </div>
+
+              <div class="async-step highlight">
+                <div class="step-badge">02</div>
+                <div class="step-content">
+                  <h4>后台异步派发，即刻释放人的注意力</h4>
+                  <p>任务下发后，负责人立刻向人确认分工并结束当前对话，<strong>不阻塞干等</strong>；多位专家在后台按依赖自动接力与并行推进。</p>
+                </div>
+              </div>
+
+              <div class="async-step">
+                <div class="step-badge">03</div>
+                <div class="step-content">
+                  <h4>单成员串行护航，长程稳定运行</h4>
+                  <p>每位专家同一时间专注推进一项任务，后续任务有序排队，避免并发抢占与上下文错乱，支撑跨小时级长任务稳定运转。</p>
+                </div>
+              </div>
+
+              <div class="async-step">
+                <div class="step-badge">04</div>
+                <div class="step-content">
+                  <h4>完成自动唤醒汇总，统一“收口”交付</h4>
+                  <p>所有子任务完成后，结果自动汇总唤醒负责人，校验交付物并给出终局结论，一次把完整成稿带回给人确认。</p>
+                </div>
+              </div>
+            </div>
+
+            <div class="philosophy-strip">
+              <strong>少占注意力，多交结果</strong>
+              <span>把长程等待与多轮协作留给后台，只在决策与交付成稿时找人</span>
+            </div>
+          </div>
+        </div>
+
+        <footer class="slide-footer">
+          <div class="footer-brand"><span class="footer-mark"></span>一芥智能 · Multi-Superagents</div>
+          <div class="page-num">03 <span>/ 06</span></div>
+        </footer>
+      </div>
+    </section>
+
+    <!-- SLIDE 4: CONTROLLED GROUP CHAT + REAL SCREENSHOT -->
+    <section class="slide">
+      <div class="slide-inner">
+        <header class="slide-header">
+          <div class="header-left">
+            <div class="eyebrow"><span class="eyebrow-dot"></span>03 / Controlled Collaboration</div>
+            <h2 class="slide-title">可控群聊协作：精准唤醒与防失控护栏</h2>
+            <p class="slide-subtitle">多 Agent 协同最大的挑战不是“不干活”，而是“乱插嘴、刷屏与停不下来”——三道工程护栏确保群聊始终可控</p>
+          </div>
+          <div class="header-badge">实机界面 · <strong>端口 3082 实拍</strong></div>
+        </header>
+
+        <div class="p4-layout">
+          <div class="guardrails-col">
+            <div class="guard-intro">
+              让 Agent 在群里像资深同事一样沟通：<strong>叫到才应、忙时不扰、有界熔断、人始终掌握方向盘</strong>。
+            </div>
+
+            <div class="guard-card">
+              <div class="guard-top">
+                <span class="guard-idx gi-1">01</span>
+                <div class="guard-title">点名才醒，彻底杜绝噪音</div>
+              </div>
+              <div class="guard-desc">
+                仅通过结构化 <strong>@ 点名</strong>才会唤醒对应专家；正文里顺口提及角色名不会误触发，普通发言只做归档记录，告别群体抢答与刷屏。
+              </div>
+            </div>
+
+            <div class="guard-card">
+              <div class="guard-top">
+                <span class="guard-idx gi-2">02</span>
+                <div class="guard-title">忙时不打断，空闲增量补齐</div>
+              </div>
+              <div class="guard-desc">
+                专家执行任务时不会被新消息强行打断；多群并发点名自动合并成一次唤醒，并按已读进度仅带回增量上下文，既不重读也不遗漏。
+              </div>
+            </div>
+
+            <div class="guard-card">
+              <div class="guard-top">
+                <span class="guard-idx gi-3">03</span>
+                <div class="guard-title">对话熔断 + 人类始终在场</div>
+              </div>
+              <div class="guard-desc">
+                Agent 间连续互聊达到安全轮次上限即自动暂停，防止死循环空耗；<strong>人类本身就是群成员</strong>，随时发话即可一键恢复并接管，指令永远最高优先级。
+              </div>
+            </div>
+          </div>
+
+          <div class="shot-col">
+            <div class="browser-window">
+              <div class="browser-bar">
+                <div class="traffic-lights">
+                  <span class="tl tl-r"></span>
+                  <span class="tl tl-y"></span>
+                  <span class="tl tl-g"></span>
+                </div>
+                <div class="browser-url">127.0.0.1:3082 / Superagent · 全员群实测</div>
+                <span class="browser-tag">真实运行实拍</span>
+              </div>
+              <div class="shot-viewport">
+                <div class="shot-sidebar-pane">
+                  <img src="./panel-3082.png" alt="专家名录与群聊侧边栏" />
+                </div>
+                <div class="shot-main-pane">
+                  <img src="./panel-3082.png" alt="全员群多专家精准点名对话界面" />
+                </div>
+              </div>
+            </div>
+
+            <div class="shot-captions">
+              <div class="shot-cap">
+                <span class="cap-dot" style="background:var(--blue-600);"></span>
+                <span>左侧名录直观展示专家状态与群聊</span>
+              </div>
+              <div class="shot-cap">
+                <span class="cap-dot" style="background:var(--indigo-600);"></span>
+                <span>结构化 @ 点名，多专家按职责精准回应</span>
+              </div>
+              <div class="shot-cap">
+                <span class="cap-dot" style="background:var(--teal-600);"></span>
+                <span>顶部支持一键「暂停群」与「收口」归档</span>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <footer class="slide-footer">
+          <div class="footer-brand"><span class="footer-mark"></span>一芥智能 · Multi-Superagents</div>
+          <div class="page-num">04 <span>/ 06</span></div>
+        </footer>
+      </div>
+    </section>
+
+    <!-- SLIDE 5: END-TO-END RESUME SCENARIO -->
+    <section class="slide">
+      <div class="slide-inner">
+        <header class="slide-header">
+          <div class="header-left">
+            <div class="eyebrow"><span class="eyebrow-dot"></span>04 / End-to-End Scenario</div>
+            <h2 class="slide-title">典型端到端协作场景：多智能体协同完成专业简历交付</h2>
+            <p class="slide-subtitle">端口 3082 实测验证：将“调研—素材检索—策略对标—文案撰写—视觉设计”五类专业分工串成全自动交付链路</p>
+          </div>
+          <div class="header-badge">实测案例 · <strong>5 步多专家接力</strong></div>
+        </header>
+
+        <div class="p5-trigger-bar">
+          <div class="trigger-badge">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+            一句话需求触发
+          </div>
+          <div class="trigger-quote">“请针对目标岗位，结合我过往全部项目资料，为我定制一份高匹配度、可直接投递的专业简历。”</div>
+          <div class="trigger-lead-note">Lead 拆解任务 · 自动排期派发</div>
+        </div>
+
+        <div class="pipeline-stage">
+          <div class="stage-card">
+            <div class="stage-top-bar st-1"></div>
+            <div class="stage-num-row">
+              <span class="stage-step">STEP 01</span>
+              <span class="stage-role sr-1">调研专家</span>
+            </div>
+            <div class="stage-title">目标岗位调研</div>
+            <div class="stage-desc">
+              深度解析目标公司与 JD 显性及隐性诉求，还原岗位核心业务场景与用人门槛。
+            </div>
+            <ul class="stage-bullets">
+              <li><span class="sb-dot" style="background:#2563eb;"></span>拆解 JD 核心关键词</li>
+              <li><span class="sb-dot" style="background:#2563eb;"></span>提炼岗位胜任力模型</li>
+            </ul>
+            <div class="stage-output">
+              <span class="out-tag">产出</span> 岗位胜任力画像
+            </div>
+          </div>
+
+          <div class="stage-arrow">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>
+          </div>
+
+          <div class="stage-card featured">
+            <div class="stage-top-bar st-2"></div>
+            <div class="stage-num-row">
+              <span class="stage-step">STEP 02</span>
+              <span class="stage-role sr-2">知识专家</span>
+            </div>
+            <div class="stage-title">个人资料库整理</div>
+            <div class="stage-desc">
+              通过<strong>向量检索</strong>从过往文档、代码与复盘沉淀中，精准召回高相关项目案例。
+            </div>
+            <ul class="stage-bullets" style="background:#ffffff; border-color:var(--cyan-200);">
+              <li><span class="sb-dot" style="background:#0284c7;"></span>向量语义召回过往案例</li>
+              <li><span class="sb-dot" style="background:#0284c7;"></span>萃取可量化业务成果</li>
+            </ul>
+            <div class="stage-output">
+              <span class="out-tag">产出</span> 结构化案例素材池
+            </div>
+          </div>
+
+          <div class="stage-arrow">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>
+          </div>
+
+          <div class="stage-card">
+            <div class="stage-top-bar st-3"></div>
+            <div class="stage-num-row">
+              <span class="stage-step">STEP 03</span>
+              <span class="stage-role sr-3">策略 / 产品专家</span>
+            </div>
+            <div class="stage-title">岗位对标分析</div>
+            <div class="stage-desc">
+              将个人资产与岗位画像逐项矩阵对标，锁定核心匹配卖点并制定补齐叙事方案。
+            </div>
+            <ul class="stage-bullets">
+              <li><span class="sb-dot" style="background:#4f46e5;"></span>匹配度与差距矩阵分析</li>
+              <li><span class="sb-dot" style="background:#4f46e5;"></span>确立差异化叙事主线</li>
+            </ul>
+            <div class="stage-output">
+              <span class="out-tag">产出</span> 差异化对标策略
+            </div>
+          </div>
+
+          <div class="stage-arrow">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>
+          </div>
+
+          <div class="stage-card">
+            <div class="stage-top-bar st-4"></div>
+            <div class="stage-num-row">
+              <span class="stage-step">STEP 04</span>
+              <span class="stage-role sr-4">写作专家</span>
+            </div>
+            <div class="stage-title">简历内容编写</div>
+            <div class="stage-desc">
+              围绕对标主线定向撰写高转化经历与业绩亮点，与策略专家群内互评润色定稿。
+            </div>
+            <ul class="stage-bullets">
+              <li><span class="sb-dot" style="background:#7c3aed;"></span>STAR 结构量化表达</li>
+              <li><span class="sb-dot" style="background:#7c3aed;"></span>多专家互评去套话</li>
+            </ul>
+            <div class="stage-output">
+              <span class="out-tag">产出</span> 定制化简历终稿文案
+            </div>
+          </div>
+
+          <div class="stage-arrow">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4"><path d="M5 12h14"/><path d="m13 6 6 6-6 6"/></svg>
+          </div>
+
+          <div class="stage-card">
+            <div class="stage-top-bar st-5"></div>
+            <div class="stage-num-row">
+              <span class="stage-step">STEP 05</span>
+              <span class="stage-role sr-5">设计专家</span>
+            </div>
+            <div class="stage-title">简历视觉设计</div>
+            <div class="stage-desc">
+              按版式层级规范完成排版美化、视觉走查与成稿导出，由 Lead 验收收口回传。
+            </div>
+            <ul class="stage-bullets">
+              <li><span class="sb-dot" style="background:#0d9488;"></span>版式层级与视觉编排</li>
+              <li><span class="sb-dot" style="background:#0d9488;"></span>成稿走查 + Lead 收口</li>
+            </ul>
+            <div class="stage-output">
+              <span class="out-tag">产出</span> 可直接投递精排简历
+            </div>
+          </div>
+        </div>
+
+        <div class="p5-support-row">
+          <div class="support-bar" style="border-color: var(--cyan-200); background: linear-gradient(90deg, #f0f9ff 0%, #ffffff 100%);">
+            <div class="support-icon" style="background:var(--cyan-50); color:var(--cyan-600); border:1px solid var(--cyan-200);">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><ellipse cx="12" cy="5" rx="9" ry="3"/><path d="M21 12c0 1.66-4 3-9 3s-9-1.34-9-3"/><path d="M3 5v14c0 1.66 4 3 9 3s9-1.34 9-3V5"/></svg>
+            </div>
+            <div class="support-body">
+              <strong>底层知识与工具支撑：向量检索 + 按需技能加载</strong>
+              <span>过往案例不再靠人工翻找粘贴，知识专家直接通过向量库语义召回，其他专家按需动态调用工具</span>
+            </div>
+          </div>
+          <div class="support-bar" style="border-color: var(--teal-200); background: linear-gradient(90deg, #f0fdfa 0%, #ffffff 100%);">
+            <div class="support-icon" style="background:var(--teal-50); color:var(--teal-600); border:1px solid var(--teal-200);">
+              <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
+            </div>
+            <div class="support-body">
+              <strong>全链路一致性保障：内容互评 + 视觉走查收口</strong>
+              <span>每个环节交付物清晰可验收，Lead 统一把关，确保成稿既懂业务又具专业质感</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="p5-value-strip">
+          <div class="p5-val">
+            <span class="p5-val-dot"></span>
+            <div><strong>告别反复切窗口</strong><span>一句话触发，后台全自动接力</span></div>
+          </div>
+          <div class="p5-val">
+            <span class="p5-val-dot" style="background:var(--indigo-600);"></span>
+            <div><strong>专人专事更深耕</strong><span>避免单 Agent 顾此失彼的质量折损</span></div>
+          </div>
+          <div class="p5-val">
+            <span class="p5-val-dot" style="background:var(--teal-600);"></span>
+            <div><strong>带着成稿找人拍板</strong><span>从“帮我聊思路”跃迁到“直接交成品”</span></div>
+          </div>
+        </div>
+
+        <footer class="slide-footer">
+          <div class="footer-brand"><span class="footer-mark"></span>一芥智能 · Multi-Superagents</div>
+          <div class="page-num">05 <span>/ 06</span></div>
+        </footer>
+      </div>
+    </section>
+
+    <!-- SLIDE 6: ECOSYSTEM & TOKEN GOING GLOBAL -->
+    <section class="slide">
+      <div class="slide-inner">
+        <header class="slide-header">
+          <div class="header-left">
+            <div class="eyebrow"><span class="eyebrow-dot"></span>05 / Ecosystem &amp; Global Strategy</div>
+            <h2 class="slide-title">生态全景联动：四位一体 Agent 协同体系，赋能「Token 出海」</h2>
+            <p class="slide-subtitle">打通“随时触达 → 常驻协同 → 质检交付 → 统一能力底座”全链路，构建面向全球市场的数字员工生产力矩阵</p>
+          </div>
+          <div class="header-badge">出海战略 · <strong>Token 出海</strong></div>
+        </header>
+
+        <div class="token-banner">
+          <div class="token-pill">
+            <span class="token-pill-en">Global AI Strategy</span>
+            <span class="token-pill-zh">Token 出海</span>
+          </div>
+          <div class="token-thesis">
+            AI 出海的终局不只是“单点软件工具出海”，而是将领先的模型推理与工程化多智能体体系封装为<strong>稳定、可控、可自由组合的数字员工生产力</strong>，以高质量、可持续的任务型 <strong>Token 消费与标准化交付能力</strong> 服务全球个人与企业。
+          </div>
+        </div>
+
+        <div class="eco-grid">
+          <div class="eco-card">
+            <div class="eco-head">
+              <span class="eco-layer pill-amber">交互入口层</span>
+              <span style="font-size:11.5px; font-weight:700; color:var(--amber-600);">Phone Agent</span>
+            </div>
+            <div class="eco-name">Yima <span class="eco-role">· 手机端贴身小助理</span></div>
+            <div class="eco-desc">
+              部署在手机端，解决<strong>人随时随地访问与调用 Agent</strong> 的需求：随口发起目标、碎片时间追踪进展、关键节点一键审批确认。
+            </div>
+            <div class="eco-tags">
+              <span class="eco-tag">移动端随身入口</span>
+              <span class="eco-tag">随时随地唤起</span>
+              <span class="eco-tag">轻量决策确认</span>
+            </div>
+          </div>
+
+          <div class="eco-card core-project">
+            <div class="eco-head">
+              <span class="eco-layer pill-blue">常驻执行层 · 本项目</span>
+              <span style="font-size:11.5px; font-weight:700; color:var(--blue-600);">Digital Team</span>
+            </div>
+            <div class="eco-name">Multi-Superagents <span class="eco-role">· 专职数字员工</span></div>
+            <div class="eco-desc">
+              常驻后台运行的<strong>多职能专职 Agent 团队</strong>，负责长周期、跨角色深度分工、群聊协商与异步推进，让复杂任务持续运转。
+            </div>
+            <div class="eco-tags">
+              <span class="eco-tag">7×24 常驻运行</span>
+              <span class="eco-tag">多职能专职分工</span>
+              <span class="eco-tag">可控群聊协同</span>
+            </div>
+          </div>
+
+          <div class="eco-card">
+            <div class="eco-head">
+              <span class="eco-layer pill-teal">质量保障层</span>
+              <span style="font-size:11.5px; font-weight:700; color:var(--teal-600);">Quality Engine</span>
+            </div>
+            <div class="eco-name">Agent Workflow <span class="eco-role">· 质检与一致性</span></div>
+            <div class="eco-desc">
+              面向标准化交付环节，通过确定性流程编排与<strong>质检关卡（Quality Gate）</strong>，持续保障最终产物的<strong>一致性与高质量下限</strong>。
+            </div>
+            <div class="eco-tags">
+              <span class="eco-tag">产物一致性</span>
+              <span class="eco-tag">自动化质检关卡</span>
+              <span class="eco-tag">稳定交付标准</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="eco-bridge-row">
+          <div class="eco-bridge-item"><span>▲▼</span> 移动端按需发现与调用能力</div>
+          <div class="eco-bridge-item"><span>▲▼</span> 多专家自由组合工具 / 技能 / 向量知识</div>
+          <div class="eco-bridge-item"><span>▲▼</span> 标准化节点复用统一工具与质检规则</div>
+        </div>
+
+        <div class="mcp-base">
+          <div class="mcp-left">
+            <span class="pill pill-cyan">能力底座层 · 统一中枢</span>
+            <div class="mcp-title">DreamMate Node MCP</div>
+            <div class="mcp-sub">让 Agent 自由组合工具的能力基石</div>
+          </div>
+          <div class="mcp-pillars">
+            <div class="mcp-item">
+              <strong>统一纳管 + 向量库赋能</strong>
+              <span>将工具（Tools）、技能（Skills）与业务知识引入向量库统一整理沉淀</span>
+            </div>
+            <div class="mcp-item">
+              <strong>渐进式披露（Progressive）</strong>
+              <span>避免上下文一次性塞爆，按任务阶段逐层暴露所需能力，显著省 Token</span>
+            </div>
+            <div class="mcp-item">
+              <strong>按需动态调用与自由组合</strong>
+              <span>上层所有 Agent 跨端按需发现与组合工具，无缝支撑各类出海业务场景</span>
+            </div>
+          </div>
+        </div>
+
+        <div class="loop-bar">
+          <span class="loop-label">全链路闭环</span>
+          <div class="loop-flow">
+            <span>手机端 <b>Yima</b> 随口提需求</span>
+            <span class="loop-sep">→</span>
+            <span><b>Multi-Superagents</b> 后台多专家分工</span>
+            <span class="loop-sep">→</span>
+            <span><b>DreamMate Node MCP</b> 向量检索 &amp; 按需调工具</span>
+            <span class="loop-sep">→</span>
+            <span><b>Agent Workflow</b> 质检保一致</span>
+            <span class="loop-sep">→</span>
+            <span>成稿回传 <b>Yima</b> 交付用户</span>
+          </div>
+        </div>
+
+        <footer class="slide-footer">
+          <div class="footer-brand"><span class="footer-mark"></span>一芥智能 · Multi-Superagents · AI + 出海赛道</div>
+          <div class="page-num">06 <span>/ 06</span></div>
+        </footer>
+      </div>
+    </section>
+
+  </main>
+</body>
+</html>

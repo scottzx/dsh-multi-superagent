@@ -4,3 +4,5 @@ lib/
 .env
 coverage/
 .test-dsh/
+.pnpm-store/
+docs/.DS_Store
