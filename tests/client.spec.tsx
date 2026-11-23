@@ -215,7 +215,7 @@ it('opens group chats in a dedicated direct-chat-style panel separate from setti
       team,
       tasks: [{ id: 't1', assigneeId: 'alice', assigneeName: 'Alice', text: '准备方案', state: 'working', after: [], outputs: [], createdAt: '2026-09-23T00:00:00Z' }],
       messages: [
-        { id: 'm1', from: 'me', fromName: 'You', text: '大家好', at: '2026-09-23T00:00:00Z', kind: 'discussion' },
+        { id: 'm1', from: 'me', fromName: 'You', text: '大家好', at: '2026-09-23T00:00:00Z', kind: 'discussion', mentions: ['alice'] },
         { id: 'm2', from: 'alice', fromName: 'Alice', text: '收到，我来跟进。', at: '2026-09-23T00:01:00Z', kind: 'discussion', replyTo: 'm1' },
       ],
       statuses: [{ id: 'alice', state: 'working', queued: 0 }],
@@ -237,22 +237,51 @@ it('opens group chats in a dedicated direct-chat-style panel separate from setti
   expect(chat.container.querySelector('.dt-gc-title')?.textContent).toBe(zh.teamAllHands)
   expect(chat.container.textContent).toContain('收到，我来跟进。')
 
-  // Open mention picker, select Alice, type and send a message.
+  // A mention that is only in the structured list is drawn inside the bubble, not as a chip under it.
+  const ownBubble = chat.container.querySelector('.dt-gc-bubble-own')
+  expect(ownBubble?.textContent).toContain('@Alice')
+  expect(ownBubble?.textContent).toContain('大家好')
+  expect(chat.container.querySelector('.dt-gc-track .dt-gc-mentions')).toBeNull()
+  // A reply's quote sits inside the message, under the text, and can name who it answers.
+  const prose = chat.container.querySelector('.dt-gc-prose')
+  expect(prose).not.toBeNull()
+  const quote = prose?.querySelector('.dt-gc-quote')
+  expect(quote?.textContent).toContain('You')
+  expect(quote?.textContent).toContain('大家好')
+  expect(prose?.innerHTML.indexOf('dt-gc-quote') ?? -1).toBeGreaterThan(prose?.innerHTML.indexOf('收到，我来跟进') ?? 0)
+  expect(chat.container.querySelector('.dt-gc-turn-body > .dt-gc-quote')).toBeNull()
+
+  // Open mention picker, select Alice: the chip is the only visible mention; the text stays clean.
   const mentionBtn = chat.container.querySelector<HTMLButtonElement>('.dt-gc-tool-btn')!
   await act(async () => { mentionBtn.click() })
   const option = chat.container.querySelector<HTMLButtonElement>('.dt-gc-picker-row')!
   await act(async () => { option.click() })
   expect(chat.container.querySelectorAll('.dt-gc-composer .dt-gc-at-chip')).toHaveLength(1)
   const textarea = chat.container.querySelector<HTMLTextAreaElement>('.dt-gc-textarea')!
+  expect(textarea.value).toBe('')
   const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
   await act(async () => {
     setter.call(textarea, '看一下这个需求')
     textarea.dispatchEvent(new Event('input', { bubbles: true }))
   })
+  expect(textarea.value).toBe('看一下这个需求')
+  expect(chat.container.querySelectorAll('.dt-gc-composer .dt-gc-at-chip')).toHaveLength(1)
   const sendBtn = chat.container.querySelector<HTMLButtonElement>('.dt-gc-send')!
   await act(async () => { sendBtn.click() })
   for (let i = 0; i < 4; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   expect(posted.find(req => req.path === 'teams/all-hands/message')?.body).toEqual({ text: '看一下这个需求', at: ['alice'] })
+
+  // Typing @ opens the picker; confirming removes just the query, leaving the chip as the only mention.
+  const inline = '前缀 @Al'
+  await act(async () => {
+    setter.call(textarea, inline)
+    textarea.setSelectionRange(inline.length, inline.length)
+    textarea.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+  const inlineOption = chat.container.querySelector<HTMLButtonElement>('.dt-gc-picker-row')!
+  await act(async () => { inlineOption.click() })
+  expect(textarea.value).toBe('前缀 ')
+  expect(textarea.value).not.toContain('@Alice')
 
   // Toggle right info drawer: shows members, tasks, and opens Alice's direct chat.
   expect(chat.container.querySelector('.dt-gc-drawer')).toBeNull()

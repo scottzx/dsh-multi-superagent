@@ -72,7 +72,8 @@ function MessageTurn({ message, quoted, members, ownerId, onReply }: {
     </li>
   }
 
-  const quotePreview = message.replyTo ? (quoted ? `${quoted.fromName}: ${quoted.text.replace(/\s+/g, ' ').slice(0, 80)}` : t('chatReplying')) : undefined
+  const body = discussionText(message.text, message.mentions, nameOf)
+  const quoteExcerpt = quoted ? quoted.text.replace(/\s+/g, ' ').trim() : undefined
 
   return <li className={`dt-gc-turn${own ? ' dt-gc-turn-own' : ''}`}>
     {!own && <Avatar id={member?.id ?? message.from} name={member?.name ?? message.fromName} human={member?.role === 'human'} />}
@@ -83,13 +84,14 @@ function MessageTurn({ message, quoted, members, ownerId, onReply }: {
         <When at={message.at} />
         <button type="button" className="dt-gc-reply-btn" onClick={() => onReply(message)}>{t('chatReply')}</button>
       </div>
-      {quotePreview && <div className="dt-gc-quote">{quotePreview}</div>}
       <div className={own ? 'dt-gc-bubble-own' : 'dt-gc-prose'}>
-        <MarkdownLite text={message.text} />
+        {body ? <MarkdownLite text={body} /> : null}
+        {message.replyTo && <div className="dt-gc-quote">
+          {quoted
+            ? <><span className="dt-gc-quote-who">{quoted.fromName}</span>{quoteExcerpt ? <span className="dt-gc-quote-text">{quoteExcerpt}</span> : null}</>
+            : <span className="dt-gc-quote-text">{t('chatReplying')}</span>}
+        </div>}
       </div>
-      {message.mentions?.length ? <div className="dt-gc-mentions">
-        {message.mentions.map(id => <MentionChip key={id} name={nameOf(id)} />)}
-      </div> : null}
     </div>
   </li>
 }
@@ -101,6 +103,51 @@ function inlineMentionAt(text: string, caret: number): { start: number; query: s
   if (!match) return undefined
   const atIndex = before.lastIndexOf('@')
   return atIndex >= 0 ? { start: atIndex, query: match[1] ?? '' } : undefined
+}
+
+function mentionToken(name: string): string {
+  return `@${name}`
+}
+
+/** True when `text` already contains this member's `@名字` as its own token, not a longer name. */
+function hasMentionToken(text: string, name: string): boolean {
+  const token = mentionToken(name)
+  let from = 0
+  while (from < text.length) {
+    const at = text.indexOf(token, from)
+    if (at < 0) return false
+    const next = text[at + token.length]
+    if (next === undefined || /\s/.test(next)) return true
+    from = at + token.length
+  }
+  return false
+}
+
+function removeMentionToken(text: string, name: string): string {
+  const token = mentionToken(name)
+  let from = 0
+  while (from < text.length) {
+    const at = text.indexOf(token, from)
+    if (at < 0) return text
+    const next = text[at + token.length]
+    if (next === undefined || /\s/.test(next)) {
+      const drop = next !== undefined && /\s/.test(next) ? token.length + 1 : token.length
+      return `${text.slice(0, at)}${text.slice(at + drop)}`
+    }
+    from = at + token.length
+  }
+  return text
+}
+
+/**
+ * Discussion body shown inside the bubble. A structured mention whose `@名字` is not already in the text
+ * is prefixed, so older messages still show who was addressed. Names already written are not repeated.
+ */
+function discussionText(text: string, mentions: readonly string[] | undefined, nameOf: (id: string) => string): string {
+  const missing = (mentions ?? []).map(nameOf).filter(name => !hasMentionToken(text, name))
+  if (!missing.length) return text
+  const prefix = missing.map(mentionToken).join(' ')
+  return text ? `${prefix} ${text}` : prefix
 }
 
 function GroupComposer({ team, statuses, replying, pendingMention, onConsumeMention, onSent, onCancelReply, onResume }: {
@@ -120,6 +167,7 @@ function GroupComposer({ team, statuses, replying, pendingMention, onConsumeMent
   const [filter, setFilter] = useState('')
   const [inlineRange, setInlineRange] = useState<{ start: number; end: number } | undefined>()
   const [activeIndex, setActiveIndex] = useState(0)
+  const nameOf = (id: string) => team.members.find(member => member.id === id)?.name ?? id
   const field = useRef<HTMLTextAreaElement>(null)
   const run = useAction(async () => {
     await call('POST teams/:id/message', { id: team.id, body: { text: text.trim(),
@@ -149,19 +197,22 @@ function GroupComposer({ team, statuses, replying, pendingMention, onConsumeMent
   useEffect(() => { setActiveIndex(0) }, [filter, pickerMode, candidates.length])
 
   const pickMember = useCallback((member: SuperagentRow) => {
-    setAt(prev => prev.includes(member.id) ? prev : [...prev, member.id])
-    if (pickerMode === 'inline' && inlineRange) {
-      const next = `${text.slice(0, inlineRange.start)}${text.slice(inlineRange.end)}`
-      setText(next)
+    const already = at.includes(member.id)
+    if (!already) {
+      // Inline `@query` is a picker trigger, not message text: drop it so the chip is the only visible selection.
+      if (pickerMode === 'inline' && inlineRange) {
+        setText(`${text.slice(0, inlineRange.start)}${text.slice(inlineRange.end)}`)
+      }
+      setAt(prev => prev.includes(member.id) ? prev : [...prev, member.id])
     }
     setFilter('')
     setInlineRange(undefined)
     setPickerMode('closed')
     requestAnimationFrame(() => field.current?.focus())
-  }, [pickerMode, inlineRange, text])
+  }, [at, pickerMode, inlineRange, text])
 
   const submit = () => {
-    if (!text.trim()) { notify(t('chatMessageRequired')); return }
+    if (!text.trim() && !at.length) { notify(t('chatMessageRequired')); return }
     void run.run().then(done => {
       if (!done) return
       setText(''); setAt([]); setFilter(''); setInlineRange(undefined); setPickerMode('closed')
@@ -199,7 +250,6 @@ function GroupComposer({ team, statuses, replying, pendingMention, onConsumeMent
     }
   }
 
-  const nameOf = (id: string) => team.members.find(member => member.id === id)?.name ?? id
   const busyStatus = statuses.find(item => item.state === 'working' || item.state === 'queued')
   const busyName = busyStatus ? nameOf(busyStatus.id) : undefined
 
@@ -234,7 +284,10 @@ function GroupComposer({ team, statuses, replying, pendingMention, onConsumeMent
           <span className="dt-gc-replying-text">{t('chatReplyingTo', { who: replying.fromName })}</span>
           <button type="button" className="dt-gc-at-x" aria-label={t('close')} onClick={onCancelReply}>×</button>
         </span>}
-        {at.map(id => <MentionChip key={id} name={nameOf(id)} onRemove={() => setAt(prev => prev.filter(item => item !== id))} />)}
+        {at.map(id => <MentionChip key={id} name={nameOf(id)} onRemove={() => {
+          setAt(prev => prev.filter(item => item !== id))
+          setText(prev => removeMentionToken(prev, nameOf(id)))
+        }} />)}
       </div>}
       <textarea ref={field} className="dt-gc-textarea" rows={1} maxLength={4000} value={text} spellCheck={false}
         aria-label={t('chatMessage')} placeholder={t('chatPlaceholder')}
@@ -251,7 +304,7 @@ function GroupComposer({ team, statuses, replying, pendingMention, onConsumeMent
           </span>
         </div>
         <button type="button" className="dt-gc-send" aria-label={t('chatSend')} title={t('chatSend')}
-          disabled={run.busy || !text.trim()} onClick={submit}>
+          disabled={run.busy || (!text.trim() && !at.length)} onClick={submit}>
           <Icon name="arrow-up" size={16} />
         </button>
       </div>

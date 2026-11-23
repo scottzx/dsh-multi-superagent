@@ -47,10 +47,15 @@
 @media (hover: none) { .dt-gc-reply-btn { opacity: 1; } }
 
 .dt-gc-bubble-own { padding: 10px 14px; border-radius: 18px 18px 4px 18px; background: color-mix(in srgb, var(--dsw-alias-brand-primary, #2f6feb) 10%, var(--dsw-alias-bg-layer-2, #f3f5f8)); color: var(--dsw-alias-label-primary); font-size: 14px; line-height: 22px; overflow-wrap: anywhere; }
+.dt-gc-bubble-own:has(.dt-gc-quote) { min-width: min(280px, 100%); }
 .dt-gc-prose { font-size: 14px; line-height: 24px; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
 .dt-gc-prose .dt-md p { margin: 0 0 8px; }
 .dt-gc-prose .dt-md p:last-child, .dt-gc-bubble-own .dt-md p:last-child { margin-bottom: 0; }
-.dt-gc-quote { margin: 2px 0 4px; padding: 4px 10px; border-left: 2px solid var(--dsw-alias-border-l4, rgba(0, 0, 0, 0.2)); border-radius: 0 6px 6px 0; background: var(--dsw-alias-interactive-bg-hover); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dt-gc-quote { margin-top: 8px; padding: 6px 8px; border-left: 2px solid var(--dsw-alias-border-l4, rgba(0, 0, 0, 0.2)); border-radius: 6px; background: color-mix(in srgb, var(--dsw-alias-label-primary) 4%, var(--dsw-alias-bg-base, #fff)); font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); max-width: 100%; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; white-space: normal; overflow-wrap: anywhere; }
+.dt-gc-prose .dt-gc-quote { max-width: min(420px, 100%); }
+.dt-gc-bubble-own .dt-gc-quote { background: color-mix(in srgb, var(--dsw-alias-bg-base, #fff) 72%, transparent); }
+.dt-gc-quote-who { font-weight: 600; color: var(--dsw-alias-label-secondary); }
+.dt-gc-quote-who::after { content: ": "; font-weight: 400; }
 .dt-gc-mentions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 4px; }
 .dt-gc-at-chip { display: inline-flex; align-items: center; gap: 3px; padding: 1px 8px; border-radius: 999px; font-size: 12px; line-height: 18px; background: color-mix(in srgb, var(--dsw-alias-brand-primary, #2f6feb) 12%, transparent); color: var(--dsw-alias-brand-primary, #2f6feb); }
 .dt-gc-at-x { border: 0; background: none; padding: 0 0 0 2px; font: inherit; color: inherit; cursor: pointer; opacity: 0.75; }
