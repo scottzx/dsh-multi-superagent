@@ -41,6 +41,7 @@ import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions } from './sessions.ts'
+import { TeamMessageDelivery } from './delivery.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
@@ -73,6 +74,7 @@ export class Runtime extends Service implements SourceHost {
   readonly profiles: Profiles
   readonly assessor: MasterAssessor
   readonly outbox: Outbox
+  readonly delivery: TeamMessageDelivery
   readonly engine: Engine
   readonly passes: Passes
   readonly ready: Promise<void>
@@ -127,7 +129,12 @@ export class Runtime extends Service implements SourceHost {
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         tools: (agent, target) => target.superagent
-          ? superagentTools({ engine: this.toolHost.engine as unknown as Parameters<typeof superagentTools>[0]['engine'], store: this.toolHost.store, superagent: target.superagent })
+          ? superagentTools({
+              engine: this.toolHost.engine as unknown as Parameters<typeof superagentTools>[0]['engine'],
+              store: this.toolHost.store,
+              superagent: target.superagent,
+              ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
+            })
           : target.ticket ? executorTools(this.toolHost, target.ticket) : mainTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
@@ -171,6 +178,11 @@ export class Runtime extends Service implements SourceHost {
             for (const message of pullEndNotices(ended, request, setup.deployment.repository)) outbox.send(message)
           }
         } })
+      this.delivery = new TeamMessageDelivery({
+        engine,
+        sessions,
+        ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
+      })
       // Update the `evals` health entry on every pass if an evaluation failed as unavailable within the last hour.
       const evals = board.claim('evals', { state: 'ready', detail: 'No unavailable Eval in the last hour' })
       const evaluateDue = () => { engine.evaluateDue(); evals.set(evalsHealth(store)) }
@@ -270,6 +282,7 @@ export class Runtime extends Service implements SourceHost {
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
       checkSetup: () => { setup.check() }, restart: () => { setup.restart() }, requestPass: () => { passes.request() },
       ensureSuperagentSession: superagent => runtime.ensureSuperagentSession(superagent),
+      delivery: runtime.delivery,
       models: () => this.ctx.sessionController.modelCatalog() }
   }
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */

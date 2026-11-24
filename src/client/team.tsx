@@ -395,7 +395,7 @@ function TeamDetail({ id }: { id: string }) {
   return <>
     <PageHead title={teamName(t, data.team)}>
       {!data.team.closed && <div className="dt-actions">
-        <ChangeOwner team={data.team} onChanged={() => detail.reload()} />
+        {data.team.kind === 'group' && <ChangeOwner team={data.team} onChanged={() => detail.reload()} />}
         {!standing && <CloseTeam teamId={id} onClosed={() => navigate({ page: 'team' })} />}
       </div>}
     </PageHead>

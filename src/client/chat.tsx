@@ -161,6 +161,7 @@ export function TeamChat({ team, detail, onReload }: {
     // A test environment and an old browser may lack scrollIntoView; scrolling is a convenience, never a requirement.
     if (stick.current && typeof bottom.current?.scrollIntoView === 'function') bottom.current.scrollIntoView({ block: 'end' })
   }, [detail.messages.length])
+  const observer = !!team.observerOnly
   const pause = useAction(async () => { await call('POST teams/:id/pause', { id: team.id, body: { paused: !team.paused } }) },
     { reload: () => Promise.resolve(onReload()) })
   return <>
@@ -180,11 +181,13 @@ export function TeamChat({ team, detail, onReload }: {
       stick.current = element.scrollHeight - element.scrollTop - element.clientHeight < 40
     }}>
       {detail.messages.length ? detail.messages.map(message => <Bubble key={message.id} message={message} members={team.members}
-        onReply={setReplying} />) : <li className="dt-chat-empty">{t('chatEmpty')}</li>}
+        onReply={observer ? () => {} : setReplying} />) : <li className="dt-chat-empty">{t('chatEmpty')}</li>}
       <div ref={bottom} />
     </ul>
-    {!team.closed && <Composer teamId={team.id} members={team.members} replying={replying}
-      onSent={() => { setReplying(undefined); onReload() }} onCancelReply={() => setReplying(undefined)} />}
+    {!team.closed && (observer
+      ? <p className="dt-hint">{t('groupObserverNotice')}</p>
+      : <Composer teamId={team.id} members={team.members} replying={replying}
+        onSent={() => { setReplying(undefined); onReload() }} onCancelReply={() => setReplying(undefined)} />)}
     </Section>
   </>
 }

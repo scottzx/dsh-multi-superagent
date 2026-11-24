@@ -31,6 +31,7 @@ import { AGENTS_MD_LIMIT } from './profiles.ts'
 import type { Profiles } from './profiles.ts'
 import { AgentsMdConflict } from './profiles.ts'
 import { superagentList, teamDetail, teamList, teamMessages } from './views/teams.ts'
+import { TeamMessageDelivery } from './delivery.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -38,7 +39,7 @@ export interface HttpHost {
   readonly sourceLinks: Pick<TextCache, 'entries'>
   readonly sources: SourceRegistry
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'history' | 'preview' | 'save' | 'defaultChanged'>
-  readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery'>
+  readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery'> & Partial<Pick<Sessions, 'holds' | 'prompt' | 'promptedId'>>
   readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels'>
   readonly engine: EngineForPeople & EngineForTeamPanel
   /** A superagent's own files: its directory, its AGENTS.md and the skills it can read. */
@@ -62,6 +63,8 @@ export interface HttpHost {
   requestPass(): void
   /** Provision a specialist's workspace brief and DSH Session so it can open and receive messages immediately. */
   ensureSuperagentSession?(superagent: Superagent): Promise<void>
+  /** Unified direct-first team message delivery facade shared across HTTP and MCP callers. */
+  readonly delivery?: TeamMessageDelivery
   models(): Promise<ModelCatalog>
 }
 /**
@@ -239,6 +242,55 @@ function routes(runtime: HttpHost): Routes {
         { ...args.at ? { mentions: args.at } : {}, ...args.reply_to ? { replyTo: args.reply_to } : {} })
       return { message_id: message.id, woke: message.mentions ?? [] }
     },
+    'POST events/notify': async ({ body }) => {
+      const args = z.object({
+        source: z.string().trim().min(1).max(160),
+        event_id: z.string().trim().min(1).max(240),
+        event_type: z.string().trim().min(1).max(160).optional(),
+        summary: z.string().trim().min(1).max(4000),
+        mode: z.enum(['auto', 'direct', 'group']).optional(),
+        team_id: z.string().trim().min(1).max(200).optional(),
+        at: z.array(z.string().trim().min(1).max(200)).max(5).optional(),
+        fallback: z.boolean().optional(),
+        task_id: z.string().trim().min(1).max(200).optional(),
+        trigger_id: z.string().trim().min(1).max(200).optional(),
+        reply_to: z.string().trim().min(1).max(200).optional(),
+      }).parse(await body())
+      const directSessions = runtime.sessions?.holds && runtime.sessions?.prompt && runtime.sessions?.promptedId
+        ? {
+            holds: runtime.sessions.holds.bind(runtime.sessions),
+            prompt: runtime.sessions.prompt.bind(runtime.sessions),
+            promptedId: runtime.sessions.promptedId.bind(runtime.sessions),
+          }
+        : undefined
+      const delivery = runtime.delivery ?? new TeamMessageDelivery({
+        engine: runtime.engine,
+        ...directSessions ? { sessions: directSessions } : {},
+        ensureSuperagentSession: runtime.ensureSuperagentSession,
+      })
+      const result = await delivery.deliver({
+        source: args.source,
+        eventId: args.event_id,
+        ...args.event_type ? { eventType: args.event_type } : {},
+        summary: args.summary,
+        ...args.mode ? { mode: args.mode } : {},
+        ...args.team_id ? { teamId: args.team_id } : {},
+        ...args.at ? { at: args.at } : {},
+        ...args.fallback !== undefined ? { fallback: args.fallback } : {},
+        ...args.task_id ? { taskId: args.task_id } : {},
+        ...args.trigger_id ? { triggerId: args.trigger_id } : {},
+        ...args.reply_to ? { replyTo: args.reply_to } : {},
+      })
+      return {
+        deduped: result.deduped,
+        channel: result.channel,
+        routed: result.routed,
+        ...result.sessionId ? { session_id: result.sessionId } : {},
+        ...result.teamId ? { team_id: result.teamId } : {},
+        message_id: result.messageId,
+        woke: result.woke,
+      }
+    },
     'GET teams/:id/messages': ({ params, query }) => {
       const after = query?.after ?? undefined
       const limit = query?.limit === undefined ? 200 : Number(query.limit)
@@ -254,10 +306,13 @@ function routes(runtime: HttpHost): Routes {
     },
     'POST teams': async ({ body }) => {
       const args = z.object({ name: z.string().trim().min(1).max(160), member_ids: z.array(z.string().trim().min(1).max(200)).min(1).max(16),
-        kind: z.enum(['group', 'direct']).optional(), lead_id: z.string().trim().min(1).max(200).optional() }).parse(await body())
+        kind: z.enum(['group', 'direct']).optional(), lead_id: z.string().trim().min(1).max(200).optional(),
+        include_humans: z.boolean().optional() }).parse(await body())
       const kind = args.kind ?? 'group'
       const team = runtime.engine.addTeam({ id: `team-${Date.now().toString(36)}`, name: args.name, kind, memberIds: args.member_ids,
-        ...args.lead_id ? { leadId: args.lead_id } : {}, createdAt: '' })
+        ...args.lead_id ? { leadId: args.lead_id } : {},
+        ...args.include_humans === false ? { observerOnly: true as const } : {},
+        createdAt: '' })
       return { team_id: team.id }
     },
     'GET superagents': () => superagentList(store),

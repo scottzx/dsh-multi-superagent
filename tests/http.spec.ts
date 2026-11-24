@@ -1,6 +1,7 @@
 import { expect, it } from 'vitest'
 import { z } from 'zod'
 import { registerHttp } from '../src/app/http.ts'
+import { Engine, ALL_HANDS_ID, MemoryRepositories, type Policy } from '../src/core/index.ts'
 import { PromptConflict } from '../src/app/prompts.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
 import type { HttpHost } from '../src/app/http.ts'
@@ -165,4 +166,121 @@ it('changes a group owner through POST teams/:id/owner', async () => {
   expect(await call('POST', 'teams/t1/owner', { owner_id: 'a' })).toMatchObject({ status: 200, body: { owner_id: 'a' } })
   expect(owners).toEqual([{ id: 't1', ownerId: 'a' }])
   expect(await call('POST', 'teams/t1/owner', { owner_id: '' })).toMatchObject({ status: 400 })
+})
+
+it('delivers Channel 2 webhooks direct-session-first at POST events/notify and supports specialist-only observer groups', async () => {
+  const repo = new MemoryRepositories()
+  const policy = (): Policy => ({ version: 'v1', paused: false, evalTimeoutMs: 60_000, gate: () => ({ admissible: false, reason: 'n/a' }),
+    revalidate: () => true, admitsInferred: () => false })
+  const woke: string[] = []
+  const ensured: string[] = []
+  const sessionPrompts: Array<{ sessionId: string; requestId: string; text: string; mode: unknown }> = []
+  const deliveredKeys = new Set<string>()
+  const engine = new Engine({
+    repo,
+    scope: { scope: () => ({ listened: true, observed: false }) },
+    policy,
+    assessor: { request: () => {}, release: () => {} },
+    executor: { start: () => {}, deliver: () => {}, stop: () => {} },
+    outbox: { send: () => {}, status: () => undefined, withdraw: () => {} },
+    superagent: { start: () => {}, deliver: () => {}, stop: () => {}, wake: id => { woke.push(id) } },
+  })
+  engine.ensureHuman()
+  engine.addSuperagent({ id: 'lead', name: 'Lead', role: 'specialist', createdAt: '' })
+  engine.addSuperagent({ id: 'notes', name: 'Notes', role: 'specialist', createdAt: '' })
+  engine.addTeam({ id: 'audio-room', name: 'Audio', kind: 'group', memberIds: ['lead', 'notes'], leadId: 'lead', createdAt: '' })
+
+  const call = serve({
+    store: { team: repo.team } as never,
+    engine: engine as never,
+    sessions: {
+      delivery: async () => 'injected',
+      holds: async (sessionId: string, requestId: string) => deliveredKeys.has(`${sessionId}:${requestId}`),
+      prompt: async (sessionId: string, requestId: string, text: string, mode: unknown) => {
+        deliveredKeys.add(`${sessionId}:${requestId}`)
+        sessionPrompts.push({ sessionId, requestId, text, mode })
+      },
+      promptedId: (requestId: string) => `dsh-superagent:${requestId}`,
+    } as never,
+    ensureSuperagentSession: async (superagent: { id: string }) => { ensured.push(superagent.id) },
+  })
+
+  // Validation error on empty fields or >5 mentions.
+  expect(await call('POST', 'events/notify', { source: '', event_id: 'e1', summary: 'x' })).toMatchObject({ status: 400 })
+  expect(await call('POST', 'events/notify', { source: 'rec', event_id: 'e1', summary: 'x', at: ['a', 'b', 'c', 'd', 'e', 'f'] }))
+    .toMatchObject({ status: 400 })
+
+  // Strict unknown team with fallback=false returns 404.
+  expect(await call('POST', 'events/notify', { source: 'rec', event_id: 'e-miss', team_id: 'nope', summary: 'x', fallback: false }))
+    .toMatchObject({ status: 404, body: { code: 'unknownTeam' } })
+
+  // Priority 1: single target defaults to native 1:1 DSH Session (`superagent-notes`), never creating a 2-person team.
+  const teamCountBefore = engine.openTeams().length
+  const first = await call('POST', 'events/notify', {
+    source: 'recording',
+    event_id: 'rec-http-1',
+    event_type: 'recording.completed',
+    summary: 'Audio file transcribed.',
+    at: ['notes'],
+  })
+  expect(first).toMatchObject({
+    status: 200,
+    body: { deduped: false, channel: 'direct', routed: 'direct', session_id: 'superagent-notes', woke: ['notes'] },
+  })
+  expect(first.body.team_id).toBeUndefined()
+  expect(engine.openTeams()).toHaveLength(teamCountBefore)
+  expect(ensured).toEqual(['notes'])
+  expect(sessionPrompts).toHaveLength(1)
+  expect(sessionPrompts[0]!.sessionId).toBe('superagent-notes')
+  expect(JSON.parse(sessionPrompts[0]!.text)).toMatchObject({ kind: 'direct_event', source: 'recording', event_id: 'rec-http-1' })
+
+  // Idempotent replay on native session delivery via sessions.holds.
+  const second = await call('POST', 'events/notify', {
+    source: 'recording',
+    event_id: 'rec-http-1',
+    event_type: 'recording.completed',
+    summary: 'Audio file transcribed.',
+    at: ['notes'],
+  })
+  expect(second).toMatchObject({
+    status: 200,
+    body: { deduped: true, channel: 'direct', routed: 'direct', session_id: 'superagent-notes', woke: [] },
+  })
+  expect(sessionPrompts).toHaveLength(1)
+
+  // Priority 2: explicit group mode or multi-target routes to the matching project group.
+  const groupHit = await call('POST', 'events/notify', {
+    source: 'recording',
+    event_id: 'rec-http-group',
+    mode: 'group',
+    summary: 'Post summary into audio-room.',
+    at: ['notes'],
+  })
+  expect(groupHit).toMatchObject({ status: 200, body: { deduped: false, channel: 'group', routed: 'direct', team_id: 'audio-room', woke: ['notes'] } })
+  expect(woke).toEqual(['notes'])
+
+  // Priority 3: missing explicit team with default fallback routes to all-hands.
+  const fb = await call('POST', 'events/notify', {
+    source: 'recording',
+    event_id: 'rec-http-fb',
+    team_id: 'deleted-team',
+    summary: 'Route to all-hands',
+    at: ['lead'],
+  })
+  expect(fb).toMatchObject({ status: 200, body: { deduped: false, channel: 'group', routed: 'fallback', team_id: ALL_HANDS_ID, woke: ['lead'] } })
+
+  // Specialist-only observer group via POST teams with include_humans=false.
+  const obs = await call('POST', 'teams', {
+    name: 'Specialist Sync',
+    kind: 'group',
+    member_ids: ['lead', 'notes'],
+    lead_id: 'lead',
+    include_humans: false,
+  })
+  expect(obs.status).toBe(200)
+  const obsId = obs.body.team_id as string
+  expect(engine.team(obsId)?.memberIds).toEqual(['lead', 'notes'])
+  expect(engine.team(obsId)?.observerOnly).toBe(true)
+  expect(await call('POST', `teams/${obsId}/message`, { text: 'observer message' }))
+    .toMatchObject({ status: 400, body: { code: 'notAMember' } })
 })

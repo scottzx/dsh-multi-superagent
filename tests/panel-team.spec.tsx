@@ -1,8 +1,12 @@
 // @vitest-environment jsdom
 // The Team tab: the list of team conversations, one team's tasks and messages, and closing a round.
+import { act } from 'react'
+import { createRoot } from 'react-dom/client'
 import { expect, it } from 'vitest'
 import { zh } from '../src/client/locales.ts'
-import { all, click, field, mount, tab, text, type, usePanel } from './fixtures/panel.tsx'
+import { PanelProvider } from '../src/client/provider.tsx'
+import { Roster } from '../src/client/roster.tsx'
+import { all, click, field, mount, settle, tab, text, translator, type, usePanel } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
 usePanel()
@@ -207,4 +211,56 @@ it('marks all-hands as standing and hides the close action on its detail page', 
   await click(zh.teamAllHands)
   expect(document.querySelector('.dt-page-title h2')?.textContent).toBe(zh.teamAllHands)
   expect(all('button').some(btn => btn.textContent?.trim() === zh.teamClose)).toBe(false)
+})
+
+it('keeps sidebar clean without duplicate direct-team section and renders specialist-only groups in observer mode', async () => {
+  const observerGroup = {
+    id: 'obs-sync', name: '内部讨论群', kind: 'group' as const,
+    leadId: 'lead',
+    observerOnly: true as const,
+    members: [
+      { id: 'lead', name: 'Lead', role: 'specialist' },
+      { id: 'writer', name: 'Writer', role: 'specialist' },
+    ],
+    counts: { proposed: 0, waiting: 0, working: 0, done: 0, failed: 0 },
+  }
+  server.teams.teams.push(observerGroup)
+  server.teamDetails['obs-sync'] = {
+    team: observerGroup,
+    tasks: [],
+    messages: [{ id: 'm-obs', from: 'lead', fromName: 'Lead', text: '仅智能体内部同步', at: '2026-09-23T00:10:00Z', kind: 'discussion', mentions: ['writer'] }],
+    statuses: [{ id: 'lead', state: 'idle', queued: 0 }, { id: 'writer', state: 'idle', queued: 0 }],
+  }
+
+  // Team detail page renders specialist-only group in read-only observer mode without composer.
+  await mount()
+  await click(tab(zh['tab.team']))
+  const row = all('.dt-row.dt-link').find(node => node.textContent?.includes('内部讨论群'))!
+  await click(row.querySelector<HTMLElement>('button.dt-open')!)
+  expect(text()).toContain('仅智能体内部同步')
+  expect(text()).toContain(zh.groupObserverNotice)
+  expect(document.querySelector('.dt-chat-compose')).toBeNull()
+
+  // Sidebar Roster lists Specialists + Groups cleanly (no duplicate 2-person direct section).
+  const opened: string[] = []
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => {
+      root.render(<PanelProvider t={translator(zh)} openSession={async () => {}}>
+        <Roster wide openGroup={id => { opened.push(id) }} />
+      </PanelProvider>)
+    })
+    await settle()
+    const content = host.textContent ?? ''
+    expect(content).toContain(zh.rosterGroups)
+    expect(content).toContain('内部讨论群')
+    const groupBtn = [...host.querySelectorAll('button')].find(btn => btn.textContent?.includes('内部讨论群'))!
+    await act(async () => { groupBtn.click() })
+    expect(opened).toEqual(['obs-sync'])
+  } finally {
+    act(() => { root.unmount() })
+    host.remove()
+  }
 })

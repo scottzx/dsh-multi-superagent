@@ -128,8 +128,36 @@ export type MandateBasis = Received & { sender?: string; rules?: string[] } & (
    */
   | TeamMandateBasis
 )
+/** A follow-up ticket proposal returned by a worker alongside an A2A report. */
+export interface A2ATicketProposal {
+  title: string
+  summary?: string
+  description?: string
+  targetId?: string
+  roleId?: string
+  checks?: string[]
+  outputs?: string[]
+}
+
+/** A2A delegation parameters attached to a team mandate and its first Ticket Input. */
+export interface A2ADelegationSpec {
+  mode: 'trial' | 'formal'
+  targetId?: string
+  roleId?: string
+  checks?: string[]
+}
+
 /** A mandate granted by a team's lead to a specialist's delegation, naming the team, its task and the lead. */
-export type TeamMandateBasis = Received & { via: 'team'; team: string; task: string; lead: ActorRef }
+export type TeamMandateBasis = Received & {
+  via: 'team'
+  team: string
+  task: string
+  lead: ActorRef
+  /** The team member who initiated the delegation, if different from or more specific than `lead`. */
+  delegator?: string
+  /** A2A mode, target/role hints, and acceptance checks for this delegation. */
+  a2a?: A2ADelegationSpec
+}
 
 /** Immutable authorization produced by an accept decision; execution is bounded by it and it never changes. */
 export interface Mandate {
@@ -231,7 +259,7 @@ export interface Assignment {
   startedAt?: string
   endedAt?: string
   endedReason?: string
-  report?: { state: ReportState; summary: string; at: string }
+  report?: { state: ReportState; summary: string; at: string; proposals?: A2ATicketProposal[] }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
   /**
@@ -364,6 +392,8 @@ export interface Superagent {
   repository?: string
   /** This superagent's own Feishu bot CLI. Optional: a specialist without one uses the deployment bot, if there is one. */
   feishuCli?: string
+  /** Present when this superagent was dynamically spawned by a group owner, preventing nested spawning. */
+  spawnedBy?: { superagentId: string; teamId: string }
   createdAt: string
 }
 /** Whether a superagent may take a turn or a message: it has not been disabled. */
@@ -378,6 +408,8 @@ export const superagentWorkspace = (superagent: Superagent | undefined, fallback
     : superagent === undefined ? fallback : join(fallback, 'superagents', superagent.id)
 /** A team is a conversation between superagents: a group of several, or a direct conversation between two. */
 export type TeamKind = 'group' | 'direct'
+/** Delivery preference for external Channel 2 events: native direct session first (`auto`), direct session only (`direct`), or group (`group`). */
+export type TeamDeliveryMode = 'auto' | 'direct' | 'group'
 /** The most bot members a group may have, its owner included; the person is added on top of them. */
 export const TEAM_BOT_LIMIT = 6
 /** The most members one message may mention, so a single line cannot fan out to the whole team. */
@@ -405,6 +437,8 @@ export interface Team {
   hops?: number
   /** Why the group stopped waking members: its mention chain ran too long, or a person paused it. */
   paused?: { at: string; reason: 'hops' | 'manual' }
+  /** When true, humans are not auto-added as members and view this specialist group in read-only observer mode. */
+  observerOnly?: true
 }
 /** What a team message says: a discussion line, a proposed or dispatched task, a report, a closing decision, or a notice. */
 export type TeamMessageKind = 'discussion' | 'task' | 'report' | 'decision' | 'notice'
@@ -427,6 +461,10 @@ export interface TeamMessage {
   taskId?: string
   /** The candidate or request a message refers to, when one exists. */
   triggerId?: string
+  /** Idempotency key supplied by an external event source (Channel 2). */
+  eventId?: string
+  /** Event classification supplied by an external event source (e.g. `recording.completed`, `ticket.report`). */
+  eventType?: string
 }
 /**
  * One mention waiting for a superagent: a message that named it, not yet handed to it. A mention arrives here whatever the

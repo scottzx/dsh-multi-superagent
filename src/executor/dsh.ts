@@ -52,11 +52,12 @@ export function inboxMessage(batch: InboxBatch, lead = false): string {
     teams: batch.teams.map(group => ({
       team_id: group.teamId,
       team_name: group.teamName,
+      team_kind: group.teamKind,
       ...group.omitted ? { omitted: group.omitted } : {},
       context: group.context.map(message => ({ id: message.id, from: message.from, text: message.text, at: message.at })),
       mentions: group.mentions.map(message => ({ id: message.id, from: message.from, text: message.text, at: message.at, kind: message.kind })),
     })),
-    note: `You were mentioned in these groups. Answer each group with ${tool}; only its at argument wakes anyone, so writing @ wakes nobody. Do not poll, do not reply across groups, and do not report a task.`,
+    note: `You were mentioned in these groups. Answer each group with ${tool} using its team_id; only its at argument wakes anyone, so writing @ wakes nobody. Omit at when closing or when no further reply is needed. Do not poll, do not reply across groups, and do not report a task.`,
   })
 }
 /** Maximum runtime for a workspace prepare command. */

@@ -43,7 +43,31 @@ export interface Api {
   'POST teams/:id/message': { body: { text: string; at?: string[]; reply_to?: string }; response: { message_id: string; woke: string[] } }
   'GET teams/:id/messages': { query?: { after?: string; limit?: number }; response: TeamMessagesView }
   'POST teams/:id/pause': { body: { paused: boolean }; response: { paused: boolean } }
-  'POST teams': { body: { name: string; member_ids: string[]; kind?: 'group' | 'direct'; lead_id?: string }; response: { team_id: string } }
+  'POST teams': { body: { name: string; member_ids: string[]; kind?: 'group' | 'direct'; lead_id?: string; include_humans?: boolean }; response: { team_id: string } }
+  'POST events/notify': {
+    body: {
+      source: string
+      event_id: string
+      event_type?: string
+      summary: string
+      mode?: 'auto' | 'direct' | 'group'
+      team_id?: string
+      at?: string[]
+      fallback?: boolean
+      task_id?: string
+      trigger_id?: string
+      reply_to?: string
+    }
+    response: {
+      deduped: boolean
+      channel: 'direct' | 'group'
+      routed: 'direct' | 'fallback'
+      session_id?: string
+      team_id?: string
+      message_id: string
+      woke: string[]
+    }
+  }
   'GET superagents': { response: { superagents: TeamListView['teams'][number]['members'] } }
   'GET superagents/:id/profile': { response: ProfileView }
   'PUT superagents/:id/agents-md': { body: AgentsMdWrite; response: ProfileView }

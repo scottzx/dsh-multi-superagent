@@ -43,8 +43,8 @@ function MentionChip({ name, onRemove }: { name: string; onRemove?: () => void }
   </span>
 }
 
-function MessageTurn({ message, quoted, members, ownerId, onReply }: {
-  message: MessageRow; quoted?: MessageRow; members: SuperagentRow[]; ownerId?: string; onReply: (message: MessageRow) => void
+function MessageTurn({ message, quoted, members, ownerId, observer, onReply }: {
+  message: MessageRow; quoted?: MessageRow; members: SuperagentRow[]; ownerId?: string; observer?: boolean; onReply: (message: MessageRow) => void
 }) {
   const { t } = usePanel()
   const own = message.from === HUMAN
@@ -82,7 +82,7 @@ function MessageTurn({ message, quoted, members, ownerId, onReply }: {
         {!own && <span className="dt-gc-who">{message.fromName}</span>}
         {!own && ownerId === message.from && <span className="dt-gc-owner-pill">{t('rosterOwner')}</span>}
         <When at={message.at} />
-        <button type="button" className="dt-gc-reply-btn" onClick={() => onReply(message)}>{t('chatReply')}</button>
+        {!observer && <button type="button" className="dt-gc-reply-btn" onClick={() => onReply(message)}>{t('chatReply')}</button>}
       </div>
       <div className={own ? 'dt-gc-bubble-own' : 'dt-gc-prose'}>
         {body ? <MarkdownLite text={body} /> : null}
@@ -252,9 +252,13 @@ function GroupComposer({ team, statuses, replying, pendingMention, onConsumeMent
 
   const busyStatus = statuses.find(item => item.state === 'working' || item.state === 'queued')
   const busyName = busyStatus ? nameOf(busyStatus.id) : undefined
+  const observer = !!team.observerOnly
 
   if (team.closed) {
     return <div className="dt-gc-composer-wrap"><div className="dt-gc-closed-bar">{t('groupClosedNotice')}</div></div>
+  }
+  if (observer) {
+    return <div className="dt-gc-composer-wrap"><div className="dt-gc-closed-bar">{t('groupObserverNotice')}</div></div>
   }
 
   return <div className="dt-gc-composer-wrap">
@@ -393,7 +397,7 @@ function InfoDrawer({ detail, statuses, onReload, onOpenProfile, onOpenManage }:
             onClick={() => { void pause.run().then(done => { if (done) notify(t('chatPauseToggled')) }) }}>
             {team.paused ? t('chatResume') : t('chatPause')}
           </Button>
-          <ChangeOwner team={team} onChanged={onReload} />
+          {team.kind === 'group' && <ChangeOwner team={team} onChanged={onReload} />}
           {!standing && <CloseTeam teamId={team.id} onClosed={onReload} />}
         </>}
         {onOpenManage && <Button variant="ghost" size="sm" icon={<Icon name="settings" size={13} />} onClick={onOpenManage}>
@@ -478,6 +482,7 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
   const byId = new Map(data.messages.map(item => [item.id, item]))
   const title = teamName(t, team)
   const standing = team.id === ALL_HANDS_ID
+  const observer = !!team.observerOnly
 
   const jumpToBottom = () => {
     stick.current = true
@@ -532,13 +537,13 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
           {data.messages.length ? <ul className="dt-gc-track">
             {data.messages.map(message => <MessageTurn key={message.id} message={message}
               quoted={message.replyTo ? byId.get(message.replyTo) : undefined}
-              members={team.members} ownerId={team.leadId} onReply={setReplying} />)}
+              members={team.members} ownerId={team.leadId} observer={observer} onReply={setReplying} />)}
             <div ref={bottom} />
           </ul> : <div className="dt-gc-empty-wrap">
             <Avatar id={team.id} name={title} className="dt-gc-empty-avatar" />
             <h2 className="dt-gc-empty-title">{title}</h2>
-            <p className="dt-gc-empty-hint">{t('groupQuickMention')}</p>
-            {!team.closed && bots.length > 0 && <div className="dt-gc-quick-list">
+            <p className="dt-gc-empty-hint">{observer ? t('groupObserverNotice') : t('groupQuickMention')}</p>
+            {!observer && !team.closed && bots.length > 0 && <div className="dt-gc-quick-list">
               {bots.filter(member => !member.disabled).map(member => <button key={member.id} type="button" className="dt-gc-quick-chip"
                 onClick={() => setPendingMention({ id: member.id, nonce: Date.now() })}>
                 <Avatar id={member.id} name={member.name} className="dt-gc-avatar-mini" />

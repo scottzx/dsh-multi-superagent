@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import { Engine, ALL_HANDS_ID, HUMAN_ID, MemoryRepositories, TEAM_HOP_LIMIT, UserError, inCycle, superagentWorkspace, type Assessor, type EngineOptions, type Executor,
-  type OutboundMessage, type Policy, type SuperagentRunner, type Team, type TeamTask } from '../src/core/index.ts'
+import { Engine, ALL_HANDS_ID, HUMAN_ID, MemoryRepositories, TEAM_BOT_LIMIT, TEAM_HOP_LIMIT, UserError, inCycle, superagentWorkspace,
+  type Assessor, type EngineOptions, type Executor, type OutboundMessage, type Policy, type SuperagentRunner, type Team, type TeamTask } from '../src/core/index.ts'
 
 /** A minimal Policy: the team's delegation only reads its version. */
 const policy = (): Policy => ({ version: 'v1', paused: false, evalTimeoutMs: 60_000, gate: () => ({ admissible: false, reason: 'n/a' }),
@@ -372,4 +372,350 @@ it('treats a close as the end of a round: the person speaking again starts the n
   expect(engine.messages('t1').length).toBeGreaterThan(before)
   expect(engine.messages('t1').at(-1)?.text).toBe('还有一件事')
   expect(engine.inbox('a', 'pending')).toHaveLength(1)
+})
+
+function scenarioHarness(clock?: () => string) {
+  const repo = new MemoryRepositories()
+  const outbox: OutboundMessage[] = []
+  const assessor: Assessor = { request: vi.fn(), release: vi.fn() }
+  const executor: Executor = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }
+  const runner = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn(), wake: vi.fn() }
+  const engine = new Engine({
+    repo,
+    scope: { scope: () => ({ listened: true, observed: false }) },
+    policy,
+    assessor,
+    executor,
+    outbox: { send: message => { outbox.push(message) }, status: () => undefined, withdraw: () => {} },
+    superagent: runner,
+    ...clock ? { now: clock } : {},
+  })
+  return { repo, engine, executor, runner }
+}
+
+describe('scenario-driven gap discovery', () => {
+  it('Scenario 1: Channel 2 group routing matches unique open group, falls back to all-hands, and enforces idempotency & hop/pause guardrails', () => {
+    const { engine, runner } = scenarioHarness()
+    engine.ensureHuman()
+    engine.addSuperagent({ id: 'lead', name: 'Lead', role: 'specialist', createdAt: '' })
+    engine.addSuperagent({ id: 'notes-bot', name: 'NotesBot', role: 'specialist', createdAt: '' })
+    engine.addSuperagent({ id: 'crm-bot', name: 'CrmBot', role: 'specialist', createdAt: '' })
+    engine.addTeam(team('meeting-group', ['lead', 'notes-bot']))
+
+    // Unique open non-all-hands group containing target resolves directly without creating redundant 2-person teams.
+    const first = engine.notifyTeamEvent({
+      source: 'recording',
+      eventId: 'rec-2026-08-property',
+      eventType: 'recording.completed',
+      summary: 'Property solution meeting recording finished; transcript ready.',
+      at: ['notes-bot'],
+    })
+    expect(first).toMatchObject({ deduped: false, routed: 'direct', teamId: 'meeting-group', woke: ['notes-bot'] })
+    expect(first.message).toMatchObject({
+      from: 'event:recording',
+      kind: 'notice',
+      eventId: 'rec-2026-08-property',
+      eventType: 'recording.completed',
+      mentions: ['notes-bot'],
+    })
+    expect(runner.wake).toHaveBeenCalledTimes(1)
+    expect(runner.wake).toHaveBeenCalledWith('notes-bot')
+    expect(engine.inbox('notes-bot', 'pending')).toHaveLength(1)
+
+    // Idempotency: replaying the same (source, eventId) does not duplicate messages or re-wake.
+    const replay = engine.notifyTeamEvent({
+      source: 'recording',
+      eventId: 'rec-2026-08-property',
+      eventType: 'recording.completed',
+      summary: 'Property solution meeting recording finished; transcript ready.',
+      at: ['notes-bot'],
+    })
+    expect(replay).toMatchObject({ deduped: true, routed: 'direct', teamId: 'meeting-group', woke: [] })
+    expect(replay.message.id).toBe(first.message.id)
+    expect(runner.wake).toHaveBeenCalledTimes(1)
+    expect(engine.messages('meeting-group').filter(m => m.eventId === 'rec-2026-08-property')).toHaveLength(1)
+
+    // Ambiguous target across multiple groups -> fallback to all-hands unless fallback is false.
+    engine.addTeam(team('project-alpha', ['lead', 'crm-bot']))
+    engine.addTeam(team('project-beta', ['lead', 'crm-bot']))
+    const fallbackRes = engine.notifyTeamEvent({
+      source: 'crm',
+      eventId: 'lead-sync-1',
+      summary: 'Ambiguous multi-group event.',
+      at: ['lead', 'crm-bot'],
+    })
+    expect(fallbackRes).toMatchObject({ deduped: false, routed: 'fallback', teamId: ALL_HANDS_ID, woke: ['lead', 'crm-bot'] })
+    expect(() => engine.notifyTeamEvent({
+      source: 'crm',
+      eventId: 'lead-sync-2',
+      summary: 'Strict event without unique group',
+      at: ['lead', 'crm-bot'],
+      fallback: false,
+    })).toThrow(UserError)
+
+    // Channel 2 guardrails: never calls heard(), never resets/increments hops, and writes no inbox/wake when paused.
+    for (let i = 0; i < TEAM_HOP_LIMIT - 1; i++) {
+      engine.sendTeamMessage('meeting-group', i % 2 === 0 ? 'lead' : 'notes-bot', `hop ${i}`, 'discussion',
+        { mentions: [i % 2 === 0 ? 'notes-bot' : 'lead'] })
+    }
+    expect(engine.team('meeting-group')?.hops).toBe(TEAM_HOP_LIMIT - 1)
+    engine.notifyTeamEvent({ source: 'recording', eventId: 'rec-2', teamId: 'meeting-group', summary: 'Follow-up event', at: ['lead'] })
+    expect(engine.team('meeting-group')?.hops).toBe(TEAM_HOP_LIMIT - 1)
+
+    engine.pauseTeam('meeting-group')
+    const wakeBeforePause = runner.wake.mock.calls.length
+    const inboxBeforePause = engine.inbox('notes-bot', 'pending').length
+    const whilePaused = engine.notifyTeamEvent({
+      source: 'recording',
+      eventId: 'rec-while-paused',
+      teamId: 'meeting-group',
+      summary: 'Arrived while paused',
+      at: ['notes-bot'],
+    })
+    expect(whilePaused).toMatchObject({ deduped: false, teamId: 'meeting-group', woke: [] })
+    expect(engine.team('meeting-group')?.paused).toBeDefined()
+    expect(engine.inbox('notes-bot', 'pending')).toHaveLength(inboxBeforePause)
+    expect(runner.wake).toHaveBeenCalledTimes(wakeBeforePause)
+    expect(engine.messages('meeting-group').some(m => m.eventId === 'rec-while-paused')).toBe(true)
+  })
+
+  it('Scenario 2: owner spawns subagents with auto-join, anti-recursion, and capacity rollback', () => {
+    const { engine } = scenarioHarness()
+    engine.ensureHuman()
+    engine.addSuperagent({ id: 'owner', name: 'Owner', role: 'specialist', createdAt: '' })
+    engine.addSuperagent({ id: 'alice', name: 'Alice', role: 'specialist', createdAt: '' })
+    engine.addTeam(team('proj', ['owner', 'alice']))
+
+    // Non-owner cannot spawn.
+    expect(() => engine.spawnTeamSubagent('proj', 'alice', { id: 'sub-bad', name: 'Bad' })).toThrow(UserError)
+    try { engine.spawnTeamSubagent('proj', 'alice', { id: 'sub-bad', name: 'Bad' }) } catch (e) {
+      expect((e as UserError).code).toBe('notGroupOwner')
+    }
+
+    // Owner spawns dynamically and the subagent joins both `proj` and `all-hands`.
+    const spawned = engine.spawnTeamSubagent('proj', 'owner', { id: 'sub-gameplay', name: 'Gameplay Subagent', skills: ['godot'] })
+    expect(spawned.team.id).toBe('proj')
+    expect(spawned.team.memberIds).toContain('sub-gameplay')
+    expect(spawned.superagent.spawnedBy).toEqual({ superagentId: 'owner', teamId: 'proj' })
+    expect(engine.superagent('sub-gameplay')?.skills).toEqual(['godot'])
+    expect(engine.team(ALL_HANDS_ID)?.memberIds).toContain('sub-gameplay')
+
+    // Anti-recursion: even if made a group owner, a spawned subagent cannot spawn another subagent.
+    engine.addTeam(team('proj-2', ['sub-gameplay', 'alice']))
+    try {
+      engine.spawnTeamSubagent('proj-2', 'sub-gameplay', { id: 'sub-grandchild', name: 'Grandchild' })
+      expect.unreachable('expected subagentCannotSpawn')
+    } catch (e) {
+      expect(e).toBeInstanceOf(UserError)
+      expect((e as UserError).code).toBe('subagentCannotSpawn')
+    }
+
+    // Capacity limit rollback: filling group to TEAM_BOT_LIMIT leaves no orphan superagent on overflow.
+    const currentBots = engine.team('proj')!.memberIds.filter(id => engine.superagent(id)?.role === 'specialist').length
+    for (let i = currentBots; i < TEAM_BOT_LIMIT; i++) {
+      engine.spawnTeamSubagent('proj', 'owner', { id: `sub-fill-${i}`, name: `Fill ${i}` })
+    }
+    expect(() => engine.spawnTeamSubagent('proj', 'owner', { id: 'sub-overflow', name: 'Overflow' })).toThrow(UserError)
+    try {
+      engine.spawnTeamSubagent('proj', 'owner', { id: 'sub-overflow', name: 'Overflow' })
+    } catch (e) {
+      expect((e as UserError).code).toBe('teamTooLarge')
+    }
+    expect(engine.superagent('sub-overflow')).toBeUndefined()
+    expect(engine.team(ALL_HANDS_ID)?.memberIds).not.toContain('sub-overflow')
+  })
+
+  it('Scenario 3: A2A trial/formal delegation embeds metadata and wakes delegator on blocked question or ready proposals', () => {
+    let tick = 0
+    const { repo, engine, runner } = scenarioHarness(() => `2026-09-23T00:00:0${++tick}.000Z`)
+    engine.ensureHuman()
+    engine.addSuperagent({ id: 'lead', name: 'Lead', role: 'specialist', createdAt: '' })
+    engine.addSuperagent({ id: 'alice', name: 'Alice', role: 'specialist', createdAt: '' })
+    engine.addTeam(team('dev', ['lead', 'alice']))
+    const [aliceTask] = engine.proposeTeam('dev', [{ assigneeId: 'alice', text: 'Explore and ship CRM module' }]) as [TeamTask]
+    engine.dispatchTeam('dev')
+
+    // Delegate trial A2A work with target, role, and acceptance checks.
+    const delegated = engine.delegateTeamWork('dev', aliceTask.id, 'Prototype SQLite CRM adapter', 'crm-trial', ['crm.md'],
+      { mode: 'trial', targetId: 'acp-crm', roleId: 'architect', checks: ['pnpm typecheck'] })
+
+    const trialTicket = repo.tickets.get(delegated.ticketId)!
+    expect(trialTicket.mandate.basis).toMatchObject({
+      via: 'team',
+      team: 'dev',
+      task: aliceTask.id,
+      delegator: 'alice',
+      a2a: { mode: 'trial', targetId: 'acp-crm', roleId: 'architect', checks: ['pnpm typecheck'] },
+    })
+    const firstInput = trialTicket.inputs[0]!
+    expect(firstInput.kind).toBe('text')
+    if (firstInput.kind !== 'text') throw new Error('expected text input')
+    expect(firstInput.text).toContain('A2A mode: trial')
+    expect(firstInput.text).toContain('A2A target: acp-crm')
+    expect(firstInput.text).toContain('Checks:\npnpm typecheck')
+
+    // Non-question progress report does not wake/deliver to delegator or spam the group.
+    const msgBefore = engine.messages('dev').length
+    engine.report(trialTicket.id, { state: 'progress', summary: 'Reading CRM docs' })
+    expect(engine.messages('dev')).toHaveLength(msgBefore)
+    expect(runner.deliver).not.toHaveBeenCalled()
+    expect(runner.wake).not.toHaveBeenCalled()
+
+    // While delegator's task is running, blocked + question delivers via Channel 2 into her live turn without calling heard().
+    engine.report(trialTicket.id, { state: 'blocked', summary: 'Auth mode needed', question: 'Use local SQLite or HTTP token?' })
+    expect(runner.deliver).toHaveBeenCalledWith(
+      expect.objectContaining({ id: 'dev' }),
+      expect.objectContaining({ id: aliceTask.id }),
+    )
+    const qMsg = engine.messages('dev').at(-1)!
+    expect(qMsg.from).toBe('event:ticket')
+    expect(qMsg.eventType).toBe('ticket.blocked')
+    expect(qMsg.text).toContain('Question: Use local SQLite or HTTP token?')
+    expect(qMsg.mentions).toEqual(['alice'])
+
+    // Formal mode delegation also attaches A2A spec cleanly while the task is still working.
+    const formal = engine.delegateTeamWork('dev', aliceTask.id, 'Implement CRM sync', 'crm-formal', ['src/crm.ts'],
+      { mode: 'formal', checks: ['pnpm test'] })
+    expect(repo.tickets.get(formal.ticketId)!.mandate.basis).toMatchObject({ a2a: { mode: 'formal', checks: ['pnpm test'] } })
+
+    // Once delegator's task ends (idle), ready + proposals wakes delegator's Session via runner.wake('alice').
+    engine.reportTeamTask(aliceTask.id, { state: 'done', summary: 'Trial handed off; awaiting worker result' })
+    engine.report(trialTicket.id, {
+      state: 'ready',
+      summary: 'Trial complete',
+      proposals: [{ title: 'Ship formal CRM adapter', description: 'Add sync cron', roleId: 'backend', checks: ['pnpm check'] }],
+    })
+    const finalTicket = repo.tickets.get(trialTicket.id)!
+    expect(finalTicket.assignments[0]!.report?.proposals).toHaveLength(1)
+    expect(finalTicket.assignments[0]!.report?.proposals?.[0]!.title).toBe('Ship formal CRM adapter')
+    expect(runner.wake).toHaveBeenCalledWith('alice')
+    const rMsg = engine.messages('dev').at(-1)!
+    expect(rMsg.eventType).toBe('ticket.ready')
+    expect(rMsg.text).toContain('Ship formal CRM adapter')
+    expect(engine.inbox('alice', 'pending').length).toBeGreaterThanOrEqual(2)
+  })
+
+  it('Scenario 4: hot-plugging CRM/tool skills via updateSuperagent requires no code or team restructure', () => {
+    const { engine } = scenarioHarness()
+    engine.ensureHuman()
+    engine.addSuperagent({ id: 'lead', name: 'Lead', role: 'specialist', createdAt: '' })
+    const ops = engine.addSuperagent({ id: 'ops', name: 'Ops', role: 'specialist', skills: ['todo-read'], createdAt: '' })
+    expect(ops.skills).toEqual(['todo-read'])
+    engine.addTeam(team('crm-ops', ['lead', 'ops']))
+
+    // Hot-plug new CRM skill, capability, and persona.
+    const updated = engine.updateSuperagent('ops', {
+      skills: ['todo-read', 'crm-sqlite-mcp'],
+      capabilities: ['crm-intake', 'meeting-notes'],
+      persona: 'Use crm-sqlite-mcp when structured property leads arrive.',
+    })
+    expect(updated.skills).toEqual(['todo-read', 'crm-sqlite-mcp'])
+    expect(updated.capabilities).toEqual(['crm-intake', 'meeting-notes'])
+    expect(engine.team('crm-ops')?.memberIds).toContain('ops')
+
+    // Existing group continues routing Channel 2 events cleanly after hot-plug update.
+    const groupRes = engine.notifyTeamEvent({
+      source: 'crm',
+      eventId: 'crm-hotplug-1',
+      summary: 'New property customer imported via MCP.',
+      at: ['ops'],
+    })
+    expect(groupRes).toMatchObject({ routed: 'direct', teamId: 'crm-ops', woke: ['ops'] })
+  })
+
+  it('Scenario 5: edge cases — disabled/removed delegator fallback, early closed team safety, and same-ms parallel batching', () => {
+    // 5a: Delegator disabled or removed -> Channel 2 callback falls back to group owner instead of failing report().
+    let ms = 1
+    const { repo, engine, runner } = scenarioHarness(() => `2026-09-23T00:01:00.${String(ms++).padStart(3, '0')}Z`)
+    engine.ensureHuman()
+    engine.addSuperagent({ id: 'owner', name: 'Owner', role: 'specialist', createdAt: '' })
+    engine.addSuperagent({ id: 'alice', name: 'Alice', role: 'specialist', createdAt: '' })
+    engine.addTeam(team('g5a', ['owner', 'alice']))
+    const [task5a] = engine.proposeTeam('g5a', [{ assigneeId: 'alice', text: 'Run check' }]) as [TeamTask]
+    engine.dispatchTeam('g5a')
+    const d1 = engine.delegateTeamWork('g5a', task5a.id, 'Check customer backlog', 'check-backlog')
+    engine.updateSuperagent('alice', { disabled: { at: '2026-09-23T00:01:00.500Z', by: 'me' } })
+    engine.report(d1.ticketId, { state: 'ready', summary: 'Backlog checked while alice disabled' })
+    expect(runner.wake).toHaveBeenLastCalledWith('owner')
+    expect(engine.messages('g5a').at(-1)?.mentions).toEqual(['owner'])
+    expect(engine.inbox('alice', 'pending')).toHaveLength(0)
+
+    // 5b: Early closed/dissolved team -> worker report() succeeds without throwing teamClosed and leaks nothing to all-hands.
+    engine.addTeam(team('g5b', ['owner']))
+    const [task5b] = engine.proposeTeam('g5b', [{ assigneeId: 'owner', text: 'Draft proposal' }]) as [TeamTask]
+    engine.dispatchTeam('g5b')
+    const d2 = engine.delegateTeamWork('g5b', task5b.id, 'Write draft', 'write-draft')
+    engine.dissolveTeam('g5b', 'Project cancelled early')
+    const allHandsCountBefore = engine.messages(ALL_HANDS_ID).length
+    const closedReport = engine.report(d2.ticketId, { state: 'ready', summary: 'Completed after group close' })
+    expect(closedReport.ended?.outcome).toBe('completed')
+    expect(closedReport.assignments[0]!.report?.state).toBe('ready')
+    expect(engine.messages(ALL_HANDS_ID)).toHaveLength(allHandsCountBefore)
+
+    // 5c: Same-millisecond parallel delegated tickets get distinct IDs and batch cleanly into one InboxBatch.
+    const sameMs = scenarioHarness(() => '2026-09-23T00:02:00.000Z')
+    sameMs.engine.ensureHuman()
+    sameMs.engine.addSuperagent({ id: 'lead', name: 'Lead', role: 'specialist', createdAt: '' })
+    sameMs.engine.addSuperagent({ id: 'alice', name: 'Alice', role: 'specialist', createdAt: '' })
+    sameMs.engine.addTeam(team('g5c', ['lead', 'alice']))
+    const [task5c] = sameMs.engine.proposeTeam('g5c', [{ assigneeId: 'alice', text: 'Parallel dispatch' }]) as [TeamTask]
+    sameMs.engine.dispatchTeam('g5c')
+    const p1 = sameMs.engine.delegateTeamWork('g5c', task5c.id, 'Build module one', 'mod-1')
+    const p2 = sameMs.engine.delegateTeamWork('g5c', task5c.id, 'Build module two', 'mod-2')
+    expect(p1.ticketId).not.toBe(p2.ticketId)
+    expect(sameMs.repo.tickets.get(p1.ticketId)).toBeDefined()
+    expect(sameMs.repo.tickets.get(p2.ticketId)).toBeDefined()
+
+    sameMs.engine.report(p1.ticketId, { state: 'ready', summary: 'Module 1 done' })
+    sameMs.engine.report(p2.ticketId, { state: 'ready', summary: 'Module 2 done' })
+    const batch = sameMs.engine.takeBatch('alice')
+    expect(batch).toBeDefined()
+    expect(batch!.teams).toHaveLength(1)
+    expect(batch!.teams[0]!.mentions).toHaveLength(2)
+  })
+
+  it('Scenario 6: specialist-only observer groups exclude humans, allow multi-human groups, and keep observers read-only', () => {
+    const { engine } = scenarioHarness()
+    engine.ensureHuman()
+    engine.addSuperagent({ id: 'human-2', name: 'Teammate', role: 'human', createdAt: '' })
+    engine.addSuperagent({ id: 'alice', name: 'Alice', role: 'specialist', createdAt: '' })
+    engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' })
+
+    // Specialist-only observer group never adds humans, even after ensureHuman() runs again.
+    const internal = engine.addTeam({
+      id: 'internal-sync',
+      name: 'Internal Sync',
+      kind: 'group',
+      memberIds: ['alice', 'pm'],
+      leadId: 'alice',
+      observerOnly: true,
+      createdAt: '',
+    })
+    expect(internal.memberIds).toEqual(['alice', 'pm'])
+    expect(internal.observerOnly).toBe(true)
+    engine.ensureHuman()
+    expect(engine.team('internal-sync')?.memberIds).toEqual(['alice', 'pm'])
+
+    // Bots discuss freely inside the group; human observer can read but cannot post.
+    engine.sendTeamMessage('internal-sync', 'alice', 'Sync check', 'discussion', { mentions: ['pm'] })
+    expect(engine.messages('internal-sync')).toHaveLength(1)
+    try {
+      engine.sendTeamMessage('internal-sync', HUMAN_ID, 'observer intruding', 'discussion')
+      expect.unreachable('expected notAMember')
+    } catch (error) {
+      expect(error).toBeInstanceOf(UserError)
+      expect((error as UserError).code).toBe('notAMember')
+    }
+
+    // Standard multi-human + multi-specialist collaboration group includes multiple humans seamlessly.
+    const multiHuman = engine.addTeam({
+      id: 'project-multi',
+      name: 'Multi-Human Project',
+      kind: 'group',
+      memberIds: ['alice', 'pm', HUMAN_ID, 'human-2'],
+      leadId: 'alice',
+      createdAt: '',
+    })
+    expect(multiHuman.memberIds).toEqual(expect.arrayContaining(['alice', 'pm', HUMAN_ID, 'human-2']))
+  })
 })

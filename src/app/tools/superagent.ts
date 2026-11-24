@@ -18,6 +18,10 @@ export interface SuperagentToolsHost {
   readonly engine: EngineForSpecialist
   readonly store: Pick<Store, 'team'>
   readonly superagent: Superagent
+  /** Provision a dynamically spawned subagent's workspace brief and DSH Session so it is immediately ready. */
+  ensureSuperagentSession?(superagent: Superagent): Promise<void>
+  /** Whether specialists may create groups themselves (`superagent_team_create_group`). Disabled by default; only Bob creates groups unless explicitly enabled. */
+  readonly allowGroupCreation?: boolean
 }
 
 const MemberSchema = z.string().trim().min(1).max(200)
@@ -180,12 +184,28 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
     tool({
       name: 'superagent_delegate',
       description: 'Delegate concrete implementation to a worker: create a Ticket under the team mandate, which a worker executes and reports back. Only while your task is working.',
-      schema: z.object({ team_id: MemberSchema, task_id: MemberSchema, text: z.string().trim().min(1).max(4000),
+      schema: z.object({
+        team_id: MemberSchema,
+        task_id: MemberSchema,
+        text: z.string().trim().min(1).max(4000),
         name: z.string().trim().min(1).max(160).describe('A short English worktree name for the worker.'),
-        outputs: z.array(z.string().trim().min(1).max(500)).max(32).optional() }).strict(),
+        outputs: z.array(z.string().trim().min(1).max(500)).max(32).optional(),
+        mode: z.enum(['trial', 'formal']).optional().describe('A2A execution mode: trial (explore standards) or formal (deliver under established standards).'),
+        target_id: MemberSchema.optional().describe('Optional ACP/A2A target worker identifier.'),
+        role_id: MemberSchema.optional().describe('Optional ACP/A2A role identifier.'),
+        checks: z.array(z.string().trim().min(1).max(500)).max(32).optional().describe('Optional acceptance checks for the delegated ticket.'),
+      }).strict(),
       execute: async args => {
-        const result = engine.delegateTeamWork(args.team_id, args.task_id, args.text, args.name, args.outputs)
-        return { ticket_id: result.ticketId, outputs: result.outputs }
+        const a2a = args.mode || args.target_id || args.role_id || args.checks?.length
+          ? {
+              mode: args.mode ?? ('formal' as const),
+              ...args.target_id ? { targetId: args.target_id } : {},
+              ...args.role_id ? { roleId: args.role_id } : {},
+              ...args.checks?.length ? { checks: args.checks } : {},
+            }
+          : undefined
+        const result = engine.delegateTeamWork(args.team_id, args.task_id, args.text, args.name, args.outputs, a2a)
+        return { ticket_id: result.ticketId, outputs: result.outputs, ...a2a ? { a2a } : {} }
       },
     }),
     tool({
@@ -199,6 +219,35 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
       description: 'As this group\'s owner, add a business superagent. Not the all-hands group, whose membership follows hiring.',
       schema: z.object({ team_id: MemberSchema, member_id: MemberSchema }).strict(),
       execute: async args => ({ team_id: args.team_id, member_ids: engine.addTeamMember(args.team_id, superagent.id, args.member_id).memberIds }),
+    }),
+    tool({
+      name: 'superagent_team_spawn_subagent',
+      description: 'As this group\'s owner, spawn a new specialist subagent and add it directly to this group. Dynamically spawned subagents cannot spawn further subagents.',
+      schema: z.object({
+        team_id: MemberSchema,
+        id: MemberSchema,
+        name: z.string().trim().min(1).max(160),
+        persona: PersonaSchema.optional(),
+        capabilities: z.array(CapabilitySchema).max(16).optional(),
+        skills: z.array(SkillSchema).max(16).optional(),
+        directory: DirectorySchema,
+        repository: RepoSchema.optional(),
+        feishu_cli: z.string().trim().min(1).max(1000).optional(),
+      }).strict(),
+      execute: async args => {
+        const { superagent: created, team } = engine.spawnTeamSubagent(args.team_id, superagent.id, {
+          id: args.id,
+          name: args.name,
+          ...args.persona ? { persona: args.persona } : {},
+          ...args.capabilities ? { capabilities: args.capabilities } : {},
+          ...args.skills ? { skills: args.skills } : {},
+          ...args.directory ? { directory: args.directory } : {},
+          ...args.repository ? { repository: args.repository } : {},
+          ...args.feishu_cli ? { feishuCli: args.feishu_cli } : {},
+        })
+        await host.ensureSuperagentSession?.(created)
+        return { team_id: team.id, superagent: created, member_ids: team.memberIds }
+      },
     }),
     tool({
       name: 'superagent_team_remove_member',
@@ -230,5 +279,29 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
             ...task.reason ? { reason: task.reason } : {} })) }
       },
     }),
+    // Disabled by default (`allowGroupCreation !== true`): group creation stays reserved to Bob until explicitly enabled.
+    ...host.allowGroupCreation ? [tool({
+      name: 'superagent_team_create_group',
+      description: 'Create a business discussion group with yourself as owner. Set include_humans=false for a specialist-only group that humans observe read-only.',
+      schema: z.object({
+        id: MemberSchema,
+        name: TeamNameSchema,
+        member_ids: z.array(MemberSchema).min(1).max(16),
+        include_humans: z.boolean().optional().describe('Include human members in the group (default true). Set false for a specialist-only observer group.'),
+      }).strict(),
+      execute: async args => {
+        const members = args.member_ids.includes(superagent.id) ? args.member_ids : [superagent.id, ...args.member_ids]
+        const team = engine.addTeam({
+          id: args.id,
+          name: args.name,
+          kind: 'group',
+          memberIds: members,
+          leadId: superagent.id,
+          ...args.include_humans === false ? { observerOnly: true as const } : {},
+          createdAt: '',
+        })
+        return { team }
+      },
+    })] : [],
   ]
 }

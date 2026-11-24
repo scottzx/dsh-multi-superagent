@@ -2,8 +2,10 @@
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { ALICE_ID, ALL_HANDS_ID, TEAM_BOT_LIMIT, TEAM_HOP_LIMIT, TEAM_MENTION_LIMIT, openTeam, superagentActive } from './model.ts'
-import type { InboxItem, Superagent, SuperagentTurn, Team, TeamMessage, TeamMessageKind, TeamTask } from './model.ts'
+import type { A2ADelegationSpec, InboxItem, Superagent, SuperagentTurn, Team, TeamKind, TeamMandateBasis, TeamMessage, TeamMessageKind,
+  TeamTask, Ticket } from './model.ts'
 import type { Reason } from './reasons.ts'
+import type { WorkerReport } from './assignments.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { SuperagentRunner } from './ports.ts'
 import type { Tickets } from './tickets.ts'
@@ -116,20 +118,21 @@ export class Teams extends EnginePart {
   /** Every superagent identity, oldest first. */
   superagents(): Superagent[] { return this.repo.team.superagents.list() }
   /**
-   * Create a team conversation. A group needs an owner among its members, and that owner is a business superagent: the person
-   * can speak in any group but is not its owner, and Bob is not a member. A group may hold at most `TEAM_BOT_LIMIT` bots; the
-   * person is added to every new team, so it can be spoken to in it.
+   * Create a team conversation. A group needs a business superagent owner among its members and holds at most `TEAM_BOT_LIMIT`
+   * bots (except `all-hands`). Unless `observerOnly` is set, known human members are included so people can speak in the group;
+   * specialist-only discussion groups (`observerOnly: true`) keep humans out of `memberIds` so people view them as observers.
    * @throws UserError when the id is taken, a member is unknown, a group has no owner in it, or a group has too many bots.
    */
   addTeam(team: Team): Team {
     const at = this.now()
     if (this.repo.team.teams.get(team.id)) throw new UserError('teamExists')
-    for (const memberId of team.memberIds) if (!this.repo.team.superagents.get(memberId)) throw new UserError('unknownSuperagent', { superagent: memberId })
-    if (team.kind === 'group' && (team.leadId === undefined || !team.memberIds.includes(team.leadId) || this.isHuman(team.leadId))) throw new UserError('teamLeadMissing')
-    const bots = team.memberIds.filter(memberId => this.repo.team.superagents.get(memberId)?.role !== 'human')
+    const unique = [...new Set(team.memberIds)]
+    for (const memberId of unique) if (!this.repo.team.superagents.get(memberId)) throw new UserError('unknownSuperagent', { superagent: memberId })
+    if (team.kind === 'group' && (team.leadId === undefined || !unique.includes(team.leadId) || this.isHuman(team.leadId))) throw new UserError('teamLeadMissing')
+    const bots = unique.filter(memberId => this.repo.team.superagents.get(memberId)?.role !== 'human')
     // The standing all-hands group holds every bot of the deployment, so the bot limit does not apply to it.
     if (team.id !== ALL_HANDS_ID && bots.length > TEAM_BOT_LIMIT) throw new UserError('teamTooLarge', { limit: String(TEAM_BOT_LIMIT) })
-    const members = [...team.memberIds, ...this.humanIds().filter(id => !team.memberIds.includes(id))]
+    const members = team.observerOnly ? unique : [...unique, ...this.humanIds().filter(id => !unique.includes(id))]
     const value = { ...team, memberIds: members, createdAt: team.createdAt || at }
     this.repo.team.teams.save(value)
     this.emit('team.created', { teamId: value.id })
@@ -165,6 +168,36 @@ export class Teams extends EnginePart {
     this.repo.team.teams.save(next)
     this.emit('team.members.added', { teamId, memberIds: [memberId] })
     return next
+  }
+  /**
+   * The group's owner dynamically spawns a new specialist subagent and adds it to the group. A subagent created this way
+   * (`spawnedBy` set) cannot spawn further subagents, preventing unbounded recursion.
+   * @throws UserError when caller is not the open group's owner, caller is a spawned subagent, the id exists, or the group is full.
+   */
+  spawnSubagent(teamId: string, by: string, spec: SubagentSpawnSpec): { superagent: Superagent; team: Team } {
+    const team = this.ownedGroup(teamId, by)
+    const caller = this.superagent(by)
+    if (!caller) throw new UserError('unknownSuperagent', { superagent: by })
+    if (!superagentActive(caller)) throw new UserError('superagentDisabled', { superagent: by })
+    if (caller.spawnedBy) throw new UserError('subagentCannotSpawn')
+    if (this.repo.team.superagents.get(spec.id)) throw new UserError('superagentExists')
+    const bots = team.memberIds.filter(id => this.superagent(id)?.role === 'specialist')
+    if (bots.length >= TEAM_BOT_LIMIT) throw new UserError('teamTooLarge', { limit: String(TEAM_BOT_LIMIT) })
+    const superagent = this.addSuperagent({
+      id: spec.id,
+      name: spec.name,
+      role: 'specialist',
+      ...(spec.persona ? { persona: spec.persona } : {}),
+      ...(spec.capabilities?.length ? { capabilities: [...spec.capabilities] } : {}),
+      ...(spec.skills?.length ? { skills: [...spec.skills] } : {}),
+      ...(spec.directory ? { directory: spec.directory } : {}),
+      ...(spec.repository ? { repository: spec.repository } : {}),
+      ...(spec.feishuCli ? { feishuCli: spec.feishuCli } : {}),
+      spawnedBy: { superagentId: by, teamId: team.id },
+      createdAt: '',
+    })
+    const updatedTeam = this.addMember(team.id, by, superagent.id)
+    return { superagent, team: updatedTeam }
   }
   /**
    * The owner removes a member other than themselves. The person stays, and so does the owner.
@@ -238,12 +271,12 @@ export class Teams extends EnginePart {
     return human
   }
   /**
-   * Add the person to every team that lacks it, so a team created before the person existed can still be spoken to. Nothing else
-   * about the team changes, and a team that already has it is left alone.
+   * Add the person to every non-observer team that lacks it, so a team created before the person existed can still be spoken to.
+   * Specialist-only groups (`observerOnly: true`) keep humans out so people view them as observers.
    */
   private joinTeams(humanId: string): void {
     for (const team of this.repo.team.teams.list()) {
-      if (team.memberIds.includes(humanId)) continue
+      if (team.observerOnly || team.memberIds.includes(humanId)) continue
       this.repo.team.teams.save({ ...team, memberIds: [...team.memberIds, humanId] })
     }
   }
@@ -301,6 +334,80 @@ export class Teams extends EnginePart {
     // and the chain stops where it is until the person speaks or resumes the group.
     if (!this.hop(teamId, from, mentions)) this.wake(teamId, mentions)
     return message
+  }
+  /**
+   * Channel 2 external event entry for group conversations with strong idempotency (`source` + `eventId`):
+   * routes to an explicit open `teamId`, or a unique open non-all-hands group containing every target in `at`,
+   * otherwise falls back to `all-hands` unless `fallback === false`.
+   * Unlike a human message, an external event uses `from: "event:<source>"`, never calls `heard()`, never resets or
+   * increments `hops`, and never writes `team_inbox` or wakes bots when the target group is paused.
+   */
+  notifyEvent(input: TeamEventInput): TeamEventResult {
+    const messageId = key('team-event', input.source, input.eventId)
+    const existing = this.repo.team.messages.get(messageId)
+    if (existing) {
+      const routed = existing.teamId === ALL_HANDS_ID && input.teamId !== ALL_HANDS_ID ? 'fallback' : 'direct'
+      return { deduped: true, routed, teamId: existing.teamId, message: existing, woke: [] }
+    }
+    const requested = [...new Set(input.at ?? [])]
+    if (requested.length > TEAM_MENTION_LIMIT) throw new UserError('tooManyMentions', { limit: String(TEAM_MENTION_LIMIT) })
+    const { team, routed } = this.resolveEventRoute(input, requested)
+    if (!openTeam(team)) throw new UserError('teamClosed')
+    if (routed === 'direct' && input.replyTo !== undefined && !this.messages(team.id).some(m => m.id === input.replyTo)) {
+      throw new UserError('unknownMessage', { message: input.replyTo })
+    }
+    const mentions = requested.filter(id => {
+      const member = this.superagent(id)
+      return !!member && team.memberIds.includes(id) && superagentActive(member)
+    })
+    const at = this.now()
+    const message: TeamMessage = {
+      id: messageId,
+      teamId: team.id,
+      from: `event:${input.source}`,
+      text: input.summary,
+      at,
+      kind: 'notice',
+      ...(mentions.length ? { mentions } : {}),
+      ...(input.replyTo && routed === 'direct' ? { replyTo: input.replyTo } : {}),
+      ...(input.taskId ? { taskId: input.taskId } : {}),
+      ...(input.triggerId ? { triggerId: input.triggerId } : {}),
+      eventId: input.eventId,
+      ...(input.eventType ? { eventType: input.eventType } : {}),
+    }
+    this.repo.team.messages.save(message)
+    this.emit('team.message', { messageId: message.id, teamId: team.id })
+    if (team.paused || !mentions.length) {
+      return { deduped: false, routed, teamId: team.id, message, woke: [] }
+    }
+    for (const memberId of mentions) {
+      this.repo.team.inbox.save({ botId: memberId, messageId: message.id, teamId: team.id, at, state: 'pending' })
+    }
+    const woke = mentions.filter(id => !this.isHuman(id))
+    this.wake(team.id, mentions)
+    return { deduped: false, routed, teamId: team.id, message, woke }
+  }
+  /** Resolve the target group for a Channel 2 event: explicit teamId -> unique open project group -> all-hands. */
+  private resolveEventRoute(input: TeamEventInput, requested: readonly string[]): { team: Team; routed: 'direct' | 'fallback' } {
+    const allowFallback = input.fallback !== false
+    const fallbackAllHands = (): { team: Team; routed: 'fallback' } => {
+      const allHands = this.repo.team.teams.get(ALL_HANDS_ID) ?? this.ensureAllHands()
+      if (!allHands) throw new UserError('unknownTeam')
+      return { team: allHands, routed: 'fallback' }
+    }
+    if (input.teamId !== undefined) {
+      const found = this.repo.team.teams.get(input.teamId)
+      if (found && openTeam(found)) return { team: found, routed: 'direct' }
+      if (!allowFallback) throw found ? new UserError('teamClosed') : new UserError('unknownTeam')
+      return fallbackAllHands()
+    }
+    if (requested.length > 0) {
+      const groups = this.openTeams().filter(item => item.kind === 'group' && item.id !== ALL_HANDS_ID
+        && requested.every(id => item.memberIds.includes(id)))
+      if (groups.length === 1) return { team: groups[0]!, routed: 'direct' }
+    }
+    if (!allowFallback) throw new UserError('unknownTeam')
+    return fallbackAllHands()
   }
   /**
    * The person spoke: resume a group that paused itself, and reset the mention chain the bots have run since the person last
@@ -579,24 +686,83 @@ export class Teams extends EnginePart {
 
   /**
    * Delegate concrete implementation to a worker by creating a Ticket under a team mandate. The mandate names the team, the
-   * task and the lead who authorized it; it holds while the team is open and the task belongs to it. @throws UserError when
-   * the team or task is unknown, the task is not working, the team is closed, or the lead is unknown.
+   * task, the lead who authorized it, the delegator (`task.assigneeId`), and optional A2A mode/role/target/checks metadata;
+   * it holds while the team is open and the task belongs to it. @throws UserError when the team or task is unknown, the task
+   * is not working, the team is closed, or the lead is unknown.
    */
-  delegate(teamId: string, taskId: string, text: string, name: string, outputs?: string[]): { ticketId: string; outputs: string[] } {
+  delegate(teamId: string, taskId: string, text: string, name: string, outputs?: string[],
+    a2a?: A2ADelegationSpec): { ticketId: string; outputs: string[] } {
     const team = this.teamOf(teamId)
     if (!openTeam(team)) throw new UserError('teamClosed')
     const task = this.requireTask(teamId, taskId)
     if (task.state !== 'working') throw new UserError('taskNotWorking')
     const lead = team.leadId === undefined ? undefined : this.superagent(team.leadId)
     if (!lead) throw new UserError('unknownSuperagent', { superagent: team.leadId ?? '' })
-    const basis = { via: 'team' as const, team: team.id, task: task.id, lead: { source: 'team', id: lead.id } }
+    const spec: A2ADelegationSpec | undefined = a2a ? {
+      mode: a2a.mode,
+      ...(a2a.targetId ? { targetId: a2a.targetId } : {}),
+      ...(a2a.roleId ? { roleId: a2a.roleId } : {}),
+      ...(a2a.checks?.length ? { checks: [...a2a.checks] } : {}),
+    } : undefined
+    const basis: TeamMandateBasis = {
+      via: 'team',
+      team: team.id,
+      task: task.id,
+      lead: { source: 'team', id: lead.id },
+      delegator: task.assigneeId,
+      ...(spec ? { a2a: spec } : {}),
+    }
     const at = this.now()
-    const ticketId = key('ticket', 'team', team.id, task.id, at)
-    const delegation = { team: team.id, task: task.id, lead: lead.id, name, text, outputs: [...(outputs ?? [])], at }
-    const ticket = this.tickets.createDelegated(ticketId, { strength: 'explicit' as const, policyVersion: this.policy().version,
+    let ticketId = key('ticket', 'team', team.id, task.id, at, name, text)
+    for (let seq = 1; this.repo.team && this.repo.tickets.get(ticketId); seq++) {
+      ticketId = key('ticket', 'team', team.id, task.id, at, name, text, String(seq))
+    }
+    const delegation = { team: team.id, task: task.id, lead: lead.id, delegator: task.assigneeId, name, text,
+      outputs: [...(outputs ?? [])], ...(spec ? { a2a: spec } : {}), at }
+    this.tickets.createDelegated(ticketId, { strength: 'explicit' as const, policyVersion: this.policy().version,
       basis, actor: { source: 'team', id: lead.id }, scope: text }, delegation, at)
     this.emit('ticket.created', { ticketId, decisionId: '', strength: 'explicit' })
     return { ticketId, outputs: delegation.outputs }
+  }
+  /**
+   * Channel 2 callback when a worker reports on a team-delegated Ticket: wakes the delegator (falling back to the task's
+   * assignee, then the group's owner if inactive or removed) in the originating open group. Silently ignores non-team tickets,
+   * already-closed groups, and non-question `progress` reports.
+   */
+  onDelegatedTicketReport(ticket: Ticket, report: WorkerReport): TeamEventResult | undefined {
+    const basis = ticket.mandate.basis
+    if (basis.via !== 'team') return undefined
+    if (report.state === 'progress' && !report.question && !report.proposals?.length) return undefined
+    const team = this.repo.team.teams.get(basis.team)
+    if (!team || !openTeam(team)) return undefined
+    const task = this.repo.team.tasks.get(basis.task)
+    const candidates = [basis.delegator, task?.assigneeId, team.leadId].filter((id): id is string => !!id)
+    const target = candidates.find(id => {
+      const member = this.superagent(id)
+      return !!member && member.role !== 'human' && team.memberIds.includes(id) && superagentActive(member)
+    })
+    const lines = [`[${basis.a2a?.mode ? `A2A ${basis.a2a.mode}` : 'Ticket'} ${ticket.id}] ${report.state}: ${report.summary}`]
+    if (report.question) lines.push(`Question: ${report.question}`)
+    if (report.proposals?.length) {
+      lines.push(`Proposals (${report.proposals.length}):`)
+      for (const proposal of report.proposals) {
+        const detail = proposal.description ?? proposal.summary
+        lines.push(`- ${proposal.title}${proposal.roleId ? ` [${proposal.roleId}]` : ''}${detail ? `: ${detail}` : ''}`)
+      }
+    }
+    const eventId = key('ticket-report', ticket.id, String(ticket.assignments.length), report.state, report.summary,
+      report.question ?? '', JSON.stringify(report.proposals ?? []))
+    return this.notifyEvent({
+      source: 'ticket',
+      eventId,
+      eventType: `ticket.${report.state}`,
+      summary: lines.join('\n'),
+      teamId: team.id,
+      ...(target ? { at: [target] } : {}),
+      fallback: false,
+      taskId: basis.task,
+      triggerId: ticket.id,
+    })
   }
 
   // Helpers
@@ -618,7 +784,7 @@ export class Teams extends EnginePart {
       const unread = this.repo.team.messages.list(teamId).filter(message => message.at > readAt && !items.some(item => item.messageId === message.id))
       const omitted = Math.max(0, unread.length - BATCH_CONTEXT)
       const context = unread.slice(-BATCH_CONTEXT)
-      return { teamId, teamName: team?.name ?? teamId, ...omitted ? { omitted } : {}, context,
+      return { teamId, teamName: team?.name ?? teamId, teamKind: team?.kind ?? 'group', ...omitted ? { omitted } : {}, context,
         mentions: items.map(item => this.repo.team.messages.get(item.messageId)).filter((message): message is TeamMessage => message !== undefined) }
     }).filter(group => group.mentions.length)
     return teams.length ? { botId, batchId, teams } : undefined
@@ -670,11 +836,43 @@ export interface SuperagentChange { name?: string; capabilities?: string[] | nul
   disabled?: { at: string; by: string } | null }
 /** What a `sendMessage` may carry besides its text and kind. */
 export interface SendOptions { mentions?: readonly string[]; replyTo?: string; taskId?: string; triggerId?: string }
+/** Input to `Teams.notifyEvent`: an external Channel 2 group event with idempotency and Strategy 3 group routing. */
+export interface TeamEventInput {
+  source: string
+  eventId: string
+  eventType?: string
+  summary: string
+  teamId?: string
+  at?: readonly string[]
+  fallback?: boolean
+  taskId?: string
+  triggerId?: string
+  replyTo?: string
+}
+/** Result of `Teams.notifyEvent`. */
+export interface TeamEventResult {
+  deduped: boolean
+  routed: 'direct' | 'fallback'
+  teamId: string
+  message: TeamMessage
+  woke: string[]
+}
+/** Specification for dynamically spawning a specialist subagent inside an owned project group. */
+export interface SubagentSpawnSpec {
+  id: string
+  name: string
+  persona?: string
+  capabilities?: string[]
+  skills?: string[]
+  directory?: string
+  repository?: string
+  feishuCli?: string
+}
 /** The most mentions one batch carries; the rest wait for the next batch, oldest first. */
 export const BATCH_MENTIONS = 40
 /** The most messages of a group's talk a batch brings as context around that group's mentions. */
 export const BATCH_CONTEXT = 15
-/** One group's part of a batch: what it said since the bot last read it, and the messages that mentioned the bot. */
-export interface InboxBatchGroup { teamId: string; teamName: string; omitted?: number; context: TeamMessage[]; mentions: TeamMessage[] }
+/** One conversation's part of a batch: what it said since the bot last read it, and the messages that addressed the bot. */
+export interface InboxBatchGroup { teamId: string; teamName: string; teamKind: TeamKind; omitted?: number; context: TeamMessage[]; mentions: TeamMessage[] }
 /** Everything waiting for one bot, taken together so one bot reads one batch whatever happened across its groups. */
 export interface InboxBatch { botId: string; batchId: string; teams: InboxBatchGroup[] }

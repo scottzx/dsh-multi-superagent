@@ -207,6 +207,7 @@ const TEXT = {
   rosterOpenFailed: ['这个专家的会话还没建好，派一次任务或发一条消息后再打开。', 'This specialist has no Session yet. Dispatch a task or send a message, then open it.'],
   rosterGroups: ['群聊', 'Groups'],
   rosterGroupsEmpty: ['还没有群聊。', 'No group chats yet.'],
+  groupObserverNotice: ['这是智能体内部讨论群，你当前以旁观视角查看记录。', 'This is a specialist-only group; you are viewing as an observer.'],
   'rosterStatus.idle': ['空闲', 'Idle'],
   'rosterStatus.request': ['请求', 'Needs you'],
   'rosterStatus.working': ['进行', 'Working'],
@@ -906,6 +907,7 @@ const TEXT = {
   'userError.taskNotWorking': ['这个团队任务不在执行中。', USER_ERRORS.taskNotWorking[1]],
   'userError.outputsMissing': ['完成的任务必须报告它声明的产物。', USER_ERRORS.outputsMissing[1]],
   'userError.superagentDisabled': ['这个 superagent 已停用；启用后才能接任务或收消息。', USER_ERRORS.superagentDisabled[1]],
+  'userError.subagentCannotSpawn': ['动态派生的子智能体不能再继续派生下级子智能体。', USER_ERRORS.subagentCannotSpawn[1]],
   // Setup problems and health codes; English reuses the host's own text read by the log and main Session
   'setup.repositoryUnset': ['GitHub 来源没有设置监听的仓库。', SETUP_PROBLEMS.repositoryUnset[1]],
   'setup.foreignFile': ['{file} 不是 dsh-superagent 写入的文件；移走它，或换一个状态目录。', SETUP_PROBLEMS.foreignFile[1]],

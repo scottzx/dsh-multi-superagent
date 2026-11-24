@@ -398,6 +398,16 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     server.teamDetails[id] = { team: summary, tasks: [], messages: [], statuses: members.filter(m => m.role !== 'human').map(m => ({ id: m.id, state: 'idle', queued: 0 })) }
     return { team_id: id }
   } },
+  'POST events/notify': { body: true, answer: ({ body }) => ({
+    deduped: false,
+    channel: body.mode === 'group' || body.team_id ? 'group' : 'direct',
+    routed: body.team_id || body.at?.length === 1 ? 'direct' : 'fallback',
+    ...body.mode !== 'group' && !body.team_id && body.at?.length === 1
+      ? { session_id: `superagent-${body.at[0]}` }
+      : { team_id: body.team_id ?? 'all-hands' },
+    message_id: `m-${body.event_id}`,
+    woke: body.at ?? [],
+  }) },
   'GET superagents': { answer: () => server.superagents },
   'GET superagents/:id/profile': { answer: ({ params }) => {
     const member = server.superagents.superagents.find(row => row.id === params.id)

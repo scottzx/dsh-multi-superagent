@@ -65,6 +65,7 @@ export const USER_ERRORS = {
   taskNotWorking: ['refused', 'This team task is not working'],
   outputsMissing: ['refused', 'A done task must report the deliverables it declared'],
   superagentDisabled: ['refused', 'This superagent is disabled; enable it before it can take a turn or a message'],
+  subagentCannotSpawn: ['refused', 'A dynamically spawned subagent cannot spawn its own subagents'],
 } as const satisfies Record<string, readonly ['missing' | 'refused', string]>
 export type UserErrorCode = keyof typeof USER_ERRORS
 

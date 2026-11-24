@@ -65,7 +65,7 @@ const DISPATCH_ONLY = 'Bob has no execution tools; dispatch work through a ticke
 
 /** The tools a superagent may use with no task of its own: answering a message it was mentioned in, and reading the team. */
 const TALK_TOOLS = new Set(['superagent_team_message', 'superagent_team_read', 'superagent_team_add_member',
-  'superagent_team_remove_member', 'superagent_team_propose', 'superagent_team_dispatch'])
+  'superagent_team_remove_member', 'superagent_team_spawn_subagent', 'superagent_team_propose', 'superagent_team_dispatch'])
 /**
  * Creates and decorates orchestrator and worker DSH `Agent` sessions with role models, system prompt sections from `Prompts`, runtime skills, and restricted tool sets.
  * `Runtime`, `DshExecutor`, `MasterAssessor`, `Settings`, and management routes/tools use it to ensure sessions, deliver deduplicated messages via `AgentDelivery`, and process ordered `relay` and `notice` effects.
@@ -314,7 +314,8 @@ export class Sessions {
     const parent = scopeParentOf(agent)
     const present = (name: string) => agent.ctx.tools.get(name) !== undefined || agent.ctx.tools.get(name, parent) !== undefined
     const allow = [...WORK_TOOLS, 'superagent_team_report', 'superagent_team_message', 'superagent_team_read', 'superagent_delegate',
-      'superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_propose', 'superagent_team_dispatch'].filter(present)
+      'superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent', 'superagent_team_propose',
+      'superagent_team_dispatch'].filter(present)
     return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution => {
       const member = store.team.superagents.get(superagentId)
       if (!member || !superagentActive(member)) return 'This superagent is disabled; new work waits until it is enabled'

@@ -1,7 +1,8 @@
 /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
 import { UserError } from './errors.ts'
 import { isoTime, liveTicket } from './model.ts'
-import type { ChannelRef, Decision, InboxItem, PolicyEffect, Superagent, Team, TeamMessage, TeamMessageKind, TeamTask, ThreadRef, Ticket, Trigger } from './model.ts'
+import type { A2ADelegationSpec, ChannelRef, Decision, InboxItem, PolicyEffect, Superagent, Team, TeamMessage, TeamMessageKind,
+  TeamTask, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type WorkerReport } from './assignments.ts'
@@ -9,7 +10,8 @@ import { Evals, type Outcome } from './evals.ts'
 import { Intake, type ReceiveResult } from './intake.ts'
 import { Replies, type Reply, type ReplyRequest } from './replies.ts'
 import { Tickets } from './tickets.ts'
-import { Teams, type InboxBatch, type SendOptions, type SuperagentChange } from './team.ts'
+import { Teams, type InboxBatch, type SendOptions, type SubagentSpawnSpec, type SuperagentChange, type TeamEventInput,
+  type TeamEventResult } from './team.ts'
 
 export type { EngineOptions } from './part.ts'
 export type { WorkerReport } from './assignments.ts'
@@ -239,7 +241,13 @@ export class Engine {
    * @throws UserError for an unknown or ended ticket, an ended assignment, a question that comes with a ready result or an
    * answer, or a question or answer that names a message that is not a person's or did not reach the ticket.
    */
-  report(ticketId: string, report: WorkerReport): Ticket { return this.repo.atomic(() => this.assignments.report(ticketId, report)) }
+  report(ticketId: string, report: WorkerReport): Ticket {
+    return this.repo.atomic(() => {
+      const updated = this.assignments.report(ticketId, report)
+      this.teams.onDelegatedTicketReport(updated, report)
+      return updated
+    })
+  }
   /**
    * Handles an assignment that was running when the host stopped: restarts it with a recovery note unless its latest report is
    * `waiting`, `ready`, `blocked`, or `failed` and no Input reached its worker after that report, in which case it keeps its
@@ -275,6 +283,10 @@ export class Engine {
   sendTeamMessage(teamId: string, from: string, text: string, kind: TeamMessageKind, options?: SendOptions): TeamMessage {
     return this.repo.atomic(() => this.teams.sendMessage(teamId, from, text, kind, options))
   }
+  /** Deliver an external Channel 2 event with idempotency and Strategy 3 routing. */
+  notifyTeamEvent(input: TeamEventInput): TeamEventResult {
+    return this.repo.atomic(() => this.teams.notifyEvent(input))
+  }
   /** The person's identity, created once at startup so every group can include it. */
   ensureHuman(): Superagent { return this.repo.atomic(() => this.teams.ensureHuman()) }
   /** Alice, the business superagent a deployment starts with. She joins the all-hands group and owns it until the owner changes. */
@@ -285,6 +297,10 @@ export class Engine {
   setTeamOwner(teamId: string, ownerId: string): Team { return this.repo.atomic(() => this.teams.setOwner(teamId, ownerId)) }
   /** The owner adds a business superagent to a group other than all-hands. */
   addTeamMember(teamId: string, by: string, memberId: string): Team { return this.repo.atomic(() => this.teams.addMember(teamId, by, memberId)) }
+  /** The group owner spawns a new specialist subagent into the group without allowing nested spawning. */
+  spawnTeamSubagent(teamId: string, by: string, spec: SubagentSpawnSpec): { superagent: Superagent; team: Team } {
+    return this.repo.atomic(() => this.teams.spawnSubagent(teamId, by, spec))
+  }
   /** The owner removes a member other than themselves from a group other than all-hands. */
   removeTeamMember(teamId: string, by: string, memberId: string): Team { return this.repo.atomic(() => this.teams.removeMember(teamId, by, memberId)) }
   /** Dissolve a group. The all-hands group cannot be dissolved. */
@@ -316,8 +332,9 @@ export class Engine {
   /** Close a team round with the lead's closing decision. */
   closeTeam(teamId: string, by: string, summary: string): TeamMessage { return this.repo.atomic(() => this.teams.close(teamId, by, summary)) }
   /** Delegate concrete implementation to a worker under a team mandate. */
-  delegateTeamWork(teamId: string, taskId: string, text: string, name: string, outputs?: string[]): { ticketId: string; outputs: string[] } {
-    return this.repo.atomic(() => this.teams.delegate(teamId, taskId, text, name, outputs))
+  delegateTeamWork(teamId: string, taskId: string, text: string, name: string, outputs?: string[],
+    a2a?: A2ADelegationSpec): { ticketId: string; outputs: string[] } {
+    return this.repo.atomic(() => this.teams.delegate(teamId, taskId, text, name, outputs, a2a))
   }
 
   // The SuperagentRunner
@@ -361,9 +378,10 @@ export type EngineForLead = Pick<Engine, 'superagent' | 'superagents' | 'team' |
   | 'addSuperagent' | 'updateSuperagent' | 'addTeam' | 'setTeamOwner' | 'dissolveTeam' | 'handOffTeam' | 'ensureAllHands'>
 /** What a business superagent asks of the Engine. The group's owner also adds and removes members and proposes its tasks. */
 export type EngineForSpecialist = Pick<Engine, 'tasks' | 'messages' | 'sendTeamMessage' | 'reportTeamTask' | 'delegateTeamWork'
-  | 'proposeTeam' | 'dispatchTeam' | 'addTeamMember' | 'removeTeamMember'>
+  | 'proposeTeam' | 'dispatchTeam' | 'addTeam' | 'addTeamMember' | 'removeTeamMember' | 'spawnTeamSubagent'>
 /** What the panel asks of the Engine for the team view: read the teams, speak in one, pause it, set its owner, and dissolve a group. */
 export type EngineForTeamPanel = Pick<Engine, 'openTeams' | 'team' | 'tasks' | 'messages' | 'dissolveTeam' | 'superagents'
-  | 'addSuperagent' | 'updateSuperagent' | 'sendTeamMessage' | 'addTeam' | 'setTeamOwner' | 'pauseTeam' | 'resumeTeam' | 'inbox' | 'ensureAllHands'>
+  | 'addSuperagent' | 'updateSuperagent' | 'sendTeamMessage' | 'addTeam' | 'setTeamOwner' | 'pauseTeam' | 'resumeTeam' | 'inbox'
+  | 'ensureAllHands' | 'notifyTeamEvent'>
 
 export type { TeamTask }

@@ -20,6 +20,8 @@ export interface TeamSummary {
   paused?: { at: string; reason: 'hops' | 'manual' }
   /** How many times the bots have mentioned each other since the person last spoke. */
   hops?: number
+  /** True when humans are excluded from members and view this specialist group as observers. */
+  observerOnly?: true
 }
 /** A team task as the panel shows it. */
 export interface TeamTaskRow {
@@ -70,7 +72,8 @@ function summary(store: Store, team: Team): TeamSummary {
   for (const task of store.team.tasks.list(team.id)) counts[task.state]++
   return { id: team.id, name: team.name, kind: team.kind, members: team.memberIds.map(id => superagentRow(store, id)),
     ...team.leadId ? { leadId: team.leadId } : {}, ...team.closed ? { closed: team.closed } : {}, counts,
-    ...team.paused ? { paused: team.paused } : {}, ...team.hops ? { hops: team.hops } : {} }
+    ...team.paused ? { paused: team.paused } : {}, ...team.hops ? { hops: team.hops } : {},
+    ...team.observerOnly ? { observerOnly: true as const } : {} }
 }
 
 /** Builds the list of a deployment's team conversations, oldest first, with their task counts. */

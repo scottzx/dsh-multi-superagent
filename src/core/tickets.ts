@@ -2,8 +2,8 @@
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
-import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput, TicketOutcome,
-  Trigger, TriggerDisposition } from './model.ts'
+import type { A2ADelegationSpec, Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput,
+  TicketOutcome, Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
@@ -59,13 +59,22 @@ export class Tickets extends EnginePart {
    * (the specialist owns the conversation), the delegation text and its declared deliverables as its first Input, and its
    * first Assignment queued for launch.
    */
-  createDelegated(id: string, mandate: Mandate, delegation: { text: string; name: string; outputs: string[] }, at: string): Ticket {
+  createDelegated(id: string, mandate: Mandate, delegation: { text: string; name: string; outputs: string[]; a2a?: A2ADelegationSpec },
+    at: string): Ticket {
     let ticket: Ticket = { id, title: delegation.text.replace(/\s+/g, ' ').slice(0, 160), decisionId: '', mandate, channels: [],
       assignments: [], inputs: [], undelivered: [], createdAt: at, updatedAt: at, origin: { triggerId: '', triggerIds: [] } }
     ticket = this.options.prepareDelegated?.(ticket, delegation) ?? ticket
     const assignment = this.newAssignment(ticket)
     this.repo.tickets.save(ticket)
-    const body = `${delegation.text}${delegation.outputs.length ? `\n\nDeliverables:\n${delegation.outputs.join('\n')}` : ''}`
+    const a2a = delegation.a2a
+    const meta: string[] = []
+    if (a2a) {
+      meta.push(`A2A mode: ${a2a.mode}`)
+      if (a2a.targetId) meta.push(`A2A target: ${a2a.targetId}`)
+      if (a2a.roleId) meta.push(`A2A role: ${a2a.roleId}`)
+      if (a2a.checks?.length) meta.push(`Checks:\n${a2a.checks.join('\n')}`)
+    }
+    const body = `${delegation.text}${delegation.outputs.length ? `\n\nDeliverables:\n${delegation.outputs.join('\n')}` : ''}${meta.length ? `\n\n${meta.join('\n')}` : ''}`
     this.addInput(ticket, { id: key('input', id, 'delegated', at), kind: 'text', text: body, at })
     return this.require(id)
   }
