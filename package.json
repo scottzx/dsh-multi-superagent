@@ -8,10 +8,17 @@
   "type": "module",
   "main": "lib/index.js",
   "types": "lib/index.d.ts",
+  "bin": {
+    "dsh-superagent-mcp": "./lib/mcp.js"
+  },
   "exports": {
     ".": {
       "types": "./lib/index.d.ts",
       "default": "./lib/index.js"
+    },
+    "./mcp": {
+      "types": "./lib/mcp.d.ts",
+      "default": "./lib/mcp.js"
     },
     "./client": "./lib/client.js",
     "./github-watch": "./lib/github-watch.js",

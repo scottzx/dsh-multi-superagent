@@ -39,7 +39,7 @@ export interface HttpHost {
   readonly sourceLinks: Pick<TextCache, 'entries'>
   readonly sources: SourceRegistry
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'history' | 'preview' | 'save' | 'defaultChanged'>
-  readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery'> & Partial<Pick<Sessions, 'holds' | 'prompt' | 'promptedId'>>
+  readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery'> & Partial<Pick<Sessions, 'holds' | 'prompt' | 'promptedId' | 'readMessages'>>
   readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels'>
   readonly engine: EngineForPeople & EngineForTeamPanel
   /** A superagent's own files: its directory, its AGENTS.md and the skills it can read. */
@@ -316,6 +316,19 @@ function routes(runtime: HttpHost): Routes {
       return { team_id: team.id }
     },
     'GET superagents': () => superagentList(store),
+    'GET superagents/:id/messages': async ({ params, query }) => {
+      const superagent = store.team.superagents.get(params.id)
+      if (!superagent) throw new RouteError(404, 'Superagent not found')
+      if (superagent.role === 'human') throw new RouteError(400, 'Human has no direct agent session')
+      const after = query?.after || undefined
+      const rawLimit = query?.limit === undefined ? 50 : Number(query.limit)
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 200) : 50
+      const sessionId = `superagent-${superagent.id}`
+      const read = runtime.sessions.readMessages
+        ? await runtime.sessions.readMessages(sessionId, { ...after ? { after } : {}, limit })
+        : { status: 'offline' as const, messages: [] }
+      return { superagentId: superagent.id, sessionId, status: read.status, messages: read.messages }
+    },
     'GET superagents/:id/profile': ({ params }) => {
       const superagent = store.team.superagents.get(params.id)
       if (!superagent) throw new RouteError(404, 'Superagent not found')

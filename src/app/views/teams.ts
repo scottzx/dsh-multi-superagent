@@ -44,6 +44,22 @@ export interface TeamMessageRow { id: string; from: string; fromName: string; te
   mentions?: string[]; replyTo?: string }
 /** The messages of one team after a point, for the chat's incremental pull. */
 export interface TeamMessagesView { messages: TeamMessageRow[] }
+/** One message from a specialist's native 1:1 DSH Session (`superagent-<id>`). */
+export interface DirectMessageRow {
+  seq: number
+  id: string
+  role: 'user' | 'assistant'
+  text: string
+  at: string
+  source?: string
+}
+/** Recent messages and live status of a specialist's native 1:1 DSH Session. */
+export interface DirectMessagesView {
+  superagentId: string
+  sessionId: string
+  status: 'idle' | 'working' | 'offline'
+  messages: DirectMessageRow[]
+}
 /** What a member is doing, as the chat shows it beside its name. */
 export interface MemberStatusRow { id: string; state: 'idle' | 'queued' | 'working'; /** The mentions waiting for it, which is what `queued` counts. */ queued: number }
 /** The list of a deployment's team conversations. */

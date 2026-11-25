@@ -409,6 +409,12 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     woke: body.at ?? [],
   }) },
   'GET superagents': { answer: () => server.superagents },
+  'GET superagents/:id/messages': { query: ['after', 'limit'], answer: ({ params }) => {
+    const member = server.superagents.superagents.find(row => row.id === params.id)
+    if (!member) return refuse(404, 'Superagent not found')
+    if (member.role === 'human') return refuse(400, 'Human has no direct agent session')
+    return { superagentId: params.id, sessionId: `superagent-${params.id}`, status: 'idle', messages: [] }
+  } },
   'GET superagents/:id/profile': { answer: ({ params }) => {
     const member = server.superagents.superagents.find(row => row.id === params.id)
     if (!member) return refuse(404, 'Superagent not found')

@@ -8,7 +8,7 @@ import type { SettingsView } from './views/settings.ts'
 import type { SourceStatusView } from './views/sources.ts'
 import type { DecisionListView, SearchView, ThreadDetailView, ThreadListView } from './views/threads.ts'
 import type { ProfileView, AgentsMdWrite } from './profiles.ts'
-import type { TeamDetailView, TeamListView, TeamMessagesView } from './views/teams.ts'
+import type { DirectMessagesView, TeamDetailView, TeamListView, TeamMessagesView } from './views/teams.ts'
 import type { TicketListView } from './views/tickets.ts'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
@@ -69,6 +69,7 @@ export interface Api {
     }
   }
   'GET superagents': { response: { superagents: TeamListView['teams'][number]['members'] } }
+  'GET superagents/:id/messages': { query?: { after?: string; limit?: number }; response: DirectMessagesView }
   'GET superagents/:id/profile': { response: ProfileView }
   'PUT superagents/:id/agents-md': { body: AgentsMdWrite; response: ProfileView }
   'GET superagents/:id/skills/:name': { response: { name: string; content: string } }

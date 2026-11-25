@@ -284,3 +284,50 @@ it('delivers Channel 2 webhooks direct-session-first at POST events/notify and s
   expect(await call('POST', `teams/${obsId}/message`, { text: 'observer message' }))
     .toMatchObject({ status: 400, body: { code: 'notAMember' } })
 })
+
+it('serves specialist 1:1 direct session messages and rejects unknown or human targets', async () => {
+  const calls: unknown[] = []
+  const call = serve({
+    store: {
+      team: {
+        superagents: {
+          get: (id: string) => ({
+            me: { id: 'me', name: 'You', role: 'human' },
+            alice: { id: 'alice', name: 'Alice', role: 'specialist' },
+          })[id],
+        },
+      },
+    },
+    sessions: {
+      status: () => ({ revision: 1, sessions: [], notificationPending: false }),
+      notify: () => {},
+      delivery: async () => 'injected',
+      readMessages: async (sessionId: string, options?: { after?: string; limit?: number }) => {
+        calls.push({ sessionId, options })
+        return {
+          status: 'idle' as const,
+          messages: [
+            { seq: 1, id: 'u1', role: 'user' as const, text: 'hello alice', at: '2026-11-24T04:00:00.000Z', source: 'dsh-superagent' },
+            { seq: 2, id: 'a1', role: 'assistant' as const, text: 'hi there', at: '2026-11-24T04:00:05.000Z' },
+          ],
+        }
+      },
+    },
+  })
+
+  expect(await call('GET', 'superagents/missing/messages')).toEqual({ status: 404, body: { error: 'Superagent not found' } })
+  expect(await call('GET', 'superagents/me/messages')).toEqual({ status: 400, body: { error: 'Human has no direct agent session' } })
+
+  const ok = await call('GET', 'superagents/alice/messages?after=2026-11-24T03:00:00.000Z&limit=25')
+  expect(ok.status).toBe(200)
+  expect(ok.body).toEqual({
+    superagentId: 'alice',
+    sessionId: 'superagent-alice',
+    status: 'idle',
+    messages: [
+      { seq: 1, id: 'u1', role: 'user', text: 'hello alice', at: '2026-11-24T04:00:00.000Z', source: 'dsh-superagent' },
+      { seq: 2, id: 'a1', role: 'assistant', text: 'hi there', at: '2026-11-24T04:00:05.000Z' },
+    ],
+  })
+  expect(calls).toEqual([{ sessionId: 'superagent-alice', options: { after: '2026-11-24T03:00:00.000Z', limit: 25 } }])
+})

@@ -3,7 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
-import type { SessionId } from '@deepseek-ai/dsh-session'
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { dirname } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, superagentActive, type Superagent, type Ticket } from '../core/index.ts'
@@ -19,6 +19,7 @@ import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
+import type { DirectMessageRow } from './views/teams.ts'
 
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
@@ -157,6 +158,70 @@ export class Sessions {
   }
   /** The id of the message `prompt` delivers under `requestId`, which DSH's inbox events name it by. */
   promptedId(requestId: string): MessageId { return messageId(key(requestId)) }
+  /** Reads recent user/assistant text messages and live status from a specialist's native DSH Session without waking it. */
+  async readMessages(sessionId: string, options?: { after?: string; limit?: number }): Promise<{ status: 'idle' | 'working' | 'offline'; messages: DirectMessageRow[] }> {
+    const id = sessionId as SessionId
+    const agent = this.ctx.agents.get(id)
+    const status: 'idle' | 'working' | 'offline' = !agent ? 'offline' : agent.status === 'idle' ? 'idle' : 'working'
+    let events: readonly SessionEvent[] = []
+    if (agent) {
+      events = agent.session.snapshotEvents()
+    } else {
+      await this.ctx.sessionPersistence.flush()
+      try {
+        await using handle = await this.ctx.sessionPersistence.open(id, 'read')
+        const loaded: SessionEvent[] = []
+        for (let offset = 0; ; ) {
+          const { events: batch } = await handle.read(offset, 512)
+          if (!batch.length) break
+          loaded.push(...batch)
+          offset += batch.length
+        }
+        events = loaded
+      } catch (error) {
+        if (error instanceof Error && (error.name === 'SessionPersistenceNotFoundError' || /not found/i.test(error.message))) {
+          return { status: 'offline', messages: [] }
+        }
+        throw error
+      }
+    }
+    const after = options?.after
+    const limit = Math.max(1, Math.min(200, Math.floor(options?.limit ?? 50)))
+    const rows: DirectMessageRow[] = []
+    for (const event of events) {
+      if (event.type === 'user/message') {
+        const text = event.data.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim()
+        if (!text) continue
+        const at = new Date(event.time).toISOString()
+        if (after && at <= after) continue
+        const sourceObj = typeof event.data.source === 'object' && event.data.source ? event.data.source as { kind?: unknown; form?: unknown } : undefined
+        const source = sourceObj && 'kind' in sourceObj ? String(sourceObj.kind) : undefined
+        if (source === 'time-context' || (source === 'dsh-superagent' && sourceObj?.form === 'notice')) continue
+        rows.push({
+          seq: Number(event.seq),
+          id: String(event.data.id ?? `seq-${event.seq}`),
+          role: 'user',
+          text,
+          at,
+          ...source ? { source } : {},
+        })
+      } else if (event.type === 'assistant/message') {
+        const text = event.data.message.content.filter(block => block.type === 'text').map(block => block.text).join('\n').trim()
+        if (!text) continue
+        const at = new Date(event.time).toISOString()
+        if (after && at <= after) continue
+        const msgId = 'id' in event.data.message && event.data.message.id ? String(event.data.message.id) : `seq-${event.seq}`
+        rows.push({
+          seq: Number(event.seq),
+          id: msgId,
+          role: 'assistant',
+          text,
+          at,
+        })
+      }
+    }
+    return { status, messages: rows.slice(-limit) }
+  }
   /** Enqueues a steering relay to the main Session; relays are durable and retried by `Effects` until delivered, at most once per `requestId`. */
   relay(requestId: string, text: string): void { this.host.effects.enqueue('relay', requestId, { text }) }
   /** Enqueues a durable background notice for injection into the main Session; a new notice with the same `name` replaces a still-waiting notice of that `name`. */
