@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { assignRoleIds, companionPrompt, companionSessionId, ensureCompanionSession, pmOfCompanionSession } from '../src/app/companion.ts'
+import { assignRoleIds, clashesWithCompanion, companionPrompt, companionSessionId, ensureCompanionSession, pmOfCompanionSession } from '../src/app/companion.ts'
 import { Store } from '../src/app/store.ts'
 import { superagentList } from '../src/app/views/teams.ts'
 import { ALL_HANDS_ID, Engine, MemoryRepositories, type Assessor, type Executor, type OutboundMessage, type Policy, type Ticket } from '../src/core/index.ts'
@@ -17,6 +17,8 @@ it('names a companion session from its specialist and does not treat a specialis
   expect(pmOfCompanionSession('superagent-pm')).toBeUndefined()
   expect(pmOfCompanionSession('superagent-companion-')).toBeUndefined()
   expect(pmOfCompanionSession('worker-ticket')).toBeUndefined()
+  expect(clashesWithCompanion('companion-pm')).toBe(true)
+  expect(clashesWithCompanion('pm')).toBe(false)
 })
 
 it('opens the companion session without adding it to the superagent table or all-hands', async () => {
@@ -77,7 +79,7 @@ describe('sidebar projection', () => {
     expect(row.companionSessionId).toBe('superagent-companion-pm')
     expect(row.acpRoleId).toBe('builder')
     expect(row.workers?.map(worker => [worker.ticketId, worker.sessionId, worker.archived, worker.executor])).toEqual([
-      ['remote', 'session://node/dsh/abc', false, 'a2a'],
+      ['remote', 'abc', false, 'a2a'],
       ['local', 'worker-local', true, 'dsh'],
     ])
     expect(superagentList(store).superagents.find(item => item.id === 'other')?.workers?.map(worker => worker.ticketId)).toEqual(['foreign'])

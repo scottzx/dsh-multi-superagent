@@ -72,6 +72,7 @@ export const USER_ERRORS = {
   reviewConflict: ['refused', 'The gateway refused the review ({error}). The ticket was not advanced'],
   delegationMissing: ['refused', 'This ticket has no delegation job to review on the gateway'],
   companionMissing: ['refused', 'This superagent has no companion. Set companionRoleId before sending a note'],
+  companionIdReserved: ['refused', 'A superagent id cannot start with companion-; that session id belongs to a companion ({id})'],
 } as const satisfies Record<string, readonly ['missing' | 'refused', string]>
 export type UserErrorCode = keyof typeof USER_ERRORS
 

@@ -78,19 +78,35 @@ describe('Coach tools', () => {
     expect(lead.ticket_id).toBe(world.ticketId)
   })
 
-  it('refuses a final accept while a dual-key proposal is open, and still allows a process approval', async () => {
+  it('refuses a final accept while a dual-key proposal is open, and does not let approval_id bypass it', async () => {
     const world = delegated()
     const gateway = fakeGateway({
       ticketGet: async () => ({ proposals: [{ kind: 'permission_escalation', status: 'pending' }], pending_proposal_count: 1 }),
+      approvalsList: async () => [{ id: 'ap-1', kind: 'permission' }],
       executionReview: async () => { throw new Error('review should not run') },
+      processAnswer: async () => { throw new Error('process approval should not run') },
     })
     const tools = toolsOf(world, gateway.port)
     await expect(run(tools, 'superagent_ticket_approve', { ticket_id: world.ticketId, result_revision: 'r1', result_digest: 'd1' })).rejects.toMatchObject({ code: 'dualKeyBlocked' })
+    await expect(run(tools, 'superagent_ticket_approve', { ticket_id: world.ticketId, approval_id: 'ap-1' })).rejects.toMatchObject({ code: 'dualKeyBlocked' })
     expect(gateway.calls.map(call => call.method)).not.toContain('execution_review')
+    expect(gateway.calls.map(call => call.method)).not.toContain('a2a_process_answer')
     expect(world.repo.tickets.get(world.ticketId)?.assignments.at(-1)?.report).toBeUndefined()
-    const process = await run(tools, 'superagent_ticket_approve', { ticket_id: world.ticketId, approval_id: 'ap-1' }) as { approved: string }
+
+    const clean = delegated()
+    const allowed = fakeGateway({ approvalsList: async () => [{ id: 'ap-ok', kind: 'permission' }] })
+    const process = await run(toolsOf(clean, allowed.port), 'superagent_ticket_approve', { ticket_id: clean.ticketId, approval_id: 'ap-ok' }) as { approved: string }
     expect(process.approved).toBe('process')
-    expect(gateway.calls.some(call => call.method === 'a2a_process_answer' && (call.args as { outcome: string }).outcome === 'approved')).toBe(true)
+    expect(allowed.calls.some(call => call.method === 'a2a_process_answer' && (call.args as { outcome: string }).outcome === 'approved')).toBe(true)
+
+    const named = delegated()
+    const governance = fakeGateway({ approvalsList: async () => [{ id: 'ap-gov', kind: 'eval_change' }] })
+    await expect(run(toolsOf(named, governance.port), 'superagent_ticket_approve', { ticket_id: named.ticketId, approval_id: 'ap-gov' })).rejects.toMatchObject({ code: 'dualKeyBlocked' })
+    expect(governance.calls.map(call => call.method)).not.toContain('a2a_process_answer')
+
+    const shapeless = delegated()
+    const unknown = fakeGateway({ ticketGet: async () => ({ proposals: [{ title: 'not a kind' }] }) })
+    await expect(run(toolsOf(shapeless, unknown.port), 'superagent_ticket_approve', { ticket_id: shapeless.ticketId, approval_id: 'ap-x' })).rejects.toMatchObject({ code: 'dualKeyBlocked', values: { kind: 'unrecognized' } })
   })
 
   it('reviews the gateway before reporting the ticket ready, and stops when the optimistic lock fails', async () => {
@@ -111,6 +127,17 @@ describe('Coach tools', () => {
     const blocked = fakeGateway({ executionReview: async () => ({ conflict: true, review_status: 'accepted' }) })
     await expect(run(toolsOf(again, blocked.port), 'superagent_ticket_approve', { ticket_id: again.ticketId, result_revision: 'old', result_digest: 'old' })).rejects.toBeInstanceOf(UserError)
     expect(again.repo.tickets.get(again.ticketId)?.assignments.at(-1)?.report?.state).not.toBe('ready')
+
+    for (const empty of [null, {}] as const) {
+      const quiet = delegated()
+      const gateway = fakeGateway({ executionReview: async () => empty })
+      await expect(run(toolsOf(quiet, gateway.port), 'superagent_ticket_approve', { ticket_id: quiet.ticketId, result_revision: 'rev-2', result_digest: 'dig-2' })).rejects.toMatchObject({ code: 'reviewConflict' })
+      expect(quiet.repo.tickets.get(quiet.ticketId)?.assignments.at(-1)?.report?.state).not.toBe('ready')
+    }
+    const stale = delegated()
+    const mismatch = fakeGateway({ executionReview: async () => ({ review_status: 'accepted', result_revision: 'newer', result_digest: 'dig-2' }) })
+    await expect(run(toolsOf(stale, mismatch.port), 'superagent_ticket_approve', { ticket_id: stale.ticketId, result_revision: 'rev-2', result_digest: 'dig-2' })).rejects.toMatchObject({ code: 'reviewConflict' })
+    expect(stale.repo.tickets.get(stale.ticketId)?.assignments.at(-1)?.report?.state).not.toBe('ready')
   })
 
   it('asks for changes and continues the same job without ending the ticket', async () => {

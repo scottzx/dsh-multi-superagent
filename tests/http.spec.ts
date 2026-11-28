@@ -365,6 +365,8 @@ it('archives a ticket in the sidebar list without ending it, and stores companio
   expect(store.tickets.get('t1')?.ended).toBeUndefined()
   expect(await call('POST', 'tickets/t1/archive', { archived: false })).toEqual({ status: 200, body: { ticketId: 't1', archived: false } })
   expect(store.get(KV.ui.archivedWorkers)).toEqual([])
+  expect(await call('POST', 'superagents', { id: 'companion-pm', name: 'Nope' })).toMatchObject({ status: 400, body: { code: 'companionIdReserved' } })
+  expect(store.team.superagents.get('companion-pm')).toBeUndefined()
   expect(await call('POST', 'superagents', { id: 'pm', name: 'PM', acpRoleId: 'builder', companionRoleId: 'norms' })).toMatchObject({ status: 200, body: { id: 'pm' } })
   expect(store.team.superagents.get('pm')).toMatchObject({ acpRoleId: 'builder', companionRoleId: 'norms' })
   expect(companions).toEqual(['pm:norms'])

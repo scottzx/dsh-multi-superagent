@@ -40,6 +40,8 @@ it('expands the companion and the live worker, and opens each session', async ()
   const view = await render(true, opened)
   expect(view.host.textContent).toContain(zh.rosterCompanion)
   expect(view.host.textContent).toContain('Fix the sidebar')
+  expect(view.host.textContent).toContain(zh['stage.working'])
+  expect(view.host.textContent).not.toContain('working · dsh')
   expect(view.host.textContent).not.toContain('Old draft')
   expect(view.host.textContent).toContain('已归档 1 条')
   const companion = [...view.host.querySelectorAll('button')].find(button => button.textContent?.includes(zh.rosterCompanion))!

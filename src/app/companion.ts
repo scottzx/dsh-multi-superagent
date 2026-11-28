@@ -6,6 +6,14 @@ import { superagentActive, superagentWorkspace, type Superagent } from '../core/
 
 const PREFIX = 'superagent-companion-'
 
+/**
+ * A specialist id must not start with `companion-`. Its session would be `superagent-companion-…`,
+ * which is the same id as some other specialist's companion session.
+ */
+export function clashesWithCompanion(superagentId: string): boolean {
+  return superagentId.startsWith('companion-')
+}
+
 /** Deterministic Session id for the companion of `pmId`. */
 export const companionSessionId = (pmId: string): string => `${PREFIX}${pmId}`
 

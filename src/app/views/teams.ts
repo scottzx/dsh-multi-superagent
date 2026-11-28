@@ -87,7 +87,20 @@ export interface TeamDetailView { team: TeamSummary; tasks: TeamTaskRow[]; messa
 
 /** The superagent identity's display name, recognizing Bob (the HR orchestrator outside groups) and falling back to its id. */
 const name = (store: Store, id: string): string => store.team.superagents.get(id)?.name ?? (id === 'bob' ? 'Bob' : id)
-/** A superagent as the panel lists it, keeping only the fields it shows. */
+/**
+ * Session id the sidebar can open. A `session://<node>/<runtime>/<sessionId>` mirror keeps only the last segment,
+ * which is the DSH session id. A raw URI is not opened: the host would report it missing.
+ */
+export function openableSessionId(mirrored: string | null | undefined, ticketId: string, executor: 'dsh' | 'a2a'): string | undefined {
+  if (typeof mirrored === 'string' && mirrored.length > 0) {
+    if (mirrored.startsWith('session://')) {
+      const parts = mirrored.slice('session://'.length).split('/').filter(part => part.length > 0)
+      return parts.length >= 3 ? parts.at(-1) : undefined
+    }
+    return mirrored
+  }
+  return executor === 'a2a' ? undefined : `worker-${ticketId}`
+}
 function workerStage(ticket: Ticket): string {
   const stage = ticketStage(ticket)
   return stage.stage === 'person' ? stage.action : stage.stage
@@ -98,9 +111,8 @@ function workersOf(store: Store, superagentId: string): RosterWorkerRow[] {
   return store.tickets.list().flatMap(ticket => {
     if (ticket.mandate.basis.via !== 'team' || ticket.mandate.basis.delegator !== superagentId) return []
     const assignment = latestAssignment(ticket)
-    const mirrored = assignment?.delegation?.session_id
     const executor = assignment?.executor ?? (assignment?.delegation ? 'a2a' as const : 'dsh' as const)
-    const sessionId = typeof mirrored === 'string' && mirrored.length > 0 ? mirrored : executor === 'a2a' ? undefined : `worker-${ticket.id}`
+    const sessionId = openableSessionId(assignment?.delegation?.session_id, ticket.id, executor)
     return [{ ticketId: ticket.id, title: ticket.title, ...sessionId ? { sessionId } : {}, stage: workerStage(ticket), executor,
       archived: archived.has(ticket.id), updatedAt: ticket.updatedAt }]
   }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))

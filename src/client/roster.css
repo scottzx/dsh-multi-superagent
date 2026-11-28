@@ -43,6 +43,8 @@
 .dt-roster-lamp[data-state='request'] { background: var(--dsw-alias-state-warn-primary, #c47b12); }
 .dt-roster-lamp[data-state='working'] { background: var(--dsw-alias-brand-primary, #2f6feb); }
 .dt-roster-lamp[data-state='done'] { background: var(--dsw-alias-state-success-primary, #1f8a4c); }
+.dt-roster-lamp[data-state='blocked'] { background: var(--dsw-alias-state-warn-primary, #c47b12); }
+.dt-roster-lamp[data-state='failed'] { background: var(--dsw-alias-state-danger-primary, #c4382e); }
 .dt-roster-archive { flex: none; border: 0; border-radius: 6px; background: none; padding: 4px 6px; font: inherit; font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-tertiary); cursor: pointer; }
 .dt-roster-archive:hover { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
 .dt-roster-archived { width: 100%; border: 0; background: none; padding: 4px 8px; text-align: left; font: inherit; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); cursor: pointer; }

@@ -215,6 +215,9 @@ const TEXT = {
   rosterArchive: ['归档', 'Archive'],
   rosterUnarchive: ['取消归档', 'Unarchive'],
   rosterArchived: ['已归档 {count} 条（点击展开）', '{count} archived (show)'],
+  rosterStageUnknown: ['状态未知', 'Unknown state'],
+  'rosterExecutor.dsh': ['本地', 'Local'],
+  'rosterExecutor.a2a': ['网关', 'Gateway'],
   groupObserverNotice: ['这是智能体内部讨论群，你当前以旁观视角查看记录。', 'This is a specialist-only group; you are viewing as an observer.'],
   'rosterStatus.idle': ['空闲', 'Idle'],
   'rosterStatus.request': ['请求', 'Needs you'],
@@ -922,6 +925,7 @@ const TEXT = {
   'userError.reviewConflict': ['网关拒绝了这次审校（{error}）。工单没有往前推进。', USER_ERRORS.reviewConflict[1]],
   'userError.delegationMissing': ['这个工单没有可以在网关上审校的委派任务。', USER_ERRORS.delegationMissing[1]],
   'userError.companionMissing': ['这个 superagent 还没有伴生助理。先设置 companionRoleId，再发送改进记录。', USER_ERRORS.companionMissing[1]],
+  'userError.companionIdReserved': ['superagent 的标识不能以 companion- 开头，那个会话 id 留给伴生助理（{id}）。', USER_ERRORS.companionIdReserved[1]],
   // Setup problems and health codes; English reuses the host's own text read by the log and main Session
   'setup.repositoryUnset': ['GitHub 来源没有设置监听的仓库。', SETUP_PROBLEMS.repositoryUnset[1]],
   'setup.foreignFile': ['{file} 不是 dsh-superagent 写入的文件；移走它，或换一个状态目录。', SETUP_PROBLEMS.foreignFile[1]],

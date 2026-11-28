@@ -24,6 +24,11 @@ export const COMPANION_NOTE_TOOL = 'superagent_companion_note'
 export const COACH_GATEWAY_ORIGIN = 'http://127.0.0.1:36814'
 
 const DUAL_KEY = new Set<GovernanceProposalKind>(['eval_change', 'permission_escalation', 'promote_formal'])
+const PROCESS_KIND = new Set(['permission', 'question', 'plan'])
+/**
+ * Statuses that close a proposal. `canceled` is the protocol spelling (one l).
+ * `cancelled` is still accepted so an older gateway receipt is not treated as open.
+ */
 const CLOSED_PROPOSAL = new Set(['resolved', 'rejected', 'accepted', 'canceled', 'cancelled'])
 
 /** What the Coach asks the a2a-gateway. The default posts `{ method, params }` to `/invoke`. */
@@ -109,30 +114,64 @@ const Note = z.string().trim().min(1).max(4000).optional()
 function record(value: unknown): Record<string, unknown> | undefined {
   return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
 }
-function proposalsOf(value: unknown): { kind: string; status?: string }[] {
+interface ProposalScan { proposals: { kind: string; status?: string; id?: string }[]; unrecognized: boolean }
+/** A proposal the gateway did not shape as a known kind is not skipped: the caller must fail closed. */
+function proposalsOf(value: unknown): ProposalScan {
   const row = record(value)
   const list = row?.proposals ?? row?.pending_proposals
-  if (!Array.isArray(list)) return []
-  return list.flatMap(item => {
-    if (typeof item === 'string') return DUAL_KEY.has(item as GovernanceProposalKind) ? [{ kind: item }] : []
+  if (list === undefined) return { proposals: [], unrecognized: false }
+  if (!Array.isArray(list)) return { proposals: [], unrecognized: true }
+  const proposals: ProposalScan['proposals'] = []
+  let unrecognized = false
+  for (const item of list) {
+    if (typeof item === 'string') {
+      if (DUAL_KEY.has(item as GovernanceProposalKind) || PROCESS_KIND.has(item)) proposals.push({ kind: item })
+      else unrecognized = true
+      continue
+    }
     const proposal = record(item)
-    const kind = typeof proposal?.kind === 'string' ? proposal.kind : undefined
-    if (!kind) return []
-    const status = typeof proposal?.status === 'string' ? proposal.status : undefined
-    return [{ kind, ...status ? { status } : {} }]
-  })
+    const kind = typeof proposal?.kind === 'string' ? proposal.kind : typeof proposal?.proposal_kind === 'string' ? proposal.proposal_kind : undefined
+    if (!proposal || !kind || (!DUAL_KEY.has(kind as GovernanceProposalKind) && !PROCESS_KIND.has(kind))) { unrecognized = true; continue }
+    const status = typeof proposal.status === 'string' ? proposal.status : undefined
+    const id = typeof proposal.id === 'string' ? proposal.id : typeof proposal.approval_id === 'string' ? proposal.approval_id : undefined
+    proposals.push({ kind, ...status ? { status } : {}, ...id ? { id } : {} })
+  }
+  return { proposals, unrecognized }
 }
 function countOf(value: unknown): number {
   const count = record(value)?.pending_proposal_count
   return typeof count === 'number' && Number.isFinite(count) ? count : 0
 }
-/** Open dual-key proposals, or any positive pending count, block a final accept. */
+/** Open dual-key proposals, a positive pending count, or a proposal shape we cannot name, block every accept. */
 function dualKey(sources: unknown[]): { blocked: boolean; kind: string } {
-  const open = sources.flatMap(proposalsOf).filter(item => DUAL_KEY.has(item.kind as GovernanceProposalKind) && !CLOSED_PROPOSAL.has(item.status ?? ''))
+  const scans = sources.map(proposalsOf)
+  if (scans.some(scan => scan.unrecognized)) return { blocked: true, kind: 'unrecognized' }
+  const open = scans.flatMap(scan => scan.proposals).filter(item => DUAL_KEY.has(item.kind as GovernanceProposalKind) && !CLOSED_PROPOSAL.has(item.status ?? ''))
   let count = 0
   for (const source of sources) count = Math.max(count, countOf(source))
   const kind = open[0]?.kind ?? (count > 0 ? 'pending' : '')
   return { blocked: open.length > 0 || count > 0, kind }
+}
+/** The process request `approvalId` names, from an approvals list or a ticket payload. Missing or shapeless is not a pass. */
+function approvalOf(sources: unknown[], approvalId: string): { kind: string } | undefined {
+  const items: unknown[] = []
+  for (const source of sources) {
+    if (Array.isArray(source)) items.push(...source)
+    const row = record(source)
+    for (const key of ['approvals', 'requests', 'pending_approvals'] as const) {
+      const list = row?.[key]
+      if (Array.isArray(list)) items.push(...list)
+    }
+  }
+  for (const item of items) {
+    const row = record(item)
+    if (!row) continue
+    const id = typeof row.id === 'string' ? row.id : typeof row.approval_id === 'string' ? row.approval_id : undefined
+    if (id !== approvalId) continue
+    const kind = typeof row.kind === 'string' ? row.kind : typeof row.proposal_kind === 'string' ? row.proposal_kind : ''
+    return { kind }
+  }
+  return undefined
 }
 function jobIdOf(ticket: Ticket): string | undefined {
   const job = latestAssignment(ticket)?.delegation?.job_id
@@ -151,18 +190,25 @@ function requireOwned(host: CoachToolsHost, ticketId: string): Ticket {
   if (!owns(host, ticket)) throw new UserError('ticketNotYours')
   return ticket
 }
-function reviewOk(result: unknown, expected: 'accepted' | 'changes_requested'): boolean {
+/**
+ * Fail closed. `null`, `{}`, and a body without `review_status` are not a successful review.
+ * A returned revision or digest must match the one we sent.
+ */
+function reviewOk(result: unknown, expected: 'accepted' | 'changes_requested', lock?: { revision?: string; digest?: string }): boolean {
   const row = record(result)
-  if (!row) return true
+  if (!row) return false
   if (row.conflict === true || row.ok === false || row.error) return false
-  return row.review_status === undefined || row.review_status === expected
+  if (row.review_status !== expected) return false
+  if (lock?.revision && typeof row.result_revision === 'string' && row.result_revision !== lock.revision) return false
+  if (lock?.digest && typeof row.result_digest === 'string' && row.result_digest !== lock.digest) return false
+  return true
 }
-async function reviewed(run: Promise<unknown>, expected: 'accepted' | 'changes_requested'): Promise<unknown> {
+async function reviewed(run: Promise<unknown>, expected: 'accepted' | 'changes_requested', lock?: { revision?: string; digest?: string }): Promise<unknown> {
   let result: unknown
   try { result = await run } catch (error) {
     throw new UserError('reviewConflict', { error: error instanceof Error ? error.message : String(error) })
   }
-  if (!reviewOk(result, expected)) throw new UserError('reviewConflict', { error: 'stale result revision' })
+  if (!reviewOk(result, expected, lock)) throw new UserError('reviewConflict', { error: 'gateway review was not accepted' })
   return result
 }
 
@@ -196,19 +242,24 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         note: Note }).strict(),
       execute: async args => {
         const ticket = requireOwned(host, args.ticket_id)
+        const jobId = jobIdOf(ticket)
+        const execution = jobId ? await gateway.executionGet(jobId) : null
+        const approvals = jobId ? await gateway.approvalsList(jobId) : null
+        const gatewayTicket = await gateway.ticketGet(ticket.id)
+        const pending = dualKey([latestAssignment(ticket)?.delegation, execution, approvals, gatewayTicket])
+        if (pending.blocked) throw new UserError('dualKeyBlocked', { kind: pending.kind })
         if (args.approval_id) {
+          const approval = approvalOf([approvals, gatewayTicket], args.approval_id)
+          const kind = approval?.kind ?? ''
+          if (!approval || !PROCESS_KIND.has(kind) || DUAL_KEY.has(kind as GovernanceProposalKind)) throw new UserError('dualKeyBlocked', { kind: kind || 'unrecognized' })
           await gateway.processAnswer({ approvalId: args.approval_id, outcome: 'approved', ...args.note ? { note: args.note } : {} })
           return { ticket_id: ticket.id, approved: 'process' as const, approval_id: args.approval_id }
         }
-        const jobId = jobIdOf(ticket)
-        const execution = jobId ? await gateway.executionGet(jobId) : null
-        const gatewayTicket = await gateway.ticketGet(ticket.id)
-        const pending = dualKey([latestAssignment(ticket)?.delegation, execution, gatewayTicket])
-        if (pending.blocked) throw new UserError('dualKeyBlocked', { kind: pending.kind })
         if (!args.result_revision || !args.result_digest) throw new UserError('reviewLockRequired')
         if (!jobId) throw new UserError('delegationMissing')
         await reviewed(gateway.executionReview({ jobId, reviewStatus: 'accepted', resultRevision: args.result_revision,
-          resultDigest: args.result_digest, ...args.note ? { note: args.note } : {} }), 'accepted')
+          resultDigest: args.result_digest, ...args.note ? { note: args.note } : {} }), 'accepted',
+          { revision: args.result_revision, digest: args.result_digest })
         const updated = engine.report(ticket.id, { state: 'ready', summary: args.note ?? 'Accepted the worker result.' })
         return { ticket_id: updated.id, approved: 'final' as const, open: liveTicket(updated) }
       },

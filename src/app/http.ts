@@ -13,7 +13,7 @@ import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 import { HUMAN_ID, UserError, superagentActive, type EngineForPeople, type EngineForTeamPanel, type Superagent, type Ticket } from '../core/index.ts'
 import { KV } from '../kv.ts'
-import { assignRoleIds } from './companion.ts'
+import { assignRoleIds, clashesWithCompanion } from './companion.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import type { DshExecutor } from '../executor/dsh.ts'
 import type { Health } from '../sources/host.ts'
@@ -369,6 +369,7 @@ function routes(runtime: HttpHost): Routes {
         directory: z.string().trim().min(1).max(1000).optional(), repository: z.string().trim().max(200).optional(),
         feishuCli: z.string().trim().max(1000).optional(),
         acpRoleId: z.string().trim().min(1).max(200).optional(), companionRoleId: z.string().trim().min(1).max(200).optional() }).parse(await body())
+      if (clashesWithCompanion(args.id)) throw new UserError('companionIdReserved', { id: args.id })
       let superagent = runtime.engine.addSuperagent({ id: args.id, name: args.name, role: 'specialist', createdAt: '',
         ...args.capabilities ? { capabilities: args.capabilities } : {}, ...args.persona ? { persona: args.persona } : {},
         ...args.directory ? { directory: args.directory } : {}, ...args.repository ? { repository: args.repository } : {},

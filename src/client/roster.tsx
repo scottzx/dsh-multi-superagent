@@ -79,11 +79,28 @@ function requested(status: StatusSource | undefined, id: string | undefined): bo
   return kind !== undefined && REQUESTS.has(kind)
 }
 
-function lamp(stage: string): Presence {
+function lamp(stage: string): 'idle' | 'working' | 'done' | 'blocked' | 'failed' | 'request' {
   if (stage === 'ended') return 'done'
   if (stage === 'idle') return 'idle'
   if (stage === 'working' || stage === 'queued') return 'working'
+  if (stage === 'blocked') return 'blocked'
+  if (stage === 'failed') return 'failed'
   return 'request'
+}
+function workerStatus(t: ReturnType<typeof usePanel>['t'], stage: string, executor?: 'dsh' | 'a2a'): string {
+  const key = stage === 'ended' ? 'ticket.ended' as const
+    : stage === 'answer' ? 'stage.answer' as const
+    : stage === 'review' ? 'stage.review' as const
+    : stage === 'blocked' ? 'stage.blocked' as const
+    : stage === 'failed' ? 'stage.failed' as const
+    : stage === 'delivery' ? 'stage.delivery' as const
+    : stage === 'queued' ? 'stage.queued' as const
+    : stage === 'working' ? 'stage.working' as const
+    : stage === 'idle' ? 'stage.idle' as const
+    : undefined
+  const label = key ? t(key) : t('rosterStageUnknown')
+  const where = executor === 'a2a' ? t('rosterExecutor.a2a') : executor === 'dsh' ? t('rosterExecutor.dsh') : undefined
+  return where ? `${label} · ${where}` : label
 }
 
 function SpecialistBranch({ member, presence, active, disabled, label, onOpen, onOpenSession, onArchive }: {
@@ -132,10 +149,10 @@ function SpecialistBranch({ member, presence, active, disabled, label, onOpen, o
       {visible.map(worker => <li key={worker.ticketId} className="dt-roster-worker">
         <button type="button" className="dt-roster-row dt-roster-child" disabled={!worker.sessionId}
           onClick={() => { if (worker.sessionId) onOpenSession(worker.sessionId) }}>
-          <span className="dt-roster-lamp" data-state={lamp(worker.stage)} title={worker.stage} />
+          <span className="dt-roster-lamp" data-state={lamp(worker.stage)} title={workerStatus(t, worker.stage, worker.executor)} />
           <span className="dt-roster-copy">
             <span className="dt-roster-name"><span>{worker.title}</span></span>
-            <span className="dt-roster-role">{worker.executor ? `${worker.stage} · ${worker.executor}` : worker.stage}</span>
+            <span className="dt-roster-role">{workerStatus(t, worker.stage, worker.executor)}</span>
           </span>
         </button>
         <button type="button" className="dt-roster-archive" aria-label={t('rosterArchive')} onClick={() => onArchive(worker.ticketId, true)}>{t('rosterArchive')}</button>
