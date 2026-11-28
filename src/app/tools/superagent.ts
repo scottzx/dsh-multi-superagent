@@ -1,6 +1,7 @@
 /** Team tools: the lead proposes, dispatches and closes a division; a specialist reports, talks and delegates. */
 import { z } from 'zod'
 import { ALICE_ID, ALL_HANDS_ID, UserError, superagentActive, type EngineForLead, type EngineForSpecialist, type Superagent } from '../../core/index.ts'
+import { LIFECYCLE_MODES } from '../../executor/a2a.ts'
 import type { Store } from '../store.ts'
 import { tool, type Tool } from './tool.ts'
 
@@ -196,18 +197,24 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
         text: z.string().trim().min(1).max(4000),
         name: z.string().trim().min(1).max(160).describe('A short English worktree name for the worker.'),
         outputs: z.array(z.string().trim().min(1).max(500)).max(32).optional(),
-        mode: z.enum(['trial', 'formal']).optional().describe('A2A execution mode: trial (explore standards) or formal (deliver under established standards).'),
+        mode: z.enum(LIFECYCLE_MODES).optional().describe('A2A execution mode: trial (explore standards) or formal (deliver under established standards).'),
         target_id: MemberSchema.optional().describe('Optional ACP/A2A target worker identifier.'),
         role_id: MemberSchema.optional().describe('Optional ACP/A2A role identifier.'),
         checks: z.array(z.string().trim().min(1).max(500)).max(32).optional().describe('Optional acceptance checks for the delegated ticket.'),
+        peer_job_id: MemberSchema.optional().describe('Optional peer job the gateway checks for a different model family.'),
+        replaces_job_id: MemberSchema.optional().describe('Optional job this delegation replaces.'),
+        case_id: MemberSchema.optional().describe('Optional case id forwarded to the gateway.'),
       }).strict(),
       execute: async args => {
-        const a2a = args.mode || args.target_id || args.role_id || args.checks?.length
+        const a2a = args.mode || args.target_id || args.role_id || args.checks?.length || args.peer_job_id || args.replaces_job_id || args.case_id
           ? {
               mode: args.mode ?? ('formal' as const),
               ...args.target_id ? { targetId: args.target_id } : {},
               ...args.role_id ? { roleId: args.role_id } : {},
               ...args.checks?.length ? { checks: args.checks } : {},
+              ...args.peer_job_id ? { peerJobId: args.peer_job_id } : {},
+              ...args.replaces_job_id ? { replacesJobId: args.replaces_job_id } : {},
+              ...args.case_id ? { caseId: args.case_id } : {},
             }
           : undefined
         const result = engine.delegateTeamWork(args.team_id, args.task_id, args.text, args.name, args.outputs, a2a)

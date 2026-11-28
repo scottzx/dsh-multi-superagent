@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
-import { Engine, MemoryRepositories, type A2ADelegationSpec, type Assignment, type Executor, type Policy, type Ticket } from '../src/core/index.ts'
-import { A2AExecutor, A2A_GATEWAY_URL, createLoopbackGateway, gatewayRun, jobBoundary, mapExecutionToReport,
+import { PROTOCOL_VERSION, type ActorRef as GovernanceActorRef } from '@1agents/dreammate-network'
+import { Engine, MemoryRepositories, type A2ADelegationSpec, type Assignment, type Executor, type GovernanceActorRef as ExportedGovernanceActorRef, type Policy, type Ticket } from '../src/core/index.ts'
+import { A2AExecutor, A2A_GATEWAY_URL, HIGH_RISK, LIFECYCLE_MODES, continueClientRequestId, createLoopbackGateway, gatewayRun, jobBoundary, mapExecutionToReport, submitClientRequestId, toL0ExecutionStatus,
   type A2AExecutorHost, type A2AGatewayClient, type ExecutionSnapshot, type GatewayRun } from '../src/executor/a2a.ts'
 import { CompositeExecutor, selectExecutor, type ManagedExecutor } from '../src/executor/composite.ts'
 
@@ -24,7 +25,7 @@ function mirror(overrides: Partial<NonNullable<Assignment['delegation']>> = {}):
   return { job_id: 'job-old', attempt_id: 'attempt-old', role_id: 'architect', lifecycle_mode: 'trial', status: 'failed', updated_at: at, ...overrides }
 }
 function run(overrides: Partial<GatewayRun> & { jobId?: string } = {}): GatewayRun {
-  return { jobId: 'job-1', attemptId: 'attempt-1', a2aTaskId: 'task-1', sessionId: 'sess-1', snapshot: { status: 'queued' }, ...overrides }
+  return { jobId: 'job-1', attemptId: 'attempt-1', a2aTaskId: 'task-1', sessionId: 'sess-1', submissionUnknown: false, snapshot: { status: 'queued' }, ...overrides }
 }
 
 function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}) {
@@ -38,6 +39,7 @@ function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}) 
     engine, store: { tickets: repo.tickets, afterCommit: action => { action() } },
     effects: effects as unknown as A2AExecutorHost['effects'], gateway, paused: () => false, closing: () => false,
     superagent: id => roles[id] ? { acpRoleId: roles[id] } : undefined,
+    originSessionId: current => current.mandate.basis.via === 'team' && current.mandate.basis.delegator ? `superagent-${current.mandate.basis.delegator}` : 'master',
   }
   const a2a = new A2AExecutor(host)
   return { repo, engine, a2a, handlers, gateway, interrupted: vi.spyOn(engine, 'assignmentInterrupted') }
@@ -54,9 +56,22 @@ describe('L2 to L1 status mapping', () => {
     expect(mapped({ status: 'queued' })).toEqual({ state: 'progress', mirrorOnly: true })
     expect(mapped({ status: 'running' })).toEqual({ state: 'progress', mirrorOnly: true })
     expect(mapped({ status: 'completed' })).toEqual({ state: 'progress', mirrorOnly: true })
-    expect(mapped({ status: 'submission_unknown' })).toEqual({ state: 'progress', mirrorOnly: true })
-    expect(mapped({ status: 'not-a-real-status' })).toEqual({ state: 'progress', mirrorOnly: true })
     expect(mapped({})).toEqual({ state: 'progress', mirrorOnly: true })
+    expect(toL0ExecutionStatus('submitted')).toBe('queued')
+    expect(toL0ExecutionStatus('working')).toBe('running')
+    expect(toL0ExecutionStatus('self_checking')).toBe('running')
+    expect(toL0ExecutionStatus('reviewing')).toBe('running')
+    expect(toL0ExecutionStatus('reopened')).toBe('running')
+    expect(toL0ExecutionStatus('input_required')).toBe('waiting_for_user')
+    expect(toL0ExecutionStatus('auth_required')).toBe('waiting_for_user')
+    expect(toL0ExecutionStatus('accepted')).toBe('completed')
+    expect(toL0ExecutionStatus('rejected')).toBe('failed')
+    expect(toL0ExecutionStatus('cancelled')).toBe('canceled')
+    expect(toL0ExecutionStatus('submission_unknown')).toBeUndefined()
+    expect(toL0ExecutionStatus('not-a-real-status')).toBeUndefined()
+    expect(mapExecutionToReport({ status: toL0ExecutionStatus('input_required') }).state).toBe('waiting')
+    expect(mapExecutionToReport({ status: toL0ExecutionStatus('auth_required') }).state).toBe('waiting')
+    expect(mapExecutionToReport({ status: toL0ExecutionStatus('rejected') }).state).toBe('failed')
   })
   it('waits without a question, and blocks only for a dual-key proposal or an escalation', () => {
     expect(mapped({ status: 'waiting_for_user', requires_user_action: 'Pick a contact' })).toEqual({ state: 'waiting', mirrorOnly: false })
@@ -86,8 +101,9 @@ describe('job id boundary', () => {
     expect(boundary(mirror())).toEqual({ kind: 'continue', jobId: 'job-old' })
     expect(boundary(mirror({ status: 'running', review_status: 'changes_requested' }))).toEqual({ kind: 'continue', jobId: 'job-old' })
     expect(boundary(mirror({ status: 'completed', review_status: 'changes_requested' }))).toEqual({ kind: 'continue', jobId: 'job-old' })
-    expect(boundary(mirror({ status: 'canceled' }))).toEqual({ kind: 'submit' })
-    expect(boundary(mirror({ status: 'submission_unknown' as 'failed' }))).toEqual({ kind: 'submit' })
+    expect(boundary(mirror({ status: 'canceled' }))).toEqual({ kind: 'submit', replacesJobRef: { sourceId: 't1', jobId: 'job-old' } })
+    expect(boundary(mirror({ status: 'running' }), { submissionUnknown: true })).toEqual({ kind: 'submit', replacesJobRef: { sourceId: 't1', jobId: 'job-old' } })
+    expect(boundary(mirror({ status: 'completed', review_status: 'pending' }))).toEqual({ kind: 'submit', replacesJobRef: { sourceId: 't1', jobId: 'job-old' } })
     expect(boundary(mirror({ lifecycle_mode: 'formal' }))).toEqual({ kind: 'submit' })
     expect(boundary(mirror({ role_id: 'reviewer' }))).toEqual({ kind: 'submit' })
   })
@@ -102,16 +118,41 @@ describe('job id boundary', () => {
 
 describe('loopback gateway', () => {
   it('posts execution_submit to the loopback invoke route and reads backendRunRef.sessionId', async () => {
-    const fetch = vi.fn(async () => new Response(JSON.stringify({
-      jobId: 'job-9', attemptId: 'attempt-9', a2aTaskId: 'task-9', backendRunRef: { sessionId: 'sess-9' }, status: 'queued',
-    }), { status: 200, headers: { 'content-type': 'application/json' } }))
+    const fetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const sent = JSON.parse(String(init?.body)) as { method: string; params: { includeDelegationMirror?: boolean } }
+      if (sent.method === 'execution_get' && sent.params.includeDelegationMirror) {
+        return new Response(JSON.stringify({ error: 'Invalid method parameters' }), { status: 400 })
+      }
+      if (sent.method === 'execution_get') {
+        return new Response(JSON.stringify({
+          jobId: 'job-9', executionStatus: 'input_required', submissionStatus: 'submission_unknown',
+          businessAcceptance: { reviewStatus: 'pending' }, result: { resultRevision: 'rev-9', resultDigest: 'dig-9' },
+          backendRunRef: { sessionId: 'sess-9', taskId: 'task-9' },
+          delegationMirror: { job_id: 'job-9', updated_at: at, status: 'queued', session_id: 'sess-mirror', a2a_task_id: 'task-mirror' },
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({
+        jobId: 'job-9', attemptId: 'attempt-9', executionStatus: 'queued', backendRunRef: { sessionId: 'sess-9', taskId: 'task-9' },
+      }), { status: 200 })
+    })
     const client = createLoopbackGateway({ fetch: fetch as typeof globalThis.fetch })
-    const submitted = await client.execution_submit({ ticketId: 't1', assignmentId: 'a1', text: 'build', mode: 'formal', peerJobId: 'peer-9', caseId: 'case-9' })
-    expect(submitted).toMatchObject({ jobId: 'job-9', attemptId: 'attempt-9', a2aTaskId: 'task-9', sessionId: 'sess-9', snapshot: { status: 'queued' } })
+    const submitted = await client.execution_submit({
+      originSessionId: 'superagent-alice', targetId: 'acp-1', clientRequestId: 'a2a-submit:t1:a1', title: 'Build', caseId: 'case-9',
+      input: { prompt: 'build', roleId: 'architect', peerJobId: 'peer-9' },
+    })
+    expect(submitted).toMatchObject({ jobId: 'job-9', attemptId: 'attempt-9', sessionId: 'sess-9', a2aTaskId: 'task-9', snapshot: { status: 'queued' } })
+    const body = JSON.parse(String((fetch.mock.calls[0] as unknown as [string, { body: string }])[1].body)) as { method: string; service_id?: string; params: Record<string, unknown> }
+    expect(body.method).toBe('execution_submit')
+    expect(body.service_id).toBeUndefined()
+    expect(body.params).toMatchObject({ originSessionId: 'superagent-alice', clientRequestId: 'a2a-submit:t1:a1', targetId: 'acp-1', caseId: 'case-9' })
     expect(fetch).toHaveBeenCalledWith(`${A2A_GATEWAY_URL}/invoke`, expect.objectContaining({ method: 'POST' }))
-    const body = JSON.parse(String((fetch.mock.calls[0] as unknown as [string, { body: string }])[1].body))
-    expect(body).toMatchObject({ service_id: 'a2a-gateway', method: 'execution_submit', params: { peerJobId: 'peer-9', caseId: 'case-9' } })
-    expect(gatewayRun({ result: { job_id: 'job-2', backend_run_ref: { session_id: 'sess-2' }, review_status: 'pending' } }, 'fallback').sessionId).toBe('sess-2')
+    const read = await client.execution_get({ originSessionId: 'superagent-alice', jobId: 'job-9' })
+    expect(read.delegationMirror).toMatchObject({ job_id: 'job-9', status: 'queued', session_id: 'sess-mirror', a2a_task_id: 'task-mirror' })
+    expect(read.delegationMirror).not.toHaveProperty('task_id')
+    expect(read.submissionUnknown).toBe(true)
+    expect(read.snapshot).toMatchObject({ status: 'waiting_for_user', review_status: 'pending', result_revision: 'rev-9', result_digest: 'dig-9' })
+    expect(gatewayRun({ executionStatus: 'rejected', businessAcceptance: { reviewStatus: 'accepted' }, result: { resultRevision: 'r', resultDigest: 'd' } }, 'job-2').snapshot)
+      .toMatchObject({ status: 'failed', review_status: 'accepted', result_revision: 'r', result_digest: 'd' })
   })
 })
 
@@ -128,15 +169,22 @@ describe('A2A executor', () => {
     expect(started.mock.invocationCallOrder[0]).toBeGreaterThan(delegation.mock.invocationCallOrder[0]!)
     expect(stored.assignments[0]).toMatchObject({ state: 'running', executor: 'a2a', delegation: { job_id: 'job-1', attempt_id: 'attempt-1', a2a_task_id: 'task-1', session_id: 'sess-1', lifecycle_mode: 'trial', role_id: 'architect', status: 'queued' } })
     expect(gateway.execution_submit).toHaveBeenCalledWith(expect.objectContaining({
-      mode: 'trial', roleId: 'architect', targetId: 'acp-1', checks: ['pnpm test'], outputs: ['out.md'], peerJobId: 'peer-1', caseId: 'case-1', text: 'do the work',
+      originSessionId: 'superagent-alice', targetId: 'acp-1', clientRequestId: submitClientRequestId('t1', 'a1'), caseId: 'case-1',
+      input: expect.objectContaining({ roleId: 'architect', peerJobId: 'peer-1', prompt: expect.stringContaining('A2A mode: trial') }),
     }))
+    const submitted = (gateway.execution_submit as ReturnType<typeof vi.fn>).mock.calls[0]![0] as { input: { prompt: string } }
+    expect(submitted.input.prompt).toContain('pnpm test')
+    expect(submitted.input.prompt).toContain('out.md')
+    expect(submitted).not.toHaveProperty('mode')
+    expect(submitted).not.toHaveProperty('checks')
+    expect(submitted).not.toHaveProperty('service_id')
     expect(gateway.execution_continue).not.toHaveBeenCalled()
     expect(stored.assignments[0]!.report).toBeUndefined()
   })
   it('continues the same job for a failed retry and opens a replacement after accept', async () => {
     const gateway: A2AGatewayClient = {
       execution_submit: vi.fn(async () => run({ jobId: 'job-new', sessionId: 'sess-new' })),
-      execution_continue: vi.fn(async (request) => run({ jobId: request.jobId, attemptId: request.attemptId, sessionId: 'sess-kept' })),
+      execution_continue: vi.fn(async request => run({ jobId: request.jobId, attemptId: 'attempt-next', sessionId: 'sess-kept' })),
       execution_get: vi.fn(), execution_cancel: vi.fn(async () => {}),
     }
     const box = harness(gateway)
@@ -145,10 +193,11 @@ describe('A2A executor', () => {
       { id: 'a1', state: 'pending', createdAt: at },
     ] })
     const continued = await launch(box, failed)
-    expect(gateway.execution_continue).toHaveBeenCalledWith(expect.objectContaining({ jobId: 'job-old', mode: 'trial', roleId: 'architect' }))
-    const attempt = (gateway.execution_continue as ReturnType<typeof vi.fn>).mock.calls[0]![0].attemptId as string
-    expect(attempt).not.toBe('attempt-old')
-    expect(continued.assignments[1]!.delegation).toMatchObject({ job_id: 'job-old', attempt_id: attempt, session_id: 'sess-kept' })
+    expect(gateway.execution_continue).toHaveBeenCalledWith(expect.objectContaining({
+      originSessionId: 'superagent-alice', jobId: 'job-old', clientRequestId: continueClientRequestId('t1', 'a1', 'launch'),
+      input: { prompt: expect.stringContaining('do the work') },
+    }))
+    expect(continued.assignments[1]!.delegation).toMatchObject({ job_id: 'job-old', attempt_id: 'attempt-next', session_id: 'sess-kept' })
     const accepted = ticket({ id: 't2', assignments: [
       { id: 'b0', state: 'ended', createdAt: at, executor: 'a2a', delegation: mirror({ status: 'completed', review_status: 'accepted', result_revision: 'rev-1', result_digest: 'dig-1' }) },
       { id: 'b1', state: 'pending', createdAt: at },
@@ -168,15 +217,18 @@ describe('A2A executor', () => {
     ] })
     await launch(box, switched)
     expect(gateway.execution_continue).not.toHaveBeenCalled()
-    expect(gateway.execution_submit).toHaveBeenCalledWith(expect.objectContaining({ mode: 'formal', roleId: 'reviewer' }))
+    expect(gateway.execution_submit).toHaveBeenCalledWith(expect.objectContaining({
+      originSessionId: 'superagent-alice', clientRequestId: submitClientRequestId('t1', 'a1'),
+      input: expect.objectContaining({ roleId: 'reviewer', prompt: expect.stringContaining('A2A mode: formal') }),
+    }))
     expect((gateway.execution_submit as ReturnType<typeof vi.fn>).mock.calls[0]![0].replacesJobRef).toBeUndefined()
     const canceled = ticket({ id: 't3', assignments: [
       { id: 'c0', state: 'ended', createdAt: at, executor: 'a2a', delegation: mirror({ status: 'canceled' }) },
       { id: 'c1', state: 'pending', createdAt: at },
     ] })
     await launch(box, canceled)
-    const unknown = ticket({ id: 't4', mandate: teamMandate({ mode: 'trial' }), assignments: [
-      { id: 'd0', state: 'ended', createdAt: at, executor: 'a2a', delegation: mirror({ status: 'submission_unknown' as 'failed', role_id: undefined }) },
+    const unknown = ticket({ id: 't4', mandate: teamMandate({ mode: 'trial', roleId: 'from-role' }), assignments: [
+      { id: 'd0', state: 'ended', createdAt: at, executor: 'a2a', a2aSubmissionUnknown: true, delegation: mirror({ status: 'running', role_id: 'from-role' }) },
       { id: 'd1', state: 'pending', createdAt: at },
     ] })
     await launch(box, unknown)
@@ -191,7 +243,7 @@ describe('A2A executor', () => {
       { snapshot: { status: 'failed', summary: 'remote failed' }, report: 'failed' },
       { snapshot: { status: 'canceled' }, report: 'dropped' },
       { snapshot: { review_status: 'accepted', result_revision: 'rev-9', result_digest: 'dig-9' }, report: 'ready' },
-      { snapshot: { status: 'brand-new' } },
+      { snapshot: {} },
     ]
     for (const [index, scenario] of scenarios.entries()) {
       const gateway: A2AGatewayClient = { execution_submit: vi.fn(), execution_continue: vi.fn(), execution_get: vi.fn(async () => run({ snapshot: scenario.snapshot })), execution_cancel: vi.fn(async () => {}) }
@@ -201,7 +253,7 @@ describe('A2A executor', () => {
       await box.a2a.settled()
       const stored = box.repo.tickets.get(`r${index}`)!
       expect(box.interrupted).not.toHaveBeenCalled()
-      expect(gateway.execution_get).toHaveBeenCalledWith({ jobId: `job-${index}` })
+      expect(gateway.execution_get).toHaveBeenCalledWith({ originSessionId: 'superagent-alice', jobId: `job-${index}` })
       if (!scenario.report) {
         expect(stored.assignments[0]!.state).toBe('running')
         expect(stored.assignments[0]!.report).toBeUndefined()
@@ -232,7 +284,7 @@ describe('A2A executor', () => {
   it('continues a running job when a later input arrives, and cancels on stop', async () => {
     const gateway: A2AGatewayClient = {
       execution_submit: vi.fn(), execution_get: vi.fn(), execution_cancel: vi.fn(async () => {}),
-      execution_continue: vi.fn(async request => run({ jobId: request.jobId, attemptId: request.attemptId, snapshot: { status: 'running' } })),
+      execution_continue: vi.fn(async request => run({ jobId: request.jobId, snapshot: { status: 'running' } })),
     }
     const box = harness(gateway)
     const value = ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a', delegation: mirror({ status: 'running' }) }],
@@ -241,10 +293,13 @@ describe('A2A executor', () => {
     box.repo.tickets.save(value)
     await box.handlers.get('a2a-delivery')!({ ticketId: 't1', assignmentId: 'a1' })
     expect(gateway.execution_continue).toHaveBeenCalledTimes(1)
-    expect(gateway.execution_continue).toHaveBeenCalledWith(expect.objectContaining({ jobId: 'job-old', text: 'also this' }))
+    expect(gateway.execution_continue).toHaveBeenCalledWith(expect.objectContaining({
+      originSessionId: 'superagent-alice', jobId: 'job-old', clientRequestId: continueClientRequestId('t1', 'a1', 'i2'),
+      input: { prompt: 'also this' },
+    }))
     expect(box.repo.tickets.get('t1')!.undelivered).toEqual([])
     box.a2a.stop(box.repo.tickets.get('t1')!, box.repo.tickets.get('t1')!.assignments[0]!, 'stopped')
-    expect(gateway.execution_cancel).toHaveBeenCalledWith({ jobId: 'job-old', reason: 'stopped' })
+    expect(gateway.execution_cancel).toHaveBeenCalledWith({ originSessionId: 'superagent-alice', jobId: 'job-old' })
   })
   it('includes a frozen result revision in the team report idempotency key', () => {
     const repo = new MemoryRepositories()
@@ -326,5 +381,28 @@ describe('superagent roles', () => {
     engine.updateSuperagent('qa', { acpRoleId: null, companionRoleId: null })
     expect(engine.superagent('qa')?.acpRoleId).toBeUndefined()
     expect(engine.superagent('qa')?.companionRoleId).toBeUndefined()
+  })
+})
+
+describe('L0 consumer obligations', () => {
+  it('pins protocol 0.6.0, the governance literals, and the ActorRef alias', () => {
+    expect(PROTOCOL_VERSION).toBe('0.6.0')
+    const kinds = HIGH_RISK
+    const modes = LIFECYCLE_MODES
+    expect(kinds).toEqual(['eval_change', 'permission_escalation', 'promote_formal'])
+    expect(modes).toEqual(['trial', 'formal'])
+    const actor: GovernanceActorRef = { kind: 'executor', id: 'alice' }
+    const exported: ExportedGovernanceActorRef = actor
+    expect(exported).toEqual({ kind: 'executor', id: 'alice' })
+    expect(exported).not.toHaveProperty('via')
+    const parsed = gatewayRun({
+      jobId: 'job-1', executionStatus: 'working', submissionStatus: 'submission_unknown',
+      delegationMirror: { job_id: 'job-1', updated_at: at, status: 'submission_unknown', a2a_task_id: 'remote-task', task_id: 'not-this' },
+    })
+    expect(parsed.delegationMirror?.status).toBeUndefined()
+    expect(parsed.delegationMirror).toMatchObject({ a2a_task_id: 'remote-task' })
+    expect(parsed.delegationMirror).not.toHaveProperty('task_id')
+    expect(parsed.submissionUnknown).toBe(true)
+    expect(parsed.snapshot.status).toBe('running')
   })
 })

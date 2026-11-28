@@ -141,9 +141,9 @@ function admissionOf(settings: Settings, source: string, row: string | undefined
 const STRENGTH: Readonly<Record<Admission, number>> = { ignore: 0, inferred: 1, explicit: 2 }
 
 /** Compute how a settings change from `old` to `now` affects the authorization or matched rules of each open ticket. */
-export function policyEffects(tickets: readonly Ticket[], old: Settings, now: Settings, scope: (settings: Settings) => SourceScope):
-  Map<string, PolicyEffect> {
-  const before = settingsPolicy(old, scope(old)), after = settingsPolicy(now, scope(now))
+export function policyEffects(tickets: readonly Ticket[], old: Settings, now: Settings, scope: (settings: Settings) => SourceScope,
+  teams?: TeamMandateLookup): Map<string, PolicyEffect> {
+  const before = settingsPolicy(old, scope(old), teams), after = settingsPolicy(now, scope(now), teams)
   const effects = new Map<string, PolicyEffect>()
   for (const ticket of tickets) {
     const rules = (ticket.mandate.basis.rules ?? []).flatMap((id): NonNullable<PolicyEffect['rules']> => {
@@ -152,10 +152,14 @@ export function policyEffects(tickets: readonly Ticket[], old: Settings, now: Se
       return JSON.stringify(was) === JSON.stringify(is) ? [] : [{ id, name: is.name, change: 'changed', instruction: is.instruction }]
     })
     const effect: PolicyEffect = rules.length ? { rules } : {}
-    if (before.revalidate(ticket.mandate) && !after.revalidate(ticket.mandate)) {
+    // A closed team, or a task that no longer belongs to it, withdraws a team mandate even when the settings diff itself
+    // did not move the admission table. Without the lookup this stays fail-closed inside revalidate and is not reported.
+    if (teams && ticket.mandate.basis.via === 'team' && !after.revalidate(ticket.mandate)) {
+      Object.assign(effect, { requesterAllowed: false, requester: ticket.mandate.actor })
+    } else if (before.revalidate(ticket.mandate) && !after.revalidate(ticket.mandate)) {
       // With the previous accept mode and rules, the Mandate holds unless the sender or receiving scope lost authorization.
       const asBefore = { ...now, eval: old.eval, policy: { ...now.policy, rules: old.policy.rules } }
-      if (!settingsPolicy(asBefore, scope(now)).revalidate(ticket.mandate)) {
+      if (!settingsPolicy(asBefore, scope(now), teams).revalidate(ticket.mandate)) {
         Object.assign(effect, { requesterAllowed: false, requester: ticket.mandate.actor })
       } else if (ticket.mandate.strength === 'inferred' && old.eval.mode === 'auto' && now.eval.mode !== 'auto') effect.proactive = false
     }

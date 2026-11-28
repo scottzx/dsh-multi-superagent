@@ -1,27 +1,29 @@
 /**
- * Remote A2A executor. It never creates a local worktree: a delegation is a job on the a2a-gateway, and the Engine
- * remains the only writer of the Assignment mirror.
+ * Remote A2A executor. It never creates a local worktree. The Engine is the only writer of the Assignment mirror, and
+ * that mirror's `status` is only an L0 `ExecutionStatus`.
  */
-import { randomUUID } from 'node:crypto'
 import type { DelegationMirror, ExecutionStatus, GovernanceProposalKind, LifecycleMode, ReviewStatus } from '@1agents/dreammate-network'
 import { latestAssignment, liveTicket, runningAssignment, waitsForPerson, type Assignment, type Superagent, type Ticket } from '../core/index.ts'
 import type { EngineForExecutor } from '../core/index.ts'
 import { Later, type Effects } from '../app/effects.ts'
 
-/** Loopback a2a-gateway. Callers inject {@link A2AGatewayClient} in tests. */
+/** Loopback a2a-gateway. Tests inject {@link A2AGatewayClient}. */
 export const A2A_GATEWAY_URL = 'http://127.0.0.1:36814'
-const HIGH_RISK: readonly GovernanceProposalKind[] = ['eval_change', 'permission_escalation', 'promote_formal']
+/** L0 governance kinds. Extend this list when `@1agents/dreammate-network` adds a member. */
+export const HIGH_RISK = ['eval_change', 'permission_escalation', 'promote_formal'] as const satisfies readonly GovernanceProposalKind[]
+/** L0 lifecycle modes. The delegate tool's enum is this list. */
+export const LIFECYCLE_MODES = ['trial', 'formal'] as const satisfies readonly LifecycleMode[]
+const L0_STATUS = ['queued', 'running', 'waiting_for_user', 'completed', 'failed', 'canceled'] as const satisfies readonly ExecutionStatus[]
 
-/** What the gateway reports about one job. Unknown status strings stay here so the mapper can take its default branch. */
+/** What the gateway reports about one job, after field names have been read off the real response. */
 export interface ExecutionSnapshot {
-  status?: string | null
-  review_status?: string | null
+  status?: ExecutionStatus | null
+  review_status?: ReviewStatus | null
   result_revision?: string | null
   result_digest?: string | null
   pending_approval_id?: string | null
   pending_proposal_count?: number | null
   proposals?: readonly { kind?: string | null }[] | null
-  /** The remote asked a person to take a governance decision, as opposed to an ordinary process wait. */
   escalated?: boolean | null
   escalated_to_human?: boolean | null
   requires_user_action?: string | null
@@ -46,31 +48,51 @@ export interface ResolvedDelegation {
 }
 /**
  * Whether the next launch continues `previous.job_id` or opens a new job.
- * A sealed accepted/completed job opened again (a small patch after `wake`) carries `replacesJobRef`.
+ * A completed, canceled, or submission-unknown job is never continued; the new job names the one it replaces.
  */
 export type JobBoundary =
   | { kind: 'continue'; jobId: string }
   | { kind: 'submit'; replacesJobRef?: { sourceId: string; jobId: string } }
 export interface JobBoundaryInput {
   ticketId: string
-  /** The ticket has not ended. A launch runs on a live ticket; resume of an ended one is a new job. */
+  /** The ticket has not ended. */
   live: boolean
   next: { mode: LifecycleMode; roleId?: string }
   previous?: DelegationMirror
   replacesJobId?: string
+  /** From `Assignment.a2aSubmissionUnknown`, never from `delegation.status`. */
+  submissionUnknown?: boolean
 }
 
-/** Normalize an L2 status. Anything outside the L0 enum, except the gateway's `submission_unknown`, is unknown. */
-export function normalizeStatus(value: unknown): ExecutionStatus | 'submission_unknown' | undefined {
+/**
+ * Map a gateway `executionStatus` (1acp's wider vocabulary, plus a few aliases) onto an L0 status.
+ * Anything unrecognized stays unknown so the caller can take the safe default. `submission_unknown` is not a status.
+ */
+export function toL0ExecutionStatus(value: unknown): ExecutionStatus | undefined {
   switch (value) {
+    case 'submitted':
     case 'queued':
+    case 'not_started':
+      return 'queued'
+    case 'working':
     case 'running':
+    case 'self_checking':
+    case 'reviewing':
+    case 'reopened':
+      return 'running'
+    case 'input_required':
+    case 'auth_required':
     case 'waiting_for_user':
+      return 'waiting_for_user'
     case 'completed':
+    case 'accepted':
+      return 'completed'
     case 'failed':
+    case 'rejected':
+      return 'failed'
     case 'canceled':
-    case 'submission_unknown':
-      return value
+    case 'cancelled':
+      return 'canceled'
     default:
       return undefined
   }
@@ -85,18 +107,23 @@ function normalizeReview(value: unknown): ReviewStatus | undefined {
       return undefined
   }
 }
-function highRisk(snapshot: ExecutionSnapshot): boolean {
-  return (snapshot.proposals ?? []).some(item => item.kind === 'eval_change' || item.kind === 'permission_escalation' || item.kind === 'promote_formal')
+function isL0Status(value: unknown): value is ExecutionStatus {
+  return typeof value === 'string' && (L0_STATUS as readonly string[]).includes(value)
+}
+function submissionUnknown(value: unknown): boolean {
+  return value === 'unknown' || value === 'submission_unknown'
 }
 /**
  * Map one remote snapshot onto a Ticket report.
- * `queued` / `running` and any unknown status are `progress` and mirror-only. A process wait does not set `question`.
- * A dual-key proposal (`eval_change`, `permission_escalation`, `promote_formal`) or an escalation does, as `blocked`.
+ * `queued` / `running` and any unknown status are `progress` and mirror-only. `waiting_for_user` does not set `question`.
+ * A dual-key proposal or an escalation does, as `blocked`. `input_required`, `auth_required` and `rejected` are mapped
+ * before this function, so they cannot sit in `progress`.
  */
 export function mapExecutionToReport(snapshot: ExecutionSnapshot): MappedReport {
-  const status = normalizeStatus(snapshot.status)
-  const review = normalizeReview(snapshot.review_status)
+  const status = snapshot.status ?? undefined
+  const review = snapshot.review_status ?? undefined
   const escalated = snapshot.escalated === true || snapshot.escalated_to_human === true
+  const risky = (snapshot.proposals ?? []).some(item => !!item.kind && (HIGH_RISK as readonly string[]).includes(item.kind))
   switch (status) {
     case 'failed':
       return { state: 'failed', mirrorOnly: false }
@@ -106,15 +133,13 @@ export function mapExecutionToReport(snapshot: ExecutionSnapshot): MappedReport 
     case 'running':
     case 'waiting_for_user':
     case 'completed':
-    case 'submission_unknown':
       break
     default:
-      // Protocol consumers must not assume a future status is terminal.
       break
   }
   if (review === 'accepted' && snapshot.result_revision && snapshot.result_digest) return { state: 'ready', mirrorOnly: false }
-  if (highRisk(snapshot) || escalated) {
-    const kinds = (snapshot.proposals ?? []).map(item => item.kind).filter((kind): kind is string => !!kind && HIGH_RISK.includes(kind as GovernanceProposalKind))
+  if (risky || escalated) {
+    const kinds = (snapshot.proposals ?? []).map(item => item.kind).filter((kind): kind is string => !!kind && (HIGH_RISK as readonly string[]).includes(kind))
     const question = snapshot.requires_user_action?.trim()
       || (kinds.length ? `Governance approval required: ${kinds.join(', ')}` : 'A person must decide before this delegation can continue.')
     return { state: 'blocked', question, mirrorOnly: false }
@@ -124,69 +149,75 @@ export function mapExecutionToReport(snapshot: ExecutionSnapshot): MappedReport 
   return { state: 'progress', mirrorOnly: true }
 }
 function sameRole(previous: DelegationMirror, next: { roleId?: string }): boolean {
-  const before = previous.role_id ?? undefined
-  return before === next.roleId
+  return (previous.role_id ?? undefined) === next.roleId
 }
 /**
- * Continue the same `job_id` for rework, a failed retry and an extra input, while the mode and role still match and the
- * job was not canceled or left `submission_unknown`. An accepted or completed job, a mode or role change, or a wake
- * after that, opens a new job. The accepted/completed case names the job it replaces.
+ * Continue only while the previous job is still open: not completed (unless review asked for changes), not canceled,
+ * and not `a2aSubmissionUnknown`. A sealed job opens a new id and names the job it replaces.
  */
 export function jobBoundary(input: JobBoundaryInput): JobBoundary {
   const previous = input.previous
   const explicit = input.replacesJobId ? { sourceId: input.ticketId, jobId: input.replacesJobId } : undefined
   if (!previous?.job_id) return explicit ? { kind: 'submit', replacesJobRef: explicit } : { kind: 'submit' }
-  const status = previous.status as string | null | undefined
-  const review = previous.review_status
+  const status = isL0Status(previous.status) ? previous.status : undefined
+  const review = previous.review_status ?? undefined
   const modeSwitched = !!previous.lifecycle_mode && previous.lifecycle_mode !== input.next.mode
   const roleSwitched = !sameRole(previous, input.next)
   const rework = review === 'changes_requested'
-  const sealed = review === 'accepted' || (status === 'completed' && !rework && review !== 'pending')
-  const continuable = input.live && !modeSwitched && !roleSwitched && status !== 'canceled' && status !== 'submission_unknown' && !sealed
+  const sealed = input.submissionUnknown === true || status === 'canceled' || review === 'accepted' || (status === 'completed' && !rework)
+  const continuable = input.live && !modeSwitched && !roleSwitched && !sealed
   if (continuable) return { kind: 'continue', jobId: previous.job_id }
   const replaces = sealed || explicit ? explicit ?? { sourceId: input.ticketId, jobId: previous.job_id } : undefined
   return replaces ? { kind: 'submit', replacesJobRef: replaces } : { kind: 'submit' }
 }
 
+export const submitClientRequestId = (ticketId: string, assignmentId: string): string => `a2a-submit:${ticketId}:${assignmentId}`
+export const continueClientRequestId = (ticketId: string, assignmentId: string, inputId: string): string =>
+  `a2a-continue:${ticketId}:${assignmentId}:${inputId}`
+
+/** Prompt plus the L1 mode, checks and outputs. The gateway's submit schema has no top-level field for those. */
+export function delegationPrompt(text: string, spec: Pick<ResolvedDelegation, 'mode' | 'roleId' | 'checks' | 'outputs'>): string {
+  const lines = [text.trim() || 'Continue the delegated work.', `A2A mode: ${spec.mode}`]
+  if (spec.roleId) lines.push(`A2A role: ${spec.roleId}`)
+  if (spec.checks?.length) lines.push(`Checks:\n${spec.checks.join('\n')}`)
+  if (spec.outputs?.length) lines.push(`Outputs:\n${spec.outputs.join('\n')}`)
+  return lines.join('\n\n')
+}
+
 export interface ExecutionSubmitRequest {
-  ticketId: string
-  assignmentId: string
-  text: string
-  mode: LifecycleMode
-  roleId?: string
-  targetId?: string
-  checks?: string[]
-  outputs?: string[]
-  peerJobId?: string
-  caseId?: string
+  originSessionId: string
+  targetId: string
+  clientRequestId: string
+  title?: string
+  input: { prompt: string; roleId?: string; cwd?: string; peerJobId?: string }
   replacesJobRef?: { sourceId: string; jobId: string }
+  caseId?: string
 }
 export interface ExecutionContinueRequest {
-  ticketId: string
-  assignmentId: string
+  originSessionId: string
   jobId: string
-  attemptId: string
-  text?: string
-  mode: LifecycleMode
-  roleId?: string
-  targetId?: string
-  checks?: string[]
-  outputs?: string[]
+  clientRequestId: string
+  input: { prompt: string }
 }
-/** Identifiers and snapshot returned by the gateway. `sessionId` is `backendRunRef.sessionId` on the wire. */
+export interface ExecutionGetRequest { originSessionId: string; jobId: string }
+export interface ExecutionCancelRequest { originSessionId: string; jobId: string }
+/** Identifiers and snapshot returned by the gateway. `sessionId` is `backendRunRef.sessionId`. */
 export interface GatewayRun {
   jobId: string
   attemptId?: string
   a2aTaskId?: string
   sessionId?: string
+  submissionUnknown: boolean
+  /** Present when the gateway returned an L0 `delegationMirror`. Sanitized before use. */
+  delegationMirror?: DelegationMirror
   snapshot: ExecutionSnapshot
 }
-/** The four a2a-gateway methods this executor calls. Tests pass a fake. */
+/** The four a2a-gateway methods. `execution_get` asks for `delegationMirror` and retries without it on a strict gateway. */
 export interface A2AGatewayClient {
   execution_submit(request: ExecutionSubmitRequest): Promise<GatewayRun>
   execution_continue(request: ExecutionContinueRequest): Promise<GatewayRun>
-  execution_get(request: { jobId: string }): Promise<GatewayRun>
-  execution_cancel(request: { jobId: string; reason?: string }): Promise<void>
+  execution_get(request: ExecutionGetRequest): Promise<GatewayRun>
+  execution_cancel(request: ExecutionCancelRequest): Promise<void>
 }
 export interface A2AExecutorHost {
   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'assignmentDelegation' | 'report' | 'inputsDelivered'>
@@ -199,7 +230,13 @@ export interface A2AExecutorHost {
   paused(): boolean
   closing(): boolean
   superagent(id: string): Pick<Superagent, 'acpRoleId'> | undefined
+  /** `superagent-${delegator}`, or the deployment's main Session id when the ticket has no delegator. */
+  originSessionId(ticket: Ticket): string
   now?: () => string
+}
+/** Thrown when a `.strict()` gateway rejects `includeDelegationMirror`. */
+export class InvalidGatewayParameters extends Error {
+  constructor() { super('Invalid method parameters') }
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -215,69 +252,117 @@ function pickString(record: Record<string, unknown> | undefined, ...keys: string
 }
 function unwrap(body: unknown): Record<string, unknown> {
   const record = isRecord(body) ? body : {}
-  const nested = isRecord(record.result) ? record.result : isRecord(record.data) ? record.data : record
-  return nested
+  // A job view has its own `result` (revision and digest). That is not an RPC envelope.
+  const job = record.jobId !== undefined || record.job_id !== undefined || record.executionStatus !== undefined || record.delegationMirror !== undefined
+  if (!job && isRecord(record.result)) return record.result
+  if (!job && isRecord(record.data)) return record.data
+  return record
 }
-/** Read a gateway JSON body, including `backendRunRef.sessionId` (and the snake_case form). */
-export function gatewayRun(body: unknown, fallbackJobId?: string): GatewayRun {
+/** Copy an L0 mirror. A non-L0 `status`, including `submission_unknown`, is dropped. */
+export function sanitizeDelegationMirror(raw: Record<string, unknown>, now: string, fallbackJobId?: string): DelegationMirror | undefined {
+  const jobId = pickString(raw, 'job_id') ?? fallbackJobId
+  if (!jobId) return undefined
+  const status = toL0ExecutionStatus(raw.status)
+  const review = normalizeReview(raw.review_status)
+  const mode = raw.lifecycle_mode === 'trial' || raw.lifecycle_mode === 'formal' ? raw.lifecycle_mode : undefined
+  const count = raw.pending_proposal_count
+  return {
+    job_id: jobId,
+    updated_at: pickString(raw, 'updated_at') ?? now,
+    ...pickString(raw, 'attempt_id') ? { attempt_id: pickString(raw, 'attempt_id') } : {},
+    ...pickString(raw, 'a2a_task_id') ? { a2a_task_id: pickString(raw, 'a2a_task_id') } : {},
+    ...pickString(raw, 'session_id') ? { session_id: pickString(raw, 'session_id') } : {},
+    ...pickString(raw, 'target_id') ? { target_id: pickString(raw, 'target_id') } : {},
+    ...pickString(raw, 'role_id') ? { role_id: pickString(raw, 'role_id') } : {},
+    ...mode ? { lifecycle_mode: mode } : {},
+    ...status ? { status } : {},
+    ...pickString(raw, 'result_revision') ? { result_revision: pickString(raw, 'result_revision') } : {},
+    ...pickString(raw, 'result_digest') ? { result_digest: pickString(raw, 'result_digest') } : {},
+    ...review ? { review_status: review } : {},
+    ...pickString(raw, 'pending_approval_id') ? { pending_approval_id: pickString(raw, 'pending_approval_id') } : {},
+    ...typeof count === 'number' ? { pending_proposal_count: count } : {},
+  }
+}
+/** Read a gateway JSON body. Real fields win: `executionStatus`, `businessAcceptance`, `result`, `delegationMirror`. */
+export function gatewayRun(body: unknown, fallbackJobId?: string, now = new Date().toISOString()): GatewayRun {
   const record = unwrap(body)
   const ref = isRecord(record.backendRunRef) ? record.backendRunRef : isRecord(record.backend_run_ref) ? record.backend_run_ref : undefined
-  const snapshotRecord = isRecord(record.snapshot) ? record.snapshot : record
-  const proposals = Array.isArray(snapshotRecord.proposals) ? snapshotRecord.proposals.flatMap(item => isRecord(item) ? [{ kind: pickString(item, 'kind') ?? null }] : []) : undefined
-  const count = snapshotRecord.pending_proposal_count ?? snapshotRecord.pendingProposalCount
+  const acceptance = isRecord(record.businessAcceptance) ? record.businessAcceptance : undefined
+  const result = isRecord(record.result) ? record.result : undefined
+  const proposals = Array.isArray(record.proposals) ? record.proposals.flatMap(item => isRecord(item) ? [{ kind: pickString(item, 'kind') ?? null }] : []) : undefined
+  const count = record.pendingProposalCount ?? record.pending_proposal_count
+  const rawStatus = record.executionStatus ?? record.status
   const jobId = pickString(record, 'jobId', 'job_id') ?? fallbackJobId
   if (!jobId) throw new Error('a2a-gateway returned no job id')
+  const mirror = isRecord(record.delegationMirror) ? sanitizeDelegationMirror(record.delegationMirror, now, jobId) : undefined
   return {
     jobId,
     ...pickString(record, 'attemptId', 'attempt_id') ? { attemptId: pickString(record, 'attemptId', 'attempt_id') } : {},
-    ...pickString(record, 'a2aTaskId', 'a2a_task_id') ? { a2aTaskId: pickString(record, 'a2aTaskId', 'a2a_task_id') } : {},
+    ...pickString(ref, 'taskId') ?? pickString(record, 'a2aTaskId', 'a2a_task_id')
+      ? { a2aTaskId: pickString(ref, 'taskId') ?? pickString(record, 'a2aTaskId', 'a2a_task_id') } : {},
     ...pickString(ref, 'sessionId', 'session_id') ?? pickString(record, 'sessionId', 'session_id')
       ? { sessionId: pickString(ref, 'sessionId', 'session_id') ?? pickString(record, 'sessionId', 'session_id') } : {},
+    submissionUnknown: submissionUnknown(record.submissionStatus),
+    ...mirror ? { delegationMirror: mirror } : {},
     snapshot: {
-      ...pickString(snapshotRecord, 'status') ? { status: pickString(snapshotRecord, 'status') } : {},
-      ...pickString(snapshotRecord, 'review_status', 'reviewStatus') ? { review_status: pickString(snapshotRecord, 'review_status', 'reviewStatus') } : {},
-      ...pickString(snapshotRecord, 'result_revision', 'resultRevision') ? { result_revision: pickString(snapshotRecord, 'result_revision', 'resultRevision') } : {},
-      ...pickString(snapshotRecord, 'result_digest', 'resultDigest') ? { result_digest: pickString(snapshotRecord, 'result_digest', 'resultDigest') } : {},
-      ...pickString(snapshotRecord, 'pending_approval_id', 'pendingApprovalId') ? { pending_approval_id: pickString(snapshotRecord, 'pending_approval_id', 'pendingApprovalId') } : {},
+      ...toL0ExecutionStatus(rawStatus) ? { status: toL0ExecutionStatus(rawStatus) } : {},
+      ...normalizeReview(acceptance?.reviewStatus ?? record.review_status ?? record.reviewStatus)
+        ? { review_status: normalizeReview(acceptance?.reviewStatus ?? record.review_status ?? record.reviewStatus) } : {},
+      ...pickString(result, 'resultRevision') ?? pickString(record, 'resultRevision', 'result_revision')
+        ? { result_revision: pickString(result, 'resultRevision') ?? pickString(record, 'resultRevision', 'result_revision') } : {},
+      ...pickString(result, 'resultDigest') ?? pickString(record, 'resultDigest', 'result_digest')
+        ? { result_digest: pickString(result, 'resultDigest') ?? pickString(record, 'resultDigest', 'result_digest') } : {},
+      ...pickString(record, 'pendingApprovalId', 'pending_approval_id') ? { pending_approval_id: pickString(record, 'pendingApprovalId', 'pending_approval_id') } : {},
       ...typeof count === 'number' ? { pending_proposal_count: count } : {},
       ...proposals ? { proposals } : {},
-      ...snapshotRecord.escalated === true ? { escalated: true } : {},
-      ...snapshotRecord.escalated_to_human === true || snapshotRecord.escalatedToHuman === true ? { escalated_to_human: true } : {},
-      ...pickString(snapshotRecord, 'requires_user_action', 'requiresUserAction') ? { requires_user_action: pickString(snapshotRecord, 'requires_user_action', 'requiresUserAction') } : {},
-      ...pickString(snapshotRecord, 'summary') ? { summary: pickString(snapshotRecord, 'summary') } : {},
+      ...record.escalated === true ? { escalated: true } : {},
+      ...record.escalated_to_human === true || record.escalatedToHuman === true ? { escalated_to_human: true } : {},
+      ...pickString(record, 'requires_user_action', 'requiresUserAction') ? { requires_user_action: pickString(record, 'requires_user_action', 'requiresUserAction') } : {},
+      ...pickString(record, 'summary') ?? pickString(record, 'resultSummary') ? { summary: pickString(record, 'summary') ?? pickString(record, 'resultSummary') } : {},
     },
   }
 }
 /**
- * POST `{baseUrl}/invoke` with `service_id: a2a-gateway` and one of `execution_submit`, `execution_continue`,
- * `execution_get`, `execution_cancel`. Defaults to `http://127.0.0.1:36814`.
+ * POST `{baseUrl}/invoke` with `{ method, params }` and no `service_id`. Defaults to `http://127.0.0.1:36814`.
+ * `execution_get` sends `includeDelegationMirror: true` first and, if that gateway is still `.strict()` on the 1.1.4
+ * shape, retries once without it.
  */
-export function createLoopbackGateway(options: { baseUrl?: string; fetch?: typeof fetch; serviceId?: string; signal?: () => AbortSignal | undefined } = {}): A2AGatewayClient {
+export function createLoopbackGateway(options: { baseUrl?: string; fetch?: typeof fetch; signal?: () => AbortSignal | undefined } = {}): A2AGatewayClient {
   const baseUrl = (options.baseUrl ?? A2A_GATEWAY_URL).replace(/\/$/, '')
   const fetchImpl = options.fetch ?? globalThis.fetch
-  const serviceId = options.serviceId ?? 'a2a-gateway'
-  const invoke = async (method: string, params: unknown, fallbackJobId?: string): Promise<GatewayRun> => {
+  const post = async (method: string, params: unknown, fallbackJobId?: string): Promise<GatewayRun> => {
     const response = await fetchImpl(`${baseUrl}/invoke`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ service_id: serviceId, method, params }),
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ method, params }),
       ...options.signal?.() ? { signal: options.signal() } : {},
     })
-    if (!response.ok) throw new Error(`a2a-gateway ${method} failed: ${response.status}`)
-    return gatewayRun(await response.json() as unknown, fallbackJobId)
+    const body = await response.json().catch(() => ({})) as unknown
+    const message = isRecord(body) && typeof body.error === 'string' ? body.error : ''
+    if (!response.ok || message) {
+      if (message === 'Invalid method parameters') throw new InvalidGatewayParameters()
+      throw new Error(message || `a2a-gateway ${method} failed: ${response.status}`)
+    }
+    return gatewayRun(body, fallbackJobId)
   }
   return {
-    execution_submit: request => invoke('execution_submit', request),
-    execution_continue: request => invoke('execution_continue', request, request.jobId),
-    execution_get: request => invoke('execution_get', request, request.jobId),
+    execution_submit: request => post('execution_submit', request),
+    execution_continue: request => post('execution_continue', request, request.jobId),
+    async execution_get(request) {
+      try { return await post('execution_get', { ...request, includeDelegationMirror: true }, request.jobId) }
+      catch (error) {
+        if (!(error instanceof InvalidGatewayParameters)) throw error
+        return post('execution_get', request, request.jobId)
+      }
+    },
     async execution_cancel(request) {
       const response = await fetchImpl(`${baseUrl}/invoke`, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ service_id: serviceId, method: 'execution_cancel', params: request }),
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ method: 'execution_cancel', params: request }),
         ...options.signal?.() ? { signal: options.signal() } : {},
       })
-      if (!response.ok) throw new Error(`a2a-gateway execution_cancel failed: ${response.status}`)
+      const body = await response.json().catch(() => ({})) as unknown
+      const message = isRecord(body) && typeof body.error === 'string' ? body.error : ''
+      if (!response.ok || message) throw new Error(message || `a2a-gateway execution_cancel failed: ${response.status}`)
     },
   }
 }
@@ -287,14 +372,6 @@ function workText(ticket: Ticket): string {
   if (input && (input.kind === 'text' || input.kind === 'note')) return input.text
   return ticket.execution?.assignment || ticket.title
 }
-/** Text of every input still waiting. Launch sends this once; delivery does not send it again. */
-function pendingText(ticket: Ticket): string {
-  const parts = ticket.undelivered.flatMap(id => {
-    const text = inputText(ticket, id)
-    return text ? [text] : []
-  })
-  return parts.length ? parts.join('\n\n') : workText(ticket)
-}
 function inputText(ticket: Ticket, inputId: string): string | undefined {
   const input = ticket.inputs.find(item => item.id === inputId)
   if (!input) return undefined
@@ -302,7 +379,14 @@ function inputText(ticket: Ticket, inputId: string): string | undefined {
   if (input.kind === 'trigger') return input.note
   return input.kind
 }
-/** The delegation spec stored on a team mandate, with the delegator's ACP role when the spec names none. */
+function pendingText(ticket: Ticket): string {
+  const parts = ticket.undelivered.flatMap(id => {
+    const text = inputText(ticket, id)
+    return text ? [text] : []
+  })
+  return parts.length ? parts.join('\n\n') : workText(ticket)
+}
+/** The delegation spec on a team mandate, with the delegator's ACP role when the spec names none. */
 export function delegationOf(ticket: Ticket, superagent: (id: string) => Pick<Superagent, 'acpRoleId'> | undefined): ResolvedDelegation {
   const basis = ticket.mandate.basis
   const spec = basis.via === 'team' ? basis.a2a : undefined
@@ -319,24 +403,29 @@ export function delegationOf(ticket: Ticket, superagent: (id: string) => Pick<Su
     ...spec?.replacesJobId ? { replacesJobId: spec.replacesJobId } : {},
   }
 }
-function previousMirror(ticket: Ticket, assignmentId: string): DelegationMirror | undefined {
-  return [...ticket.assignments].reverse().find(item => item.id !== assignmentId && item.delegation?.job_id)?.delegation
+function previousAssignment(ticket: Ticket, assignmentId: string): Assignment | undefined {
+  return [...ticket.assignments].reverse().find(item => item.id !== assignmentId && item.delegation?.job_id)
 }
-/** Build the snake_case mirror, keeping a session id the gateway already returned. */
+/** Build the snake_case mirror. A gateway `delegationMirror` wins; its `status` is still only an L0 value. */
 export function mirrorFrom(jobId: string, attemptId: string | undefined, run: GatewayRun, spec: ResolvedDelegation, now: string, previous?: DelegationMirror): DelegationMirror {
-  const status = normalizeStatus(run.snapshot.status ?? previous?.status)
-  const review = normalizeReview(run.snapshot.review_status ?? previous?.review_status)
+  if (run.delegationMirror) {
+    const mirrored = { ...run.delegationMirror }
+    if (!mirrored.session_id && run.sessionId) mirrored.session_id = run.sessionId
+    if (!mirrored.attempt_id && (attemptId ?? run.attemptId)) mirrored.attempt_id = attemptId ?? run.attemptId
+    if (!mirrored.a2a_task_id && run.a2aTaskId) mirrored.a2a_task_id = run.a2aTaskId
+    return mirrored
+  }
   const session = run.sessionId ?? (typeof previous?.session_id === 'string' ? previous.session_id : undefined)
-  const stored: ExecutionStatus | undefined = status && status !== 'submission_unknown' ? status : undefined
+  const review = run.snapshot.review_status ?? undefined
   return {
     job_id: jobId,
-    ...attemptId ? { attempt_id: attemptId } : {},
+    ...attemptId ?? run.attemptId ? { attempt_id: attemptId ?? run.attemptId } : {},
     ...run.a2aTaskId ? { a2a_task_id: run.a2aTaskId } : previous?.a2a_task_id ? { a2a_task_id: previous.a2a_task_id } : {},
     ...session ? { session_id: session } : {},
     ...spec.targetId ? { target_id: spec.targetId } : previous?.target_id ? { target_id: previous.target_id } : {},
     ...spec.roleId ? { role_id: spec.roleId } : previous?.role_id ? { role_id: previous.role_id } : {},
     lifecycle_mode: spec.mode,
-    ...status === 'submission_unknown' ? { status: 'submission_unknown' as ExecutionStatus } : stored ? { status: stored } : {},
+    ...run.snapshot.status ? { status: run.snapshot.status } : {},
     ...run.snapshot.result_revision ? { result_revision: run.snapshot.result_revision } : previous?.result_revision ? { result_revision: previous.result_revision } : {},
     ...run.snapshot.result_digest ? { result_digest: run.snapshot.result_digest } : previous?.result_digest ? { result_digest: previous.result_digest } : {},
     ...review ? { review_status: review } : {},
@@ -347,7 +436,7 @@ export function mirrorFrom(jobId: string, attemptId: string | undefined, run: Ga
 }
 
 /**
- * Runs team delegations that belong on the a2a-gateway. Launch and delivery are effects; `stop` cancels after commit.
+ * Runs team delegations on the a2a-gateway. Launch and delivery are effects; `stop` cancels after commit.
  * `resume` reads `execution_get` and never calls `assignmentInterrupted`.
  */
 export class A2AExecutor {
@@ -356,7 +445,7 @@ export class A2AExecutor {
     host.effects.handle('a2a-launch', payload => this.launch(payload), { limit: () => host.paused() ? 0 : 4, retry: [5000, 300_000] })
     host.effects.handle('a2a-delivery', payload => this.deliverQueued(payload.ticketId), { limit: () => host.paused() ? 0 : 4, quiet: true })
   }
-  /** A remote delegation has no local directory. The ticket is returned unchanged so no worktree is prepared. */
+  /** A remote delegation has no local directory. */
   prepare(ticket: Ticket, _outcome?: unknown): Ticket { return ticket }
   /** A remote delegation has no local directory. */
   prepareDelegated(ticket: Ticket, _delegation?: unknown): Ticket { return ticket }
@@ -365,10 +454,11 @@ export class A2AExecutor {
   }
   deliver(ticket: Ticket, _assignment?: Assignment): void { this.host.effects.enqueue('a2a-delivery', ticket.id, { ticketId: ticket.id }) }
   /** After the ending transaction commits, cancel the remote job. A rolled-back end does not cancel it. */
-  stop(_ticket: Ticket, assignment: Assignment, reason: string): void {
+  stop(ticket: Ticket, assignment: Assignment, _reason: string): void {
     const jobId = assignment.delegation?.job_id
     if (!jobId) return
-    this.host.store.afterCommit(() => { void this.host.gateway.execution_cancel({ jobId, reason }).catch(() => { /* The next resume observes a job that is still there. */ }) })
+    const originSessionId = this.host.originSessionId(ticket)
+    this.host.store.afterCommit(() => { void this.host.gateway.execution_cancel({ originSessionId, jobId }).catch(() => { /* The next resume observes a job that is still there. */ }) })
   }
   install(): void {}
   /**
@@ -391,13 +481,23 @@ export class A2AExecutor {
   /** Resolves when resume reconciliations started so far have finished. */
   settled(): Promise<void> { return this.tail }
   private now(): string { return this.host.now?.() ?? new Date().toISOString() }
-  private track(work: Promise<void>): void {
-    this.tail = this.tail.then(() => work, () => work)
-  }
+  private track(work: Promise<void>): void { this.tail = this.tail.then(() => work, () => work) }
   private spec(ticket: Ticket): ResolvedDelegation { return delegationOf(ticket, id => this.host.superagent(id)) }
+  private origin(ticket: Ticket): string { return this.host.originSessionId(ticket) }
+  private target(ticket: Ticket, spec: ResolvedDelegation): string {
+    const basis = ticket.mandate.basis
+    const delegator = basis.via === 'team' ? basis.delegator : undefined
+    return spec.targetId || spec.roleId || delegator || 'dsh-superagent'
+  }
   /** Write the mirror before any later await, so `session_id` is durable as soon as the gateway returns it. */
-  private writeMirror(ticketId: string, assignmentId: string, mirror: DelegationMirror): void {
-    this.host.engine.assignmentDelegation(ticketId, assignmentId, mirror)
+  private writeMirror(ticketId: string, assignmentId: string, mirror: DelegationMirror, submissionUnknownFlag: boolean): void {
+    this.host.engine.assignmentDelegation(ticketId, assignmentId, mirror, { submissionUnknown: submissionUnknownFlag })
+  }
+  private boundaryFor(ticket: Ticket, assignment: Assignment, previous: Assignment | undefined): JobBoundary {
+    return jobBoundary({
+      ticketId: ticket.id, live: true, next: this.spec(ticket), previous: previous?.delegation ?? assignment.delegation,
+      replacesJobId: this.spec(ticket).replacesJobId, submissionUnknown: (previous ?? assignment).a2aSubmissionUnknown === true,
+    })
   }
   private async launch(payload: { ticketId: string; assignmentId: string }): Promise<void> {
     if (this.host.paused()) throw new Later('Processing is paused')
@@ -406,47 +506,56 @@ export class A2AExecutor {
     if (!ticket || !liveTicket(ticket) || !assignment || assignment.state !== 'pending') return
     try {
       if (assignment.delegation?.job_id) {
-        const run = await this.host.gateway.execution_get({ jobId: assignment.delegation.job_id })
-        this.observe(ticket, assignment, run, assignment.delegation.attempt_id ?? undefined)
+        const run = await this.host.gateway.execution_get({ originSessionId: this.origin(ticket), jobId: assignment.delegation.job_id })
+        this.observe(ticket, assignment, run, assignment.delegation.job_id)
         return
       }
       const spec = this.spec(ticket)
-      const boundary = jobBoundary({ ticketId: ticket.id, live: true, next: spec, previous: previousMirror(ticket, assignment.id), replacesJobId: spec.replacesJobId })
+      const previous = previousAssignment(ticket, assignment.id)
+      const boundary = this.boundaryFor(ticket, assignment, previous)
       const text = pendingText(ticket)
       const run = boundary.kind === 'continue'
-        ? await this.continueJob(ticket, assignment, boundary.jobId, spec, text)
-        : await this.host.gateway.execution_submit({
-          ticketId: ticket.id, assignmentId: assignment.id, text, mode: spec.mode,
-          ...spec.roleId ? { roleId: spec.roleId } : {}, ...spec.targetId ? { targetId: spec.targetId } : {},
-          ...spec.checks?.length ? { checks: spec.checks } : {}, ...spec.outputs?.length ? { outputs: spec.outputs } : {},
-          ...spec.peerJobId ? { peerJobId: spec.peerJobId } : {}, ...spec.caseId ? { caseId: spec.caseId } : {},
-          ...boundary.replacesJobRef ? { replacesJobRef: boundary.replacesJobRef } : {},
-        })
-      const attemptId = boundary.kind === 'continue' ? undefined : run.attemptId
-      this.observe(ticket, assignment, run, attemptId, boundary.kind === 'continue' ? boundary.jobId : undefined)
+        ? await this.continueJob(ticket, assignment, boundary.jobId, text, 'launch')
+        : await this.host.gateway.execution_submit(this.submitBody(ticket, assignment, spec, text, boundary))
+      this.observe(ticket, assignment, run, boundary.kind === 'continue' ? boundary.jobId : undefined)
     } catch (error) {
       if (this.host.closing() || error instanceof Later) throw error
       this.fail(payload.ticketId, payload.assignmentId, error)
     }
   }
-  private async continueJob(ticket: Ticket, assignment: Assignment, jobId: string, spec: ResolvedDelegation, text: string | undefined): Promise<GatewayRun> {
-    const attemptId = `attempt-${randomUUID()}`
-    const run = await this.host.gateway.execution_continue({
-      ticketId: ticket.id, assignmentId: assignment.id, jobId, attemptId, mode: spec.mode,
-      ...text ? { text } : {}, ...spec.roleId ? { roleId: spec.roleId } : {}, ...spec.targetId ? { targetId: spec.targetId } : {},
-      ...spec.checks?.length ? { checks: spec.checks } : {}, ...spec.outputs?.length ? { outputs: spec.outputs } : {},
+  private submitBody(ticket: Ticket, assignment: Assignment, spec: ResolvedDelegation, text: string, boundary: JobBoundary, inputId?: string): ExecutionSubmitRequest {
+    const directory = ticket.execution?.directory
+    return {
+      originSessionId: this.origin(ticket),
+      targetId: this.target(ticket, spec),
+      clientRequestId: inputId ? `a2a-submit:${ticket.id}:${assignment.id}:${inputId}` : submitClientRequestId(ticket.id, assignment.id),
+      title: ticket.title,
+      input: {
+        prompt: delegationPrompt(text, spec),
+        ...spec.roleId ? { roleId: spec.roleId } : {},
+        ...directory?.startsWith('/') ? { cwd: directory } : {},
+        ...spec.peerJobId ? { peerJobId: spec.peerJobId } : {},
+      },
+      ...spec.caseId ? { caseId: spec.caseId } : {},
+      ...boundary.kind === 'submit' && boundary.replacesJobRef ? { replacesJobRef: boundary.replacesJobRef } : {},
+    }
+  }
+  private continueJob(ticket: Ticket, assignment: Assignment, jobId: string, text: string | undefined, inputId: string): Promise<GatewayRun> {
+    return this.host.gateway.execution_continue({
+      originSessionId: this.origin(ticket), jobId,
+      clientRequestId: continueClientRequestId(ticket.id, assignment.id, inputId),
+      input: { prompt: (text ?? '').trim() || 'Continue the delegated work.' },
     })
-    return { ...run, jobId: run.jobId || jobId, attemptId: run.attemptId ?? attemptId }
   }
   /**
    * Persist the gateway's ids, then mark the assignment running. `sessionId` is written in this turn, before `apply`
    * reports a terminal state.
    */
-  private observe(ticket: Ticket, assignment: Assignment, run: GatewayRun, attemptId: string | undefined, continuedJobId?: string): void {
+  private observe(ticket: Ticket, assignment: Assignment, run: GatewayRun, continuedJobId?: string): void {
     const spec = this.spec(ticket)
     const previous = this.host.store.tickets.get(ticket.id)?.assignments.find(item => item.id === assignment.id)?.delegation ?? assignment.delegation
-    const mirror = mirrorFrom(continuedJobId ?? run.jobId, attemptId ?? run.attemptId, run, spec, this.now(), previous)
-    this.writeMirror(ticket.id, assignment.id, mirror)
+    const mirror = mirrorFrom(continuedJobId ?? run.jobId, run.attemptId, run, spec, this.now(), previous)
+    this.writeMirror(ticket.id, assignment.id, mirror, run.submissionUnknown)
     const current = this.host.store.tickets.get(ticket.id)
     const stored = current?.assignments.find(item => item.id === assignment.id)
     if (current && stored && stored.state !== 'running' && stored.state !== 'ended') {
@@ -497,7 +606,6 @@ export class A2AExecutor {
         const spec = this.spec(ticket)
         const mirror = assignment.delegation
         if (!mirror?.job_id) return
-        // Launch already sent every input that was waiting when the assignment started.
         const prior = ticket.undelivered.filter(id => {
           const input = ticket.inputs.find(item => item.id === id)
           return !!input && !!assignment.startedAt && input.at <= assignment.startedAt
@@ -506,19 +614,13 @@ export class A2AExecutor {
           this.host.engine.inputsDelivered(ticketId, assignment.id, prior)
           continue
         }
-        const boundary = jobBoundary({ ticketId, live: true, next: spec, previous: mirror, replacesJobId: spec.replacesJobId })
+        const boundary = jobBoundary({ ticketId, live: true, next: spec, previous: mirror, replacesJobId: spec.replacesJobId, submissionUnknown: assignment.a2aSubmissionUnknown === true })
         const text = inputText(ticket, inputId)
         const run = boundary.kind === 'continue'
-          ? await this.continueJob(ticket, assignment, boundary.jobId, spec, text)
-          : await this.host.gateway.execution_submit({
-            ticketId, assignmentId: assignment.id, text: text || workText(ticket), mode: spec.mode,
-            ...spec.roleId ? { roleId: spec.roleId } : {}, ...spec.targetId ? { targetId: spec.targetId } : {},
-            ...spec.checks?.length ? { checks: spec.checks } : {}, ...spec.outputs?.length ? { outputs: spec.outputs } : {},
-            ...spec.peerJobId ? { peerJobId: spec.peerJobId } : {}, ...spec.caseId ? { caseId: spec.caseId } : {},
-            ...boundary.replacesJobRef ? { replacesJobRef: boundary.replacesJobRef } : {},
-          })
-        const next = mirrorFrom(boundary.kind === 'continue' ? boundary.jobId : run.jobId, boundary.kind === 'continue' ? run.attemptId : run.attemptId, run, spec, this.now(), mirror)
-        this.writeMirror(ticketId, assignment.id, next)
+          ? await this.continueJob(ticket, assignment, boundary.jobId, text, inputId)
+          : await this.host.gateway.execution_submit(this.submitBody(ticket, assignment, spec, text || workText(ticket), boundary, inputId))
+        const next = mirrorFrom(boundary.kind === 'continue' ? boundary.jobId : run.jobId, run.attemptId, run, spec, this.now(), mirror)
+        this.writeMirror(ticketId, assignment.id, next, run.submissionUnknown)
         this.host.engine.inputsDelivered(ticketId, assignment.id, [inputId])
         this.apply(ticketId, assignment.id, run.snapshot)
       }
@@ -534,10 +636,10 @@ export class A2AExecutor {
     if (!jobId) return
     try {
       if (this.host.closing()) return
-      const run = await this.host.gateway.execution_get({ jobId })
+      const run = await this.host.gateway.execution_get({ originSessionId: this.origin(ticket), jobId })
       const spec = this.spec(ticket)
-      const mirror = mirrorFrom(jobId, run.attemptId ?? assignment.delegation?.attempt_id ?? undefined, run, spec, this.now(), assignment.delegation)
-      this.writeMirror(ticket.id, assignment.id, mirror)
+      const mirror = mirrorFrom(jobId, run.attemptId ?? (assignment.delegation?.attempt_id ?? undefined), run, spec, this.now(), assignment.delegation)
+      this.writeMirror(ticket.id, assignment.id, mirror, run.submissionUnknown)
       this.apply(ticket.id, assignment.id, run.snapshot)
     } catch {
       // The assignment stays running. Interrupting it would discard a job the gateway may still be executing.

@@ -190,8 +190,8 @@ export class Engine {
    * The executor's read-only delegation mirror. The first mirror for an assignment also claims the A2A executor.
    * @throws UserError when the ticket is unknown.
    */
-  assignmentDelegation(ticketId: string, assignmentId: string, mirror: DelegationMirror): void {
-    this.repo.atomic(() => { this.assignments.delegation(ticketId, assignmentId, mirror) })
+  assignmentDelegation(ticketId: string, assignmentId: string, mirror: DelegationMirror, facts?: { submissionUnknown?: boolean }): void {
+    this.repo.atomic(() => { this.assignments.delegation(ticketId, assignmentId, mirror, facts) })
   }
   /**
    * The Executor's fact that Inputs reached the Assignment that runs the ticket, which clears a failed delivery. A fact about

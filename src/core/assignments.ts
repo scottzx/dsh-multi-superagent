@@ -65,13 +65,18 @@ export class Assignments extends EnginePart {
     ticket.updatedAt = this.now()
     this.repo.tickets.save(ticket)
   }
-  /** Replaces the read-only delegation mirror on a non-ended assignment. The first mirror also claims the A2A executor. */
-  delegation(ticketId: string, assignmentId: string, mirror: DelegationMirror): void {
+  /**
+   * Replaces the read-only delegation mirror on a non-ended assignment. The first mirror also claims the A2A executor.
+   * `submissionUnknown` is stored beside the mirror, never inside `status`.
+   */
+  delegation(ticketId: string, assignmentId: string, mirror: DelegationMirror, facts?: { submissionUnknown?: boolean }): void {
     const ticket = this.require(ticketId)
     const assignment = ticket.assignments.find(item => item.id === assignmentId)
     if (!assignment || assignment.state === 'ended') return
     if (!assignment.executor) assignment.executor = 'a2a'
     assignment.delegation = mirror
+    if (facts?.submissionUnknown) assignment.a2aSubmissionUnknown = true
+    else if (facts && facts.submissionUnknown === false) delete assignment.a2aSubmissionUnknown
     ticket.updatedAt = this.now()
     this.repo.tickets.save(ticket)
   }

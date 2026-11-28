@@ -421,6 +421,13 @@ describe('team mandates', () => {
     expect(settingsPolicy(settings, scope(), lookup({}, { teamId: 'other' })).revalidate(teamMandate)).toBe(false)
     expect(settingsPolicy(settings, scope(), lookup({}, undefined)).revalidate(teamMandate)).toBe(false)
   })
+  it('reports a team mandate as withdrawn once the team has closed, and not while the team stays open', () => {
+    const subject = { id: 'team', mandate: teamMandate } as unknown as Ticket
+    const open = policyEffects([subject], settings, settings, scope, lookup({}, { teamId: 'dev' }))
+    expect(open.size).toBe(0)
+    const closed = policyEffects([subject], settings, settings, scope, lookup({ closed: { at: 'x' } }, { teamId: 'dev' }))
+    expect(closed.get('team')).toEqual({ requesterAllowed: false, requester: { source: 'team', id: 'alice' } })
+  })
 })
 describe('bots and events without a sender', () => {
   const observing = (config: Record<string, unknown>, part: Record<string, unknown> = {},

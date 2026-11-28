@@ -1,7 +1,7 @@
 import { join } from 'node:path'
 /** Domain model of a proactive agent: the concepts and their invariants, independent of any source, policy, or executor. */
-import type { DelegationMirror, LifecycleMode } from '@1agents/dreammate-network'
-export type { DelegationMirror, LifecycleMode }
+import type { ActorRef as GovernanceActorRef, DelegationMirror, LifecycleMode } from '@1agents/dreammate-network'
+export type { DelegationMirror, GovernanceActorRef, LifecycleMode }
 import type { Reason } from './reasons.ts'
 
 /** Actor identity in the source's own vocabulary; Policy decides which actors may originate work on that Source. */
@@ -282,6 +282,11 @@ export interface Assignment {
    * Field names stay `snake_case`, as in `@1agents/dreammate-network`.
    */
   delegation?: DelegationMirror
+  /**
+   * The gateway reported `submissionStatus` of `unknown` or `submission_unknown`. This is not an L0 status: it stays off
+   * `delegation.status` and only stops a later `execution_continue` from reusing the job.
+   */
+  a2aSubmissionUnknown?: true
   report?: { state: ReportState; summary: string; at: string; proposals?: A2ATicketProposal[] }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string

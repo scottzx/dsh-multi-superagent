@@ -145,7 +145,11 @@ export class Runtime extends Service implements SourceHost {
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
       const a2a = new A2AExecutor({ get engine() { return runtime.engine }, store, effects, gateway: createLoopbackGateway({ signal: () => runtime.lifetime }),
-        paused: () => runtime.paused(), closing: () => runtime.closing(), superagent: id => runtime.engine.superagent(id) })
+        paused: () => runtime.paused(), closing: () => runtime.closing(), superagent: id => runtime.engine.superagent(id),
+        originSessionId: ticket => {
+          const basis = ticket.mandate.basis
+          return basis.via === 'team' && basis.delegator ? superagentSessionId(basis.delegator) : runtime.masterId
+        } })
       this.executor = new CompositeExecutor(dsh, a2a, {
         superagent: id => runtime.engine.superagent(id),
         pin: (ticketId, assignmentId, executor) => runtime.engine.assignmentExecutor(ticketId, assignmentId, executor),
