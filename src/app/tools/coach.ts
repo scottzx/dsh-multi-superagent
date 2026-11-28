@@ -1,0 +1,279 @@
+/**
+ * Thin Coach tools for a specialist: inspect, approve, send back, or stop a team-delegated Ticket,
+ * plus a queued note to that specialist's companion. The gateway is a port so tests never dial loopback.
+ */
+import type { GovernanceProposalKind, ReviewStatus } from '@1agents/dreammate-network'
+import { z } from 'zod'
+import { latestAssignment, liveTicket, openTeam, UserError, type Superagent, type Team, type Ticket, type WorkerReport } from '../../core/index.ts'
+import { key } from '../../core/ids.ts'
+import type { Tool } from './tool.ts'
+
+/** Local copy of `tool()` so this module does not import `tool.ts`, which would cycle through the executor. */
+const tool = <S extends z.ZodType>(definition: Tool<S>): Tool => definition as unknown as Tool
+
+/** The four Coach tools. `superagent_companion_note` is separate: it may be sent with no task. */
+export const COACH_TOOL_NAMES = [
+  'superagent_ticket_inspect',
+  'superagent_ticket_approve',
+  'superagent_ticket_reopen',
+  'superagent_ticket_stop_or_escalate',
+] as const
+export const COMPANION_NOTE_TOOL = 'superagent_companion_note'
+
+/** Loopback a2a-gateway. Tests inject a fake port instead of dialing this. */
+export const COACH_GATEWAY_ORIGIN = 'http://127.0.0.1:36814'
+
+const DUAL_KEY = new Set<GovernanceProposalKind>(['eval_change', 'permission_escalation', 'promote_formal'])
+const CLOSED_PROPOSAL = new Set(['resolved', 'rejected', 'accepted', 'canceled', 'cancelled'])
+
+/** What the Coach asks the a2a-gateway. The default posts `{ method, params }` to `/invoke`. */
+export interface CoachGatewayPort {
+  executionGet(jobId: string): Promise<unknown>
+  approvalsList(jobId: string): Promise<unknown>
+  ticketGet(ticketId: string): Promise<unknown>
+  processAnswer(input: { approvalId: string; outcome: 'approved' | 'rejected'; stopTask?: boolean; note?: string }): Promise<unknown>
+  executionReview(input: { jobId: string; reviewStatus: 'accepted' | 'changes_requested'; resultRevision?: string; resultDigest?: string; note?: string }): Promise<unknown>
+  executionContinue(jobId: string): Promise<unknown>
+  executionCancel(jobId: string): Promise<unknown>
+  /** `deliveryMode` is only `queue`. A companion note must not steer. */
+  sessionMessageSend(input: { sessionId: string; text: string; deliveryMode: 'queue'; summary?: string; correlation?: { ticket_id?: string; job_id?: string } }): Promise<unknown>
+}
+
+/** Local queue into a DSH Session. `mode` is only `queue` so a note cannot interrupt the specialist. */
+export interface CompanionDelivery {
+  prompt(sessionId: string, requestId: string, text: string, mode: 'queue'): Promise<void>
+}
+
+export interface CoachStore {
+  tickets: { get(id: string): Ticket | undefined; list(): Ticket[] }
+  team: { teams: { get(id: string): Team | undefined } }
+}
+
+export interface CoachEngine {
+  report(ticketId: string, report: WorkerReport): Ticket
+  stopTicket(ticketId: string, reason?: string): Ticket
+}
+
+export interface CoachToolsHost {
+  readonly superagent: Superagent
+  readonly store: CoachStore
+  readonly engine: CoachEngine
+  readonly gateway: CoachGatewayPort
+  /** Present when the companion Session lives in this DSH. Otherwise the note goes to the gateway, still queued. */
+  readonly deliver?: CompanionDelivery
+}
+
+/**
+ * HTTP client for the a2a-gateway `/invoke` entry. Each method name is the gateway method
+ * (`execution_get`, `session_message_send`, …).
+ */
+export class HttpCoachGateway implements CoachGatewayPort {
+  constructor(private readonly origin = COACH_GATEWAY_ORIGIN, private readonly fetchImpl: typeof fetch = fetch) {}
+  executionGet(jobId: string): Promise<unknown> { return this.invoke('execution_get', { job_id: jobId }) }
+  approvalsList(jobId: string): Promise<unknown> { return this.invoke('approvals_list', { job_id: jobId }) }
+  ticketGet(ticketId: string): Promise<unknown> { return this.invoke('ticket_get', { ticket_id: ticketId }) }
+  processAnswer(input: { approvalId: string; outcome: 'approved' | 'rejected'; stopTask?: boolean; note?: string }): Promise<unknown> {
+    return this.invoke('a2a_process_answer', { approval_id: input.approvalId, outcome: input.outcome,
+      ...input.stopTask ? { stop_task: true } : {}, ...input.note ? { note: input.note } : {} })
+  }
+  executionReview(input: { jobId: string; reviewStatus: ReviewStatus; resultRevision?: string; resultDigest?: string; note?: string }): Promise<unknown> {
+    return this.invoke('execution_review', { job_id: input.jobId, review_status: input.reviewStatus,
+      ...input.resultRevision ? { result_revision: input.resultRevision } : {},
+      ...input.resultDigest ? { result_digest: input.resultDigest } : {},
+      ...input.note ? { note: input.note } : {} })
+  }
+  executionContinue(jobId: string): Promise<unknown> { return this.invoke('execution_continue', { job_id: jobId }) }
+  executionCancel(jobId: string): Promise<unknown> { return this.invoke('execution_cancel', { job_id: jobId }) }
+  sessionMessageSend(input: { sessionId: string; text: string; deliveryMode: 'queue'; summary?: string; correlation?: { ticket_id?: string; job_id?: string } }): Promise<unknown> {
+    return this.invoke('session_message_send', { session_id: input.sessionId, text: input.text, delivery_mode: input.deliveryMode,
+      ...input.summary ? { summary: input.summary } : {},
+      ...input.correlation ? { correlation: input.correlation } : {} })
+  }
+  private async invoke(method: string, params: Record<string, unknown>): Promise<unknown> {
+    const response = await this.fetchImpl(`${this.origin}/invoke`, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ method, params }) })
+    const text = await response.text()
+    if (!response.ok) throw new Error(`a2a-gateway ${method} failed (${response.status})${text ? `: ${text}` : ''}`)
+    const body = text ? JSON.parse(text) as { result?: unknown; error?: { message?: string } | string } : {}
+    if (body && typeof body === 'object' && 'error' in body && body.error) {
+      const message = typeof body.error === 'string' ? body.error : body.error.message
+      throw new Error(message || `a2a-gateway ${method} failed`)
+    }
+    return body && typeof body === 'object' && 'result' in body ? body.result : body
+  }
+}
+
+const TicketId = z.string().trim().min(1).max(200)
+const Note = z.string().trim().min(1).max(4000).optional()
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+}
+function proposalsOf(value: unknown): { kind: string; status?: string }[] {
+  const row = record(value)
+  const list = row?.proposals ?? row?.pending_proposals
+  if (!Array.isArray(list)) return []
+  return list.flatMap(item => {
+    if (typeof item === 'string') return DUAL_KEY.has(item as GovernanceProposalKind) ? [{ kind: item }] : []
+    const proposal = record(item)
+    const kind = typeof proposal?.kind === 'string' ? proposal.kind : undefined
+    if (!kind) return []
+    const status = typeof proposal?.status === 'string' ? proposal.status : undefined
+    return [{ kind, ...status ? { status } : {} }]
+  })
+}
+function countOf(value: unknown): number {
+  const count = record(value)?.pending_proposal_count
+  return typeof count === 'number' && Number.isFinite(count) ? count : 0
+}
+/** Open dual-key proposals, or any positive pending count, block a final accept. */
+function dualKey(sources: unknown[]): { blocked: boolean; kind: string } {
+  const open = sources.flatMap(proposalsOf).filter(item => DUAL_KEY.has(item.kind as GovernanceProposalKind) && !CLOSED_PROPOSAL.has(item.status ?? ''))
+  let count = 0
+  for (const source of sources) count = Math.max(count, countOf(source))
+  const kind = open[0]?.kind ?? (count > 0 ? 'pending' : '')
+  return { blocked: open.length > 0 || count > 0, kind }
+}
+function jobIdOf(ticket: Ticket): string | undefined {
+  const job = latestAssignment(ticket)?.delegation?.job_id
+  return job && job.length > 0 ? job : undefined
+}
+function owns(host: CoachToolsHost, ticket: Ticket): boolean {
+  const basis = ticket.mandate.basis
+  if (basis.via !== 'team') return false
+  if (basis.delegator === host.superagent.id) return true
+  const team = host.store.team.teams.get(basis.team)
+  return !!team && openTeam(team) && team.memberIds.includes(host.superagent.id)
+}
+function requireOwned(host: CoachToolsHost, ticketId: string): Ticket {
+  const ticket = host.store.tickets.get(ticketId)
+  if (!ticket) throw new UserError('unknownTicket')
+  if (!owns(host, ticket)) throw new UserError('ticketNotYours')
+  return ticket
+}
+function reviewOk(result: unknown, expected: 'accepted' | 'changes_requested'): boolean {
+  const row = record(result)
+  if (!row) return true
+  if (row.conflict === true || row.ok === false || row.error) return false
+  return row.review_status === undefined || row.review_status === expected
+}
+async function reviewed(run: Promise<unknown>, expected: 'accepted' | 'changes_requested'): Promise<unknown> {
+  let result: unknown
+  try { result = await run } catch (error) {
+    throw new UserError('reviewConflict', { error: error instanceof Error ? error.message : String(error) })
+  }
+  if (!reviewOk(result, expected)) throw new UserError('reviewConflict', { error: 'stale result revision' })
+  return result
+}
+
+/** The specialist's Coach tools and the queued companion note. */
+export function coachTools(host: CoachToolsHost): Tool[] {
+  const { engine, gateway } = host
+  return [
+    tool({
+      name: 'superagent_ticket_inspect',
+      description: 'Read a team Ticket you delegated, or one in an open group you belong to: its mandate, the delegation mirror, and the gateway execution, approvals, and ticket.',
+      schema: z.object({ ticket_id: TicketId }).strict(),
+      execute: async args => {
+        const ticket = requireOwned(host, args.ticket_id)
+        const assignment = latestAssignment(ticket)
+        const jobId = jobIdOf(ticket)
+        const [execution, approvals, gatewayTicket] = await Promise.all([
+          jobId ? gateway.executionGet(jobId) : Promise.resolve(null),
+          jobId ? gateway.approvalsList(jobId) : Promise.resolve([]),
+          gateway.ticketGet(ticket.id),
+        ])
+        return { ticket_id: ticket.id, title: ticket.title, open: liveTicket(ticket), mandate: ticket.mandate,
+          delegation: assignment?.delegation ?? null, executor: assignment?.executor ?? (assignment?.delegation ? 'a2a' : 'dsh'),
+          gateway: { execution, approvals, ticket: gatewayTicket } }
+      },
+    }),
+    tool({
+      name: 'superagent_ticket_approve',
+      description: 'Approve a process request (approval_id) or accept a finished result. A final accept reviews the gateway first, with result_revision and result_digest, and only then reports the Ticket ready. A pending dual-key proposal cannot be accepted here; escalate it.',
+      schema: z.object({ ticket_id: TicketId, approval_id: z.string().trim().min(1).max(200).optional(),
+        result_revision: z.string().trim().min(1).max(200).optional(), result_digest: z.string().trim().min(1).max(200).optional(),
+        note: Note }).strict(),
+      execute: async args => {
+        const ticket = requireOwned(host, args.ticket_id)
+        if (args.approval_id) {
+          await gateway.processAnswer({ approvalId: args.approval_id, outcome: 'approved', ...args.note ? { note: args.note } : {} })
+          return { ticket_id: ticket.id, approved: 'process' as const, approval_id: args.approval_id }
+        }
+        const jobId = jobIdOf(ticket)
+        const execution = jobId ? await gateway.executionGet(jobId) : null
+        const gatewayTicket = await gateway.ticketGet(ticket.id)
+        const pending = dualKey([latestAssignment(ticket)?.delegation, execution, gatewayTicket])
+        if (pending.blocked) throw new UserError('dualKeyBlocked', { kind: pending.kind })
+        if (!args.result_revision || !args.result_digest) throw new UserError('reviewLockRequired')
+        if (!jobId) throw new UserError('delegationMissing')
+        await reviewed(gateway.executionReview({ jobId, reviewStatus: 'accepted', resultRevision: args.result_revision,
+          resultDigest: args.result_digest, ...args.note ? { note: args.note } : {} }), 'accepted')
+        const updated = engine.report(ticket.id, { state: 'ready', summary: args.note ?? 'Accepted the worker result.' })
+        return { ticket_id: updated.id, approved: 'final' as const, open: liveTicket(updated) }
+      },
+    }),
+    tool({
+      name: 'superagent_ticket_reopen',
+      description: 'Send a team Ticket back for another pass. The gateway review is changes_requested, then the same job continues. The Ticket stays open.',
+      schema: z.object({ ticket_id: TicketId, feedback: z.string().trim().min(1).max(4000),
+        issues: z.array(z.string().trim().min(1).max(500)).max(32).optional() }).strict(),
+      execute: async args => {
+        const ticket = requireOwned(host, args.ticket_id)
+        const jobId = jobIdOf(ticket)
+        if (!jobId) throw new UserError('delegationMissing')
+        const summary = [args.feedback, ...(args.issues ?? [])].join('\n')
+        await reviewed(gateway.executionReview({ jobId, reviewStatus: 'changes_requested', note: summary }), 'changes_requested')
+        await gateway.executionContinue(jobId)
+        const updated = engine.report(ticket.id, { state: 'progress', summary })
+        return { ticket_id: updated.id, open: liveTicket(updated), state: latestAssignment(updated)?.report?.state }
+      },
+    }),
+    tool({
+      name: 'superagent_ticket_stop_or_escalate',
+      description: 'Stop a team Ticket that has gone out of bounds, or escalate a dual-key proposal to a person. Escalate writes the question onto the Ticket. It never approves the proposal.',
+      schema: z.object({ ticket_id: TicketId, action: z.enum(['stop', 'escalate']), reason: z.string().trim().min(1).max(4000),
+        approval_id: z.string().trim().min(1).max(200).optional(),
+        proposal_kind: z.enum(['eval_change', 'permission_escalation', 'promote_formal']).optional() }).strict(),
+      execute: async args => {
+        const ticket = requireOwned(host, args.ticket_id)
+        if (args.action === 'escalate') {
+          const summary = args.proposal_kind ? `${args.proposal_kind}: ${args.reason}` : args.reason
+          const updated = engine.report(ticket.id, { state: 'blocked', summary, question: args.reason })
+          return { ticket_id: updated.id, action: 'escalate' as const, attention: updated.attention?.question ?? null }
+        }
+        const updated = engine.stopTicket(ticket.id, args.reason)
+        if (args.approval_id) await gateway.processAnswer({ approvalId: args.approval_id, outcome: 'rejected', stopTask: true, note: args.reason })
+        const jobId = jobIdOf(ticket)
+        if (jobId) await gateway.executionCancel(jobId)
+        return { ticket_id: updated.id, action: 'stop' as const, open: liveTicket(updated) }
+      },
+    }),
+    tool({
+      name: COMPANION_NOTE_TOOL,
+      description: 'Queue an improvement note to your companion Session. It waits until the companion is free. It does not steer or interrupt your turn.',
+      schema: z.object({ summary: z.string().trim().min(1).max(4000),
+        evidence: z.object({ ticket_id: TicketId.optional(), job_id: z.string().trim().min(1).max(200).optional(),
+          url: z.string().trim().min(1).max(2000).optional() }).strict().optional(),
+        category: z.enum(['solution', 'check', 'rubric', 'role']).optional() }).strict(),
+      execute: async args => {
+        if (!host.superagent.companionRoleId?.trim()) throw new UserError('companionMissing')
+        const sessionId = `superagent-companion-${host.superagent.id}`
+        const lines = [`Companion note (${args.category ?? 'note'})`, args.summary]
+        const evidence = args.evidence
+        if (evidence?.ticket_id) lines.push(`ticket: ${evidence.ticket_id}`)
+        if (evidence?.job_id) lines.push(`job: ${evidence.job_id}`)
+        if (evidence?.url) lines.push(`url: ${evidence.url}`)
+        const text = lines.join('\n')
+        if (host.deliver) {
+          await host.deliver.prompt(sessionId, `companion-note:${host.superagent.id}:${key(text)}`, text, 'queue')
+        } else {
+          await gateway.sessionMessageSend({ sessionId, text, deliveryMode: 'queue', summary: args.summary,
+            ...evidence?.ticket_id || evidence?.job_id ? { correlation: { ...evidence.ticket_id ? { ticket_id: evidence.ticket_id } : {},
+              ...evidence.job_id ? { job_id: evidence.job_id } : {} } } : {} })
+        }
+        return { queued: true, session_id: sessionId, delivery_mode: 'queue' as const }
+      },
+    }),
+  ]
+}

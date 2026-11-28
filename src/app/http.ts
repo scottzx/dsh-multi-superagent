@@ -12,6 +12,8 @@ import { policyVersion } from '../policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 import { HUMAN_ID, UserError, superagentActive, type EngineForPeople, type EngineForTeamPanel, type Superagent, type Ticket } from '../core/index.ts'
+import { KV } from '../kv.ts'
+import { assignRoleIds } from './companion.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import type { DshExecutor } from '../executor/dsh.ts'
 import type { Health } from '../sources/host.ts'
@@ -63,6 +65,8 @@ export interface HttpHost {
   requestPass(): void
   /** Provision a specialist's workspace brief and DSH Session so it can open and receive messages immediately. */
   ensureSuperagentSession?(superagent: Superagent): Promise<void>
+  /** Open the specialist's companion Session when `companionRoleId` is set. */
+  ensureCompanionSession?(superagent: Superagent): Promise<void>
   /** Unified direct-first team message delivery facade shared across HTTP and MCP callers. */
   readonly delivery?: TeamMessageDelivery
   models(): Promise<ModelCatalog>
@@ -215,6 +219,14 @@ function routes(runtime: HttpHost): Routes {
     'GET tickets/:id': ({ params }) => ticketPage(runtime, params.id),
     'POST tickets/:id/retry': ({ params }) => { const id = ticket(params.id); runtime.engine.retryTicket(id); return { retried: true } },
     'POST tickets/:id/stop': ({ params }) => { const id = ticket(params.id); runtime.engine.stopTicket(id); return { stopped: true } },
+    'POST tickets/:id/archive': async ({ params, body }) => {
+      const id = ticket(params.id)
+      const { archived } = z.object({ archived: z.boolean() }).parse(await body())
+      const current = store.get(KV.ui.archivedWorkers) ?? []
+      const next = archived ? [...new Set([...current, id])] : current.filter(item => item !== id)
+      store.set(KV.ui.archivedWorkers, next)
+      return { ticketId: id, archived }
+    },
     'GET teams': () => teamList(store),
     'GET teams/:id': ({ params }) => {
       const detail = teamDetail(store, params.id)
@@ -355,12 +367,19 @@ function routes(runtime: HttpHost): Routes {
       const args = z.object({ id: z.string().trim().min(1).max(200), name: z.string().trim().min(1).max(160),
         capabilities: z.array(z.string().trim().min(1).max(200)).max(16).optional(), persona: z.string().trim().min(1).max(4000).optional(),
         directory: z.string().trim().min(1).max(1000).optional(), repository: z.string().trim().max(200).optional(),
-        feishuCli: z.string().trim().max(1000).optional() }).parse(await body())
-      const superagent = runtime.engine.addSuperagent({ id: args.id, name: args.name, role: 'specialist', createdAt: '',
+        feishuCli: z.string().trim().max(1000).optional(),
+        acpRoleId: z.string().trim().min(1).max(200).optional(), companionRoleId: z.string().trim().min(1).max(200).optional() }).parse(await body())
+      let superagent = runtime.engine.addSuperagent({ id: args.id, name: args.name, role: 'specialist', createdAt: '',
         ...args.capabilities ? { capabilities: args.capabilities } : {}, ...args.persona ? { persona: args.persona } : {},
         ...args.directory ? { directory: args.directory } : {}, ...args.repository ? { repository: args.repository } : {},
-        ...args.feishuCli ? { feishuCli: args.feishuCli } : {} })
+        ...args.feishuCli ? { feishuCli: args.feishuCli } : {},
+        ...args.acpRoleId ? { acpRoleId: args.acpRoleId } : {}, ...args.companionRoleId ? { companionRoleId: args.companionRoleId } : {} })
+      if (args.acpRoleId !== undefined || args.companionRoleId !== undefined) {
+        superagent = assignRoleIds(superagent, { acpRoleId: args.acpRoleId, companionRoleId: args.companionRoleId })
+        store.team.superagents.save(superagent)
+      }
       await runtime.ensureSuperagentSession?.(superagent)
+      if (superagent.companionRoleId) await runtime.ensureCompanionSession?.(superagent)
       return { id: superagent.id }
     },
     'POST superagents/:id': async ({ params, body }) => {
@@ -368,16 +387,22 @@ function routes(runtime: HttpHost): Routes {
         capabilities: z.array(z.string().trim().min(1).max(200)).max(16).nullable().optional(),
         persona: z.string().trim().min(1).max(4000).nullable().optional(), directory: z.string().trim().min(1).max(1000).nullable().optional(),
         repository: z.string().trim().max(200).nullable().optional(), feishuCli: z.string().trim().max(1000).nullable().optional(),
+        acpRoleId: z.string().trim().min(1).max(200).nullable().optional(), companionRoleId: z.string().trim().min(1).max(200).nullable().optional(),
         disabled: z.boolean().optional() }).parse(await body())
       const before = store.team.superagents.get(params.id)?.feishuCli
-      const superagent = runtime.engine.updateSuperagent(params.id, { ...args.name !== undefined ? { name: args.name } : {},
+      let superagent = runtime.engine.updateSuperagent(params.id, { ...args.name !== undefined ? { name: args.name } : {},
         ...args.capabilities !== undefined ? { capabilities: args.capabilities } : {},
         ...args.persona !== undefined ? { persona: args.persona } : {},
         ...args.directory !== undefined ? { directory: args.directory ?? null } : {},
         ...args.repository !== undefined ? { repository: args.repository || null } : {},
         ...args.feishuCli !== undefined ? { feishuCli: args.feishuCli || null } : {},
         ...args.disabled === undefined ? {} : { disabled: args.disabled ? { at: new Date().toISOString(), by: 'panel' } : null } })
+      if (args.acpRoleId !== undefined || args.companionRoleId !== undefined) {
+        superagent = assignRoleIds(superagent, { acpRoleId: args.acpRoleId, companionRoleId: args.companionRoleId })
+        store.team.superagents.save(superagent)
+      }
       if (superagentActive(superagent)) await runtime.ensureSuperagentSession?.(superagent)
+      if (superagent.companionRoleId) await runtime.ensureCompanionSession?.(superagent)
       if (args.feishuCli !== undefined && (args.feishuCli || undefined) !== before) runtime.restart()
       return { id: superagent.id }
     },

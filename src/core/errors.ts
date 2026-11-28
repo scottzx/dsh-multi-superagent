@@ -66,6 +66,12 @@ export const USER_ERRORS = {
   outputsMissing: ['refused', 'A done task must report the deliverables it declared'],
   superagentDisabled: ['refused', 'This superagent is disabled; enable it before it can take a turn or a message'],
   subagentCannotSpawn: ['refused', 'A dynamically spawned subagent cannot spawn its own subagents'],
+  ticketNotYours: ['refused', 'This ticket is not a team ticket you delegated, and you are not in its open group'],
+  dualKeyBlocked: ['refused', 'A dual-key proposal is still open ({kind}). Do not approve it yourself; escalate it to a person with superagent_ticket_stop_or_escalate'],
+  reviewLockRequired: ['refused', 'Accepting a result needs result_revision and result_digest, so a newer submission is not overwritten'],
+  reviewConflict: ['refused', 'The gateway refused the review ({error}). The ticket was not advanced'],
+  delegationMissing: ['refused', 'This ticket has no delegation job to review on the gateway'],
+  companionMissing: ['refused', 'This superagent has no companion. Set companionRoleId before sending a note'],
 } as const satisfies Record<string, readonly ['missing' | 'refused', string]>
 export type UserErrorCode = keyof typeof USER_ERRORS
 

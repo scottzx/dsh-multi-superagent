@@ -360,6 +360,13 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     return ticket.actions.retry ? { retried: true } : refuse(400, 'Only an open ticket can be retried, and only when its worker last reported failed or blocked and no person has sent a message since, or when delivering an Input to its worker failed',
       { code: 'notRetryable', values: {} })
   } },
+  'POST tickets/:id/archive': { body: true, answer: ({ params, body }) => {
+    const known = server.superagents.superagents.some(row => row.workers?.some(worker => worker.ticketId === params.id))
+    if (!known) return refuse(404, 'Ticket not found')
+    server.superagents = { superagents: server.superagents.superagents.map(row => ({ ...row,
+      ...row.workers ? { workers: row.workers.map(worker => worker.ticketId === params.id ? { ...worker, archived: body.archived } : worker) } : {} })) }
+    return { ticketId: params.id, archived: body.archived }
+  } },
   'POST tickets/:id/stop': { answer: ({ params }) => {
     if (!ticketOf(params.id)) return refuse(404, 'Ticket not found')
     server.tickets.open = []; server.person = server.person.filter(ticket => ticket.id !== params.id)
@@ -433,7 +440,9 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     server.superagents = { superagents: [...server.superagents.superagents, { id: body.id, name: body.name, role: 'specialist',
       ...body.capabilities ? { capabilities: body.capabilities } : {}, ...body.persona ? { persona: body.persona } : {},
       ...body.directory ? { directory: body.directory } : {}, ...body.repository ? { repository: body.repository } : {},
-      ...body.feishuCli ? { feishuCli: body.feishuCli } : {} }] }
+      ...body.feishuCli ? { feishuCli: body.feishuCli } : {},
+      ...body.acpRoleId ? { acpRoleId: body.acpRoleId } : {},
+      ...body.companionRoleId ? { companionRoleId: body.companionRoleId, companionSessionId: `superagent-companion-${body.id}` } : {} }] }
     return { id: body.id }
   } },
   'POST superagents/:id': { body: true, answer: ({ params, body }) => {
@@ -445,6 +454,9 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
         ...body.directory !== undefined ? { directory: body.directory ?? undefined } : {},
         ...body.repository !== undefined ? { repository: body.repository ?? undefined } : {},
         ...body.feishuCli !== undefined ? { feishuCli: body.feishuCli ?? undefined } : {},
+        ...body.acpRoleId !== undefined ? { acpRoleId: body.acpRoleId ?? undefined } : {},
+        ...body.companionRoleId !== undefined ? { companionRoleId: body.companionRoleId ?? undefined,
+          companionSessionId: body.companionRoleId ? `superagent-companion-${params.id}` : undefined } : {},
         ...body.disabled === undefined ? {} : { disabled: body.disabled ? { at: '2026-09-23T00:00:00Z', by: 'panel' } : undefined } }
       return next
     }) }

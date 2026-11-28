@@ -79,6 +79,85 @@ function requested(status: StatusSource | undefined, id: string | undefined): bo
   return kind !== undefined && REQUESTS.has(kind)
 }
 
+function lamp(stage: string): Presence {
+  if (stage === 'ended') return 'done'
+  if (stage === 'idle') return 'idle'
+  if (stage === 'working' || stage === 'queued') return 'working'
+  return 'request'
+}
+
+function SpecialistBranch({ member, presence, active, disabled, label, onOpen, onOpenSession, onArchive }: {
+  member: SuperagentRow
+  presence: Presence
+  active: boolean
+  disabled: boolean
+  label: string
+  onOpen: () => void
+  onOpenSession: (sessionId: string) => void
+  onArchive: (ticketId: string, archived: boolean) => void
+}) {
+  const { t } = usePanel()
+  const workers = member.workers ?? []
+  const visible = workers.filter(worker => !worker.archived)
+  const archived = workers.filter(worker => worker.archived)
+  const children = !!member.companionSessionId || workers.length > 0
+  const [open, setOpen] = useState(true)
+  const [showArchived, setShowArchived] = useState(false)
+  const row = <button type="button" className="dt-roster-row" data-active={active ? 'true' : undefined} disabled={disabled} onClick={onOpen}>
+    <Avatar name={member.name} id={member.id} presence={presence} label={label} />
+    <span className="dt-roster-copy">
+      <span className="dt-roster-name">
+        <span>{member.name}</span>
+        {member.builtin && <span className="dt-roster-pill">{t('rosterBuiltin')}</span>}
+      </span>
+      <span className="dt-roster-role">{disabled ? t('superagentDisabled') : label}</span>
+    </span>
+  </button>
+  if (!children) return <li>{row}</li>
+  return <li className="dt-roster-branch">
+    <div className="dt-roster-line">
+      <button type="button" className="dt-roster-twist" aria-expanded={open} aria-label={open ? t('rosterCollapse') : t('rosterExpand')}
+        onClick={() => setOpen(value => !value)}>{open ? '▾' : '▸'}</button>
+      {row}
+    </div>
+    {open && <ul className="dt-roster-children">
+      {member.companionSessionId && <li>
+        <button type="button" className="dt-roster-row dt-roster-child" onClick={() => onOpenSession(member.companionSessionId!)}>
+          <span className="dt-roster-copy">
+            <span className="dt-roster-name">{t('rosterCompanion')}</span>
+            <span className="dt-roster-role">{member.name}</span>
+          </span>
+        </button>
+      </li>}
+      {visible.map(worker => <li key={worker.ticketId} className="dt-roster-worker">
+        <button type="button" className="dt-roster-row dt-roster-child" disabled={!worker.sessionId}
+          onClick={() => { if (worker.sessionId) onOpenSession(worker.sessionId) }}>
+          <span className="dt-roster-lamp" data-state={lamp(worker.stage)} title={worker.stage} />
+          <span className="dt-roster-copy">
+            <span className="dt-roster-name"><span>{worker.title}</span></span>
+            <span className="dt-roster-role">{worker.executor ? `${worker.stage} · ${worker.executor}` : worker.stage}</span>
+          </span>
+        </button>
+        <button type="button" className="dt-roster-archive" aria-label={t('rosterArchive')} onClick={() => onArchive(worker.ticketId, true)}>{t('rosterArchive')}</button>
+      </li>)}
+      {archived.length > 0 && <li>
+        <button type="button" className="dt-roster-archived" aria-expanded={showArchived} onClick={() => setShowArchived(value => !value)}>
+          {t('rosterArchived', { count: archived.length })}
+        </button>
+        {showArchived && <ul className="dt-roster-children">
+          {archived.map(worker => <li key={worker.ticketId} className="dt-roster-worker">
+            <button type="button" className="dt-roster-row dt-roster-child" disabled={!worker.sessionId}
+              onClick={() => { if (worker.sessionId) onOpenSession(worker.sessionId) }}>
+              <span className="dt-roster-copy"><span className="dt-roster-name"><span>{worker.title}</span></span></span>
+            </button>
+            <button type="button" className="dt-roster-archive" aria-label={t('rosterUnarchive')} onClick={() => onArchive(worker.ticketId, false)}>{t('rosterUnarchive')}</button>
+          </li>)}
+        </ul>}
+      </li>}
+    </ul>}
+  </li>
+}
+
 function useTick(source: { subscribe(listener: () => void): () => void } | undefined): void {
   const [, bump] = useState(0)
   useEffect(() => typeof source?.subscribe === 'function' ? source.subscribe(() => bump(value => value + 1)) : undefined, [source])
@@ -133,6 +212,17 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       notify(error instanceof SessionNavigationError ? t('rosterOpenFailed') : error instanceof Error ? error.message : t('rosterOpenFailed'))
     })
   }
+  const openAny = (id: string) => {
+    void openSession(id).catch((error: unknown) => {
+      notify(error instanceof SessionNavigationError ? t('rosterOpenFailed') : error instanceof Error ? error.message : t('rosterOpenFailed'))
+    })
+  }
+  const archive = async (ticketId: string, archived: boolean) => {
+    try {
+      await call('POST tickets/:id/archive', { id: ticketId, body: { archived } })
+      await list.reload()
+    } catch (error) { notify(errorText(error)) }
+  }
   const openGroupChat = (teamId: string) => {
     if (openGroup) { requestGroupChat(teamId); openGroup(teamId) }
     else { requestTeam(teamId); openTeam?.() }
@@ -184,19 +274,8 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       const id = sessionId(member)
       const value = presence[id] ?? 'idle'
       const active = inConversation && (rowOf(sessions, id)?.retainedBy?.mainView ?? 0) > 0
-      return <li key={member.id}>
-        <button type="button" className="dt-roster-row" data-active={active ? 'true' : undefined}
-          disabled={!!member.disabled} onClick={() => openMember(member)}>
-          <Avatar name={member.name} id={member.id} presence={value} label={label(value)} />
-          <span className="dt-roster-copy">
-            <span className="dt-roster-name">
-              <span>{member.name}</span>
-              {member.builtin && <span className="dt-roster-pill">{t('rosterBuiltin')}</span>}
-            </span>
-            <span className="dt-roster-role">{member.disabled ? t('superagentDisabled') : label(value)}</span>
-          </span>
-        </button>
-      </li>
+      return <SpecialistBranch key={member.id} member={member} presence={value} active={active} disabled={!!member.disabled}
+        label={label(value)} onOpen={() => openMember(member)} onOpenSession={openAny} onArchive={(ticketId, archived) => { void archive(ticketId, archived) }} />
     })}</ul> : <p className="dt-roster-empty">{t('rosterEmpty')}</p>}
     <div className="dt-roster-head dt-roster-head-gap">
       <span className="dt-roster-head-title">{t('rosterGroups')}<span className="dt-roster-count">{groups.length}</span></span>

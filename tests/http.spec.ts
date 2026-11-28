@@ -1,11 +1,16 @@
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { z } from 'zod'
 import { registerHttp } from '../src/app/http.ts'
-import { Engine, ALL_HANDS_ID, MemoryRepositories, type Policy } from '../src/core/index.ts'
+import { Engine, ALL_HANDS_ID, MemoryRepositories, type Policy, type Superagent } from '../src/core/index.ts'
 import { PromptConflict } from '../src/app/prompts.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
 import type { HttpHost } from '../src/app/http.ts'
 import { SettingsSchema } from '../src/policy.ts'
+import { Store } from '../src/app/store.ts'
+import { KV } from '../src/kv.ts'
 import { SetupError } from '../src/setup.ts'
 
 type Handler = (req: unknown, res: unknown) => Promise<void>
@@ -330,4 +335,43 @@ it('serves specialist 1:1 direct session messages and rejects unknown or human t
     ],
   })
   expect(calls).toEqual([{ sessionId: 'superagent-alice', options: { after: '2026-11-24T03:00:00.000Z', limit: 25 } }])
+})
+
+it('archives a ticket in the sidebar list without ending it, and stores companion role ids', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'dsh-superagent-http-'))
+  const store = new Store(join(directory, 'orchestrator.sqlite'))
+  const at = '2026-09-23T00:00:00.000Z'
+  store.tickets.save({ id: 't1', title: 't1', decisionId: '', channels: [], undelivered: [], createdAt: at, updatedAt: at,
+    mandate: { strength: 'explicit', policyVersion: 'v', basis: { via: 'listed' }, actor: { source: 'team', id: 'pm' }, scope: '' },
+    origin: { triggerId: '', triggerIds: [] }, inputs: [], assignments: [] })
+  const companions: string[] = []
+  const call = serve({
+    store,
+    engine: {
+      addSuperagent: (value: Superagent) => { const next = { ...value, createdAt: at }; store.team.superagents.save(next); return next },
+      updateSuperagent: (id: string, change: { name?: string }) => {
+        const current = store.team.superagents.get(id)!
+        const next = { ...current, ...change.name !== undefined ? { name: change.name } : {} }
+        store.team.superagents.save(next)
+        return next
+      },
+    },
+    ensureSuperagentSession: async () => {},
+    ensureCompanionSession: async (superagent: Superagent) => { companions.push(`${superagent.id}:${superagent.companionRoleId}`) },
+  })
+  expect(await call('POST', 'tickets/missing/archive', { archived: true })).toEqual({ status: 404, body: { error: 'Ticket not found' } })
+  expect(await call('POST', 'tickets/t1/archive', { archived: true })).toEqual({ status: 200, body: { ticketId: 't1', archived: true } })
+  expect(store.get(KV.ui.archivedWorkers)).toEqual(['t1'])
+  expect(store.tickets.get('t1')?.ended).toBeUndefined()
+  expect(await call('POST', 'tickets/t1/archive', { archived: false })).toEqual({ status: 200, body: { ticketId: 't1', archived: false } })
+  expect(store.get(KV.ui.archivedWorkers)).toEqual([])
+  expect(await call('POST', 'superagents', { id: 'pm', name: 'PM', acpRoleId: 'builder', companionRoleId: 'norms' })).toMatchObject({ status: 200, body: { id: 'pm' } })
+  expect(store.team.superagents.get('pm')).toMatchObject({ acpRoleId: 'builder', companionRoleId: 'norms' })
+  expect(companions).toEqual(['pm:norms'])
+  expect(await call('POST', 'superagents/pm', { companionRoleId: null })).toMatchObject({ status: 200 })
+  expect(store.team.superagents.get('pm')?.companionRoleId).toBeUndefined()
+  expect(store.team.superagents.get('pm')?.acpRoleId).toBe('builder')
+  expect(companions).toEqual(['pm:norms'])
+  store.close()
+  rmSync(directory, { recursive: true, force: true })
 })

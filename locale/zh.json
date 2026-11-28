@@ -2,5 +2,11 @@
   "meta": {
     "title": "Superagent",
     "description": "监听单个 GitHub 仓库，把获授权的请求转为 Ticket，并在各自的 DSH 会话中执行。"
-  }
+  },
+  "rosterCompanion": "伴生助理",
+  "rosterExpand": "展开",
+  "rosterCollapse": "收起",
+  "rosterArchive": "归档",
+  "rosterUnarchive": "取消归档",
+  "rosterArchived": "已归档 {count} 条（点击展开）"
 }

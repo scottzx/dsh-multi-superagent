@@ -862,6 +862,7 @@ it('reports each setup problem where the operator fixes it, and checks the agent
   answers = valid
   const optional = await restart({}, { github: { repository: '' } })
   await optional.ready
+  expect(optional.setupProblem).toBeUndefined()
   expect(optional.configured()).toBe(true)
   expect(optional.deployment.repository).toBe('')
   // A broken Feishu bot leaves Feishu out and says why; GitHub work goes on.

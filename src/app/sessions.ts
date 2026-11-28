@@ -7,6 +7,8 @@ import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { dirname } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, superagentActive, type Superagent, type Ticket } from '../core/index.ts'
+import { companionPrompt, pmOfCompanionSession } from './companion.ts'
+import { COACH_TOOL_NAMES, COMPANION_NOTE_TOOL } from './tools/coach.ts'
 import { mandateInstructions, superagentOfSession, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
@@ -64,9 +66,35 @@ const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash
 /** What the main Session (Bob) is told if anything attempts a local execution tool outside his orchestration/dispatch tools. */
 const DISPATCH_ONLY = 'Bob has no execution tools; dispatch work through a ticket or a superagent group instead of running commands or reading files directly.'
 
-/** The tools a superagent may use with no task of its own: answering a message it was mentioned in, and reading the team. */
+/** The tools a superagent may use with no task of its own: answering a message it was mentioned in, reading the team, and queueing a companion note. */
 const TALK_TOOLS = new Set(['superagent_team_message', 'superagent_team_read', 'superagent_team_add_member',
-  'superagent_team_remove_member', 'superagent_team_spawn_subagent', 'superagent_team_propose', 'superagent_team_dispatch'])
+  'superagent_team_remove_member', 'superagent_team_spawn_subagent', 'superagent_team_propose', 'superagent_team_dispatch',
+  COMPANION_NOTE_TOOL])
+/** Read-only tools for a companion Session. It does not get a shell or file writes. */
+const COMPANION_TOOLS = ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'skill']
+const COACH_TOOLS = new Set<string>(COACH_TOOL_NAMES)
+const SUPERAGENT_DISABLED = 'This superagent is disabled; new work waits until it is enabled'
+const SUPERAGENT_IDLE = 'No team task is running; new work needs a task the group owner proposed and dispatched. Answer a message with superagent_team_message.'
+
+/**
+ * Whether `superagentId` still has an open team Ticket it delegated. A `waiting` team task does not clear this:
+ * the specialist can still approve that Ticket after its own turn has ended.
+ */
+export function hasOpenDelegatedTicket(tickets: readonly Ticket[], superagentId: string): boolean {
+  return tickets.some(ticket => liveTicket(ticket) && ticket.mandate.basis.via === 'team' && ticket.mandate.basis.delegator === superagentId)
+}
+
+/**
+ * Why a superagent tool call is refused, or undefined when it may run.
+ * Coach tools stay available while a delegated Ticket is open, even if the team task already reported `waiting`.
+ * Bash, write, and edit do not: those still need a running team task.
+ */
+export function superagentToolGuard(input: { member: Pick<Superagent, 'disabled'> | undefined; tool: string; working: boolean; openDelegated: boolean }): string | undefined {
+  if (!input.member || !superagentActive(input.member)) return SUPERAGENT_DISABLED
+  if (input.working || TALK_TOOLS.has(input.tool)) return undefined
+  if (COACH_TOOLS.has(input.tool) && input.openDelegated) return undefined
+  return SUPERAGENT_IDLE
+}
 /**
  * Creates and decorates orchestrator and worker DSH `Agent` sessions with role models, system prompt sections from `Prompts`, runtime skills, and restricted tool sets.
  * `Runtime`, `DshExecutor`, `MasterAssessor`, `Settings`, and management routes/tools use it to ensure sessions, deliver deduplicated messages via `AgentDelivery`, and process ordered `relay` and `notice` effects.
@@ -106,9 +134,11 @@ export class Sessions {
     ctx.inject(['agentPresets'], child => {
       child.on('agent-preset/selected', (sessionId, preset) => {
         const ticketId = ticketOfSession(sessionId), superagentId = superagentOfSession(sessionId), agent = ctx.agents.get(sessionId as SessionId)
+        const companion = pmOfCompanionSession(sessionId)
         const ours = sessionId === this.host.masterId ? ROUTER_PRESET
-          : ticketId && this.host.store.tickets.get(ticketId) ? WORKER_PRESET
-            : superagentId && this.host.store.team.superagents.get(superagentId) ? SUPERAGENT_PRESET : undefined
+          : companion ? SUPERAGENT_PRESET
+            : ticketId && this.host.store.tickets.get(ticketId) ? WORKER_PRESET
+              : superagentId && this.host.store.team.superagents.get(superagentId) ? SUPERAGENT_PRESET : undefined
         if (!ours || preset === ours || !agent) return
         const presets = child.get('agentPresets') as { select(agent: Agent, preset: string): Promise<string> }
         presets.select(agent, ours).catch(() => {})
@@ -119,14 +149,14 @@ export class Sessions {
     })
   }
   /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` permissions, and renames it to `title`. */
-  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker' | 'superagent'): Promise<Agent> {
+  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker' | 'superagent' | 'companion'): Promise<Agent> {
     const ctx = this.ctx
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
     if ('error' in result && result.error.code === 'session/not-found') {
       const workspace = await ctx.workspaceRegistry.create(cwd)
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
       await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
-        agentPreset: role === 'worker' ? WORKER_PRESET : role === 'superagent' ? SUPERAGENT_PRESET : ROUTER_PRESET })
+        agentPreset: role === 'worker' ? WORKER_PRESET : role === 'orchestrator' ? ROUTER_PRESET : SUPERAGENT_PRESET })
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }
     if ('error' in result) throw result.error
@@ -286,6 +316,8 @@ export class Sessions {
   }
   private async decorate(agent: Agent): Promise<void> {
     if (this.bindings.has(agent)) return
+    const companionPm = pmOfCompanionSession(agent.id)
+    if (companionPm) { this.decorateCompanion(agent, companionPm); return }
     const host = this.host
     const master = agent.id === host.masterId
     const ticket = master ? undefined : this.ticketOf(agent)
@@ -380,17 +412,28 @@ export class Sessions {
     const present = (name: string) => agent.ctx.tools.get(name) !== undefined || agent.ctx.tools.get(name, parent) !== undefined
     const allow = [...WORK_TOOLS, 'superagent_team_report', 'superagent_team_message', 'superagent_team_read', 'superagent_delegate',
       'superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent', 'superagent_team_propose',
-      'superagent_team_dispatch'].filter(present)
+      'superagent_team_dispatch', ...COACH_TOOL_NAMES, COMPANION_NOTE_TOOL].filter(present)
     return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution => {
-      const member = store.team.superagents.get(superagentId)
-      if (!member || !superagentActive(member)) return 'This superagent is disabled; new work waits until it is enabled'
       const working = store.team.teams.list().some(team => store.team.tasks.list(team.id)
         .some(task => task.assigneeId === superagentId && task.state === 'working' && task.turn && task.turn.state !== 'ended'))
-      // Talk needs no task: an idle member still answers a message it was mentioned in, and reads the team, but can only
-      // delegate while it has a task of its own.
-      if (working || TALK_TOOLS.has(execution.name)) return undefined
-      return 'No team task is running; new work needs a task the group owner proposed and dispatched. Answer a message with superagent_team_message.'
+      // Talk needs no task. Coach tools need an open delegated Ticket, which survives a team task that already reported waiting.
+      // A shell or a file write still needs the team task itself.
+      return superagentToolGuard({ member: store.team.superagents.get(superagentId), tool: execution.name, working,
+        openDelegated: hasOpenDelegatedTicket(store.tickets.list(), superagentId) })
     })]
+  }
+  /** A companion Session: a norms prompt, and read-only tools. It is not a superagent and it is not a worker. */
+  private decorateCompanion(agent: Agent, pmId: string): void {
+    const binding: SessionBinding = { disposers: [] }
+    this.bindings.set(agent, binding)
+    this.retryHealth.restore(agent.id, agent.session.snapshotEvents())
+    if (agent.status === 'idle') this.retryHealth.clear(agent.id)
+    this.updateModelHealth()
+    binding.disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-superagent-companion', order: 9999, interpolate: false,
+      text: () => companionPrompt(this.host.store.team.superagents.get(pmId)) }))
+    const parent = scopeParentOf(agent)
+    const allow = COMPANION_TOOLS.filter(name => agent.ctx.tools.get(name) !== undefined || agent.ctx.tools.get(name, parent) !== undefined)
+    binding.disposers.push(agent.ctx.tools.restrict({ allow }))
   }
   /**
    * A subagent of an Executor Session, or of one of its subagents, which runs under DSH's `standard` preset with the worker's

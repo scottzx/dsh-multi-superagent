@@ -51,6 +51,8 @@ import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 import { Profiles } from './profiles.ts'
 import { superagentTools } from './tools/superagent.ts'
+import { companionSessionId, ensureCompanionSession } from './companion.ts'
+import { coachTools, HttpCoachGateway } from './tools/coach.ts'
 
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
@@ -127,16 +129,23 @@ export class Runtime extends Service implements SourceHost {
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
+      const gateway = new HttpCoachGateway()
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         tools: (agent, target) => target.superagent
-          ? superagentTools({
+          ? [...superagentTools({
               engine: this.toolHost.engine as unknown as Parameters<typeof superagentTools>[0]['engine'],
               store: this.toolHost.store,
               superagent: target.superagent,
               ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
-            })
+            }), ...coachTools({
+              superagent: target.superagent,
+              store,
+              engine: this.engine,
+              gateway,
+              deliver: { prompt: (sessionId, requestId, text, mode) => this.sessions.prompt(sessionId, requestId, text, mode) },
+            })]
           : target.ticket ? executorTools(this.toolHost, target.ticket) : mainTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
@@ -252,6 +261,11 @@ export class Runtime extends Service implements SourceHost {
     const workspace = superagentWorkspace(superagent, this.machine.stateDir)
     await this.sessions.ensure(superagentSessionId(superagent.id), workspace, superagent.name, 'superagent')
   }
+  /** Open the specialist's companion Session when one was configured. It is not added to the team. */
+  async ensureCompanionSession(superagent: Superagent): Promise<void> {
+    if (!this.configured() || this.closing()) return
+    await ensureCompanionSession(superagent, this.sessions, this.machine.stateDir)
+  }
   private closing(): boolean { return this.closingFlag }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
   private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
@@ -279,6 +293,10 @@ export class Runtime extends Service implements SourceHost {
       try { await this.ensureSuperagentSession(superagent) } catch (error) {
         this.ctx.logger.warn('dsh-superagent could not initialize superagent %s session: %s', superagent.id, String(error))
       }
+      if (!superagent.companionRoleId) continue
+      try { await this.ensureCompanionSession(superagent) } catch (error) {
+        this.ctx.logger.warn('dsh-superagent could not initialize companion of %s: %s', superagent.id, String(error))
+      }
     }
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
@@ -298,6 +316,7 @@ export class Runtime extends Service implements SourceHost {
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
       checkSetup: () => { setup.check() }, restart: () => { setup.restart() }, requestPass: () => { passes.request() },
       ensureSuperagentSession: superagent => runtime.ensureSuperagentSession(superagent),
+      ensureCompanionSession: superagent => runtime.ensureCompanionSession(superagent),
       delivery: runtime.delivery,
       models: () => this.ctx.sessionController.modelCatalog() }
   }
@@ -308,7 +327,8 @@ export class Runtime extends Service implements SourceHost {
     try {
       this.assessor.stop()
       const superagentIds = this.store.team.teams.list().flatMap(team => this.store.team.tasks.list(team.id).map(task => superagentSessionId(task.assigneeId)))
-      const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id)), ...superagentIds]
+      const companionIds = this.store.team.superagents.list().flatMap(superagent => superagent.companionRoleId ? [companionSessionId(superagent.id)] : [])
+      const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id)), ...superagentIds, ...companionIds]
       const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
       for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
       await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])

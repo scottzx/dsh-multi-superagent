@@ -36,6 +36,7 @@ export interface Api {
   'GET tickets/:id': { response: TicketPageView }
   'POST tickets/:id/retry': { response: { retried: true } }
   'POST tickets/:id/stop': { response: { stopped: true } }
+  'POST tickets/:id/archive': { body: { archived: boolean }; response: { ticketId: string; archived: boolean } }
   'GET teams': { response: TeamListView }
   'GET teams/:id': { response: TeamDetailView }
   'POST teams/:id/close': { body: { summary: string }; response: { closed: boolean } }
@@ -73,8 +74,8 @@ export interface Api {
   'GET superagents/:id/profile': { response: ProfileView }
   'PUT superagents/:id/agents-md': { body: AgentsMdWrite; response: ProfileView }
   'GET superagents/:id/skills/:name': { response: { name: string; content: string } }
-  'POST superagents': { body: { id: string; name: string; capabilities?: string[]; persona?: string; directory?: string; repository?: string; feishuCli?: string }; response: { id: string } }
-  'POST superagents/:id': { body: { name?: string; capabilities?: string[] | null; persona?: string | null; directory?: string | null; repository?: string | null; feishuCli?: string | null; disabled?: boolean }; response: { id: string } }
+  'POST superagents': { body: { id: string; name: string; capabilities?: string[]; persona?: string; directory?: string; repository?: string; feishuCli?: string; acpRoleId?: string; companionRoleId?: string }; response: { id: string } }
+  'POST superagents/:id': { body: { name?: string; capabilities?: string[] | null; persona?: string | null; directory?: string | null; repository?: string | null; feishuCli?: string | null; acpRoleId?: string | null; companionRoleId?: string | null; disabled?: boolean }; response: { id: string } }
   'POST executor/pause': { body: { paused: boolean }; response: { paused: boolean } }
   'PUT settings/:block': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }
   'GET policy/history': { response: HistoryView }

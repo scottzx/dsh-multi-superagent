@@ -32,3 +32,18 @@
 .dt-roster-presence[data-state='request'] { background: var(--dsw-alias-state-warn-primary, #c47b12); }
 .dt-roster-presence[data-state='working'] { background: var(--dsw-alias-brand-primary, #2f6feb); }
 .dt-roster-presence[data-state='done'] { background: var(--dsw-alias-state-success-primary, #1f8a4c); }
+.dt-roster-line { display: flex; align-items: stretch; gap: 2px; }
+.dt-roster-line > .dt-roster-row { width: auto; flex: 1; min-width: 0; }
+.dt-roster-twist { flex: none; width: 22px; border: 0; border-radius: 6px; background: none; padding: 0; color: var(--dsw-alias-label-tertiary); cursor: pointer; }
+.dt-roster-twist:hover { background: var(--dsw-alias-interactive-bg-hover); }
+.dt-roster-children { list-style: none; margin: 0 0 4px; padding: 0 0 0 18px; display: flex; flex-direction: column; gap: 2px; }
+.dt-roster-worker { display: flex; align-items: center; gap: 2px; }
+.dt-roster-worker > .dt-roster-row { width: auto; flex: 1; min-width: 0; }
+.dt-roster-lamp { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--dsw-alias-label-quaternary, #c5c5c5); }
+.dt-roster-lamp[data-state='request'] { background: var(--dsw-alias-state-warn-primary, #c47b12); }
+.dt-roster-lamp[data-state='working'] { background: var(--dsw-alias-brand-primary, #2f6feb); }
+.dt-roster-lamp[data-state='done'] { background: var(--dsw-alias-state-success-primary, #1f8a4c); }
+.dt-roster-archive { flex: none; border: 0; border-radius: 6px; background: none; padding: 4px 6px; font: inherit; font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-tertiary); cursor: pointer; }
+.dt-roster-archive:hover { color: var(--dsw-alias-label-primary); background: var(--dsw-alias-interactive-bg-hover); }
+.dt-roster-archived { width: 100%; border: 0; background: none; padding: 4px 8px; text-align: left; font: inherit; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); cursor: pointer; }
+.dt-roster-archived:hover { color: var(--dsw-alias-label-secondary); }

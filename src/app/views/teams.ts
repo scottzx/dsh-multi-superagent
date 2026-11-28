@@ -1,11 +1,28 @@
 /** Team views: the list of team conversations and one team's tasks and messages. */
-import type { Team, TeamMessage, TeamMessageKind, TeamTask, TeamTaskState } from '../../core/index.ts'
+import { latestAssignment, ticketStage, type Team, type TeamMessage, type TeamMessageKind, type TeamTask, type TeamTaskState, type Ticket } from '../../core/index.ts'
+import { companionSessionId } from '../companion.ts'
+import { KV } from '../../kv.ts'
 import type { Store } from '../store.ts'
 
+/** One temporary worker a specialist delegated, as the sidebar tree shows it. */
+export interface RosterWorkerRow {
+  ticketId: string
+  title: string
+  sessionId?: string
+  stage: string
+  executor?: 'dsh' | 'a2a'
+  archived: boolean
+  updatedAt: string
+}
 /** A superagent identity as the panel shows it. */
 export interface SuperagentRow { id: string; name: string; role: string; builtin?: boolean; /** Its bound project directory, when one was set. */ directory?: string;
   capabilities?: string[]; persona?: string; skills?: string[]; repository?: string; feishuCli?: string; disabled?: { at: string; by: string };
-  /** ACP role bound to this superagent, when one was set. */ acpRoleId?: string; /** Companion role bound to this superagent, when one was set. */ companionRoleId?: string }
+  /** ACP role bound to this superagent, when one was set. */ acpRoleId?: string; /** Companion role bound to this superagent, when one was set. */ companionRoleId?: string
+  /** Standing companion Session, when this specialist has a companion role. */
+  companionSessionId?: string
+  /** Team Tickets this specialist delegated, including ones the person archived in the sidebar. */
+  workers?: RosterWorkerRow[]
+}
 /** A team's tasks by state, for the list row's counts. */
 export interface TeamCounts { proposed: number; waiting: number; working: number; done: number; failed: number }
 /** A team as the panel lists it. */
@@ -71,14 +88,34 @@ export interface TeamDetailView { team: TeamSummary; tasks: TeamTaskRow[]; messa
 /** The superagent identity's display name, recognizing Bob (the HR orchestrator outside groups) and falling back to its id. */
 const name = (store: Store, id: string): string => store.team.superagents.get(id)?.name ?? (id === 'bob' ? 'Bob' : id)
 /** A superagent as the panel lists it, keeping only the fields it shows. */
+function workerStage(ticket: Ticket): string {
+  const stage = ticketStage(ticket)
+  return stage.stage === 'person' ? stage.action : stage.stage
+}
+/** Tickets this specialist delegated. `sessionId` prefers the delegation mirror, then the local worker Session. */
+function workersOf(store: Store, superagentId: string): RosterWorkerRow[] {
+  const archived = new Set(store.get(KV.ui.archivedWorkers) ?? [])
+  return store.tickets.list().flatMap(ticket => {
+    if (ticket.mandate.basis.via !== 'team' || ticket.mandate.basis.delegator !== superagentId) return []
+    const assignment = latestAssignment(ticket)
+    const mirrored = assignment?.delegation?.session_id
+    const executor = assignment?.executor ?? (assignment?.delegation ? 'a2a' as const : 'dsh' as const)
+    const sessionId = typeof mirrored === 'string' && mirrored.length > 0 ? mirrored : executor === 'a2a' ? undefined : `worker-${ticket.id}`
+    return [{ ticketId: ticket.id, title: ticket.title, ...sessionId ? { sessionId } : {}, stage: workerStage(ticket), executor,
+      archived: archived.has(ticket.id), updatedAt: ticket.updatedAt }]
+  }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
+}
 function superagentRow(store: Store, id: string): SuperagentRow {
   const superagent = store.team.superagents.get(id)
+  const workers = workersOf(store, id)
   return { id, name: name(store, id), role: superagent?.role ?? 'specialist', ...superagent?.builtin ? { builtin: true } : {},
     ...superagent?.directory ? { directory: superagent.directory } : {},
     ...superagent?.capabilities?.length ? { capabilities: superagent.capabilities } : {}, ...superagent?.persona ? { persona: superagent.persona } : {},
     ...superagent?.skills?.length ? { skills: superagent.skills } : {}, ...superagent?.repository ? { repository: superagent.repository } : {},
     ...superagent?.feishuCli ? { feishuCli: superagent.feishuCli } : {}, ...superagent?.disabled ? { disabled: superagent.disabled } : {},
-    ...superagent?.acpRoleId ? { acpRoleId: superagent.acpRoleId } : {}, ...superagent?.companionRoleId ? { companionRoleId: superagent.companionRoleId } : {} }
+    ...superagent?.acpRoleId ? { acpRoleId: superagent.acpRoleId } : {},
+    ...superagent?.companionRoleId ? { companionRoleId: superagent.companionRoleId, companionSessionId: companionSessionId(id) } : {},
+    ...workers.length ? { workers } : {} }
 }
 /** Every superagent identity, oldest first. */
 export function superagentList(store: Store): { superagents: SuperagentRow[] } {

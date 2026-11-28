@@ -1,8 +1,14 @@
+import type { ActorRef as GovernanceActorRef, DelegationMirror } from '@1agents/dreammate-network'
 import { join } from 'node:path'
 /** Domain model of a proactive agent: the concepts and their invariants, independent of any source, policy, or executor. */
 import type { ActorRef as GovernanceActorRef, DelegationMirror, LifecycleMode } from '@1agents/dreammate-network'
 export type { DelegationMirror, GovernanceActorRef, LifecycleMode }
 import type { Reason } from './reasons.ts'
+/**
+ * L0 actor (`kind` / `id` / `agent` / `session_id`). Not the Source-domain {@link ActorRef} above.
+ * Import it under this alias so the two never share a name.
+ */
+export type { GovernanceActorRef, DelegationMirror }
 
 /** Actor identity in the source's own vocabulary; Policy decides which actors may originate work on that Source. */
 export interface ActorRef { source: string; id: string }
@@ -295,6 +301,10 @@ export interface Assignment {
    * into a step before, the worker read.
    */
   idleAt?: string
+  /** Local DSH worker, or an A2A gateway execution. Absent means a local worker. */
+  executor?: 'dsh' | 'a2a'
+  /** Read-only mirror of an A2A delegation. Not an Execution. */
+  delegation?: DelegationMirror
 }
 
 export type TicketInput =
@@ -420,6 +430,10 @@ export interface Superagent {
   repository?: string
   /** This superagent's own Feishu bot CLI. Optional: a specialist without one uses the deployment bot, if there is one. */
   feishuCli?: string
+  /** Optional ACP role id. The core does not interpret it. */
+  acpRoleId?: string
+  /** Optional companion role. When set, a standing Session `superagent-companion-<id>` holds its norms. The core does not interpret it. */
+  companionRoleId?: string
   /** Present when this superagent was dynamically spawned by a group owner, preventing nested spawning. */
   spawnedBy?: { superagentId: string; teamId: string }
   /**
