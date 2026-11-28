@@ -35,9 +35,10 @@ export class Teams extends EnginePart {
 
   // Superagents and teams
 
-  /** Register a superagent identity. @throws UserError when the id is taken. */
+  /** Register a superagent identity. @throws UserError when the id is taken or reserved for a companion Session. */
   addSuperagent(superagent: Superagent): Superagent {
     const at = this.now()
+    if (clashesWithCompanion(superagent.id)) throw new UserError('companionIdReserved', { id: superagent.id })
     if (this.repo.team.superagents.get(superagent.id)) throw new UserError('superagentExists')
     const value = { ...superagent, createdAt: superagent.createdAt || at }
     this.repo.team.superagents.save(value)
@@ -843,6 +844,13 @@ export function inCycle(tasks: readonly TeamTask[]): Set<string> {
 
 /** The reason a team task failed, as a `Reason` the panel can word. */
 export const taskReason = (reason: string): Reason => ({ code: 'teamTaskFailed', values: { reason } })
+/**
+ * A specialist id must not start with `companion-`. Its Session would be `superagent-companion-…`,
+ * the same id as another specialist's companion Session.
+ */
+export function clashesWithCompanion(superagentId: string): boolean {
+  return superagentId.startsWith('companion-')
+}
 /** A change to a superagent: a field left out is kept, and `null` clears an optional one. */
 export interface SuperagentChange { name?: string; capabilities?: string[] | null; persona?: string | null;
   skills?: string[] | null; directory?: string | null; repository?: string | null; feishuCli?: string | null;

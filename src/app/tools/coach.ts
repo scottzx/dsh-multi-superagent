@@ -33,15 +33,15 @@ const CLOSED_PROPOSAL = new Set(['resolved', 'rejected', 'accepted', 'canceled',
 
 /** What the Coach asks the a2a-gateway. The default posts `{ method, params }` to `/invoke`. */
 export interface CoachGatewayPort {
-  executionGet(jobId: string): Promise<unknown>
-  approvalsList(jobId: string): Promise<unknown>
-  ticketGet(ticketId: string): Promise<unknown>
-  processAnswer(input: { approvalId: string; outcome: 'approved' | 'rejected'; stopTask?: boolean; note?: string }): Promise<unknown>
-  executionReview(input: { jobId: string; reviewStatus: 'accepted' | 'changes_requested'; resultRevision?: string; resultDigest?: string; note?: string }): Promise<unknown>
-  executionContinue(jobId: string): Promise<unknown>
-  executionCancel(jobId: string): Promise<unknown>
+  executionGet(jobId: string, originSessionId: string): Promise<unknown>
+  approvalsList(jobId: string, originSessionId: string): Promise<unknown>
+  ticketGet(ticketId: string, originSessionId: string): Promise<unknown>
+  processAnswer(input: { approvalId: string; outcome: 'approved' | 'rejected'; stopTask?: boolean; note?: string; originSessionId: string }): Promise<unknown>
+  executionReview(input: { jobId: string; reviewStatus: 'accepted' | 'changes_requested'; resultRevision?: string; resultDigest?: string; note?: string; originSessionId: string }): Promise<unknown>
+  executionContinue(jobId: string, originSessionId: string): Promise<unknown>
+  executionCancel(jobId: string, originSessionId: string): Promise<unknown>
   /** `deliveryMode` is only `queue`. A companion note must not steer. */
-  sessionMessageSend(input: { sessionId: string; text: string; deliveryMode: 'queue'; summary?: string; correlation?: { ticket_id?: string; job_id?: string } }): Promise<unknown>
+  sessionMessageSend(input: { sessionId: string; text: string; deliveryMode: 'queue'; summary?: string; correlation?: { ticket_id?: string; job_id?: string }; originSessionId: string }): Promise<unknown>
 }
 
 /** Local queue into a DSH Session. `mode` is only `queue` so a note cannot interrupt the specialist. */
@@ -69,28 +69,28 @@ export interface CoachToolsHost {
 }
 
 /**
- * HTTP client for the a2a-gateway `/invoke` entry. Each method name is the gateway method
- * (`execution_get`, `session_message_send`, …).
+ * HTTP client for the a2a-gateway `/invoke` entry. The body is only `{ method, params }` — no `service_id`.
+ * `originSessionId` and `jobId` use the camelCase the live gateway accepts.
  */
 export class HttpCoachGateway implements CoachGatewayPort {
   constructor(private readonly origin = COACH_GATEWAY_ORIGIN, private readonly fetchImpl: typeof fetch = fetch) {}
-  executionGet(jobId: string): Promise<unknown> { return this.invoke('execution_get', { job_id: jobId }) }
-  approvalsList(jobId: string): Promise<unknown> { return this.invoke('approvals_list', { job_id: jobId }) }
-  ticketGet(ticketId: string): Promise<unknown> { return this.invoke('ticket_get', { ticket_id: ticketId }) }
-  processAnswer(input: { approvalId: string; outcome: 'approved' | 'rejected'; stopTask?: boolean; note?: string }): Promise<unknown> {
-    return this.invoke('a2a_process_answer', { approval_id: input.approvalId, outcome: input.outcome,
-      ...input.stopTask ? { stop_task: true } : {}, ...input.note ? { note: input.note } : {} })
+  executionGet(jobId: string, originSessionId: string): Promise<unknown> { return this.invoke('execution_get', { originSessionId, jobId }) }
+  approvalsList(jobId: string, originSessionId: string): Promise<unknown> { return this.invoke('approvals_list', { originSessionId, jobId }) }
+  ticketGet(ticketId: string, originSessionId: string): Promise<unknown> { return this.invoke('ticket_get', { originSessionId, ticketId }) }
+  processAnswer(input: { approvalId: string; outcome: 'approved' | 'rejected'; stopTask?: boolean; note?: string; originSessionId: string }): Promise<unknown> {
+    return this.invoke('a2a_process_answer', { originSessionId: input.originSessionId, approvalId: input.approvalId, outcome: input.outcome,
+      ...input.stopTask ? { stopTask: true } : {}, ...input.note ? { note: input.note } : {} })
   }
-  executionReview(input: { jobId: string; reviewStatus: ReviewStatus; resultRevision?: string; resultDigest?: string; note?: string }): Promise<unknown> {
-    return this.invoke('execution_review', { job_id: input.jobId, review_status: input.reviewStatus,
-      ...input.resultRevision ? { result_revision: input.resultRevision } : {},
-      ...input.resultDigest ? { result_digest: input.resultDigest } : {},
+  executionReview(input: { jobId: string; reviewStatus: ReviewStatus; resultRevision?: string; resultDigest?: string; note?: string; originSessionId: string }): Promise<unknown> {
+    return this.invoke('execution_review', { originSessionId: input.originSessionId, jobId: input.jobId, reviewStatus: input.reviewStatus,
+      ...input.resultRevision ? { resultRevision: input.resultRevision } : {},
+      ...input.resultDigest ? { resultDigest: input.resultDigest } : {},
       ...input.note ? { note: input.note } : {} })
   }
-  executionContinue(jobId: string): Promise<unknown> { return this.invoke('execution_continue', { job_id: jobId }) }
-  executionCancel(jobId: string): Promise<unknown> { return this.invoke('execution_cancel', { job_id: jobId }) }
-  sessionMessageSend(input: { sessionId: string; text: string; deliveryMode: 'queue'; summary?: string; correlation?: { ticket_id?: string; job_id?: string } }): Promise<unknown> {
-    return this.invoke('session_message_send', { session_id: input.sessionId, text: input.text, delivery_mode: input.deliveryMode,
+  executionContinue(jobId: string, originSessionId: string): Promise<unknown> { return this.invoke('execution_continue', { originSessionId, jobId }) }
+  executionCancel(jobId: string, originSessionId: string): Promise<unknown> { return this.invoke('execution_cancel', { originSessionId, jobId }) }
+  sessionMessageSend(input: { sessionId: string; text: string; deliveryMode: 'queue'; summary?: string; correlation?: { ticket_id?: string; job_id?: string }; originSessionId: string }): Promise<unknown> {
+    return this.invoke('session_message_send', { originSessionId: input.originSessionId, sessionId: input.sessionId, text: input.text, deliveryMode: input.deliveryMode,
       ...input.summary ? { summary: input.summary } : {},
       ...input.correlation ? { correlation: input.correlation } : {} })
   }
@@ -116,11 +116,28 @@ function record(value: unknown): Record<string, unknown> | undefined {
 }
 interface ProposalScan { proposals: { kind: string; status?: string; id?: string }[]; unrecognized: boolean }
 /** A proposal the gateway did not shape as a known kind is not skipped: the caller must fail closed. */
-function proposalsOf(value: unknown): ProposalScan {
+const PROPOSAL_LISTS = ['proposals', 'pending_proposals', 'approvals', 'pending_approvals', 'requests'] as const
+/** An approvals payload may be the array itself or `{ approvals | proposals: [...] }`. Both are scanned. */
+function proposalItems(value: unknown): { items: unknown[]; unrecognized: boolean } | undefined {
+  if (Array.isArray(value)) return { items: value, unrecognized: false }
   const row = record(value)
-  const list = row?.proposals ?? row?.pending_proposals
-  if (list === undefined) return { proposals: [], unrecognized: false }
-  if (!Array.isArray(list)) return { proposals: [], unrecognized: true }
+  if (!row) return undefined
+  const items: unknown[] = []
+  let present = false
+  let unrecognized = false
+  for (const key of PROPOSAL_LISTS) {
+    if (row[key] === undefined) continue
+    present = true
+    if (!Array.isArray(row[key])) unrecognized = true
+    else items.push(...row[key])
+  }
+  return present ? { items, unrecognized } : undefined
+}
+function proposalsOf(value: unknown): ProposalScan {
+  const found = proposalItems(value)
+  if (!found) return { proposals: [], unrecognized: false }
+  if (found.unrecognized) return { proposals: [], unrecognized: true }
+  const list = found.items
   const proposals: ProposalScan['proposals'] = []
   let unrecognized = false
   for (const item of list) {
@@ -139,7 +156,8 @@ function proposalsOf(value: unknown): ProposalScan {
   return { proposals, unrecognized }
 }
 function countOf(value: unknown): number {
-  const count = record(value)?.pending_proposal_count
+  if (Array.isArray(value)) return value.reduce<number>((max, item) => Math.max(max, countOf(item)), 0)
+  const count = record(value)?.pending_proposal_count ?? record(value)?.pendingProposalCount
   return typeof count === 'number' && Number.isFinite(count) ? count : 0
 }
 /** Open dual-key proposals, a positive pending count, or a proposal shape we cannot name, block every accept. */
@@ -224,10 +242,11 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         const ticket = requireOwned(host, args.ticket_id)
         const assignment = latestAssignment(ticket)
         const jobId = jobIdOf(ticket)
+        const origin = `superagent-${host.superagent.id}`
         const [execution, approvals, gatewayTicket] = await Promise.all([
-          jobId ? gateway.executionGet(jobId) : Promise.resolve(null),
-          jobId ? gateway.approvalsList(jobId) : Promise.resolve([]),
-          gateway.ticketGet(ticket.id),
+          jobId ? gateway.executionGet(jobId, origin) : Promise.resolve(null),
+          jobId ? gateway.approvalsList(jobId, origin) : Promise.resolve([]),
+          gateway.ticketGet(ticket.id, origin),
         ])
         return { ticket_id: ticket.id, title: ticket.title, open: liveTicket(ticket), mandate: ticket.mandate,
           delegation: assignment?.delegation ?? null, executor: assignment?.executor ?? (assignment?.delegation ? 'a2a' : 'dsh'),
@@ -243,22 +262,23 @@ export function coachTools(host: CoachToolsHost): Tool[] {
       execute: async args => {
         const ticket = requireOwned(host, args.ticket_id)
         const jobId = jobIdOf(ticket)
-        const execution = jobId ? await gateway.executionGet(jobId) : null
-        const approvals = jobId ? await gateway.approvalsList(jobId) : null
-        const gatewayTicket = await gateway.ticketGet(ticket.id)
+        if (!jobId) throw new UserError('delegationMissing')
+        const origin = `superagent-${host.superagent.id}`
+        const execution = await gateway.executionGet(jobId, origin)
+        const approvals = await gateway.approvalsList(jobId, origin)
+        const gatewayTicket = await gateway.ticketGet(ticket.id, origin)
         const pending = dualKey([latestAssignment(ticket)?.delegation, execution, approvals, gatewayTicket])
         if (pending.blocked) throw new UserError('dualKeyBlocked', { kind: pending.kind })
         if (args.approval_id) {
           const approval = approvalOf([approvals, gatewayTicket], args.approval_id)
           const kind = approval?.kind ?? ''
           if (!approval || !PROCESS_KIND.has(kind) || DUAL_KEY.has(kind as GovernanceProposalKind)) throw new UserError('dualKeyBlocked', { kind: kind || 'unrecognized' })
-          await gateway.processAnswer({ approvalId: args.approval_id, outcome: 'approved', ...args.note ? { note: args.note } : {} })
+          await gateway.processAnswer({ approvalId: args.approval_id, outcome: 'approved', originSessionId: origin, ...args.note ? { note: args.note } : {} })
           return { ticket_id: ticket.id, approved: 'process' as const, approval_id: args.approval_id }
         }
         if (!args.result_revision || !args.result_digest) throw new UserError('reviewLockRequired')
-        if (!jobId) throw new UserError('delegationMissing')
         await reviewed(gateway.executionReview({ jobId, reviewStatus: 'accepted', resultRevision: args.result_revision,
-          resultDigest: args.result_digest, ...args.note ? { note: args.note } : {} }), 'accepted',
+          resultDigest: args.result_digest, originSessionId: origin, ...args.note ? { note: args.note } : {} }), 'accepted',
           { revision: args.result_revision, digest: args.result_digest })
         const updated = engine.report(ticket.id, { state: 'ready', summary: args.note ?? 'Accepted the worker result.' })
         return { ticket_id: updated.id, approved: 'final' as const, open: liveTicket(updated) }
@@ -274,8 +294,9 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         const jobId = jobIdOf(ticket)
         if (!jobId) throw new UserError('delegationMissing')
         const summary = [args.feedback, ...(args.issues ?? [])].join('\n')
-        await reviewed(gateway.executionReview({ jobId, reviewStatus: 'changes_requested', note: summary }), 'changes_requested')
-        await gateway.executionContinue(jobId)
+        const origin = `superagent-${host.superagent.id}`
+        await reviewed(gateway.executionReview({ jobId, reviewStatus: 'changes_requested', note: summary, originSessionId: origin }), 'changes_requested')
+        await gateway.executionContinue(jobId, origin)
         const updated = engine.report(ticket.id, { state: 'progress', summary })
         return { ticket_id: updated.id, open: liveTicket(updated), state: latestAssignment(updated)?.report?.state }
       },
@@ -294,9 +315,10 @@ export function coachTools(host: CoachToolsHost): Tool[] {
           return { ticket_id: updated.id, action: 'escalate' as const, attention: updated.attention?.question ?? null }
         }
         const updated = engine.stopTicket(ticket.id, args.reason)
-        if (args.approval_id) await gateway.processAnswer({ approvalId: args.approval_id, outcome: 'rejected', stopTask: true, note: args.reason })
+        const origin = `superagent-${host.superagent.id}`
+        if (args.approval_id) await gateway.processAnswer({ approvalId: args.approval_id, outcome: 'rejected', stopTask: true, note: args.reason, originSessionId: origin })
         const jobId = jobIdOf(ticket)
-        if (jobId) await gateway.executionCancel(jobId)
+        if (jobId) await gateway.executionCancel(jobId, origin)
         return { ticket_id: updated.id, action: 'stop' as const, open: liveTicket(updated) }
       },
     }),
@@ -319,7 +341,7 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         if (host.deliver) {
           await host.deliver.prompt(sessionId, `companion-note:${host.superagent.id}:${key(text)}`, text, 'queue')
         } else {
-          await gateway.sessionMessageSend({ sessionId, text, deliveryMode: 'queue', summary: args.summary,
+          await gateway.sessionMessageSend({ sessionId, text, deliveryMode: 'queue', summary: args.summary, originSessionId: `superagent-${host.superagent.id}`,
             ...evidence?.ticket_id || evidence?.job_id ? { correlation: { ...evidence.ticket_id ? { ticket_id: evidence.ticket_id } : {},
               ...evidence.job_id ? { job_id: evidence.job_id } : {} } } : {} })
         }

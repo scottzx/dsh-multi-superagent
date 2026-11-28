@@ -2,17 +2,11 @@
  * Standing companion Session for a specialist that set `companionRoleId`.
  * The Session is a real DSH Session the person opens from the sidebar. It is not a Superagent and it is not in all-hands.
  */
-import { superagentActive, superagentWorkspace, type Superagent } from '../core/index.ts'
+import { clashesWithCompanion, superagentActive, superagentWorkspace, type Superagent } from '../core/index.ts'
+
+export { clashesWithCompanion }
 
 const PREFIX = 'superagent-companion-'
-
-/**
- * A specialist id must not start with `companion-`. Its session would be `superagent-companion-…`,
- * which is the same id as some other specialist's companion session.
- */
-export function clashesWithCompanion(superagentId: string): boolean {
-  return superagentId.startsWith('companion-')
-}
 
 /** Deterministic Session id for the companion of `pmId`. */
 export const companionSessionId = (pmId: string): string => `${PREFIX}${pmId}`

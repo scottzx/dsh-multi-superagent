@@ -349,9 +349,14 @@ it('archives a ticket in the sidebar list without ending it, and stores companio
     store,
     engine: {
       addSuperagent: (value: Superagent) => { const next = { ...value, createdAt: at }; store.team.superagents.save(next); return next },
-      updateSuperagent: (id: string, change: { name?: string }) => {
+      updateSuperagent: (id: string, change: { name?: string; acpRoleId?: string | null; companionRoleId?: string | null }) => {
         const current = store.team.superagents.get(id)!
-        const next = { ...current, ...change.name !== undefined ? { name: change.name } : {} }
+        const next = { ...current }
+        if (change.name !== undefined) next.name = change.name
+        if (change.acpRoleId === null) delete next.acpRoleId
+        else if (change.acpRoleId !== undefined) next.acpRoleId = change.acpRoleId
+        if (change.companionRoleId === null) delete next.companionRoleId
+        else if (change.companionRoleId !== undefined) next.companionRoleId = change.companionRoleId
         store.team.superagents.save(next)
         return next
       },

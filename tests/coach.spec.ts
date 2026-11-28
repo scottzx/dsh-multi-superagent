@@ -138,6 +138,18 @@ describe('Coach tools', () => {
     const mismatch = fakeGateway({ executionReview: async () => ({ review_status: 'accepted', result_revision: 'newer', result_digest: 'dig-2' }) })
     await expect(run(toolsOf(stale, mismatch.port), 'superagent_ticket_approve', { ticket_id: stale.ticketId, result_revision: 'rev-2', result_digest: 'dig-2' })).rejects.toMatchObject({ code: 'reviewConflict' })
     expect(stale.repo.tickets.get(stale.ticketId)?.assignments.at(-1)?.report?.state).not.toBe('ready')
+
+    const bare = delegated()
+    const stored = bare.repo.tickets.get(bare.ticketId)!
+    delete stored.assignments[0]!.delegation
+    bare.repo.tickets.save(stored)
+    const missing = fakeGateway({ ticketGet: async () => ({ proposals: [{ kind: 'eval_change', status: 'pending' }] }) })
+    await expect(run(toolsOf(bare, missing.port), 'superagent_ticket_approve', { ticket_id: bare.ticketId, result_revision: 'r', result_digest: 'd' })).rejects.toMatchObject({ code: 'delegationMissing' })
+    expect(missing.calls).toEqual([])
+
+    const wrapped = delegated()
+    const listed = fakeGateway({ approvalsList: async () => ({ approvals: [{ id: 'ap-wrap', kind: 'promote_formal', status: 'pending' }] }) })
+    await expect(run(toolsOf(wrapped, listed.port), 'superagent_ticket_approve', { ticket_id: wrapped.ticketId, approval_id: 'ap-wrap' })).rejects.toMatchObject({ code: 'dualKeyBlocked', values: { kind: 'promote_formal' } })
   })
 
   it('asks for changes and continues the same job without ending the ticket', async () => {
@@ -194,10 +206,15 @@ describe('Coach tools', () => {
       return new Response(JSON.stringify({ result: { ok: true } }), { status: 200 })
     })
     const gateway = new HttpCoachGateway(COACH_GATEWAY_ORIGIN, fetchImpl as unknown as typeof fetch)
-    await gateway.executionReview({ jobId: 'job-1', reviewStatus: 'accepted', resultRevision: 'r', resultDigest: 'd' })
-    await gateway.sessionMessageSend({ sessionId: 'superagent-companion-pm', text: 'note', deliveryMode: 'queue' })
-    expect(seen[0]).toMatchObject({ url: 'http://127.0.0.1:36814/invoke', body: { method: 'execution_review', params: { job_id: 'job-1', review_status: 'accepted', result_revision: 'r', result_digest: 'd' } } })
-    expect(seen[1]!.body).toMatchObject({ method: 'session_message_send', params: { delivery_mode: 'queue', session_id: 'superagent-companion-pm' } })
+    await gateway.executionReview({ originSessionId: 'superagent-pm', jobId: 'job-1', reviewStatus: 'accepted', resultRevision: 'r', resultDigest: 'd' })
+    await gateway.sessionMessageSend({ originSessionId: 'superagent-pm', sessionId: 'superagent-companion-pm', text: 'note', deliveryMode: 'queue' })
+    const review = seen[0]!.body as { method: string; service_id?: string; params: Record<string, unknown> }
+    expect(review.method).toBe('execution_review')
+    expect(review.service_id).toBeUndefined()
+    expect(review.params).toEqual({ originSessionId: 'superagent-pm', jobId: 'job-1', reviewStatus: 'accepted', resultRevision: 'r', resultDigest: 'd' })
+    expect(seen[0]).toMatchObject({ url: 'http://127.0.0.1:36814/invoke' })
+    expect(seen[1]!.body).toMatchObject({ method: 'session_message_send', params: { originSessionId: 'superagent-pm', deliveryMode: 'queue', sessionId: 'superagent-companion-pm' } })
+    expect(seen[1]!.body).not.toHaveProperty('service_id')
   })
 })
 

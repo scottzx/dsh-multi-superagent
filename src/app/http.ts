@@ -13,7 +13,7 @@ import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 import { HUMAN_ID, UserError, superagentActive, type EngineForPeople, type EngineForTeamPanel, type Superagent, type Ticket } from '../core/index.ts'
 import { KV } from '../kv.ts'
-import { assignRoleIds, clashesWithCompanion } from './companion.ts'
+import { clashesWithCompanion } from './companion.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import type { DshExecutor } from '../executor/dsh.ts'
 import type { Health } from '../sources/host.ts'
@@ -370,15 +370,11 @@ function routes(runtime: HttpHost): Routes {
         feishuCli: z.string().trim().max(1000).optional(),
         acpRoleId: z.string().trim().min(1).max(200).optional(), companionRoleId: z.string().trim().min(1).max(200).optional() }).parse(await body())
       if (clashesWithCompanion(args.id)) throw new UserError('companionIdReserved', { id: args.id })
-      let superagent = runtime.engine.addSuperagent({ id: args.id, name: args.name, role: 'specialist', createdAt: '',
+      const superagent = runtime.engine.addSuperagent({ id: args.id, name: args.name, role: 'specialist', createdAt: '',
         ...args.capabilities ? { capabilities: args.capabilities } : {}, ...args.persona ? { persona: args.persona } : {},
         ...args.directory ? { directory: args.directory } : {}, ...args.repository ? { repository: args.repository } : {},
         ...args.feishuCli ? { feishuCli: args.feishuCli } : {},
         ...args.acpRoleId ? { acpRoleId: args.acpRoleId } : {}, ...args.companionRoleId ? { companionRoleId: args.companionRoleId } : {} })
-      if (args.acpRoleId !== undefined || args.companionRoleId !== undefined) {
-        superagent = assignRoleIds(superagent, { acpRoleId: args.acpRoleId, companionRoleId: args.companionRoleId })
-        store.team.superagents.save(superagent)
-      }
       await runtime.ensureSuperagentSession?.(superagent)
       if (superagent.companionRoleId) await runtime.ensureCompanionSession?.(superagent)
       return { id: superagent.id }
@@ -391,17 +387,15 @@ function routes(runtime: HttpHost): Routes {
         acpRoleId: z.string().trim().min(1).max(200).nullable().optional(), companionRoleId: z.string().trim().min(1).max(200).nullable().optional(),
         disabled: z.boolean().optional() }).parse(await body())
       const before = store.team.superagents.get(params.id)?.feishuCli
-      let superagent = runtime.engine.updateSuperagent(params.id, { ...args.name !== undefined ? { name: args.name } : {},
+      const superagent = runtime.engine.updateSuperagent(params.id, { ...args.name !== undefined ? { name: args.name } : {},
         ...args.capabilities !== undefined ? { capabilities: args.capabilities } : {},
         ...args.persona !== undefined ? { persona: args.persona } : {},
         ...args.directory !== undefined ? { directory: args.directory ?? null } : {},
         ...args.repository !== undefined ? { repository: args.repository || null } : {},
         ...args.feishuCli !== undefined ? { feishuCli: args.feishuCli || null } : {},
+        ...args.acpRoleId !== undefined ? { acpRoleId: args.acpRoleId } : {},
+        ...args.companionRoleId !== undefined ? { companionRoleId: args.companionRoleId } : {},
         ...args.disabled === undefined ? {} : { disabled: args.disabled ? { at: new Date().toISOString(), by: 'panel' } : null } })
-      if (args.acpRoleId !== undefined || args.companionRoleId !== undefined) {
-        superagent = assignRoleIds(superagent, { acpRoleId: args.acpRoleId, companionRoleId: args.companionRoleId })
-        store.team.superagents.save(superagent)
-      }
       if (superagentActive(superagent)) await runtime.ensureSuperagentSession?.(superagent)
       if (superagent.companionRoleId) await runtime.ensureCompanionSession?.(superagent)
       if (args.feishuCli !== undefined && (args.feishuCli || undefined) !== before) runtime.restart()

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { assignRoleIds, clashesWithCompanion, companionPrompt, companionSessionId, ensureCompanionSession, pmOfCompanionSession } from '../src/app/companion.ts'
 import { Store } from '../src/app/store.ts'
 import { superagentList } from '../src/app/views/teams.ts'
-import { ALL_HANDS_ID, Engine, MemoryRepositories, type Assessor, type Executor, type OutboundMessage, type Policy, type Ticket } from '../src/core/index.ts'
+import { ALL_HANDS_ID, Engine, MemoryRepositories, UserError, type Assessor, type Executor, type OutboundMessage, type Policy, type Ticket } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 
 const policy = (): Policy => ({ version: 'v1', paused: false, evalTimeoutMs: 60_000, gate: () => ({ admissible: false, reason: 'n/a' }),
@@ -38,6 +38,8 @@ it('opens the companion session without adding it to the superagent table or all
   expect(engine.superagents().map(superagent => superagent.id)).not.toContain('superagent-companion-pm')
   expect(engine.team(ALL_HANDS_ID)?.memberIds).toContain('pm')
   expect(engine.team(ALL_HANDS_ID)?.memberIds).not.toContain('superagent-companion-pm')
+  expect(() => engine.addSuperagent({ id: 'companion-other', name: 'Other', role: 'specialist', createdAt: '' })).toThrow(UserError)
+  expect(engine.superagents().map(item => item.id)).not.toContain('companion-other')
   expect(await ensureCompanionSession({ ...pm, companionRoleId: undefined }, { ensure: async () => { throw new Error('no session') } }, '/state')).toBeUndefined()
 })
 
