@@ -66,13 +66,16 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
       schema: z.object({ id: MemberSchema, name: z.string().trim().min(1).max(160),
         capabilities: z.array(CapabilitySchema).max(16).optional(), persona: PersonaSchema.optional(),
         skills: z.array(SkillSchema).max(16).optional(), directory: DirectorySchema,
-        repository: RepoSchema.optional(), feishu_cli: z.string().trim().max(1000).optional() }).strict(),
+        repository: RepoSchema.optional(), feishu_cli: z.string().trim().max(1000).optional(),
+        acp_role_id: MemberSchema.optional(), companion_role_id: MemberSchema.optional() }).strict(),
       execute: async args => {
         if (args.id === ALICE_ID) throw new UserError('builtinProtected')
         const superagent = engine.addSuperagent({ id: args.id, name: args.name, role: 'specialist', ...args.capabilities ? { capabilities: args.capabilities } : {},
           ...args.persona ? { persona: args.persona } : {}, ...args.skills ? { skills: args.skills } : {},
           ...args.directory ? { directory: args.directory } : {}, ...args.repository ? { repository: args.repository } : {},
-          ...args.feishu_cli ? { feishuCli: args.feishu_cli } : {}, createdAt: '' })
+          ...args.feishu_cli ? { feishuCli: args.feishu_cli } : {},
+          ...args.acp_role_id ? { acpRoleId: args.acp_role_id } : {}, ...args.companion_role_id ? { companionRoleId: args.companion_role_id } : {},
+          createdAt: '' })
         await host.ensureSuperagentSession?.(superagent)
         const allHands = engine.team(ALL_HANDS_ID)
         return { superagent, ...allHands ? { all_hands: { id: allHands.id, name: allHands.name, lead_id: allHands.leadId } } : {} }
@@ -91,6 +94,7 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
         capabilities: z.array(CapabilitySchema).max(16).nullable().optional(), persona: PersonaSchema.nullable().optional(),
         skills: z.array(SkillSchema).max(16).nullable().optional(), directory: z.string().trim().min(1).max(1000).nullable().optional(),
         repository: RepoSchema.nullable().optional(), feishu_cli: z.string().trim().max(1000).nullable().optional(),
+        acp_role_id: MemberSchema.nullable().optional(), companion_role_id: MemberSchema.nullable().optional(),
         disabled: z.boolean().optional() }).strict(),
       execute: async args => {
         const superagent = engine.updateSuperagent(args.id, { ...args.name !== undefined ? { name: args.name } : {},
@@ -100,6 +104,8 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
           ...args.directory !== undefined ? { directory: args.directory ?? null } : {},
           ...args.repository !== undefined ? { repository: args.repository || null } : {},
           ...args.feishu_cli !== undefined ? { feishuCli: args.feishu_cli || null } : {},
+          ...args.acp_role_id !== undefined ? { acpRoleId: args.acp_role_id } : {},
+          ...args.companion_role_id !== undefined ? { companionRoleId: args.companion_role_id } : {},
           ...args.disabled === undefined ? {} : { disabled: args.disabled ? { at: new Date().toISOString(), by: leadId } : null } })
         if (superagentActive(superagent)) await host.ensureSuperagentSession?.(superagent)
         return { superagent }

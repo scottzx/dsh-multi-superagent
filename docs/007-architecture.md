@@ -291,6 +291,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | Path | Responsibility |
 | --- | --- |
 | `src/index.ts` | The main plugin entry: reads the machine settings, starts the Runtime, and gives it the restart that a save of a Source's account uses |
+| `src/mcp/index.ts` | The stdio MCP entry that registers dsh-superagent's communication tools with DreamMate Node |
+| `src/mcp/client.ts` | `SuperagentApiClient`: the loopback management API the MCP bridge calls |
+| `src/mcp/server.ts` | `SuperagentCommsMcp`: the JSON-RPC MCP server for those tools |
 | `src/deployment.ts` | The plugin `Config` and `Machine`; `resolveDeployment` and `resolveFeishuBot` read the repository and the accounts from the Source settings, each CLI run as Executor shells run it; `SETUP_FIELDS` lists the Source fields setup reads. The code names no person, account or organization |
 | `src/setup.ts` | Setup problems: `SetupError`, with a code, the place that fixes it and the English text the log, the main Session and the panel share |
 | `src/policy.ts` | The Policy: the settings schemas by block, the Policy version, the gate and Mandate revalidation |
@@ -355,6 +358,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/views/overview.ts` | The overview: Tickets that need a person, problems, the last day's flow and the Executor's load |
 | `src/app/views/teams.ts` | The team list and a team's detail: its summary, tasks and messages |
 | `src/executor/dsh.ts` | The DshExecutor, `WorkerSlots`, `ticketExecution`, `inputMessage` and `mandateInstructions` |
+| `src/executor/a2a.ts` | The A2A executor: the loopback gateway client, the job boundary, the L2 to L1 report mapping, launch, delivery, cancel and resume reconciliation |
+| `src/executor/composite.ts` | Routes a ticket to DSH or A2A and freezes that choice on the assignment |
 | `src/executor/background.ts` | A worker's background work in DeepSeek Harness, the shell jobs its Session owns (`ctx.jobs`) and its subagents (`ctx.subagents`): `runningJobs`, `untilQuiet`, `killJobs`, `collectJobs`, `stopSubagents`, `stopBackground`, `until`, and `cancelled`, the workers whose turn a stop of their subagents cancelled |
 | `src/infra/commands.ts` | `Commands`, the CLI transport: `run`; `api` and `pages`, limited to the configured repository and validated; `lark` as the bot; `git`. `CliError` carries the code a command's output reports, such as a GitHub HTTP status, and a command that prints nothing fails with how it ended, never with its arguments; `validItems` skips and counts the malformed items of a list |
 | `src/infra/environment.ts` | The agent's process environment: command shims, the git configuration and credential helper, `runAsWorker`, and the checks of the environment and of a Ticket's directory |
@@ -387,6 +392,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/roster.tsx`, `roster.css` | The specialist roster that takes the sidebar's session list: who is on the team, each one's status, the group chats, and the first-letter avatars |
 | `src/client/presence.ts` | The status a roster row shows (idle, asking, working, done) and the local memory of which finished rows a person has not opened yet |
 | `src/client/chat.tsx`, `chat.css` | The team chat: bubbles and cards, the mention picker that turns a choice into the structured `at` list, each superagent's live status, and the composer |
+| `src/client/group-chat.tsx`, `group-chat.css` | The full-height group chat workspace, separate from the settings panel |
 | `src/app/profiles.ts` | A superagent's own files: the directory its Session runs in, the `AGENTS.md` DSH injects from it (read, written, and guarded by mtime), and the skills it can read |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
@@ -413,6 +419,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | --- | --- |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
 | `tests/team.spec.ts` | The team of superagents: registering identities and teams, the dispatch state machine, dependency ordering and cycles, routing messages to running turns, closing a round, and delegating to a worker |
+| `tests/a2a-executor.spec.ts` | A2A job boundaries, the L2 to L1 mapping, session write-back, resume reconciliation, composite routing and team-report idempotency |
+| `tests/mcp.spec.ts` | The MCP bridge: the management API client and the stdio JSON-RPC server |
 | `tests/stage.spec.ts` | The Ticket stages, row by row |
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
 | `tests/registry.spec.ts` | `SourceRegistry`: instances, validation, Policy parts, Channels and Thread context |

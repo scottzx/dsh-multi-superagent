@@ -48,6 +48,8 @@ const TEXT = {
   'health.superagent-launch': ['Superagent 派发启动', 'Superagent task launches'],
   'health.superagent-delivery': ['Superagent 输入送达', 'Messages delivered to superagent turns'],
   'health.superagent-inbox': ['成员收件箱投递', 'Mentions delivered to members as one batch'],
+  'health.a2a-launch': ['A2A 委派启动', 'A2A delegation launches'],
+  'health.a2a-delivery': ['A2A 输入送达', 'Inputs continued on A2A jobs'],
   none: ['暂无。', 'None.'],
   openSession: ['打开 Session', 'Open Session'],
   stop: ['停止', 'Stop'],

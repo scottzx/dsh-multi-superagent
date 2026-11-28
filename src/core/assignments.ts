@@ -2,7 +2,7 @@
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { latestAssignment, liveTicket, runningAssignment } from './model.ts'
-import type { A2ATicketProposal, ReportState, Ticket } from './model.ts'
+import type { A2ATicketProposal, AssignmentExecutor, DelegationMirror, ReportState, Ticket } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
 import { automatic, type Tickets } from './tickets.ts'
@@ -20,6 +20,11 @@ export interface WorkerReport {
   /** Optional follow-up ticket proposals returned by a worker under an A2A delegation. */
   proposals?: A2ATicketProposal[]
 }
+/** Facts an executor may attach when an assignment starts. `executor` is kept once set. */
+export interface AssignmentFacts {
+  executor?: AssignmentExecutor
+  delegation?: DelegationMirror
+}
 const RECOVERY_NOTE = 'The host restarted during this ticket. Inspect the current worktree, git history and GitHub state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.'
 
 /**
@@ -32,16 +37,43 @@ const RECOVERY_NOTE = 'The host restarted during this ticket. Inspect the curren
 export class Assignments extends EnginePart {
   constructor(options: EngineOptions, private readonly tickets: Tickets, private readonly replies: Replies) { super(options) }
 
-  /** Marks a non-ended assignment running, queues delivery of waiting undelivered inputs on an open ticket, and emits `assignment.started`. */
-  started(ticketId: string, assignmentId: string): void {
+  /**
+   * Marks a non-ended assignment running, queues delivery of waiting undelivered inputs on an open ticket, and emits
+   * `assignment.started`. `executor`, once recorded, is not replaced. `delegation` is the mirror the executor just read.
+   */
+  started(ticketId: string, assignmentId: string, facts?: AssignmentFacts): void {
     const ticket = this.require(ticketId)
     const assignment = ticket.assignments.find(item => item.id === assignmentId)
     if (!assignment || assignment.state === 'ended') return
+    if (facts?.executor && !assignment.executor) assignment.executor = facts.executor
+    if (facts?.delegation) assignment.delegation = facts.delegation
     assignment.state = 'running'; assignment.startedAt ??= this.now()
     ticket.updatedAt = this.now()
     this.repo.tickets.save(ticket)
     if (liveTicket(ticket) && ticket.undelivered.length) this.options.executor.deliver(ticket, assignment)
     this.emit('assignment.started', { ticketId, assignmentId })
+  }
+  /**
+   * Records which executor owns a non-ended assignment, once. A later call does not move it. Does not mark the
+   * assignment running: launch may still be queued.
+   */
+  claim(ticketId: string, assignmentId: string, executor: AssignmentExecutor): void {
+    const ticket = this.require(ticketId)
+    const assignment = ticket.assignments.find(item => item.id === assignmentId)
+    if (!assignment || assignment.state === 'ended' || assignment.executor) return
+    assignment.executor = executor
+    ticket.updatedAt = this.now()
+    this.repo.tickets.save(ticket)
+  }
+  /** Replaces the read-only delegation mirror on a non-ended assignment. The first mirror also claims the A2A executor. */
+  delegation(ticketId: string, assignmentId: string, mirror: DelegationMirror): void {
+    const ticket = this.require(ticketId)
+    const assignment = ticket.assignments.find(item => item.id === assignmentId)
+    if (!assignment || assignment.state === 'ended') return
+    if (!assignment.executor) assignment.executor = 'a2a'
+    assignment.delegation = mirror
+    ticket.updatedAt = this.now()
+    this.repo.tickets.save(ticket)
   }
   /**
    * Marks `inputIds` delivered on the ticket's running assignment and clears any prior `delivery` failure; ignored if no

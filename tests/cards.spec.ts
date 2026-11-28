@@ -38,7 +38,7 @@ const RULES: [rule: string, file: string, says: string[], gone?: string[]][] = [
   ['A stop goes through orchestrator_route, not through an assessment', 'admission', [], ['decision=stop']],
   // A follow-up has one decider, the worker of the ticket it reached; the main Session only stops the work on a person's request.
   ['A person\'s follow-up is its ticket\'s worker\'s to decide; the main Session only stops the work on request', 'orchestrator',
-    ['goes straight to its workers and resumes an ended ticket a person did not stop', 'that ticket\'s worker decides it'],
+    ['A person\'s message on a followed thread goes to its workers and resumes an ended ticket they did not stop', 'a follow_up notice names it'],
     ['arrive to you as candidates too', 'dispatch says when it needs a tool call']],
   ['A person\'s follow-up is its ticket\'s worker\'s to decide; the main Session only stops the work on request', 'dispatch',
     ['A follow_up notice reports a person\'s message that already reached the workers it lists', 'do not forward it a second time',

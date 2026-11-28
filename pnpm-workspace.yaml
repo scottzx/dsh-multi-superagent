@@ -1,0 +1,2 @@
+minimumReleaseAgeExclude:
+  - '@1agents/dreammate-network@0.6.0'

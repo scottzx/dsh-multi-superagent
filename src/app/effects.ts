@@ -15,6 +15,10 @@ export interface EffectPayloads {
   launch: { ticketId: string; assignmentId: string }
   /** Hand a ticket's waiting Inputs to its running Assignment; the key is the Ticket ID. */
   delivery: { ticketId: string }
+  /** Submit or continue a remote A2A job for a pending Assignment; the key is the Assignment ID. */
+  'a2a-launch': { ticketId: string; assignmentId: string }
+  /** Continue a running A2A job with a ticket's waiting Inputs; the key is the Ticket ID. */
+  'a2a-delivery': { ticketId: string }
   /** Launch a superagent's turn on a team task; the key is the task ID. */
   'superagent-launch': { teamId: string; taskId: string }
   /** Hand a team's new messages to a running superagent turn; the key is the task ID. */

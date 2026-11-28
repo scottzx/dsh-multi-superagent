@@ -21,6 +21,8 @@ import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
 import { DshExecutor, SuperagentRunnerImpl, sourceTrigger, superagentSessionId, triggerMessage, workerSessionId } from '../executor/dsh.ts'
+import { A2AExecutor, createLoopbackGateway } from '../executor/a2a.ts'
+import { CompositeExecutor } from '../executor/composite.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { KV } from '../kv.ts'
@@ -68,7 +70,7 @@ export class Runtime extends Service implements SourceHost {
   readonly commands: Commands
   readonly sessions: Sessions
   readonly settings: Settings
-  readonly executor: DshExecutor
+  readonly executor: CompositeExecutor
   readonly superagentRunner: SuperagentRunnerImpl
   /** Each superagent's own files: its directory, its AGENTS.md, and the skills it can read. */
   readonly profiles: Profiles
@@ -139,9 +141,15 @@ export class Runtime extends Service implements SourceHost {
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
-      this.executor = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
+      const dsh = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
+      const a2a = new A2AExecutor({ get engine() { return runtime.engine }, store, effects, gateway: createLoopbackGateway({ signal: () => runtime.lifetime }),
+        paused: () => runtime.paused(), closing: () => runtime.closing(), superagent: id => runtime.engine.superagent(id) })
+      this.executor = new CompositeExecutor(dsh, a2a, {
+        superagent: id => runtime.engine.superagent(id),
+        pin: (ticketId, assignmentId, executor) => runtime.engine.assignmentExecutor(ticketId, assignmentId, executor),
+      })
       this.superagentRunner = new SuperagentRunnerImpl({ context: ctx, get engine() { return runtime.engine }, store, effects, sessions,
         machine, masterId, lifetime: this.lifetime, closing: () => this.closing(), paused: () => this.paused() })
       // A superagent's own files live in the directory its Session runs in, which is where DSH reads AGENTS.md from.
@@ -151,7 +159,10 @@ export class Runtime extends Service implements SourceHost {
         deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const { assessor, executor } = this
-      const policy = () => settingsPolicy(store.settings(), sources)
+      const policy = () => settingsPolicy(store.settings(), sources, {
+        team: id => store.team.teams.get(id),
+        task: id => store.team.tasks.get(id),
+      })
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor, superagent: this.superagentRunner,
         outbox, leadId: masterId, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome),
         prepareDelegated: (ticket, delegation) => executor.prepareDelegated(ticket, delegation), emit: event => {

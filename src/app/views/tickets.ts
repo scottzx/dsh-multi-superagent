@@ -76,12 +76,27 @@ export function ticketDetail(host: ViewHost, id: string) {
     channels: ticket.channels.map(channel => channelLink(view, channel)),
     decision: decision ? decisionView(view, decision) : undefined,
     // Every started Assignment ran in the ticket's one worker Session. A running assignment whose worker reported a non-progress state has finished its turn unless a human response resumed the ticket.
-    assignments: ticket.assignments.map(assignment => ({ ...assignment, ...assignment.startedAt ? { ref: workerSessionId(ticket.id) } : {},
-      ...assignment.state === 'running' && assignment.report && assignment.report.state !== 'progress' && stage !== 'working'
-        ? { turnEndedAt: assignment.report.at } : {} })),
+    assignments: ticket.assignments.map(assignment => {
+      const ref = assignmentRef(ticket, assignment)
+      return { ...assignment, ...ref ? { ref } : {},
+        ...assignment.state === 'running' && assignment.report && assignment.report.state !== 'progress' && stage !== 'working'
+          ? { turnEndedAt: assignment.report.at } : {} }
+    }),
     inputs: ticket.inputs.slice().reverse().map(input),
     // Threads followed for context only (e.g., related issues) grant no authority and are marked with `context: true`.
     threads: view.threadsOf(id).map(thread => ({ ...threadSummary(view, thread),
       ...thread.context?.includes(id) ? { context: true as const } : {} })) }
 }
 export type TicketDetailView = NonNullable<ReturnType<typeof ticketDetail>>
+/**
+ * Session ref of a started assignment. An A2A assignment uses the remote `session_id` from its mirror, never a local
+ * `worker-<ticket>` id that was not created. A DSH assignment keeps that local id.
+ */
+function assignmentRef(ticket: Ticket, assignment: Ticket['assignments'][number]): string | undefined {
+  if (!assignment.startedAt) return undefined
+  if (assignment.executor === 'a2a') {
+    const session = assignment.delegation?.session_id
+    return typeof session === 'string' && session ? session : undefined
+  }
+  return workerSessionId(ticket.id)
+}

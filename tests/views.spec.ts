@@ -9,6 +9,7 @@ import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind } from '../src/sources/github.ts'
 import { snapshot, threadSummary, ticketSummary, triggerView } from '../src/app/views/records.ts'
 import { basisFacts, ticketDetail } from '../src/app/views/tickets.ts'
+import { workerSessionId } from '../src/executor/dsh.ts'
 import { threadDetail } from '../src/app/views/threads.ts'
 import { droppedReplies, sourcesStatus } from '../src/app/views/sources.ts'
 import { teamDetail, teamList } from '../src/app/views/teams.ts'
@@ -315,6 +316,28 @@ it('offers a person to send a follow-up to Eval while a ticket decides it, or on
   expect(row()).toMatchObject({ actions: { requeue: false }, disposition: { queued: true } })
 })
 
+it('uses an A2A session id as the assignment ref and keeps the worker session for DSH', () => {
+  const host = views()
+  const basis = { strength: 'explicit' as const, policyVersion: 'v', basis: { via: 'team' as const, team: 'dev', task: 'task-1', lead: { source: 'team', id: 'alice' } },
+    actor: { source: 'team', id: 'alice' }, scope: '' }
+  const save = (id: string, assignment: Record<string, unknown>) => store.tickets.save({ id, title: id, decisionId: '', mandate: basis, channels: [],
+    undelivered: [], createdAt: at, updatedAt: at, origin: { triggerId: '', triggerIds: [] }, assignments: [assignment], inputs: [] } as never)
+  save('t-a2a', { id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a', delegation: { job_id: 'job-1', session_id: 'sess-remote', updated_at: at } })
+  const remote = ticketDetail(host, 't-a2a')!.assignments[0]!
+  expect(remote).toMatchObject({ ref: 'sess-remote', executor: 'a2a', delegation: { session_id: 'sess-remote', job_id: 'job-1' } })
+  expect(remote.ref).not.toBe(workerSessionId('t-a2a'))
+  save('t-pending', { id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a', delegation: { job_id: 'job-2', updated_at: at } })
+  expect(ticketDetail(host, 't-pending')!.assignments[0]).not.toHaveProperty('ref')
+  save('t-dsh', { id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'dsh' })
+  expect(ticketDetail(host, 't-dsh')!.assignments[0]!.ref).toBe(workerSessionId('t-dsh'))
+})
+it('shows a superagent ACP role and companion role when they are set', () => {
+  store.team.superagents.save({ id: 'lead', name: 'Lead', role: 'specialist', createdAt: '' })
+  store.team.superagents.save({ id: 'a', name: 'A', role: 'specialist', acpRoleId: 'architect', companionRoleId: 'coach', createdAt: '' })
+  store.team.teams.save({ id: 't-roles', name: 'Roles', kind: 'group', memberIds: ['lead', 'a'], leadId: 'lead', createdAt: '' })
+  expect(teamDetail(store, 't-roles')!.team.members.find(member => member.id === 'a')).toMatchObject({ acpRoleId: 'architect', companionRoleId: 'coach' })
+  expect(teamDetail(store, 't-roles')!.team.members.find(member => member.id === 'lead')?.acpRoleId).toBeUndefined()
+})
 it('reads each ticket a page\'s follow-ups reached once, and nothing for a message no ticket can decide', () => {
   const host = views()
   live('t1')

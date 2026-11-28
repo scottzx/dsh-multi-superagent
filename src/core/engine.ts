@@ -1,11 +1,11 @@
 /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
 import { UserError } from './errors.ts'
 import { isoTime, liveTicket } from './model.ts'
-import type { A2ADelegationSpec, ChannelRef, Decision, InboxItem, PolicyEffect, Superagent, Team, TeamMessage, TeamMessageKind,
-  TeamTask, ThreadRef, Ticket, Trigger } from './model.ts'
+import type { A2ADelegationSpec, AssignmentExecutor, ChannelRef, Decision, DelegationMirror, InboxItem, PolicyEffect, Superagent, Team,
+  TeamMessage, TeamMessageKind, TeamTask, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
-import { Assignments, type WorkerReport } from './assignments.ts'
+import { Assignments, type AssignmentFacts, type WorkerReport } from './assignments.ts'
 import { Evals, type Outcome } from './evals.ts'
 import { Intake, type ReceiveResult } from './intake.ts'
 import { Replies, type Reply, type ReplyRequest } from './replies.ts'
@@ -14,7 +14,7 @@ import { Teams, type InboxBatch, type SendOptions, type SubagentSpawnSpec, type 
   type TeamEventResult } from './team.ts'
 
 export type { EngineOptions } from './part.ts'
-export type { WorkerReport } from './assignments.ts'
+export type { AssignmentFacts, WorkerReport } from './assignments.ts'
 export type { Outcome } from './evals.ts'
 export type { ReceiveResult } from './intake.ts'
 export type { Reply, ReplyRequest } from './replies.ts'
@@ -176,8 +176,22 @@ export class Engine {
    * The Executor's fact that an Assignment runs; the Inputs that wait for it go out.
    * @throws UserError when the ticket is unknown.
    */
-  assignmentStarted(ticketId: string, assignmentId: string): void {
-    this.repo.atomic(() => { this.assignments.started(ticketId, assignmentId) })
+  assignmentStarted(ticketId: string, assignmentId: string, facts?: AssignmentFacts): void {
+    this.repo.atomic(() => { this.assignments.started(ticketId, assignmentId, facts) })
+  }
+  /**
+   * The executor's claim on a pending assignment, before launch finishes. Recorded once; a later claim does not move it.
+   * @throws UserError when the ticket is unknown.
+   */
+  assignmentExecutor(ticketId: string, assignmentId: string, executor: AssignmentExecutor): void {
+    this.repo.atomic(() => { this.assignments.claim(ticketId, assignmentId, executor) })
+  }
+  /**
+   * The executor's read-only delegation mirror. The first mirror for an assignment also claims the A2A executor.
+   * @throws UserError when the ticket is unknown.
+   */
+  assignmentDelegation(ticketId: string, assignmentId: string, mirror: DelegationMirror): void {
+    this.repo.atomic(() => { this.assignments.delegation(ticketId, assignmentId, mirror) })
   }
   /**
    * The Executor's fact that Inputs reached the Assignment that runs the ticket, which clears a failed delivery. A fact about
@@ -368,8 +382,8 @@ export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reeva
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
-export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'inputsDelivered' | 'inputsRead' | 'turnEnded' | 'deliveryFailed'
-  | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>
+export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'assignmentExecutor' | 'assignmentDelegation' | 'inputsDelivered'
+  | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>
 /** What the SuperagentRunner reports back to the Engine about superagent turns. */
 export type EngineForSuperagentRunner = Pick<Engine, 'superagentStarted' | 'superagentDelivered' | 'superagentTurnEnded' | 'superagentFailed'
   | 'takeBatch' | 'deliverBatch' | 'inbox'>

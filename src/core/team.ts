@@ -1,7 +1,7 @@
 /** Teams: the team of superagents — identities, conversations, tasks, and the dispatch state machine. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { ALICE_ID, ALL_HANDS_ID, TEAM_BOT_LIMIT, TEAM_HOP_LIMIT, TEAM_MENTION_LIMIT, openTeam, superagentActive } from './model.ts'
+import { ALICE_ID, ALL_HANDS_ID, TEAM_BOT_LIMIT, TEAM_HOP_LIMIT, TEAM_MENTION_LIMIT, latestAssignment, openTeam, superagentActive } from './model.ts'
 import type { A2ADelegationSpec, InboxItem, Superagent, SuperagentTurn, Team, TeamKind, TeamMandateBasis, TeamMessage, TeamMessageKind,
   TeamTask, Ticket } from './model.ts'
 import type { Reason } from './reasons.ts'
@@ -111,6 +111,10 @@ export class Teams extends EnginePart {
     if (change.disabled && next.builtin) throw new UserError('builtinProtected')
     if (change.disabled === null) delete next.disabled
     else if (change.disabled) next.disabled = change.disabled
+    if (change.acpRoleId === null) delete next.acpRoleId
+    else if (change.acpRoleId !== undefined) next.acpRoleId = change.acpRoleId
+    if (change.companionRoleId === null) delete next.companionRoleId
+    else if (change.companionRoleId !== undefined) next.companionRoleId = change.companionRoleId
     this.repo.team.superagents.save(next)
     this.emit('superagent.updated', { superagentId: id })
     return next
@@ -698,11 +702,16 @@ export class Teams extends EnginePart {
     if (task.state !== 'working') throw new UserError('taskNotWorking')
     const lead = team.leadId === undefined ? undefined : this.superagent(team.leadId)
     if (!lead) throw new UserError('unknownSuperagent', { superagent: team.leadId ?? '' })
+    const declared = outputs?.length ? [...outputs] : a2a?.outputs?.length ? [...a2a.outputs] : undefined
     const spec: A2ADelegationSpec | undefined = a2a ? {
       mode: a2a.mode,
       ...(a2a.targetId ? { targetId: a2a.targetId } : {}),
       ...(a2a.roleId ? { roleId: a2a.roleId } : {}),
       ...(a2a.checks?.length ? { checks: [...a2a.checks] } : {}),
+      ...(declared ? { outputs: declared } : {}),
+      ...(a2a.peerJobId ? { peerJobId: a2a.peerJobId } : {}),
+      ...(a2a.replacesJobId ? { replacesJobId: a2a.replacesJobId } : {}),
+      ...(a2a.caseId ? { caseId: a2a.caseId } : {}),
     } : undefined
     const basis: TeamMandateBasis = {
       via: 'team',
@@ -750,8 +759,12 @@ export class Teams extends EnginePart {
         lines.push(`- ${proposal.title}${proposal.roleId ? ` [${proposal.roleId}]` : ''}${detail ? `: ${detail}` : ''}`)
       }
     }
-    const eventId = key('ticket-report', ticket.id, String(ticket.assignments.length), report.state, report.summary,
-      report.question ?? '', JSON.stringify(report.proposals ?? []))
+    const mirror = latestAssignment(ticket)?.delegation
+    const parts = [ticket.id, String(ticket.assignments.length), report.state, report.summary, report.question ?? '',
+      JSON.stringify(report.proposals ?? [])]
+    // A frozen result is part of the idempotency key, so the same report is not replayed for a new revision.
+    if (mirror?.result_revision && mirror.result_digest) parts.push(mirror.result_revision, mirror.result_digest)
+    const eventId = key('ticket-report', ...parts)
     return this.notifyEvent({
       source: 'ticket',
       eventId,
@@ -833,7 +846,7 @@ export const taskReason = (reason: string): Reason => ({ code: 'teamTaskFailed',
 /** A change to a superagent: a field left out is kept, and `null` clears an optional one. */
 export interface SuperagentChange { name?: string; capabilities?: string[] | null; persona?: string | null;
   skills?: string[] | null; directory?: string | null; repository?: string | null; feishuCli?: string | null;
-  disabled?: { at: string; by: string } | null }
+  disabled?: { at: string; by: string } | null; acpRoleId?: string | null; companionRoleId?: string | null }
 /** What a `sendMessage` may carry besides its text and kind. */
 export interface SendOptions { mentions?: readonly string[]; replyTo?: string; taskId?: string; triggerId?: string }
 /** Input to `Teams.notifyEvent`: an external Channel 2 group event with idempotency and Strategy 3 group routing. */

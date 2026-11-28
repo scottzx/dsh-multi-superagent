@@ -407,6 +407,21 @@ describe('policy effects', () => {
     expect(policyEffects([visual], base, deleted, scope).get('t4')).toEqual({ rules: [{ id: 'visual', name: 'Visual', change: 'disabled' }] })
   })
 })
+describe('team mandates', () => {
+  const scope = () => ({ scope: () => ({ listened: true as const, observed: false }) })
+  const settings = SettingsSchema.parse({})
+  const teamMandate = { strength: 'explicit' as const, policyVersion: 'v', actor: { source: 'team', id: 'alice' }, scope: 'Build',
+    basis: { via: 'team' as const, team: 'dev', task: 'task-1', lead: { source: 'team', id: 'alice' } } }
+  const lookup = (team: { closed?: unknown } | undefined, task: { teamId: string } | undefined) => ({ team: () => team, task: () => task })
+  it('holds while the team is open and the task belongs to it, without an allowed Source sender', () => {
+    expect(settingsPolicy(settings, scope(), lookup({}, { teamId: 'dev' })).revalidate(teamMandate)).toBe(true)
+    expect(settingsPolicy(settings, scope()).revalidate(teamMandate)).toBe(false)
+    expect(settingsPolicy(settings, scope(), lookup(undefined, { teamId: 'dev' })).revalidate(teamMandate)).toBe(false)
+    expect(settingsPolicy(settings, scope(), lookup({ closed: { at: 'x' } }, { teamId: 'dev' })).revalidate(teamMandate)).toBe(false)
+    expect(settingsPolicy(settings, scope(), lookup({}, { teamId: 'other' })).revalidate(teamMandate)).toBe(false)
+    expect(settingsPolicy(settings, scope(), lookup({}, undefined)).revalidate(teamMandate)).toBe(false)
+  })
+})
 describe('bots and events without a sender', () => {
   const observing = (config: Record<string, unknown>, part: Record<string, unknown> = {},
     mode: 'auto' | 'off' = 'auto') => SettingsSchema.parse({

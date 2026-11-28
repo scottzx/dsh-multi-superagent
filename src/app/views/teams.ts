@@ -4,7 +4,8 @@ import type { Store } from '../store.ts'
 
 /** A superagent identity as the panel shows it. */
 export interface SuperagentRow { id: string; name: string; role: string; builtin?: boolean; /** Its bound project directory, when one was set. */ directory?: string;
-  capabilities?: string[]; persona?: string; skills?: string[]; repository?: string; feishuCli?: string; disabled?: { at: string; by: string } }
+  capabilities?: string[]; persona?: string; skills?: string[]; repository?: string; feishuCli?: string; disabled?: { at: string; by: string };
+  /** ACP role bound to this superagent, when one was set. */ acpRoleId?: string; /** Companion role bound to this superagent, when one was set. */ companionRoleId?: string }
 /** A team's tasks by state, for the list row's counts. */
 export interface TeamCounts { proposed: number; waiting: number; working: number; done: number; failed: number }
 /** A team as the panel lists it. */
@@ -76,7 +77,8 @@ function superagentRow(store: Store, id: string): SuperagentRow {
     ...superagent?.directory ? { directory: superagent.directory } : {},
     ...superagent?.capabilities?.length ? { capabilities: superagent.capabilities } : {}, ...superagent?.persona ? { persona: superagent.persona } : {},
     ...superagent?.skills?.length ? { skills: superagent.skills } : {}, ...superagent?.repository ? { repository: superagent.repository } : {},
-    ...superagent?.feishuCli ? { feishuCli: superagent.feishuCli } : {}, ...superagent?.disabled ? { disabled: superagent.disabled } : {} }
+    ...superagent?.feishuCli ? { feishuCli: superagent.feishuCli } : {}, ...superagent?.disabled ? { disabled: superagent.disabled } : {},
+    ...superagent?.acpRoleId ? { acpRoleId: superagent.acpRoleId } : {}, ...superagent?.companionRoleId ? { companionRoleId: superagent.companionRoleId } : {} }
 }
 /** Every superagent identity, oldest first. */
 export function superagentList(store: Store): { superagents: SuperagentRow[] } {

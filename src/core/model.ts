@@ -1,5 +1,7 @@
 import { join } from 'node:path'
 /** Domain model of a proactive agent: the concepts and their invariants, independent of any source, policy, or executor. */
+import type { DelegationMirror, LifecycleMode } from '@1agents/dreammate-network'
+export type { DelegationMirror, LifecycleMode }
 import type { Reason } from './reasons.ts'
 
 /** Actor identity in the source's own vocabulary; Policy decides which actors may originate work on that Source. */
@@ -139,12 +141,21 @@ export interface A2ATicketProposal {
   outputs?: string[]
 }
 
-/** A2A delegation parameters attached to a team mandate and its first Ticket Input. */
+/**
+ * A2A delegation parameters attached to a team mandate and its first Ticket Input.
+ * `mode` is the L0 {@link LifecycleMode}. `peerJobId`, `replacesJobId` and `caseId` are optional caller hints the
+ * A2A executor forwards when it opens a job; they are not a second status vocabulary.
+ */
 export interface A2ADelegationSpec {
-  mode: 'trial' | 'formal'
+  mode: LifecycleMode
   targetId?: string
   roleId?: string
   checks?: string[]
+  /** Deliverable paths forwarded to `execution_submit`. */
+  outputs?: string[]
+  peerJobId?: string
+  replacesJobId?: string
+  caseId?: string
 }
 
 /** A mandate granted by a team's lead to a specialist's delegation, naming the team, its task and the lead. */
@@ -246,6 +257,8 @@ export interface Decision {
 }
 
 export type AssignmentState = 'pending' | 'running' | 'ended'
+/** Which executor owns an Assignment. Once set, it stays: later routing does not follow configuration drift. */
+export type AssignmentExecutor = 'dsh' | 'a2a'
 /**
  * What an Assignment reports: work is in progress (`progress`), its worker waits for a Trigger (`waiting`), a result is
  * ready (`ready`), a person must act to unblock or recover it (`blocked` or `failed`), or nothing is left to do (`dropped`).
@@ -259,6 +272,16 @@ export interface Assignment {
   startedAt?: string
   endedAt?: string
   endedReason?: string
+  /**
+   * The executor that launched this Assignment. Absent on Assignments started before executors were named, which the
+   * local DSH executor still owns. Once set, deliver, stop and resume follow it.
+   */
+  executor?: AssignmentExecutor
+  /**
+   * Read-only L0 mirror of a remote A2A job. The Engine is the only writer; the executor reports facts into it.
+   * Field names stay `snake_case`, as in `@1agents/dreammate-network`.
+   */
+  delegation?: DelegationMirror
   report?: { state: ReportState; summary: string; at: string; proposals?: A2ATicketProposal[] }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string
@@ -394,6 +417,13 @@ export interface Superagent {
   feishuCli?: string
   /** Present when this superagent was dynamically spawned by a group owner, preventing nested spawning. */
   spawnedBy?: { superagentId: string; teamId: string }
+  /**
+   * ACP role bound to this superagent. A team delegation with no explicit A2A spec still runs remotely when the
+   * delegator has one. The core stores it and does not interpret the role.
+   */
+  acpRoleId?: string
+  /** Companion role bound to this superagent, stored for the panel and later routing. The core does not interpret it. */
+  companionRoleId?: string
   createdAt: string
 }
 /** Whether a superagent may take a turn or a message: it has not been disabled. */

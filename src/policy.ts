@@ -164,7 +164,15 @@ export function policyEffects(tickets: readonly Ticket[], old: Settings, now: Se
   return effects
 }
 /** Build the active Policy for gating incoming Triggers and revalidating existing Ticket Mandates. */
-export function settingsPolicy(settings: Settings, sources: SourceScope): Policy {
+/**
+ * How a team mandate is revalidated. Policy does not read the store: the composition root supplies the lookup, so this
+ * module stays out of `src/app` and does not take a dependency on the team aggregate.
+ */
+export interface TeamMandateLookup {
+  team(id: string): { closed?: unknown } | undefined
+  task(id: string): { teamId: string } | undefined
+}
+export function settingsPolicy(settings: Settings, sources: SourceScope, teams?: TeamMandateLookup): Policy {
   const version = policyVersion(settings)
   const mode = settings.eval.mode
   /** Gate non-human triggers: only listed bots (as inferred candidates) and senderless system/CI events may pass; other bots are rejected. */
@@ -211,8 +219,14 @@ export function settingsPolicy(settings: Settings, sources: SourceScope): Policy
     },
     admitsInferred: rules => mode === 'auto' && rules.length > 0 && rules.every(id => settings.policy.rules.some(rule => rule.enabled && rule.id === id)),
     revalidate(mandate: Mandate) {
-      // Revalidation rules follow docs/002 (Eval path; Resume revalidates).
+      // Revalidation rules follow docs/002 (Eval path; Resume revalidates). A team mandate follows docs/009: the team
+      // is open and the task belongs to it. It must not fall through to a Source allowed-sender check.
       const { basis } = mandate
+      if (basis.via === 'team') {
+        const team = teams?.team(basis.team)
+        const task = teams?.task(basis.task)
+        return !!team && team.closed === undefined && !!task && task.teamId === basis.team
+      }
       const { source } = basis
       const current = source && basis.scope ? listened(sources, source, basis.scope) : undefined
       if (current && !current.listened) return false
