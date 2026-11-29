@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { Engine, ALL_HANDS_ID, HUMAN_ID, MemoryRepositories, TEAM_BOT_LIMIT, TEAM_HOP_LIMIT, UserError, inCycle, superagentWorkspace,
   type Assessor, type EngineOptions, type Executor, type OutboundMessage, type Policy, type SuperagentRunner, type Team, type TeamTask } from '../src/core/index.ts'
+import { SuperagentRunnerImpl, type SuperagentRunnerHost } from '../src/executor/dsh.ts'
 
 /** A minimal Policy: the team's delegation only reads its version. */
 const policy = (): Policy => ({ version: 'v1', paused: false, evalTimeoutMs: 60_000, gate: () => ({ admissible: false, reason: 'n/a' }),
@@ -717,5 +718,79 @@ describe('scenario-driven gap discovery', () => {
       createdAt: '',
     })
     expect(multiHuman.memberIds).toEqual(expect.arrayContaining(['alice', 'pm', HUMAN_ID, 'human-2']))
+  })
+})
+
+describe('superagent turn delivery', () => {
+  function runnerFor(world: ReturnType<typeof scenarioHarness>, holds: (sessionId: string, requestId: string) => Promise<boolean> = async () => false) {
+    const prompts: { sessionId: string; requestId: string; text: string; mode: string }[] = []
+    const handlers = new Map<string, (payload: { teamId: string; taskId: string; botId: string }) => Promise<void>>()
+    const sessions = {
+      ensure: vi.fn(async () => ({})),
+      prompt: vi.fn(async (sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer') => {
+        prompts.push({ sessionId, requestId, text, mode })
+      }),
+      holds: vi.fn(holds),
+    }
+    const host = {
+      context: { agents: { get: () => ({ id: 'present' }) } },
+      engine: world.engine,
+      store: world.repo,
+      effects: { enqueue: vi.fn(), handle: (kind: string, fn: (payload: { teamId: string; taskId: string; botId: string }) => Promise<void>) => { handlers.set(kind, fn) } },
+      sessions,
+      machine: { stateDir: '/state' },
+      lifetime: new AbortController().signal,
+      closing: () => false,
+      paused: () => false,
+    }
+    new SuperagentRunnerImpl(host as unknown as SuperagentRunnerHost)
+    return { prompts, handlers, sessions }
+  }
+  it('does not steer a superagent its own message, and skips a task that is no longer working', async () => {
+    let now = '2026-09-23T00:00:00.000Z'
+    const world = scenarioHarness(() => now)
+    world.engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', directory: '/srv/pm', createdAt: '' })
+    world.engine.addSuperagent({ id: 'dev', name: 'Dev', role: 'specialist', createdAt: '' })
+    world.engine.addTeam(team('g', ['pm', 'dev']))
+    const [task] = world.engine.proposeTeam('g', [{ assigneeId: 'pm', text: 'coordinate' }]) as [TeamTask]
+    world.engine.dispatchTeam('g')
+    now = '2026-09-23T00:00:01.000Z'
+    world.engine.superagentStarted('g', task.id)
+    world.engine.superagentDelivered('g', task.id)
+    now = '2026-09-23T00:00:02.000Z'
+    world.engine.sendTeamMessage('g', 'pm', 'I will delegate', 'discussion')
+    now = '2026-09-23T00:00:03.000Z'
+    world.engine.sendTeamMessage('g', 'dev', 'please review', 'discussion', { mentions: ['pm'] })
+    const box = runnerFor(world)
+    await box.handlers.get('superagent-delivery')!({ teamId: 'g', taskId: task.id, botId: 'pm' })
+    expect(box.prompts).toEqual([expect.objectContaining({ text: 'dev: please review', mode: 'steer' })])
+    expect(box.prompts[0]!.text).not.toContain('I will delegate')
+    const stored = world.repo.team.tasks.get(task.id)!
+    world.repo.team.tasks.save({ ...stored, state: 'done' })
+    await box.handlers.get('superagent-delivery')!({ teamId: 'g', taskId: task.id, botId: 'pm' })
+    expect(box.prompts).toHaveLength(1)
+  })
+  it('skips a launch prompt the session already holds and still marks the turn running', async () => {
+    const world = scenarioHarness(() => '2026-09-23T00:00:00.000Z')
+    world.engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' })
+    world.engine.addTeam(team('g', ['pm']))
+    const [task] = world.engine.proposeTeam('g', [{ assigneeId: 'pm', text: 'coordinate' }]) as [TeamTask]
+    world.engine.dispatchTeam('g')
+    const box = runnerFor(world, async (_sessionId, requestId) => requestId === `superagent-task:${task.id}`)
+    await box.handlers.get('superagent-launch')!({ teamId: 'g', taskId: task.id, botId: 'pm' })
+    expect(box.sessions.prompt).not.toHaveBeenCalled()
+    expect(world.engine.tasks('g').find(item => item.id === task.id)?.turn).toMatchObject({ state: 'running' })
+  })
+  it('does not prompt an inbox batch the session already holds', async () => {
+    const world = scenarioHarness(() => '2026-09-01T00:00:00.000Z')
+    world.engine.ensureHuman()
+    world.engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' })
+    world.engine.addSuperagent({ id: 'dev', name: 'Dev', role: 'specialist', createdAt: '' })
+    world.engine.addTeam(team('g', ['pm', 'dev']))
+    world.engine.sendTeamMessage('g', 'dev', 'pm please look', 'discussion', { mentions: ['pm'] })
+    const box = runnerFor(world, async () => true)
+    await box.handlers.get('superagent-inbox')!({ teamId: 'g', taskId: '', botId: 'pm' })
+    expect(box.sessions.prompt).not.toHaveBeenCalled()
+    expect(world.engine.inbox('pm', 'pending')).toEqual([])
   })
 })

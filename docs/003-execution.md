@@ -79,6 +79,17 @@ Workers reach GitHub through the agent account's `gh` and Feishu through the bot
 
 These wrappers and directories establish defaults, not a security boundary. A worker can still execute a program by absolute path.
 
+### Deployment variables
+
+The host process reads these deployment-level variables from the environment that starts it, once at startup. They apply to every Ticket, are not passed to prepare commands or Executor sessions, and none contains credentials.
+
+| Variable | Registered by | Value |
+| --- | --- | --- |
+| `DSH_A2A_GATEWAY_URL` | Deployment | The A2A gateway origin, trimmed of white space and trailing slashes, used for gateway calls and for its own `/manifest`. Defaults to `http://127.0.0.1:36814` |
+| `DSH_A2A_TARGET_ID` | Deployment | The gateway target an A2A delegation falls back to when it names none. Unset leaves no default, and such a delegation fails |
+| `DSH_A2A_SESSION_HOST` | Deployment | The gateway session host each specialist Session is bound to once with `session_bind`, after it opens; it must name a host the gateway accepts. Unset skips the binding, and a failed binding only warns |
+| `DSH_NODE_MANIFEST_URL` | Deployment | The node manifest, trimmed of white space, tried after the gateway's own `/manifest` when the first is unavailable or unusable. Defaults to `http://127.0.0.1:36908/manifest` |
+
 ## Merging
 
 Auto-merge is governed by the **Delivery requirements** prompt. The host has no merge-specific decision logic.

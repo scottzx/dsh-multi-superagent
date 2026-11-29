@@ -66,18 +66,21 @@ const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash
 /** What the main Session (Bob) is told if anything attempts a local execution tool outside his orchestration/dispatch tools. */
 const DISPATCH_ONLY = 'Bob has no execution tools; dispatch work through a ticket or a superagent group instead of running commands or reading files directly.'
 
-/** The tools a superagent may use with no task of its own: answering a message it was mentioned in, reading the team, and queueing a companion note. */
-const TALK_TOOLS = new Set(['superagent_team_message', 'superagent_team_read', 'superagent_team_add_member',
-  'superagent_team_remove_member', 'superagent_team_spawn_subagent', 'superagent_team_propose', 'superagent_team_dispatch',
-  COMPANION_NOTE_TOOL])
+/**
+ * Tools a resident superagent may call: orchestration, group chat, delegation, coach review, and the companion note.
+ * It has no file, shell, or research tools. Those stay on temporary workers.
+ */
+const SUPERAGENT_TOOLS = ['superagent_team_report', 'superagent_team_message', 'superagent_team_read', 'superagent_delegate',
+  'superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent', 'superagent_team_propose',
+  'superagent_team_dispatch', ...COACH_TOOL_NAMES, COMPANION_NOTE_TOOL]
+const SUPERAGENT_TOOL_SET = new Set<string>(SUPERAGENT_TOOLS)
 /** Read-only tools for a companion Session. It does not get a shell or file writes. */
 const COMPANION_TOOLS = ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'skill']
 const COMPANION_TOOL_SET = new Set<string>(COMPANION_TOOLS)
 /** Returned by the hard guard. `restrict` hides inherited tools; this still refuses one that a preset registers later. */
 const COMPANION_READ_ONLY = 'This companion Session is read-only. It cannot run commands or write files.'
-const COACH_TOOLS = new Set<string>(COACH_TOOL_NAMES)
 const SUPERAGENT_DISABLED = 'This superagent is disabled; new work waits until it is enabled'
-const SUPERAGENT_IDLE = 'No team task is running; new work needs a task the group owner proposed and dispatched. Answer a message with superagent_team_message.'
+const SUPERAGENT_DELEGATE_ONLY = 'A resident superagent does not run commands, edit files, or research locally. Delegate implementation and research with superagent_delegate to a temporary worker, which keeps this context clean.'
 
 /**
  * Whether `superagentId` still has an open team Ticket it delegated. A `waiting` team task does not clear this:
@@ -89,14 +92,14 @@ export function hasOpenDelegatedTicket(tickets: readonly Ticket[], superagentId:
 
 /**
  * Why a superagent tool call is refused, or undefined when it may run.
- * Coach tools stay available while a delegated Ticket is open, even if the team task already reported `waiting`.
- * Bash, write, and edit do not: those still need a running team task.
+ * Orchestration, delegation, coach, and companion-note tools need no working task. Coach tools still check ownership
+ * themselves. Every other tool, including the shell, file edits, and local research, is refused: a resident superagent
+ * delegates that work.
  */
 export function superagentToolGuard(input: { member: Pick<Superagent, 'disabled'> | undefined; tool: string; working: boolean; openDelegated: boolean }): string | undefined {
   if (!input.member || !superagentActive(input.member)) return SUPERAGENT_DISABLED
-  if (input.working || TALK_TOOLS.has(input.tool)) return undefined
-  if (COACH_TOOLS.has(input.tool) && input.openDelegated) return undefined
-  return SUPERAGENT_IDLE
+  if (SUPERAGENT_TOOL_SET.has(input.tool)) return undefined
+  return SUPERAGENT_DELEGATE_ONLY
 }
 /**
  * Creates and decorates orchestrator and worker DSH `Agent` sessions with role models, system prompt sections from `Prompts`, runtime skills, and restricted tool sets.
@@ -151,7 +154,7 @@ export class Sessions {
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
     })
   }
-  /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` except on a companion Session, and renames it to `title`. */
+  /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` on a worker or the orchestrator only, and renames it to `title`. */
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker' | 'superagent' | 'companion'): Promise<Agent> {
     const ctx = this.ctx
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
@@ -173,8 +176,8 @@ export class Sessions {
         role, model?.provider ?? '', model?.model ?? '', String(error))
     }
     await this.decorate(result.agent)
-    // A companion stays on the preset's own permission. It never receives danger-full-access.
-    if (role !== 'companion') ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
+    // A companion and a resident superagent stay on the preset's own permission. They never receive danger-full-access.
+    if (role === 'worker' || role === 'orchestrator') ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
     return result.agent
   }
@@ -384,7 +387,8 @@ export class Sessions {
     const skills = superagent.skills?.length ? `\nSkills bound to you, read with the skill tool: ${superagent.skills.join(', ')}` : ''
     const repository = superagent.repository ? `\nGitHub repository you watch: ${superagent.repository}` : ''
     const feishu = superagent.feishuCli ? `\nYour Feishu bot CLI: ${superagent.feishuCli}` : ''
-    return `\n\nYou are ${superagent.name} (${superagent.role}).${capabilities}${skills}${repository}${feishu}`
+    const orchestration = '\nYou are a pure-orchestration project manager. You have no local file, shell, or research tools. Delegate every implementation and research task with superagent_delegate to a temporary worker. You do not need a team task first, and you may omit task_id.'
+    return `\n\nYou are ${superagent.name} (${superagent.role}).${capabilities}${skills}${repository}${feishu}${orchestration}`
   }
   /** The superagent identity of `agent`'s Session, or undefined when it is not a superagent Session. */
   private superagentOf(agent: Agent): Superagent | undefined {
@@ -407,21 +411,18 @@ export class Sessions {
     })]
   }
   /**
-   * A superagent Session's tools: the profile's work tools plus its team tools. Reporting and delegation wait for a working
-   * task; answering and reading the team do not, so talk does not have to be wrapped as a task.
+   * A superagent Session's tools: orchestration, delegation, coach review, and the companion note. It does not keep the
+   * profile's work tools. Those calls are refused even when a team task is working, so implementation goes to a worker.
    */
   private superagentOnly(agent: Agent, superagentId: string): (() => void)[] {
     const store = this.host.store
     const parent = scopeParentOf(agent)
     const present = (name: string) => agent.ctx.tools.get(name) !== undefined || agent.ctx.tools.get(name, parent) !== undefined
-    const allow = [...WORK_TOOLS, 'superagent_team_report', 'superagent_team_message', 'superagent_team_read', 'superagent_delegate',
-      'superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent', 'superagent_team_propose',
-      'superagent_team_dispatch', ...COACH_TOOL_NAMES, COMPANION_NOTE_TOOL].filter(present)
+    const allow = SUPERAGENT_TOOLS.filter(present)
     return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution => {
       const working = store.team.teams.list().some(team => store.team.tasks.list(team.id)
         .some(task => task.assigneeId === superagentId && task.state === 'working' && task.turn && task.turn.state !== 'ended'))
-      // Talk needs no task. Coach tools need an open delegated Ticket, which survives a team task that already reported waiting.
-      // A shell or a file write still needs the team task itself.
+      // Orchestration tools do not consult `working`. The facts stay on the call so a later guard can.
       return superagentToolGuard({ member: store.team.superagents.get(superagentId), tool: execution.name, working,
         openDelegated: hasOpenDelegatedTicket(store.tickets.list(), superagentId) })
     })]

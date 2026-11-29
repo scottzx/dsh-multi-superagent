@@ -190,10 +190,10 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
     }),
     tool({
       name: 'superagent_delegate',
-      description: 'Delegate concrete implementation to a worker: create a Ticket under the team mandate, which a worker executes and reports back. Only while your task is working.',
+      description: 'Delegate implementation or research to a temporary worker. Pass task_id to attach the Ticket to that working team task. Omit task_id to delegate directly in an open group, with no task proposed or dispatched first.',
       schema: z.object({
         team_id: MemberSchema,
-        task_id: MemberSchema,
+        task_id: MemberSchema.optional().describe('Working team task to attach this Ticket to. Omit it to delegate directly as yourself, with no task proposed first.'),
         text: z.string().trim().min(1).max(4000),
         name: z.string().trim().min(1).max(160).describe('A short English worktree name for the worker.'),
         outputs: z.array(z.string().trim().min(1).max(500)).max(32).optional(),
@@ -204,9 +204,11 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
         peer_job_id: MemberSchema.optional().describe('Optional peer job the gateway checks for a different model family.'),
         replaces_job_id: MemberSchema.optional().describe('Optional job this delegation replaces.'),
         case_id: MemberSchema.optional().describe('Optional case id forwarded to the gateway.'),
+        cwd: z.string().trim().min(1).max(1000).regex(/^\//, 'cwd must be an absolute path').optional()
+          .describe('Absolute working directory for the worker. Omit it to use your project directory.'),
       }).strict(),
       execute: async args => {
-        const a2a = args.mode || args.target_id || args.role_id || args.checks?.length || args.peer_job_id || args.replaces_job_id || args.case_id
+        const a2a = args.mode || args.target_id || args.role_id || args.checks?.length || args.peer_job_id || args.replaces_job_id || args.case_id || args.cwd
           ? {
               mode: args.mode ?? ('formal' as const),
               ...args.target_id ? { targetId: args.target_id } : {},
@@ -215,9 +217,10 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
               ...args.peer_job_id ? { peerJobId: args.peer_job_id } : {},
               ...args.replaces_job_id ? { replacesJobId: args.replaces_job_id } : {},
               ...args.case_id ? { caseId: args.case_id } : {},
+              ...args.cwd ? { cwd: args.cwd } : {},
             }
           : undefined
-        const result = engine.delegateTeamWork(args.team_id, args.task_id, args.text, args.name, args.outputs, a2a)
+        const result = engine.delegateTeamWork(args.team_id, args.task_id, args.text, args.name, args.outputs, a2a, superagent.id)
         return { ticket_id: result.ticketId, outputs: result.outputs, ...a2a ? { a2a } : {} }
       },
     }),

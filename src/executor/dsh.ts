@@ -729,7 +729,7 @@ export interface SuperagentRunnerHost {
   /** Durable effect queue through which superagent launches and deliveries run. */
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
   /** Session manager for superagent Sessions. */
-  readonly sessions: Pick<Sessions, 'ensure' | 'prompt'>
+  readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'holds'>
   readonly machine: Pick<Machine, 'stateDir'>
   /** The main Session, which is the lead's Session: a mention of the lead is delivered there, not to a superagent Session. */
   readonly masterId?: string
@@ -773,15 +773,32 @@ export class SuperagentRunnerImpl implements SuperagentRunner {
     if (this.host.closing() || this.host.paused()) throw new Later('Processing is paused')
     const team = this.host.store.team.teams.get(teamId)
     const task = team && this.host.store.team.tasks.get(taskId)
-    if (!team || !task || task.teamId !== teamId || task.state !== 'working' || !task.turn || task.turn.state !== 'pending') return
+    if (!team || !task || task.teamId !== teamId || !task.turn || task.turn.state !== 'pending') return
     const sessionId = superagentSessionId(task.assigneeId)
+    const requestId = `superagent-task:${task.id}`
+    // A finished task, or a prompt this session already holds, must not be prompted again. Sync the turn when it is still working.
+    const held = task.state === 'working' && await this.host.sessions.holds(sessionId, requestId)
+    if (task.state !== 'working' || held) {
+      if (task.state === 'working') {
+        this.host.engine.superagentStarted(teamId, taskId)
+        this.host.engine.superagentDelivered(teamId, taskId)
+      }
+      return
+    }
     // The superagent's own project directory when the lead bound one; otherwise the shared state directory.
     const superagent = this.host.store.team.superagents.get(task.assigneeId)
     const workspace = superagentWorkspace(superagent, this.host.machine.stateDir)
     await this.host.sessions.ensure(sessionId, workspace, superagent?.name ?? task.assigneeId, 'superagent')
+    const current = this.host.store.team.tasks.get(taskId)
+    if (!current || current.teamId !== teamId || current.state !== 'working' || !current.turn || current.turn.state !== 'pending') return
+    if (await this.host.sessions.holds(sessionId, requestId)) {
+      this.host.engine.superagentStarted(teamId, taskId)
+      this.host.engine.superagentDelivered(teamId, taskId)
+      return
+    }
     const messages = this.host.store.team.messages.list(teamId)
     const others = this.host.store.team.tasks.list(teamId).filter(item => item.id !== task.id)
-    await this.host.sessions.prompt(sessionId, `superagent-task:${task.id}`, superagentTaskMessage(team, task, messages, others), 'queue',
+    await this.host.sessions.prompt(sessionId, requestId, superagentTaskMessage(team, current, messages, others), 'queue',
       () => { if (!this.alive(teamId, taskId)) throw new Error('The task ended before its superagent launch') })
     this.host.engine.superagentStarted(teamId, taskId)
     this.host.engine.superagentDelivered(teamId, taskId)
@@ -789,9 +806,10 @@ export class SuperagentRunnerImpl implements SuperagentRunner {
   private async deliverTurn({ teamId, taskId }: { teamId: string; taskId: string }): Promise<void> {
     const team = this.host.store.team.teams.get(teamId)
     const task = team && this.host.store.team.tasks.get(taskId)
-    if (!team || !task || task.teamId !== teamId || !task.turn || task.turn.state === 'ended') return
+    if (!team || !task || task.teamId !== teamId || task.state !== 'working' || !task.turn || task.turn.state === 'ended') return
     const delivered = task.turn.deliveredAt
-    const messages = this.host.store.team.messages.list(teamId).filter(message => !delivered || message.at > delivered)
+    // Do not steer the assignee's own lines back into the turn that just sent them.
+    const messages = this.host.store.team.messages.list(teamId).filter(message => message.from !== task.assigneeId && (!delivered || message.at > delivered))
     if (!messages.length) return
     const sessionId = superagentSessionId(task.assigneeId)
     // A superagent keeps its bound project directory across deliveries, or the shared state directory when unbound.
@@ -813,9 +831,7 @@ export class SuperagentRunnerImpl implements SuperagentRunner {
     const superagent = this.host.store.team.superagents.get(botId)
     if (!superagent || superagent.role === 'human' || superagent.disabled) return
     // A bot in the middle of a task reads its inbox with that task; it is woken again when it is free.
-    const busy = this.host.store.team.teams.list().some(team => this.host.store.team.tasks.list(team.id)
-      .some(task => task.assigneeId === botId && task.state === 'working' && !!task.turn && task.turn.state !== 'ended'))
-    if (busy) throw new Later('The bot is busy with a task')
+    if (this.workingTurn(botId)) throw new Later('The bot is busy with a task')
     const first = this.host.store.team.inbox.list(botId, 'pending')[0]
     if (!first) return
     // Hold the batch open for one window from the first pending mention, so a burst of mentions becomes one batch.
@@ -823,11 +839,23 @@ export class SuperagentRunnerImpl implements SuperagentRunner {
     const batch = this.host.engine.takeBatch(botId)
     if (!batch) return
     const sessionId = superagentSessionId(botId)
+    const requestId = `superagent-inbox:${batch.batchId}`
     const workspace = superagentWorkspace(superagent, this.host.machine.stateDir)
     await this.host.sessions.ensure(sessionId, workspace, superagent.name, 'superagent')
-    await this.host.sessions.prompt(sessionId, `superagent-inbox:${batch.batchId}`, inboxMessage(batch), 'queue',
-      () => { if (this.host.closing()) throw new Error('dsh-superagent stopped before its inbox was delivered') })
-    this.host.engine.deliverBatch(botId, batch)
+    // A prompt this session already holds, or a turn that started while the session was opening, is a second delivery path.
+    const alreadyHeld = await this.host.sessions.holds(sessionId, requestId)
+    const duplicateTurn = this.workingTurn(botId)
+    if (!alreadyHeld && !duplicateTurn) {
+      await this.host.sessions.prompt(sessionId, requestId, inboxMessage(batch), 'queue',
+        () => { if (this.host.closing()) throw new Error('dsh-superagent stopped before its inbox was delivered') })
+    }
+    // After the prompt lands, or when it was already there, mark the batch delivered so it is not prompted again.
+    if (alreadyHeld || duplicateTurn || await this.host.sessions.holds(sessionId, requestId)) this.host.engine.deliverBatch(botId, batch)
+  }
+  /** Whether `botId` has a team turn that is still working and has not ended. */
+  private workingTurn(botId: string): boolean {
+    return this.host.store.team.teams.list().some(team => this.host.store.team.tasks.list(team.id)
+      .some(task => task.assigneeId === botId && task.state === 'working' && !!task.turn && task.turn.state !== 'ended'))
   }
   private alive(teamId: string, taskId: string): boolean {
     const task = this.host.store.team.tasks.get(taskId)

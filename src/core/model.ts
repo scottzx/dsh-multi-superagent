@@ -160,6 +160,8 @@ export interface A2ADelegationSpec {
   peerJobId?: string
   replacesJobId?: string
   caseId?: string
+  /** Absolute working directory forwarded as `execution_submit.input.cwd`. A relative path is ignored. */
+  cwd?: string
 }
 
 /** A mandate granted by a team's lead to a specialist's delegation, naming the team, its task and the lead. */

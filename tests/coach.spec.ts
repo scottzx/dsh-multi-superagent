@@ -8,7 +8,10 @@ import { COACH_GATEWAY_ORIGIN, COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, HttpCoachG
 import { CoachContractError } from '../src/app/tools/gateway-manifest.ts'
 import { key } from '../src/core/ids.ts'
 import { hasOpenDelegatedTicket, superagentToolGuard } from '../src/app/sessions.ts'
+import { superagentTools } from '../src/app/tools/superagent.ts'
+import { superagentList } from '../src/app/views/teams.ts'
 import { Engine, MemoryRepositories, UserError, type Assessor, type Executor, type OutboundMessage, type Policy, type Team, type TeamTask } from '../src/core/index.ts'
+import type { Store } from '../src/app/store.ts'
 
 const policy = (): Policy => ({ version: 'v1', paused: false, evalTimeoutMs: 60_000, gate: () => ({ admissible: false, reason: 'n/a' }),
   revalidate: () => true, admitsInferred: () => false })
@@ -18,10 +21,11 @@ function harness() {
   const outbox: OutboundMessage[] = []
   const assessor: Assessor = { request: vi.fn(), release: vi.fn() }
   const executor: Executor = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }
+  const runner = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn(), wake: vi.fn() }
   const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy, assessor, executor, outbox: {
     send: message => { outbox.push(message) }, status: () => undefined, withdraw: () => {} },
-    superagent: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() } })
-  return { repo, engine }
+    superagent: runner })
+  return { repo, engine, executor, runner }
 }
 
 function fakeGateway(over: Partial<CoachGatewayPort> = {}) {
@@ -553,12 +557,59 @@ describe('delegated-ticket guard', () => {
     const working = task.state === 'working' && !!task.turn && task.turn.state !== 'ended'
     expect(working).toBe(false)
     const member = world.engine.superagent('pm')
-    expect(superagentToolGuard({ member, tool: 'bash', working, openDelegated: true })).toMatch(/No team task/)
-    expect(superagentToolGuard({ member, tool: 'write', working, openDelegated: true })).toMatch(/No team task/)
-    expect(superagentToolGuard({ member, tool: 'edit', working, openDelegated: true })).toMatch(/No team task/)
-    expect(superagentToolGuard({ member, tool: 'superagent_ticket_approve', working, openDelegated: true })).toBeUndefined()
-    expect(superagentToolGuard({ member, tool: 'superagent_ticket_reopen', working, openDelegated: true })).toBeUndefined()
-    expect(superagentToolGuard({ member, tool: COMPANION_NOTE_TOOL, working: false, openDelegated: false })).toBeUndefined()
+    for (const name of ['read', 'grep', 'glob', 'bash', 'write', 'edit', 'web_search', 'web_fetch']) {
+      expect(superagentToolGuard({ member, tool: name, working, openDelegated: true }), name).toMatch(/superagent_delegate/)
+    }
+    expect(superagentToolGuard({ member, tool: 'bash', working: true, openDelegated: true })).toMatch(/superagent_delegate/)
+    for (const name of ['superagent_delegate', 'superagent_team_message', 'superagent_team_report', 'superagent_team_propose', 'superagent_team_dispatch', ...COACH_TOOL_NAMES, COMPANION_NOTE_TOOL]) {
+      expect(superagentToolGuard({ member, tool: name, working: false, openDelegated: false }), name).toBeUndefined()
+    }
     expect(superagentToolGuard({ member: { disabled: { at: '', by: 'panel' } }, tool: 'superagent_ticket_inspect', working: false, openDelegated: true })).toMatch(/disabled/)
+  })
+})
+
+describe('direct delegation without a task', () => {
+  function roster(repo: MemoryRepositories) {
+    return superagentList({ tickets: repo.tickets, team: repo.team, get: () => undefined } as unknown as Store)
+  }
+  it('delegates on the DSH and A2A paths as the specialist, and coach tools and the sidebar keep that owner', async () => {
+    const { repo, engine, executor, runner } = harness()
+    engine.addSuperagent({ id: 'lead', name: 'Lead', role: 'specialist', directory: '/srv/lead', createdAt: '' })
+    engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', directory: '/srv/pm', acpRoleId: 'builder', createdAt: '' })
+    engine.addSuperagent({ id: 'outsider', name: 'Out', role: 'specialist', createdAt: '' })
+    engine.addTeam({ id: 'g', name: 'g', kind: 'group', memberIds: ['lead', 'pm'], leadId: 'lead', createdAt: '' })
+    const local = engine.delegateTeamWork('g', undefined, 'Research the sidebar', 'sidebar-research', undefined, undefined, 'pm')
+    const localTicket = repo.tickets.get(local.ticketId)!
+    expect(localTicket.mandate.basis).toMatchObject({ via: 'team', team: 'g', task: 'direct:pm', delegator: 'pm', lead: { source: 'team', id: 'lead' } })
+    expect(localTicket.mandate.basis.via === 'team' && localTicket.mandate.basis.a2a).toBeUndefined()
+    expect(executor.start).toHaveBeenCalled()
+    const remote = engine.delegateTeamWork('g', '', 'Build the sidebar', 'sidebar-build', ['src/client/roster.tsx'],
+      { mode: 'formal', targetId: 'legacy:scott-mac-dsh', cwd: '/override' }, 'pm')
+    const remoteTicket = repo.tickets.get(remote.ticketId)!
+    expect(remoteTicket.mandate.basis).toMatchObject({
+      via: 'team', team: 'g', task: 'direct:pm', delegator: 'pm',
+      a2a: { mode: 'formal', targetId: 'legacy:scott-mac-dsh', cwd: '/override', outputs: ['src/client/roster.tsx'] },
+    })
+    expect(local.ticketId).not.toBe(remote.ticketId)
+    const workers = roster(repo).superagents.find(item => item.id === 'pm')?.workers?.map(worker => worker.ticketId)
+    expect(workers).toEqual(expect.arrayContaining([local.ticketId, remote.ticketId]))
+    expect(roster(repo).superagents.find(item => item.id === 'lead')?.workers?.map(worker => worker.ticketId) ?? []).not.toEqual(expect.arrayContaining([local.ticketId]))
+    const gateway = fakeGateway()
+    const tools = coachTools({ superagent: engine.superagent('pm')!, store: repo, engine, gateway: gateway.port })
+    const inspected = await run(tools, 'superagent_ticket_inspect', { ticket_id: remote.ticketId }) as { mandate: { basis: { delegator?: string } } }
+    expect(inspected.mandate.basis.delegator).toBe('pm')
+    await expect(run(coachTools({ superagent: engine.superagent('outsider')!, store: repo, engine, gateway: gateway.port }), 'superagent_ticket_inspect', { ticket_id: remote.ticketId })).rejects.toMatchObject({ code: 'ticketNotYours' })
+    engine.report(remote.ticketId, { state: 'ready', summary: 'Sidebar built' })
+    expect(runner.wake).toHaveBeenCalledWith('pm')
+    const delegate = superagentTools({ engine, store: repo, superagent: engine.superagent('pm')! }).find(tool => tool.name === 'superagent_delegate')!
+    expect(delegate.schema.safeParse({ team_id: 'g', text: 'Look up the route', name: 'route-research' }).success).toBe(true)
+    expect(delegate.schema.safeParse({ team_id: 'g', text: 'Look up the route', name: 'route-research', cwd: 'relative' }).success).toBe(false)
+    expect(delegate.schema.safeParse({ team_id: 'g', text: 'Look up the route', name: 'route-research', cwd: '/srv/pm' }).success).toBe(true)
+    const fromTool = await delegate.execute({ team_id: 'g', text: 'Look up the route', name: 'route-research', cwd: '/srv/pm' }, new AbortController().signal) as { ticket_id: string; a2a: { cwd: string; mode: string } }
+    expect(repo.tickets.get(fromTool.ticket_id)!.mandate.basis).toMatchObject({ task: 'direct:pm', delegator: 'pm', a2a: { cwd: '/srv/pm', mode: 'formal' } })
+    expect(fromTool.a2a.cwd).toBe('/srv/pm')
+    engine.updateSuperagent('pm', { disabled: { at: '2026-09-23T00:00:00.000Z', by: 'panel' } })
+    expect(() => engine.delegateTeamWork('g', undefined, 'again', 'again', undefined, undefined, 'pm')).toThrow(UserError)
+    expect(() => engine.delegateTeamWork('g', undefined, 'again', 'again')).toThrow(UserError)
   })
 })

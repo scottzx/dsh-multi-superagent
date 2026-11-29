@@ -691,18 +691,35 @@ export class Teams extends EnginePart {
 
   /**
    * Delegate concrete implementation to a worker by creating a Ticket under a team mandate. The mandate names the team, the
-   * task, the lead who authorized it, the delegator (`task.assigneeId`), and optional A2A mode/role/target/checks metadata;
-   * it holds while the team is open and the task belongs to it. @throws UserError when the team or task is unknown, the task
-   * is not working, the team is closed, or the lead is unknown.
+   * task, the lead who authorized it, the delegator, and optional A2A mode/role/target/checks/cwd metadata.
+   * A non-empty `taskId` must name a working task; the delegator is that task's assignee. An empty `taskId` delegates
+   * directly as `delegatorId` (`task` is `direct:<delegatorId>`) with no task proposed first.
+   * @throws UserError when the team or task is unknown, a named task is not working, the team is closed, the lead is
+   * unknown, or a direct delegation names nobody, a non-member, or a disabled superagent.
    */
-  delegate(teamId: string, taskId: string, text: string, name: string, outputs?: string[],
-    a2a?: A2ADelegationSpec): { ticketId: string; outputs: string[] } {
+  delegate(teamId: string, taskId: string | undefined, text: string, name: string, outputs?: string[],
+    a2a?: A2ADelegationSpec, delegatorId?: string): { ticketId: string; outputs: string[] } {
     const team = this.teamOf(teamId)
     if (!openTeam(team)) throw new UserError('teamClosed')
-    const task = this.requireTask(teamId, taskId)
-    if (task.state !== 'working') throw new UserError('taskNotWorking')
     const lead = team.leadId === undefined ? undefined : this.superagent(team.leadId)
     if (!lead) throw new UserError('unknownSuperagent', { superagent: team.leadId ?? '' })
+    const direct = taskId === undefined || taskId.trim() === ''
+    let taskKey: string
+    let delegator: string
+    if (!direct) {
+      const task = this.requireTask(teamId, taskId)
+      if (task.state !== 'working') throw new UserError('taskNotWorking')
+      taskKey = task.id
+      delegator = task.assigneeId
+    } else {
+      if (!delegatorId) throw new UserError('unknownSuperagent', { superagent: '' })
+      const member = this.superagent(delegatorId)
+      if (!member) throw new UserError('unknownSuperagent', { superagent: delegatorId })
+      if (!team.memberIds.includes(delegatorId)) throw new UserError('notAMember', { member: delegatorId })
+      if (!superagentActive(member)) throw new UserError('superagentDisabled')
+      taskKey = `direct:${delegatorId}`
+      delegator = delegatorId
+    }
     const declared = outputs?.length ? [...outputs] : a2a?.outputs?.length ? [...a2a.outputs] : undefined
     const spec: A2ADelegationSpec | undefined = a2a ? {
       mode: a2a.mode,
@@ -713,21 +730,22 @@ export class Teams extends EnginePart {
       ...(a2a.peerJobId ? { peerJobId: a2a.peerJobId } : {}),
       ...(a2a.replacesJobId ? { replacesJobId: a2a.replacesJobId } : {}),
       ...(a2a.caseId ? { caseId: a2a.caseId } : {}),
+      ...(a2a.cwd ? { cwd: a2a.cwd } : {}),
     } : undefined
     const basis: TeamMandateBasis = {
       via: 'team',
       team: team.id,
-      task: task.id,
+      task: taskKey,
       lead: { source: 'team', id: lead.id },
-      delegator: task.assigneeId,
+      delegator,
       ...(spec ? { a2a: spec } : {}),
     }
     const at = this.now()
-    let ticketId = key('ticket', 'team', team.id, task.id, at, name, text)
+    let ticketId = key('ticket', 'team', team.id, taskKey, at, name, text)
     for (let seq = 1; this.repo.team && this.repo.tickets.get(ticketId); seq++) {
-      ticketId = key('ticket', 'team', team.id, task.id, at, name, text, String(seq))
+      ticketId = key('ticket', 'team', team.id, taskKey, at, name, text, String(seq))
     }
-    const delegation = { team: team.id, task: task.id, lead: lead.id, delegator: task.assigneeId, name, text,
+    const delegation = { team: team.id, task: taskKey, lead: lead.id, delegator, name, text,
       outputs: [...(outputs ?? [])], ...(spec ? { a2a: spec } : {}), at }
     this.tickets.createDelegated(ticketId, { strength: 'explicit' as const, policyVersion: this.policy().version,
       basis, actor: { source: 'team', id: lead.id }, scope: text }, delegation, at)

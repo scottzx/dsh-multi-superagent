@@ -345,10 +345,13 @@ export class Engine {
   }
   /** Close a team round with the lead's closing decision. */
   closeTeam(teamId: string, by: string, summary: string): TeamMessage { return this.repo.atomic(() => this.teams.close(teamId, by, summary)) }
-  /** Delegate concrete implementation to a worker under a team mandate. */
-  delegateTeamWork(teamId: string, taskId: string, text: string, name: string, outputs?: string[],
-    a2a?: A2ADelegationSpec): { ticketId: string; outputs: string[] } {
-    return this.repo.atomic(() => this.teams.delegate(teamId, taskId, text, name, outputs, a2a))
+  /**
+   * Delegate concrete implementation to a worker under a team mandate.
+   * A non-empty `taskId` must be a working task. An empty `taskId` delegates directly as `delegatorId`.
+   */
+  delegateTeamWork(teamId: string, taskId: string | undefined, text: string, name: string, outputs?: string[],
+    a2a?: A2ADelegationSpec, delegatorId?: string): { ticketId: string; outputs: string[] } {
+    return this.repo.atomic(() => this.teams.delegate(teamId, taskId, text, name, outputs, a2a, delegatorId))
   }
 
   // The SuperagentRunner

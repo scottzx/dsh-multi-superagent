@@ -30,7 +30,7 @@ function run(overrides: Partial<GatewayRun> & { jobId?: string } = {}): GatewayR
   return { jobId: 'job-1', attemptId: 'attempt-1', a2aTaskId: 'task-1', sessionId: 'sess-1', submissionUnknown: false, snapshot: { status: 'queued' }, ...overrides }
 }
 
-function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}, defaultTargetId?: string, options: { pollIntervalMs?: number; paused?: () => boolean; closing?: () => boolean } = {}) {
+function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}, defaultTargetId?: string, options: { pollIntervalMs?: number; paused?: () => boolean; closing?: () => boolean; directories?: Record<string, string> } = {}) {
   const repo = new MemoryRepositories()
   const executor: Executor = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }
   const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy, assessor: { request: vi.fn() }, executor,
@@ -40,7 +40,12 @@ function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}, 
   const host: A2AExecutorHost = {
     engine, store: { tickets: repo.tickets, afterCommit: action => { action() } },
     effects: effects as unknown as A2AExecutorHost['effects'], gateway, paused: options.paused ?? (() => false), closing: options.closing ?? (() => false),
-    superagent: id => roles[id] ? { acpRoleId: roles[id] } : undefined,
+    superagent: id => {
+      const roleId = roles[id]
+      const directory = options.directories?.[id]
+      if (!roleId && directory === undefined) return undefined
+      return { ...roleId ? { acpRoleId: roleId } : {}, ...directory !== undefined ? { directory } : {} }
+    },
     originSessionId: current => current.mandate.basis.via === 'team' && current.mandate.basis.delegator ? `superagent-${current.mandate.basis.delegator}` : 'master',
     ...defaultTargetId ? { defaultTargetId } : {},
     ...options.pollIntervalMs !== undefined ? { pollIntervalMs: options.pollIntervalMs } : {},
@@ -187,6 +192,23 @@ describe('A2A executor', () => {
     expect(submitted).not.toHaveProperty('service_id')
     expect(gateway.execution_continue).not.toHaveBeenCalled()
     expect(stored.assignments[0]!.report).toBeUndefined()
+  })
+  it('fills input.cwd from the delegator directory when the ticket has none, and lets spec.cwd override it', async () => {
+    const gateway: A2AGatewayClient = { execution_submit: vi.fn(async () => run()), execution_continue: vi.fn(), execution_get: vi.fn(), execution_cancel: vi.fn(async () => {}) }
+    const box = harness(gateway, {}, 'legacy:scott-mac-dsh', { directories: { alice: '/srv/alice' } })
+    const submitted = () => (gateway.execution_submit as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as { input: { cwd?: string } }
+    const mandate = (cwd?: string) => teamMandate({ mode: 'formal', targetId: 'legacy:scott-mac-dsh', ...cwd ? { cwd } : {} })
+    await launch(box, ticket({ id: 't-inherit', mandate: mandate() }))
+    expect(submitted().input.cwd).toBe('/srv/alice')
+    await launch(box, ticket({ id: 't-exec', mandate: mandate(), execution: { name: 'local', directory: '/ticket/work', assignment: '' } }))
+    expect(submitted().input.cwd).toBe('/ticket/work')
+    await launch(box, ticket({ id: 't-spec', mandate: mandate('/override'), execution: { name: 'local', directory: '/ticket/work', assignment: '' } }))
+    expect(submitted().input.cwd).toBe('/override')
+    await launch(box, ticket({ id: 't-rel', mandate: mandate(), execution: { name: 'local', directory: 'relative/work', assignment: '' } }))
+    expect(submitted().input.cwd).toBe('/srv/alice')
+    const nowhere = harness(gateway, {}, 'legacy:scott-mac-dsh', { directories: { alice: 'relative/alice' } })
+    await launch(nowhere, ticket({ id: 't-none', mandate: mandate() }))
+    expect(submitted().input.cwd).toBeUndefined()
   })
   it('continues the same job for a failed retry and opens a replacement after accept', async () => {
     const gateway: A2AGatewayClient = {

@@ -48,6 +48,8 @@ export interface ResolvedDelegation {
   peerJobId?: string
   caseId?: string
   replacesJobId?: string
+  /** Absolute directory from the delegation spec. Submit still falls back to the ticket and the delegator. */
+  cwd?: string
 }
 /**
  * Whether the next launch continues `previous.job_id` or opens a new job.
@@ -235,7 +237,7 @@ export interface A2AExecutorHost {
   readonly gateway: A2AGatewayClient
   paused(): boolean
   closing(): boolean
-  superagent(id: string): Pick<Superagent, 'acpRoleId'> | undefined
+  superagent(id: string): Pick<Superagent, 'acpRoleId' | 'directory'> | undefined
   /** `superagent-${delegator}`, or the deployment's main Session id when the ticket has no delegator. */
   originSessionId(ticket: Ticket): string
   /** Registered gateway target used when the mandate does not name `targetId`. From `DSH_A2A_TARGET_ID` at runtime. */
@@ -414,6 +416,7 @@ export function delegationOf(ticket: Ticket, superagent: (id: string) => Pick<Su
     ...spec?.peerJobId ? { peerJobId: spec.peerJobId } : {},
     ...spec?.caseId ? { caseId: spec.caseId } : {},
     ...spec?.replacesJobId ? { replacesJobId: spec.replacesJobId } : {},
+    ...spec?.cwd ? { cwd: spec.cwd } : {},
   }
 }
 function previousAssignment(ticket: Ticket, assignmentId: string): Assignment | undefined {
@@ -585,8 +588,18 @@ export class A2AExecutor {
       this.fail(payload.ticketId, payload.assignmentId, error)
     }
   }
+  /**
+   * Absolute `input.cwd`, or undefined when none of the candidates is absolute.
+   * `spec.cwd` wins, then the ticket directory, then the delegating superagent's project directory.
+   */
+  private directoryOf(ticket: Ticket, spec: ResolvedDelegation): string | undefined {
+    const basis = ticket.mandate.basis
+    const delegator = basis.via === 'team' ? basis.delegator : undefined
+    const inherited = delegator ? this.host.superagent(delegator)?.directory : undefined
+    return [spec.cwd, ticket.execution?.directory, inherited].find(value => !!value?.startsWith('/'))
+  }
   private submitBody(ticket: Ticket, assignment: Assignment, spec: ResolvedDelegation, text: string, boundary: JobBoundary, inputId?: string): ExecutionSubmitRequest {
-    const directory = ticket.execution?.directory
+    const directory = this.directoryOf(ticket, spec)
     return {
       originSessionId: this.origin(ticket),
       targetId: this.target(ticket, spec),
