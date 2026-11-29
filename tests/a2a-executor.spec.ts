@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { EXECUTION_STATUSES, GOVERNANCE_PROPOSAL_KINDS, LIFECYCLE_MODES as PROTOCOL_LIFECYCLE_MODES, PROTOCOL_VERSION, type ActorRef as GovernanceActorRef } from '@1agents/dreammate-network'
 import { Engine, MemoryRepositories, type A2ADelegationSpec, type Assignment, type Executor, type GovernanceActorRef as ExportedGovernanceActorRef, type Policy, type Ticket } from '../src/core/index.ts'
-import { A2AExecutor, A2A_GATEWAY_URL, HIGH_RISK, LIFECYCLE_MODES, continueClientRequestId, createLoopbackGateway, gatewayRun, jobBoundary, mapExecutionToReport, submitClientRequestId, toL0ExecutionStatus,
+import { A2AExecutor, A2A_GATEWAY_URL, HIGH_RISK, LIFECYCLE_MODES, continueClientRequestId, createLoopbackGateway, gatewayRun, jobBoundary, mapExecutionToReport, mirrorFrom, submitClientRequestId, toL0ExecutionStatus,
   type A2AExecutorHost, type A2AGatewayClient, type ExecutionSnapshot, type GatewayRun } from '../src/executor/a2a.ts'
 import { CompositeExecutor, selectExecutor, type ManagedExecutor } from '../src/executor/composite.ts'
 
@@ -192,6 +192,42 @@ describe('loopback gateway', () => {
       delegationMirror: { job_id: 'job-top', updated_at: at, review_status: 'accepted' },
     })
     expect(pendingWins.snapshot.review_status).toBe('pending')
+  })
+  it('accepts a frozen result carried only by delegationMirror, and ignores a stale accepted review', () => {
+    const onlyMirror = gatewayRun({
+      jobId: 'job-1', executionStatus: 'completed',
+      delegationMirror: {
+        job_id: 'job-1', updated_at: at, status: 'completed', review_status: 'accepted',
+        result_revision: 'result-1', result_digest: 'dig-1',
+      },
+    })
+    expect(onlyMirror.snapshot).toMatchObject({
+      status: 'completed', result_revision: 'result-1', result_digest: 'dig-1', review_status: 'accepted',
+    })
+    expect(mapExecutionToReport(onlyMirror.snapshot)).toEqual({ state: 'ready', mirrorOnly: false })
+    const stale = gatewayRun({
+      jobId: 'job-2', executionStatus: 'completed',
+      result: { resultRevision: 'result-2', resultDigest: 'dig-2' },
+      delegationMirror: {
+        job_id: 'job-2', updated_at: at, status: 'completed', review_status: 'accepted',
+        result_revision: 'result-1', result_digest: 'dig-1',
+      },
+    })
+    expect(stale.snapshot).toMatchObject({ status: 'completed', result_revision: 'result-2', result_digest: 'dig-2' })
+    expect(stale.snapshot.review_status).toBeUndefined()
+    expect(mapExecutionToReport(stale.snapshot)).toEqual({ state: 'waiting', mirrorOnly: false })
+    const kept = mirrorFrom('job-1', 'attempt-1', run({
+      delegationMirror: { job_id: 'job-1', updated_at: at, status: 'completed', review_status: 'accepted', result_revision: 'result-1', result_digest: 'dig-1' },
+      snapshot: { status: 'completed', result_revision: 'result-1', result_digest: 'dig-1' },
+    }), { mode: 'trial' }, at)
+    expect(kept).toMatchObject({ result_revision: 'result-1', result_digest: 'dig-1', review_status: 'accepted' })
+    const moved = mirrorFrom('job-2', 'attempt-2', run({
+      delegationMirror: { job_id: 'job-2', updated_at: at, status: 'completed', review_status: 'accepted', result_revision: 'result-1', result_digest: 'dig-1' },
+      snapshot: { status: 'completed', result_revision: 'result-2', result_digest: 'dig-2' },
+    }), { mode: 'trial' }, at)
+    expect(moved.result_revision).toBe('result-2')
+    expect(moved.result_digest).toBe('dig-2')
+    expect(moved.review_status).toBeUndefined()
   })
 })
 
@@ -517,6 +553,50 @@ describe('A2A executor', () => {
     expect(report).toHaveBeenCalledTimes(1)
     expect(report).toHaveBeenCalledWith('t1', { state: 'waiting', summary: 'round 2' })
     expect(box.repo.tickets.get('t1')!.attention).toBeUndefined()
+  })
+  it('stores the snapshot result over a lagging mirror so the next poll does not report again', async () => {
+    const gateway: A2AGatewayClient = {
+      execution_submit: vi.fn(), execution_continue: vi.fn(), execution_cancel: vi.fn(async () => {}),
+      execution_get: vi.fn(async () => run({
+        delegationMirror: { job_id: 'job-old', updated_at: at, status: 'completed', review_status: 'accepted', result_revision: 'result-1', result_digest: 'dig-1' },
+        snapshot: { status: 'completed', result_revision: 'result-2', result_digest: 'dig-2', summary: 'round 2' },
+      })),
+    }
+    const box = harness(gateway)
+    box.repo.tickets.save(ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a', delegation: mirror({ status: 'running' }) }] }))
+    const report = vi.spyOn(box.engine, 'report')
+    await box.a2a.pollOnce()
+    expect(report).toHaveBeenCalledTimes(1)
+    expect(report).toHaveBeenCalledWith('t1', { state: 'waiting', summary: 'round 2' })
+    expect(box.repo.tickets.get('t1')!.assignments[0]!.delegation).toMatchObject({ result_revision: 'result-2', result_digest: 'dig-2' })
+    expect(box.repo.tickets.get('t1')!.assignments[0]!.delegation?.review_status).toBeUndefined()
+    report.mockClear()
+    await box.a2a.pollOnce()
+    expect(report).not.toHaveBeenCalled()
+  })
+  it('wakes the delegating PM in the team when a completed job freezes a result', async () => {
+    const gateway: A2AGatewayClient = {
+      execution_submit: vi.fn(), execution_continue: vi.fn(), execution_cancel: vi.fn(async () => {}),
+      execution_get: vi.fn(async () => run({ snapshot: {
+        status: 'completed', result_revision: 'result-1', result_digest: 'dig-1', review_status: null, summary: 'shipped',
+      } })),
+    }
+    const box = harness(gateway)
+    box.engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' })
+    box.engine.addTeam({ id: 'dev', name: 'Dev', kind: 'group', memberIds: ['pm'], leadId: 'pm', createdAt: '' })
+    const [task] = box.engine.proposeTeam('dev', [{ assigneeId: 'pm', text: 'design' }])
+    box.engine.dispatchTeam('dev')
+    const { ticketId } = box.engine.delegateTeamWork('dev', task!.id, 'build it', 'build-it')
+    const assignmentId = box.repo.tickets.get(ticketId)!.assignments[0]!.id
+    box.engine.assignmentStarted(ticketId, assignmentId, { executor: 'a2a', delegation: mirror({ job_id: 'job-live', status: 'running' }) })
+    await box.a2a.pollOnce()
+    const notices = box.engine.messages('dev').filter(message => message.eventType === 'ticket.waiting')
+    expect(notices).toHaveLength(1)
+    expect(notices[0]).toMatchObject({ mentions: ['pm'], kind: 'notice' })
+    expect(notices[0]!.text).toContain('waiting')
+    expect(notices[0]!.text).toContain('shipped')
+    await box.a2a.pollOnce()
+    expect(box.engine.messages('dev').filter(message => message.eventType === 'ticket.waiting')).toHaveLength(1)
   })
 })
 

@@ -303,7 +303,11 @@ export function sanitizeDelegationMirror(raw: Record<string, unknown>, now: stri
     ...typeof count === 'number' ? { pending_proposal_count: count } : {},
   }
 }
-/** Read a gateway JSON body. Real fields win: `executionStatus`, `businessAcceptance`, `result`, `delegationMirror`. */
+/**
+ * Read a gateway JSON body. Real fields win: `executionStatus`, `businessAcceptance`, `result`, then `delegationMirror`.
+ * A mirror review is used only when it names the same frozen revision and digest as the body, so a stale `accepted`
+ * cannot mark a newer result ready.
+ */
 export function gatewayRun(body: unknown, fallbackJobId?: string, now = new Date().toISOString()): GatewayRun {
   const record = unwrap(body)
   const ref = isRecord(record.backendRunRef) ? record.backendRunRef : isRecord(record.backend_run_ref) ? record.backend_run_ref : undefined
@@ -315,6 +319,10 @@ export function gatewayRun(body: unknown, fallbackJobId?: string, now = new Date
   const jobId = pickString(record, 'jobId', 'job_id') ?? fallbackJobId
   if (!jobId) throw new Error('a2a-gateway returned no job id')
   const mirror = isRecord(record.delegationMirror) ? sanitizeDelegationMirror(record.delegationMirror, now, jobId) : undefined
+  const revision = pickString(result, 'resultRevision') ?? pickString(record, 'resultRevision', 'result_revision') ?? mirror?.result_revision
+  const digest = pickString(result, 'resultDigest') ?? pickString(record, 'resultDigest', 'result_digest') ?? mirror?.result_digest
+  const mirrorMatches = !!mirror?.review_status && (!revision || mirror.result_revision === revision) && (!digest || mirror.result_digest === digest)
+  const review = normalizeReview(acceptance?.reviewStatus ?? record.review_status ?? record.reviewStatus ?? (mirrorMatches ? mirror?.review_status : undefined))
   return {
     jobId,
     ...pickString(record, 'attemptId', 'attempt_id') ? { attemptId: pickString(record, 'attemptId', 'attempt_id') } : {},
@@ -326,12 +334,9 @@ export function gatewayRun(body: unknown, fallbackJobId?: string, now = new Date
     ...mirror ? { delegationMirror: mirror } : {},
     snapshot: {
       ...toL0ExecutionStatus(rawStatus) ? { status: toL0ExecutionStatus(rawStatus) } : {},
-      ...normalizeReview(acceptance?.reviewStatus ?? record.review_status ?? record.reviewStatus ?? mirror?.review_status)
-        ? { review_status: normalizeReview(acceptance?.reviewStatus ?? record.review_status ?? record.reviewStatus ?? mirror?.review_status) } : {},
-      ...pickString(result, 'resultRevision') ?? pickString(record, 'resultRevision', 'result_revision')
-        ? { result_revision: pickString(result, 'resultRevision') ?? pickString(record, 'resultRevision', 'result_revision') } : {},
-      ...pickString(result, 'resultDigest') ?? pickString(record, 'resultDigest', 'result_digest')
-        ? { result_digest: pickString(result, 'resultDigest') ?? pickString(record, 'resultDigest', 'result_digest') } : {},
+      ...review ? { review_status: review } : {},
+      ...revision ? { result_revision: revision } : {},
+      ...digest ? { result_digest: digest } : {},
       ...pickString(record, 'pendingApprovalId', 'pending_approval_id') ? { pending_approval_id: pickString(record, 'pendingApprovalId', 'pending_approval_id') } : {},
       ...typeof count === 'number' ? { pending_proposal_count: count } : {},
       ...proposals ? { proposals } : {},
@@ -427,13 +432,28 @@ export function delegationOf(ticket: Ticket, superagent: (id: string) => Pick<Su
 function previousAssignment(ticket: Ticket, assignmentId: string): Assignment | undefined {
   return [...ticket.assignments].reverse().find(item => item.id !== assignmentId && item.delegation?.job_id)
 }
-/** Build the snake_case mirror. A gateway `delegationMirror` wins; its `status` is still only an L0 value. */
+/**
+ * Build the snake_case mirror. A gateway `delegationMirror` wins; its `status` is still only an L0 value.
+ * A snapshot result that the mirror lacks or lags is copied on, and a review of the older result is dropped
+ * (or replaced by the snapshot's review) so the stored mirror stays the latest frozen version.
+ */
 export function mirrorFrom(jobId: string, attemptId: string | undefined, run: GatewayRun, spec: ResolvedDelegation, now: string, previous?: DelegationMirror): DelegationMirror {
   if (run.delegationMirror) {
     const mirrored = { ...run.delegationMirror }
     if (!mirrored.session_id && run.sessionId) mirrored.session_id = run.sessionId
     if (!mirrored.attempt_id && (attemptId ?? run.attemptId)) mirrored.attempt_id = attemptId ?? run.attemptId
     if (!mirrored.a2a_task_id && run.a2aTaskId) mirrored.a2a_task_id = run.a2aTaskId
+    const nextRevision = run.snapshot.result_revision || undefined
+    const nextDigest = run.snapshot.result_digest || undefined
+    const revisionMoved = !!nextRevision && mirrored.result_revision !== nextRevision
+    const digestMoved = !!nextDigest && mirrored.result_digest !== nextDigest
+    if (revisionMoved) mirrored.result_revision = nextRevision
+    if (digestMoved) mirrored.result_digest = nextDigest
+    if (revisionMoved || digestMoved) {
+      const nextReview = run.snapshot.review_status || undefined
+      if (nextReview) mirrored.review_status = nextReview
+      else delete mirrored.review_status
+    }
     return mirrored
   }
   const session = run.sessionId ?? (typeof previous?.session_id === 'string' ? previous.session_id : undefined)
