@@ -35,22 +35,6 @@ export async function ensureCompanionSession(pm: Superagent, sessions: Companion
   return id
 }
 
-/**
- * Apply optional ACP / companion role ids. A field left out is kept; `null` clears it.
- * The Engine's superagent change does not know these fields, so the HTTP route saves the result itself.
- */
-export function assignRoleIds(superagent: Superagent, change: { acpRoleId?: string | null; companionRoleId?: string | null }): Superagent {
-  const next: Superagent = { ...superagent }
-  const apply = (key: 'acpRoleId' | 'companionRoleId', value: string | null | undefined) => {
-    if (value === undefined) return
-    if (value === null) delete next[key]
-    else next[key] = value
-  }
-  apply('acpRoleId', change.acpRoleId)
-  apply('companionRoleId', change.companionRoleId)
-  return next
-}
-
 /** System prompt for the companion Session: low noise, read-only, and off the specialist's working turn. */
 export function companionPrompt(pm: Superagent | undefined): string {
   const who = pm ? `${pm.name} (${pm.id})` : 'this specialist'

@@ -2,7 +2,7 @@
  * Thin Coach tools for a specialist: inspect, approve, send back, or stop a team-delegated Ticket,
  * plus a queued note to that specialist's companion. The gateway is a port so tests never dial loopback.
  */
-import type { GovernanceProposalKind, ReviewStatus } from '@1agents/dreammate-network'
+import type { GovernanceProposalKind, ProcessRequestKind, ReviewStatus } from '@1agents/dreammate-network'
 import { z } from 'zod'
 import { latestAssignment, liveTicket, openTeam, UserError, type Superagent, type Team, type Ticket, type WorkerReport } from '../../core/index.ts'
 import { key } from '../../core/ids.ts'
@@ -23,8 +23,13 @@ export const COMPANION_NOTE_TOOL = 'superagent_companion_note'
 /** Loopback a2a-gateway. Tests inject a fake port instead of dialing this. */
 export const COACH_GATEWAY_ORIGIN = 'http://127.0.0.1:36814'
 
-const DUAL_KEY = new Set<GovernanceProposalKind>(['eval_change', 'permission_escalation', 'promote_formal'])
-const PROCESS_KIND = new Set(['permission', 'question', 'plan'])
+type AssertSame<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never
+const GOVERNANCE_PROPOSAL_KINDS = ['eval_change', 'permission_escalation', 'promote_formal'] as const satisfies readonly GovernanceProposalKind[]
+const _governanceKindsExact: AssertSame<(typeof GOVERNANCE_PROPOSAL_KINDS)[number], GovernanceProposalKind> = true
+const PROCESS_REQUEST_KINDS = ['permission', 'question', 'plan'] as const satisfies readonly ProcessRequestKind[]
+const _processKindsExact: AssertSame<(typeof PROCESS_REQUEST_KINDS)[number], ProcessRequestKind> = true
+const DUAL_KEY = new Set<string>(GOVERNANCE_PROPOSAL_KINDS)
+const PROCESS_KIND = new Set<string>(PROCESS_REQUEST_KINDS)
 /**
  * Statuses that close a proposal. `canceled` is the protocol spelling (one l).
  * `cancelled` is still accepted so an older gateway receipt is not treated as open.
@@ -306,7 +311,7 @@ export function coachTools(host: CoachToolsHost): Tool[] {
       description: 'Stop a team Ticket that has gone out of bounds, or escalate a dual-key proposal to a person. Escalate writes the question onto the Ticket. It never approves the proposal.',
       schema: z.object({ ticket_id: TicketId, action: z.enum(['stop', 'escalate']), reason: z.string().trim().min(1).max(4000),
         approval_id: z.string().trim().min(1).max(200).optional(),
-        proposal_kind: z.enum(['eval_change', 'permission_escalation', 'promote_formal']).optional() }).strict(),
+        proposal_kind: z.enum(GOVERNANCE_PROPOSAL_KINDS).optional() }).strict(),
       execute: async args => {
         const ticket = requireOwned(host, args.ticket_id)
         if (args.action === 'escalate') {

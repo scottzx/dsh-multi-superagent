@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { assignRoleIds, clashesWithCompanion, companionPrompt, companionSessionId, ensureCompanionSession, pmOfCompanionSession } from '../src/app/companion.ts'
+import { clashesWithCompanion, companionPrompt, companionSessionId, ensureCompanionSession, pmOfCompanionSession } from '../src/app/companion.ts'
 import { Store } from '../src/app/store.ts'
 import { superagentList } from '../src/app/views/teams.ts'
 import { ALL_HANDS_ID, Engine, MemoryRepositories, UserError, type Assessor, type Executor, type OutboundMessage, type Policy, type Ticket } from '../src/core/index.ts'
@@ -50,13 +50,6 @@ it('keeps the companion prompt quiet, read-only, and off the working session', (
   expect(text).toContain('Do not steer')
   expect(text).toContain('queued')
   expect(text).toContain('Do not run commands or edit the project')
-})
-
-it('clears a role id with null and keeps one that was left out', () => {
-  const pm = { id: 'pm', name: 'PM', role: 'specialist' as const, createdAt: '', acpRoleId: 'builder', companionRoleId: 'norms' }
-  expect(assignRoleIds(pm, { companionRoleId: null }).companionRoleId).toBeUndefined()
-  expect(assignRoleIds(pm, { companionRoleId: null }).acpRoleId).toBe('builder')
-  expect(assignRoleIds(pm, { acpRoleId: 'reviewer' }).companionRoleId).toBe('norms')
 })
 
 describe('sidebar projection', () => {
