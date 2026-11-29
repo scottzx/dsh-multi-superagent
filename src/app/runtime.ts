@@ -149,7 +149,8 @@ export class Runtime extends Service implements SourceHost {
         originSessionId: ticket => {
           const basis = ticket.mandate.basis
           return basis.via === 'team' && basis.delegator ? superagentSessionId(basis.delegator) : runtime.masterId
-        } })
+        },
+        ...process.env.DSH_A2A_TARGET_ID?.trim() ? { defaultTargetId: process.env.DSH_A2A_TARGET_ID.trim() } : {} })
       this.executor = new CompositeExecutor(dsh, a2a, {
         superagent: id => runtime.engine.superagent(id),
         pin: (ticketId, assignmentId, executor) => runtime.engine.assignmentExecutor(ticketId, assignmentId, executor),

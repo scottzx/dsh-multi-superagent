@@ -1,5 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
-import { PROTOCOL_VERSION, type ActorRef as GovernanceActorRef } from '@1agents/dreammate-network'
+import { readFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
+import { PROTOCOL_VERSION, type ActorRef as GovernanceActorRef, type ExecutionStatus } from '@1agents/dreammate-network'
 import { Engine, MemoryRepositories, type A2ADelegationSpec, type Assignment, type Executor, type GovernanceActorRef as ExportedGovernanceActorRef, type Policy, type Ticket } from '../src/core/index.ts'
 import { A2AExecutor, A2A_GATEWAY_URL, HIGH_RISK, LIFECYCLE_MODES, continueClientRequestId, createLoopbackGateway, gatewayRun, jobBoundary, mapExecutionToReport, submitClientRequestId, toL0ExecutionStatus,
   type A2AExecutorHost, type A2AGatewayClient, type ExecutionSnapshot, type GatewayRun } from '../src/executor/a2a.ts'
@@ -28,7 +30,7 @@ function run(overrides: Partial<GatewayRun> & { jobId?: string } = {}): GatewayR
   return { jobId: 'job-1', attemptId: 'attempt-1', a2aTaskId: 'task-1', sessionId: 'sess-1', submissionUnknown: false, snapshot: { status: 'queued' }, ...overrides }
 }
 
-function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}) {
+function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}, defaultTargetId?: string) {
   const repo = new MemoryRepositories()
   const executor: Executor = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }
   const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy, assessor: { request: vi.fn() }, executor,
@@ -40,6 +42,7 @@ function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}) 
     effects: effects as unknown as A2AExecutorHost['effects'], gateway, paused: () => false, closing: () => false,
     superagent: id => roles[id] ? { acpRoleId: roles[id] } : undefined,
     originSessionId: current => current.mandate.basis.via === 'team' && current.mandate.basis.delegator ? `superagent-${current.mandate.basis.delegator}` : 'master',
+    ...defaultTargetId ? { defaultTargetId } : {},
   }
   const a2a = new A2AExecutor(host)
   return { repo, engine, a2a, handlers, gateway, interrupted: vi.spyOn(engine, 'assignmentInterrupted') }
@@ -74,8 +77,11 @@ describe('L2 to L1 status mapping', () => {
     expect(mapExecutionToReport({ status: toL0ExecutionStatus('rejected') }).state).toBe('failed')
   })
   it('waits without a question, and blocks only for a dual-key proposal or an escalation', () => {
-    expect(mapped({ status: 'waiting_for_user', requires_user_action: 'Pick a contact' })).toEqual({ state: 'waiting', mirrorOnly: false })
+    expect(mapped({ status: 'waiting_for_user', requires_user_action: 'Pick a contact' })).toEqual({ state: 'waiting', question: 'Pick a contact', mirrorOnly: false })
+    expect(mapped({ status: 'waiting_for_user', pending_proposal_count: 2 }).question).toContain('2 proposals')
+    expect(mapped({ status: 'waiting_for_user' })).toEqual({ state: 'waiting', mirrorOnly: false })
     expect(mapped({ status: 'running', review_status: 'pending' })).toEqual({ state: 'waiting', mirrorOnly: false })
+    expect(mapped({ status: 'running', pending_approval_id: 'apr-coach' })).toEqual({ state: 'waiting', mirrorOnly: false })
     expect(mapped({ status: 'running', pending_approval_id: 'apr-1' })).toEqual({ state: 'waiting', mirrorOnly: false })
     expect(mapped({ status: 'running', pending_proposal_count: 1, proposals: [{ kind: 'question' }] })).toEqual({ state: 'waiting', mirrorOnly: false })
     expect(mapped({ status: 'running', proposals: [{ kind: 'permission_escalation' }] })).toMatchObject({ state: 'blocked', mirrorOnly: false })
@@ -211,7 +217,7 @@ describe('A2A executor', () => {
       execution_continue: vi.fn(), execution_get: vi.fn(), execution_cancel: vi.fn(async () => {}),
     }
     const box = harness(gateway, { alice: 'from-role' })
-    const switched = ticket({ mandate: teamMandate({ mode: 'formal', roleId: 'reviewer' }), assignments: [
+    const switched = ticket({ mandate: teamMandate({ mode: 'formal', roleId: 'reviewer', targetId: 'acp-1' }), assignments: [
       { id: 'a0', state: 'ended', createdAt: at, executor: 'a2a', delegation: mirror() },
       { id: 'a1', state: 'pending', createdAt: at },
     ] })
@@ -227,7 +233,7 @@ describe('A2A executor', () => {
       { id: 'c1', state: 'pending', createdAt: at },
     ] })
     await launch(box, canceled)
-    const unknown = ticket({ id: 't4', mandate: teamMandate({ mode: 'trial', roleId: 'from-role' }), assignments: [
+    const unknown = ticket({ id: 't4', mandate: teamMandate({ mode: 'trial', roleId: 'from-role', targetId: 'acp-1' }), assignments: [
       { id: 'd0', state: 'ended', createdAt: at, executor: 'a2a', a2aSubmissionUnknown: true, delegation: mirror({ status: 'running', role_id: 'from-role' }) },
       { id: 'd1', state: 'pending', createdAt: at },
     ] })
@@ -238,7 +244,7 @@ describe('A2A executor', () => {
   it('reconciles a restart from execution_get and never interrupts a live A2A assignment', async () => {
     const scenarios: { snapshot: ExecutionSnapshot; report?: string; attention?: boolean }[] = [
       { snapshot: { status: 'running' } },
-      { snapshot: { status: 'waiting_for_user', requires_user_action: 'Pick one' }, report: 'waiting' },
+      { snapshot: { status: 'waiting_for_user', requires_user_action: 'Pick one' }, report: 'waiting', attention: true },
       { snapshot: { status: 'running', proposals: [{ kind: 'promote_formal' }], requires_user_action: 'Promote?' }, report: 'blocked', attention: true },
       { snapshot: { status: 'failed', summary: 'remote failed' }, report: 'failed' },
       { snapshot: { status: 'canceled' }, report: 'dropped' },
@@ -266,7 +272,7 @@ describe('A2A executor', () => {
       } else {
         expect(stored.assignments[0]!.report?.state).toBe(scenario.report)
         expect(!!stored.attention).toBe(!!scenario.attention)
-        if (scenario.report === 'waiting') expect(stored.attention).toBeUndefined()
+        if (scenario.attention) expect(stored.attention?.question).toBeTruthy()
       }
     }
   })
@@ -385,12 +391,22 @@ describe('superagent roles', () => {
 })
 
 describe('L0 consumer obligations', () => {
-  it('pins protocol 0.6.0, the governance literals, and the ActorRef alias', () => {
-    expect(PROTOCOL_VERSION).toBe('0.6.0')
+  it('pins protocol 0.7.0, the published schema, and the ActorRef alias', () => {
+    expect(PROTOCOL_VERSION).toBe('0.7.0')
+    const schema = JSON.parse(readFileSync(createRequire(import.meta.url).resolve('@1agents/dreammate-network/schemas/delegation.schema.json'), 'utf8')) as {
+      $defs: { delegationSpec: { required?: string[] } }
+    }
+    expect(schema.$defs.delegationSpec.required ?? []).not.toContain('mode')
+    const statuses = ['queued', 'running', 'waiting_for_user', 'completed', 'failed', 'canceled'] as const satisfies readonly ExecutionStatus[]
+    expect(statuses).toHaveLength(6)
+    expect(statuses).toContain('canceled')
     const kinds = HIGH_RISK
     const modes = LIFECYCLE_MODES
+    expect(kinds).toHaveLength(3)
     expect(kinds).toEqual(['eval_change', 'permission_escalation', 'promote_formal'])
     expect(modes).toEqual(['trial', 'formal'])
+    const ours = teamMandate().basis
+    if (ours.via === 'team') expect(ours.a2a?.mode).toBe('trial')
     const actor: GovernanceActorRef = { kind: 'executor', id: 'alice' }
     const exported: ExportedGovernanceActorRef = actor
     expect(exported).toEqual({ kind: 'executor', id: 'alice' })
@@ -404,5 +420,17 @@ describe('L0 consumer obligations', () => {
     expect(parsed.delegationMirror).not.toHaveProperty('task_id')
     expect(parsed.submissionUnknown).toBe(true)
     expect(parsed.snapshot.status).toBe('running')
+  })
+  it('uses a configured target and refuses a delegation that names none', async () => {
+    const missing: A2AGatewayClient = { execution_submit: vi.fn(async () => run()), execution_continue: vi.fn(), execution_get: vi.fn(), execution_cancel: vi.fn(async () => {}) }
+    const bare = harness(missing)
+    const failed = await launch(bare, ticket({ mandate: teamMandate({ mode: 'formal', roleId: 'architect' }) }))
+    expect(missing.execution_submit).not.toHaveBeenCalled()
+    expect(failed.assignments.at(-1)?.report?.summary).toMatch(/target_id/)
+    expect(failed.assignments.at(-1)?.report?.summary).toMatch(/DSH_A2A_TARGET_ID/)
+    const configured: A2AGatewayClient = { execution_submit: vi.fn(async () => run()), execution_continue: vi.fn(), execution_get: vi.fn(), execution_cancel: vi.fn(async () => {}) }
+    const hosted = harness(configured, {}, 'legacy:dsh-host')
+    await launch(hosted, ticket({ id: 't-default', mandate: teamMandate({ mode: 'formal' }) }))
+    expect(configured.execution_submit).toHaveBeenCalledWith(expect.objectContaining({ targetId: 'legacy:dsh-host' }))
   })
 })

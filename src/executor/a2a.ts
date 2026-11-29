@@ -115,9 +115,10 @@ function submissionUnknown(value: unknown): boolean {
 }
 /**
  * Map one remote snapshot onto a Ticket report.
- * `queued` / `running` and any unknown status are `progress` and mirror-only. `waiting_for_user` does not set `question`.
- * A dual-key proposal or an escalation does, as `blocked`. `input_required`, `auth_required` and `rejected` are mapped
- * before this function, so they cannot sit in `progress`.
+ * `queued` / `running` and any unknown status are `progress` and mirror-only.
+ * `waiting_for_user` with a user action or pending proposals sets `question` so the ticket asks a person.
+ * A coach approval with no user action stays `waiting` and does not. A dual-key proposal or an escalation is `blocked`.
+ * `input_required`, `auth_required` and `rejected` are mapped before this function, so they cannot sit in `progress`.
  */
 export function mapExecutionToReport(snapshot: ExecutionSnapshot): MappedReport {
   const status = snapshot.status ?? undefined
@@ -143,6 +144,12 @@ export function mapExecutionToReport(snapshot: ExecutionSnapshot): MappedReport 
     const question = snapshot.requires_user_action?.trim()
       || (kinds.length ? `Governance approval required: ${kinds.join(', ')}` : 'A person must decide before this delegation can continue.')
     return { state: 'blocked', question, mirrorOnly: false }
+  }
+  const asksPerson = status === 'waiting_for_user' && (!!snapshot.requires_user_action?.trim() || (snapshot.pending_proposal_count ?? 0) > 0)
+  if (asksPerson) {
+    const question = snapshot.requires_user_action?.trim()
+      || `${snapshot.pending_proposal_count} proposal${snapshot.pending_proposal_count === 1 ? '' : 's'} need a decision before this delegation can continue.`
+    return { state: 'waiting', question, mirrorOnly: false }
   }
   const pending = status === 'waiting_for_user' || review === 'pending' || !!snapshot.pending_approval_id || (snapshot.pending_proposal_count ?? 0) > 0
   if (pending) return { state: 'waiting', mirrorOnly: false }
@@ -232,6 +239,8 @@ export interface A2AExecutorHost {
   superagent(id: string): Pick<Superagent, 'acpRoleId'> | undefined
   /** `superagent-${delegator}`, or the deployment's main Session id when the ticket has no delegator. */
   originSessionId(ticket: Ticket): string
+  /** Registered gateway target used when the mandate does not name `targetId`. From `DSH_A2A_TARGET_ID` at runtime. */
+  defaultTargetId?: string
   now?: () => string
 }
 /** Thrown when a `.strict()` gateway rejects `includeDelegationMirror`. */
@@ -484,10 +493,10 @@ export class A2AExecutor {
   private track(work: Promise<void>): void { this.tail = this.tail.then(() => work, () => work) }
   private spec(ticket: Ticket): ResolvedDelegation { return delegationOf(ticket, id => this.host.superagent(id)) }
   private origin(ticket: Ticket): string { return this.host.originSessionId(ticket) }
-  private target(ticket: Ticket, spec: ResolvedDelegation): string {
-    const basis = ticket.mandate.basis
-    const delegator = basis.via === 'team' ? basis.delegator : undefined
-    return spec.targetId || spec.roleId || delegator || 'dsh-superagent'
+  private target(_ticket: Ticket, spec: ResolvedDelegation): string {
+    const configured = spec.targetId?.trim() || this.host.defaultTargetId?.trim()
+    if (!configured) throw new Error('No A2A execution target. Set target_id on the delegation or DSH_A2A_TARGET_ID.')
+    return configured
   }
   /** Write the mirror before any later await, so `session_id` is durable as soon as the gateway returns it. */
   private writeMirror(ticketId: string, assignmentId: string, mirror: DelegationMirror, submissionUnknownFlag: boolean): void {
@@ -581,11 +590,13 @@ export class A2AExecutor {
       this.host.engine.report(ticketId, { state: 'blocked', summary: snapshot.summary?.trim() || mapped.question || 'A person must decide.', question: mapped.question })
       return
     }
-    if (assignment.report?.state === mapped.state) return
     if (mapped.state === 'waiting') {
-      this.host.engine.report(ticketId, { state: 'waiting', summary: snapshot.summary?.trim() || 'The remote execution is waiting.' })
+      if (assignment.report?.state === 'waiting' && (!mapped.question || ticket.attention?.question === mapped.question)) return
+      this.host.engine.report(ticketId, { state: 'waiting', summary: snapshot.summary?.trim() || mapped.question || 'The remote execution is waiting.',
+        ...(mapped.question ? { question: mapped.question } : {}) })
       return
     }
+    if (assignment.report?.state === mapped.state) return
     if (mapped.state === 'failed') {
       this.host.engine.report(ticketId, { state: 'failed', summary: snapshot.summary?.trim() || 'The remote execution failed.' })
       return
