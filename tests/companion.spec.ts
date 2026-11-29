@@ -159,11 +159,14 @@ describe('companion session guard', () => {
     const sessions = new Sessions(host)
     await sessions.ensure('superagent-pm', '/srv/pm', 'PM', 'superagent')
     expect(presets).toEqual([])
-    expect(allows.get('superagent-pm')).toEqual(orchestration)
+    // Scoped orchestration tools stay visible. restrict({ allow: [] }) hides inherited and preset tools only.
+    expect(allows.get('superagent-pm')).toEqual([])
     const guard = guards.get('superagent-pm')!
     for (const name of ['read', 'grep', 'glob', 'bash', 'write', 'edit', 'web_search', 'web_fetch']) expect(guard({ name }), name).toMatch(/superagent_delegate/)
     for (const name of orchestration) expect(guard({ name }), name).toBeUndefined()
     expect(identity).toContain('Skills in your scope (assign to delegated workers as needed): review')
+    expect(identity).toContain('Do not probe or call bash, read, grep, glob, write, edit, web_search, web_fetch, or skill')
+    expect(identity).toContain('calling any local tool aborts the turn')
     expect(identity).not.toContain('read with the skill tool')
     await sessions.ensure('worker-t1', '/srv/work', 'Worker', 'worker')
     expect(presets).toEqual([{ id: 'worker-t1', preset: 'danger-full-access' }])

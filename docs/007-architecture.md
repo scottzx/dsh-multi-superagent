@@ -334,6 +334,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
 | `src/app/sessions.ts` | Sessions |
+| `src/app/missing-tool-recovery.ts` | `MissingToolRecovery`: one bounded correction when a gateway replaces a missing tool call with its plain-text stop |
 | `src/app/companion.ts` | Companion session ids and the standing norms Session for a specialist that set `companionRoleId`; it is not a superagent and it is not in all-hands |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
@@ -450,6 +451,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/coach.spec.ts` | Coach tools: dual-key refusal, L2-before-L1 review, sending a ticket back, stop, escalate, and the delegated-ticket tool guard |
 | `tests/gateway-manifest.spec.ts` | Coach gateway manifest: the eight live methods, a renamed method or parameter refused before `/invoke`, manifest fallback, and typed return values |
 | `tests/companion.spec.ts` | Companion session ids, the norms prompt, and that the companion is not a superagent or an all-hands member |
+| `tests/missing-tool-recovery.spec.ts` | A missing-tool stop queues at most two corrections for master, superagent, and companion Sessions, and does not loop |
 | `tests/panel-roster.spec.tsx` | The sidebar tree: companion and worker rows, archive and unarchive |
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to |

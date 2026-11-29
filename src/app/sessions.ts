@@ -14,6 +14,7 @@ import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
+import { MissingToolRecovery, type RecoveryRole } from './missing-tool-recovery.ts'
 import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
@@ -105,12 +106,15 @@ export function superagentToolGuard(input: { member: Pick<Superagent, 'disabled'
  * Creates and decorates orchestrator and worker DSH `Agent` sessions with role models, system prompt sections from `Prompts`, runtime skills, and restricted tool sets.
  * `Runtime`, `DshExecutor`, `MasterAssessor`, `Settings`, and management routes/tools use it to ensure sessions, deliver deduplicated messages via `AgentDelivery`, and process ordered `relay` and `notice` effects.
  * Feeds session events into `RetryHealth` to report model budget waits on the `models` `HealthEntry`, and durably records which prompt revisions each session has worked under in `Store` (`KV.sessions.prompts`) to authorize prompt version reads.
+ * When a gateway replaces a missing tool call with its plain-text stop, queues one correction for a master, superagent, or companion Session.
  */
 export class Sessions {
   private readonly agentDelivery: AgentDelivery
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
   private readonly retryHealth = new RetryHealth()
+  /** Corrections for gateway stops that never become a tool call, so `tools.guard` cannot answer them. */
+  private readonly missingTools = new MissingToolRecovery(requestId => String(this.promptedId(requestId)))
   private readonly ctx: Context
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost) {
@@ -126,6 +130,7 @@ export class Sessions {
     ctx.on('agent/disposed', ({ agent }) => {
       this.release(agent)
       this.retryHealth.clear(agent.id); this.updateModelHealth()
+      this.missingTools.clear(agent.id)
     })
     ctx.on('session/event', (session, event) => {
       const agent = ctx.agents.get(session.id)
@@ -133,6 +138,7 @@ export class Sessions {
       if (!agent || !binding || binding.subagent) return
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
+      this.recoverMissingTool(agent.id, event)
     })
     ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
     // Opening a Session in DSH's Web UI before its first turn may select the default preset for it: select ours again. After
@@ -387,7 +393,7 @@ export class Sessions {
     const skills = superagent.skills?.length ? `\nSkills in your scope (assign to delegated workers as needed): ${superagent.skills.join(', ')}` : ''
     const repository = superagent.repository ? `\nGitHub repository you watch: ${superagent.repository}` : ''
     const feishu = superagent.feishuCli ? `\nYour Feishu bot CLI: ${superagent.feishuCli}` : ''
-    const orchestration = '\nYou are a pure-orchestration project manager. You have no local file, shell, or research tools. Delegate every implementation and research task with superagent_delegate to a temporary worker. You do not need a team task first, and you may omit task_id.'
+    const orchestration = '\nYou are a pure-orchestration project manager. You have no local file, shell, or research tools. Delegate every implementation and research task with superagent_delegate to a temporary worker. You do not need a team task first, and you may omit task_id. Do not probe or call bash, read, grep, glob, write, edit, web_search, web_fetch, or skill. Those tools have been removed from this session, and calling any local tool aborts the turn. All code checks, research, and implementation go to a temporary worker through superagent_delegate.'
     return `\n\nYou are ${superagent.name} (${superagent.role}).${capabilities}${skills}${repository}${feishu}${orchestration}`
   }
   /** The superagent identity of `agent`'s Session, or undefined when it is not a superagent Session. */
@@ -411,15 +417,14 @@ export class Sessions {
     })]
   }
   /**
-   * A superagent Session's tools: orchestration, delegation, coach review, and the companion note. It does not keep the
-   * profile's work tools. Those calls are refused even when a team task is working, so implementation goes to a worker.
+   * A superagent Session's tools: orchestration, delegation, coach review, and the companion note. Those are registered
+   * on this Session and stay visible. `restrict` only names inherited tools, so an empty allow list hides every preset
+   * and global tool — including one that reuses an orchestration name — the same way Bob's Session does. The guard still
+   * refuses a shell, file, or research call, even while a team task is working, so implementation goes to a worker.
    */
   private superagentOnly(agent: Agent, superagentId: string): (() => void)[] {
     const store = this.host.store
-    const parent = scopeParentOf(agent)
-    const present = (name: string) => agent.ctx.tools.get(name) !== undefined || agent.ctx.tools.get(name, parent) !== undefined
-    const allow = SUPERAGENT_TOOLS.filter(present)
-    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution => {
+    return [agent.ctx.tools.restrict({ allow: [] }), agent.ctx.tools.guard(execution => {
       const working = store.team.teams.list().some(team => store.team.tasks.list(team.id)
         .some(task => task.assigneeId === superagentId && task.state === 'working' && task.turn && task.turn.state !== 'ended'))
       // Orchestration tools do not consult `working`. The facts stay on the call so a later guard can.
@@ -483,8 +488,36 @@ export class Sessions {
     if (revisions.at(-1) !== version.revision) store.set(KV.sessions.prompts(agent.id), bound)
     return version
   }
+  /** Master, superagent, and companion only. A worker is restricted too, but its tools are real and this stop is not its bug. */
+  private recoveryRole(sessionId: string): RecoveryRole | undefined {
+    if (sessionId === this.host.masterId) return 'master'
+    // A companion id also starts with `superagent-`, so it has to win over the superagent prefix.
+    if (pmOfCompanionSession(sessionId)) return 'companion'
+    if (superagentOfSession(sessionId)) return 'superagent'
+    return undefined
+  }
+  /**
+   * Queue a correction when this turn's assistant text is only the gateway's missing-tool placeholder and the turn then
+   * completes. Aborted and canceled turns, a closing host, and a third consecutive stop do not send.
+   */
+  private recoverMissingTool(sessionId: string, event: { type: string; seq: number; data: unknown }): void {
+    const effect = this.missingTools.observe({ sessionId, role: this.recoveryRole(sessionId), closing: this.host.closing(), event })
+    if (!effect) return
+    if (effect.kind === 'give-up') {
+      this.ctx.logger.warn('dsh-superagent: missing-tool recovery stopped for %s at seq %s', effect.sessionId, effect.seq)
+      return
+    }
+    try {
+      void Promise.resolve(this.prompt(sessionId, effect.requestId, effect.text, 'queue')).catch(error => {
+        this.ctx.logger.warn('dsh-superagent: could not send missing-tool recovery to %s: %s', sessionId, String(error))
+      })
+    } catch (error) {
+      this.ctx.logger.warn('dsh-superagent: could not send missing-tool recovery to %s: %s', sessionId, String(error))
+    }
+  }
   /** Releases registrations for `agent` in reverse order (LIFO); disposing its skill scope releases its skills as well. */
   private release(agent: Agent): void {
+    this.missingTools.clear(agent.id)
     const binding = this.bindings.get(agent)
     if (!binding) return
     this.bindings.delete(agent)
@@ -494,5 +527,8 @@ export class Sessions {
     }
   }
   /** Releases prompt sections, skills, and tools registered by `Sessions` across all decorated agents. */
-  dispose(): void { for (const agent of [...this.bindings.keys()]) this.release(agent) }
+  dispose(): void {
+    for (const agent of [...this.bindings.keys()]) this.release(agent)
+    this.missingTools.dispose()
+  }
 }
