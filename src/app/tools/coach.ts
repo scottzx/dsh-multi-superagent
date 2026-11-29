@@ -2,7 +2,7 @@
  * Thin Coach tools for a specialist: inspect, approve, send back, or stop a team-delegated Ticket,
  * plus a queued note to that specialist's companion. The gateway is a port so tests never dial loopback.
  */
-import type { GovernanceProposalKind, ProcessRequestKind, ReviewStatus } from '@1agents/dreammate-network'
+import { GOVERNANCE_PROPOSAL_KINDS, PROCESS_REQUEST_KINDS, type ReviewStatus } from '@1agents/dreammate-network'
 import { z } from 'zod'
 import { latestAssignment, liveTicket, openTeam, UserError, type Superagent, type Team, type Ticket, type WorkerReport } from '../../core/index.ts'
 import { key } from '../../core/ids.ts'
@@ -23,11 +23,6 @@ export const COMPANION_NOTE_TOOL = 'superagent_companion_note'
 /** Loopback a2a-gateway. Tests inject a fake port instead of dialing this. */
 export const COACH_GATEWAY_ORIGIN = 'http://127.0.0.1:36814'
 
-type AssertSame<A, B> = [A] extends [B] ? ([B] extends [A] ? true : never) : never
-const GOVERNANCE_PROPOSAL_KINDS = ['eval_change', 'permission_escalation', 'promote_formal'] as const satisfies readonly GovernanceProposalKind[]
-const _governanceKindsExact: AssertSame<(typeof GOVERNANCE_PROPOSAL_KINDS)[number], GovernanceProposalKind> = true
-const PROCESS_REQUEST_KINDS = ['permission', 'question', 'plan'] as const satisfies readonly ProcessRequestKind[]
-const _processKindsExact: AssertSame<(typeof PROCESS_REQUEST_KINDS)[number], ProcessRequestKind> = true
 const DUAL_KEY = new Set<string>(GOVERNANCE_PROPOSAL_KINDS)
 const PROCESS_KIND = new Set<string>(PROCESS_REQUEST_KINDS)
 /**
@@ -147,13 +142,13 @@ function proposalsOf(value: unknown): ProposalScan {
   let unrecognized = false
   for (const item of list) {
     if (typeof item === 'string') {
-      if (DUAL_KEY.has(item as GovernanceProposalKind) || PROCESS_KIND.has(item)) proposals.push({ kind: item })
+      if (DUAL_KEY.has(item) || PROCESS_KIND.has(item)) proposals.push({ kind: item })
       else unrecognized = true
       continue
     }
     const proposal = record(item)
     const kind = typeof proposal?.kind === 'string' ? proposal.kind : typeof proposal?.proposal_kind === 'string' ? proposal.proposal_kind : undefined
-    if (!proposal || !kind || (!DUAL_KEY.has(kind as GovernanceProposalKind) && !PROCESS_KIND.has(kind))) { unrecognized = true; continue }
+    if (!proposal || !kind || (!DUAL_KEY.has(kind) && !PROCESS_KIND.has(kind))) { unrecognized = true; continue }
     const status = typeof proposal.status === 'string' ? proposal.status : undefined
     const id = typeof proposal.id === 'string' ? proposal.id : typeof proposal.approval_id === 'string' ? proposal.approval_id : undefined
     proposals.push({ kind, ...status ? { status } : {}, ...id ? { id } : {} })
@@ -169,7 +164,7 @@ function countOf(value: unknown): number {
 function dualKey(sources: unknown[]): { blocked: boolean; kind: string } {
   const scans = sources.map(proposalsOf)
   if (scans.some(scan => scan.unrecognized)) return { blocked: true, kind: 'unrecognized' }
-  const open = scans.flatMap(scan => scan.proposals).filter(item => DUAL_KEY.has(item.kind as GovernanceProposalKind) && !CLOSED_PROPOSAL.has(item.status ?? ''))
+  const open = scans.flatMap(scan => scan.proposals).filter(item => DUAL_KEY.has(item.kind) && !CLOSED_PROPOSAL.has(item.status ?? ''))
   let count = 0
   for (const source of sources) count = Math.max(count, countOf(source))
   const kind = open[0]?.kind ?? (count > 0 ? 'pending' : '')
@@ -277,7 +272,7 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         if (args.approval_id) {
           const approval = approvalOf([approvals, gatewayTicket], args.approval_id)
           const kind = approval?.kind ?? ''
-          if (!approval || !PROCESS_KIND.has(kind) || DUAL_KEY.has(kind as GovernanceProposalKind)) throw new UserError('dualKeyBlocked', { kind: kind || 'unrecognized' })
+          if (!approval || !PROCESS_KIND.has(kind) || DUAL_KEY.has(kind)) throw new UserError('dualKeyBlocked', { kind: kind || 'unrecognized' })
           await gateway.processAnswer({ approvalId: args.approval_id, outcome: 'approved', originSessionId: origin, ...args.note ? { note: args.note } : {} })
           return { ticket_id: ticket.id, approved: 'process' as const, approval_id: args.approval_id }
         }
