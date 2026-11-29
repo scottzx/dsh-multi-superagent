@@ -464,7 +464,7 @@ function signalCompanion(host: CoachToolsHost, event: 'reopen' | 'accepted', tic
   try {
     const pending = host.deliver
       ? host.deliver.prompt(sessionId, `companion-signal:${event}:${ticketId}:${key(summary)}`, text, 'queue')
-      : host.gateway.sessionMessageSend({ sessionId, text, deliveryMode: 'queue', summary, originSessionId: origin,
+      : host.gateway.sessionMessageSend({ sessionId, text, deliveryMode: 'queue', summary: summary.slice(0, 240), originSessionId: origin,
         correlation: { ticket_id: ticketId, job_id: jobId } })
     void Promise.resolve(pending).catch(() => { /* The review is already recorded. */ })
   } catch { /* A synchronous delivery failure is the same: the review stays. */ }

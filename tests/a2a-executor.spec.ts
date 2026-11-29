@@ -288,6 +288,21 @@ describe('A2A executor', () => {
     expect(report).not.toHaveBeenCalled()
     expect(box.repo.tickets.get('t1')!.ended).toBeUndefined()
   })
+  it('does not write the delegation mirror again when a later poll is unchanged', async () => {
+    const gateway: A2AGatewayClient = { execution_submit: vi.fn(), execution_continue: vi.fn(), execution_cancel: vi.fn(async () => {}),
+      execution_get: vi.fn(async () => run({ snapshot: { status: 'running' } })) }
+    const box = harness(gateway)
+    box.repo.tickets.save(ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a', delegation: mirror({ status: 'queued' }) }] }))
+    const write = vi.spyOn(box.engine, 'assignmentDelegation')
+    await box.a2a.pollOnce()
+    expect(write).toHaveBeenCalledTimes(1)
+    const updatedAt = box.repo.tickets.get('t1')!.updatedAt
+    write.mockClear()
+    await box.a2a.pollOnce()
+    expect(write).not.toHaveBeenCalled()
+    expect(box.repo.tickets.get('t1')!.updatedAt).toBe(updatedAt)
+    expect(box.repo.tickets.get('t1')!.assignments[0]!.delegation?.status).toBe('running')
+  })
   it('does not arm a timer unless pollIntervalMs is positive', () => {
     const spy = vi.spyOn(globalThis, 'setInterval')
     const gateway: A2AGatewayClient = { execution_submit: vi.fn(), execution_continue: vi.fn(), execution_get: vi.fn(), execution_cancel: vi.fn(async () => {}) }

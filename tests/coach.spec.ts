@@ -309,6 +309,13 @@ describe('Coach tools', () => {
       correlation: { ticket_id: remote.ticketId, job_id: 'job-1' } })
     expect(String((sent?.args as { text: string }).text)).toContain('Companion signal: reopen')
     expect(remoteGate.calls.some(call => call.method === 'session_message_send' && (call.args as { deliveryMode?: string }).deliveryMode !== 'queue')).toBe(false)
+    const long = delegated()
+    const longGate = fakeGateway()
+    const feedback = 'x'.repeat(300)
+    await run(toolsOf(long, longGate.port), 'superagent_ticket_reopen', { ticket_id: long.ticketId, feedback })
+    const longSent = longGate.calls.find(call => call.method === 'session_message_send')!.args as { summary: string; text: string }
+    expect(longSent.summary).toBe(feedback.slice(0, 240))
+    expect(longSent.text).toContain(feedback)
 
     const quiet = delegated()
     quiet.engine.updateSuperagent('pm', { companionRoleId: null })

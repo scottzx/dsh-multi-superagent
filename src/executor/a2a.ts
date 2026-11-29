@@ -447,6 +447,17 @@ export function mirrorFrom(jobId: string, attemptId: string | undefined, run: Ga
     updated_at: now,
   }
 }
+/** Same mirror aside from `updated_at`, which a quiet poll refreshes on every read. */
+function mirrorUnchanged(previous: DelegationMirror | undefined, next: DelegationMirror): boolean {
+  if (!previous) return false
+  const left = { ...previous } as Record<string, unknown>
+  const right = { ...next } as Record<string, unknown>
+  delete left.updated_at
+  delete right.updated_at
+  const keys = new Set([...Object.keys(left), ...Object.keys(right)])
+  for (const key of keys) if (!Object.is(left[key], right[key])) return false
+  return true
+}
 
 /**
  * Runs team delegations on the a2a-gateway. Launch and delivery are effects; `stop` cancels after commit.
@@ -693,7 +704,10 @@ export class A2AExecutor {
       const run = await this.host.gateway.execution_get({ originSessionId: this.origin(ticket), jobId })
       const spec = this.spec(ticket)
       const mirror = mirrorFrom(jobId, run.attemptId ?? (assignment.delegation?.attempt_id ?? undefined), run, spec, this.now(), assignment.delegation)
-      this.writeMirror(ticket.id, assignment.id, mirror, run.submissionUnknown)
+      const unknown = assignment.a2aSubmissionUnknown === true
+      if (!mirrorUnchanged(assignment.delegation, mirror) || unknown !== run.submissionUnknown) {
+        this.writeMirror(ticket.id, assignment.id, mirror, run.submissionUnknown)
+      }
       this.apply(ticket.id, assignment.id, run.snapshot)
     } catch {
       // The assignment stays running. Interrupting it would discard a job the gateway may still be executing.

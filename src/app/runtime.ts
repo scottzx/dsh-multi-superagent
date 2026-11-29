@@ -96,6 +96,8 @@ export class Runtime extends Service implements SourceHost {
   private readonly toolHost: MainToolsHost & ExecutorToolsHost
   /** Coach and `session_bind` share this client. A2A execution uses the loopback gateway beside it. */
   private readonly coachGateway: HttpCoachGateway
+  /** Specialist sessions already accepted by `session_bind`. A failed bind is left out so the next ensure can retry. */
+  private readonly boundSessions = new Set<string>()
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
   constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
@@ -276,9 +278,10 @@ export class Runtime extends Service implements SourceHost {
     const sid = superagentSessionId(superagent.id)
     await this.sessions.ensure(sid, workspace, superagent.name, 'superagent')
     const host = process.env.DSH_A2A_SESSION_HOST?.trim()
-    if (!host || !this.coachGateway.sessionBind) return
+    if (!host || !this.coachGateway.sessionBind || this.boundSessions.has(sid)) return
     try {
       await this.coachGateway.sessionBind({ originSessionId: sid, host, sessionId: sid })
+      this.boundSessions.add(sid)
     } catch (error) {
       // The Session is already open. A bind failure must not undo it or stop startup.
       this.ctx.logger.warn('dsh-superagent could not bind superagent session %s: %s', sid, String(error))
