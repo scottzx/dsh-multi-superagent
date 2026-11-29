@@ -2,7 +2,10 @@ import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { Context } from '@deepseek-ai/cordis'
+import { bindScopeParent } from '@deepseek-ai/dsh-scope'
 import { clashesWithCompanion, companionPrompt, companionSessionId, ensureCompanionSession, pmOfCompanionSession } from '../src/app/companion.ts'
+import { Sessions, type SessionsHost } from '../src/app/sessions.ts'
 import { Store } from '../src/app/store.ts'
 import { superagentList } from '../src/app/views/teams.ts'
 import { ALL_HANDS_ID, Engine, MemoryRepositories, UserError, type Assessor, type Executor, type OutboundMessage, type Policy, type Ticket } from '../src/core/index.ts'
@@ -50,6 +53,61 @@ it('keeps the companion prompt quiet, read-only, and off the working session', (
   expect(text).toContain('Do not steer')
   expect(text).toContain('queued')
   expect(text).toContain('Do not run commands or edit the project')
+})
+
+describe('companion session guard', () => {
+  it('refuses writes and a shell, and does not grant danger-full-access', async () => {
+    const presets: { id: string; preset: string }[] = []
+    const guards = new Map<string, (execution: { name: string }) => string | undefined>()
+    const allows = new Map<string, string[]>()
+    const agents = new Map<string, { id: string; status: string; ctx: Context; session: { id: string; snapshotEvents: () => [] } }>()
+    const known = ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'skill', 'bash', 'write', 'edit', 'pwsh']
+    const ctx = new Context()
+    const controller = {
+      create: vi.fn(async ({ sessionId }: { sessionId: string }) => {
+        if (agents.has(sessionId)) return
+        const preset = {}
+        const agentCtx = new Context()
+        agentCtx.reflect.provide('tools', {
+          get: (name: string, scope?: object) => scope === preset && known.includes(name) ? { name } : undefined,
+          restrict: (rule: { allow: string[] }) => { allows.set(sessionId, rule.allow); return () => {} },
+          guard: (check: (execution: { name: string }) => string | undefined) => { guards.set(sessionId, check); return () => {} },
+          register: () => () => {},
+        })
+        agentCtx.reflect.provide('systemPrompt', { section: () => () => {} })
+        const session = { id: sessionId, snapshotEvents: () => [] as [] }
+        const agent = { id: sessionId, status: 'idle', ctx: agentCtx, session }
+        bindScopeParent(agent, preset)
+        agents.set(sessionId, agent)
+      }),
+      resolveAgent: vi.fn(async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }),
+      rename: vi.fn(async () => {}),
+    }
+    ctx.reflect.provide('sessionController', controller)
+    ctx.reflect.provide('workspaceRegistry', { create: async (cwd: string) => ({ id: cwd }) })
+    ctx.reflect.provide('permissionPresets', { set: (session: { id: string }, preset: string) => { presets.push({ id: session.id, preset }) } })
+    const pm = { id: 'pm', name: 'PM', role: 'specialist' as const, companionRoleId: 'norms', createdAt: '' }
+    const host = {
+      context: ctx,
+      store: { tickets: { get: () => undefined, list: () => [] }, settings: () => ({ eval: { model: null }, executor: { model: null } }),
+        team: { superagents: { get: (id: string) => id === 'pm' ? pm : undefined }, teams: { list: () => [] }, tasks: { list: () => [] } },
+        get: () => undefined, set: () => {}, keys: () => [] },
+      prompts: { current: () => { throw new Error('unused') }, version: () => { throw new Error('unused') }, compose: () => '', skills: () => [] },
+      effects: { enqueue: () => {}, handle: () => {}, idle: async () => {}, pending: () => false },
+      health: { get: () => undefined, set: () => {}, release: () => {} },
+      masterId: 'master', lifetime: new AbortController().signal, closing: () => false, environment: () => [], tools: () => [],
+    } as unknown as SessionsHost
+    const sessions = new Sessions(host)
+    await sessions.ensure('superagent-companion-pm', '/state/superagents/pm', 'PM companion', 'companion')
+    expect(presets).toEqual([])
+    expect(allows.get('superagent-companion-pm')).toEqual(['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'skill'])
+    const guard = guards.get('superagent-companion-pm')!
+    for (const name of ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'skill']) expect(guard({ name }), name).toBeUndefined()
+    for (const name of ['bash', 'pwsh', 'write', 'edit']) expect(guard({ name }), name).toMatch(/read-only/)
+    await sessions.ensure(host.masterId, '/state', 'Bob', 'orchestrator')
+    expect(presets).toEqual([{ id: host.masterId, preset: 'danger-full-access' }])
+    sessions.dispose()
+  })
 })
 
 describe('sidebar projection', () => {

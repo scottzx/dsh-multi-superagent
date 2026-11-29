@@ -30,7 +30,7 @@ function run(overrides: Partial<GatewayRun> & { jobId?: string } = {}): GatewayR
   return { jobId: 'job-1', attemptId: 'attempt-1', a2aTaskId: 'task-1', sessionId: 'sess-1', submissionUnknown: false, snapshot: { status: 'queued' }, ...overrides }
 }
 
-function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}, defaultTargetId?: string) {
+function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}, defaultTargetId?: string, options: { pollIntervalMs?: number; paused?: () => boolean; closing?: () => boolean } = {}) {
   const repo = new MemoryRepositories()
   const executor: Executor = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }
   const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy, assessor: { request: vi.fn() }, executor,
@@ -39,10 +39,11 @@ function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}, 
   const effects = { enqueue: vi.fn(), handle: (kind: string, fn: (payload: { ticketId: string; assignmentId: string }) => Promise<void>) => { handlers.set(kind, fn) } }
   const host: A2AExecutorHost = {
     engine, store: { tickets: repo.tickets, afterCommit: action => { action() } },
-    effects: effects as unknown as A2AExecutorHost['effects'], gateway, paused: () => false, closing: () => false,
+    effects: effects as unknown as A2AExecutorHost['effects'], gateway, paused: options.paused ?? (() => false), closing: options.closing ?? (() => false),
     superagent: id => roles[id] ? { acpRoleId: roles[id] } : undefined,
     originSessionId: current => current.mandate.basis.via === 'team' && current.mandate.basis.delegator ? `superagent-${current.mandate.basis.delegator}` : 'master',
     ...defaultTargetId ? { defaultTargetId } : {},
+    ...options.pollIntervalMs !== undefined ? { pollIntervalMs: options.pollIntervalMs } : {},
   }
   const a2a = new A2AExecutor(host)
   return { repo, engine, a2a, handlers, gateway, interrupted: vi.spyOn(engine, 'assignmentInterrupted') }
@@ -286,6 +287,83 @@ describe('A2A executor', () => {
     await box.a2a.settled()
     expect(report).not.toHaveBeenCalled()
     expect(box.repo.tickets.get('t1')!.ended).toBeUndefined()
+  })
+  it('does not arm a timer unless pollIntervalMs is positive', () => {
+    const spy = vi.spyOn(globalThis, 'setInterval')
+    const gateway: A2AGatewayClient = { execution_submit: vi.fn(), execution_continue: vi.fn(), execution_get: vi.fn(), execution_cancel: vi.fn(async () => {}) }
+    const plain = harness(gateway)
+    const zero = harness(gateway, {}, undefined, { pollIntervalMs: 0 })
+    plain.a2a.resume()
+    zero.a2a.resume()
+    expect(spy).not.toHaveBeenCalled()
+    spy.mockRestore()
+    plain.a2a.dispose()
+    zero.a2a.dispose()
+  })
+  it('polls running jobs onto the ticket and shutdown clears the timer', async () => {
+    vi.useFakeTimers()
+    try {
+      let phase: 'quiet' | 'live' = 'quiet'
+      const gateway: A2AGatewayClient = {
+        execution_submit: vi.fn(), execution_continue: vi.fn(), execution_cancel: vi.fn(async () => {}),
+        execution_get: vi.fn(async request => run({ jobId: request.jobId, snapshot: phase === 'quiet' ? { status: 'running' }
+          : request.jobId === 'job-wait' ? { status: 'waiting_for_user', requires_user_action: 'Pick one' }
+            : { status: 'completed', review_status: 'accepted', result_revision: 'rev-9', result_digest: 'dig-9' } })),
+      }
+      const running = (id: string, jobId: string) => ticket({ id, assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a' as const,
+        delegation: mirror({ job_id: jobId, status: 'running' }) }] })
+      const box = harness(gateway, {}, undefined, { pollIntervalMs: 5000 })
+      box.repo.tickets.save(running('tw', 'job-wait'))
+      box.repo.tickets.save(running('ta', 'job-ok'))
+      box.a2a.resume()
+      await box.a2a.settled()
+      expect(box.repo.tickets.get('tw')!.assignments[0]!.report).toBeUndefined()
+      expect(gateway.execution_get).toHaveBeenCalledTimes(2)
+      phase = 'live'
+      await vi.advanceTimersByTimeAsync(5000)
+      await box.a2a.settled()
+      expect(box.repo.tickets.get('tw')!.assignments[0]!.report?.state).toBe('waiting')
+      expect(box.repo.tickets.get('tw')!.attention?.question).toBe('Pick one')
+      expect(box.repo.tickets.get('ta')!.ended?.outcome).toBe('completed')
+      const calls = vi.mocked(gateway.execution_get).mock.calls.length
+      await box.a2a.shutdown()
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(gateway.execution_get).toHaveBeenCalledTimes(calls)
+      phase = 'quiet'
+      const disposed = harness(gateway, {}, undefined, { pollIntervalMs: 5000 })
+      disposed.repo.tickets.save(running('td', 'job-wait'))
+      disposed.a2a.resume()
+      await disposed.a2a.settled()
+      const beforeDispose = vi.mocked(gateway.execution_get).mock.calls.length
+      disposed.a2a.dispose()
+      phase = 'live'
+      await vi.advanceTimersByTimeAsync(20_000)
+      expect(gateway.execution_get).toHaveBeenCalledTimes(beforeDispose)
+      expect(disposed.repo.tickets.get('td')!.assignments[0]!.report).toBeUndefined()
+    } finally { vi.useRealTimers() }
+  })
+  it('does not overlap a poll that is still reading, and skips one while paused', async () => {
+    let paused = false
+    let release: () => void = () => {}
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let entered = 0
+    const gateway: A2AGatewayClient = {
+      execution_submit: vi.fn(), execution_continue: vi.fn(), execution_cancel: vi.fn(async () => {}),
+      execution_get: vi.fn(async () => { entered += 1; await gate; return run({ snapshot: { status: 'running' } }) }),
+    }
+    const box = harness(gateway, {}, undefined, { paused: () => paused })
+    box.repo.tickets.save(ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a', delegation: mirror({ status: 'running' }) }] }))
+    const first = box.a2a.pollOnce()
+    const second = box.a2a.pollOnce()
+    expect(entered).toBe(1)
+    release()
+    await first
+    await second
+    expect(entered).toBe(1)
+    paused = true
+    await box.a2a.pollOnce()
+    expect(entered).toBe(1)
+    expect(gateway.execution_get).toHaveBeenCalledTimes(1)
   })
   it('continues a running job when a later input arrives, and cancels on stop', async () => {
     const gateway: A2AGatewayClient = {

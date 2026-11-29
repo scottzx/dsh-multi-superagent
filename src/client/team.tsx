@@ -77,14 +77,16 @@ function BobCard({ specialistCount, activeGroupCount }: { specialistCount: numbe
 function CreateSpecialist({ onCreated }: { onCreated: () => void }) {
   const { t, call } = usePanel()
   const [open, setOpen] = useState(false)
-  const [draft, setDraft] = useState({ id: '', name: '', persona: '', capabilities: '', directory: '', repository: '', feishuCli: '' })
+  const [draft, setDraft] = useState({ id: '', name: '', persona: '', capabilities: '', directory: '', repository: '', feishuCli: '', acpRoleId: '', companionRoleId: '' })
   const create = useAction(async () => {
     await call('POST superagents', { body: { id: draft.id.trim(), name: draft.name.trim(),
       ...draft.persona.trim() ? { persona: draft.persona.trim() } : {},
       ...draft.directory.trim() ? { directory: draft.directory.trim() } : {},
       ...draft.repository.trim() ? { repository: draft.repository.trim() } : {},
       ...draft.feishuCli.trim() ? { feishuCli: draft.feishuCli.trim() } : {},
-      ...draft.capabilities.trim() ? { capabilities: draft.capabilities.split(',').map(item => item.trim()).filter(Boolean) } : {} } })
+      ...draft.capabilities.trim() ? { capabilities: draft.capabilities.split(',').map(item => item.trim()).filter(Boolean) } : {},
+      ...draft.acpRoleId.trim() ? { acpRoleId: draft.acpRoleId.trim() } : {},
+      ...draft.companionRoleId.trim() ? { companionRoleId: draft.companionRoleId.trim() } : {} } })
   }, { reload: async () => { onCreated() } })
   const close = () => setOpen(false)
   return <>
@@ -93,7 +95,7 @@ function CreateSpecialist({ onCreated }: { onCreated: () => void }) {
       footer={<><Button variant="ghost" onClick={close}>{t('cancel')}</Button>
         <Button variant="primary" disabled={create.busy} onClick={() => {
           void create.run().then(done => {
-            if (done) { setOpen(false); setDraft({ id: '', name: '', persona: '', capabilities: '', directory: '', repository: '', feishuCli: '' }) }
+            if (done) { setOpen(false); setDraft({ id: '', name: '', persona: '', capabilities: '', directory: '', repository: '', feishuCli: '', acpRoleId: '', companionRoleId: '' }) }
           })
         }}>{t('superagentSave')}</Button></>}>
       <div className="dt-modal-form">
@@ -105,6 +107,8 @@ function CreateSpecialist({ onCreated }: { onCreated: () => void }) {
         </Field>
         <label className="dt-field">{t('superagentRepository')}<Input value={draft.repository} placeholder="owner/name" onChange={event => setDraft({ ...draft, repository: event.target.value })} /></label>
         <label className="dt-field">{t('superagentFeishu')}<Input value={draft.feishuCli} placeholder={t('superagentFeishuHint')} onChange={event => setDraft({ ...draft, feishuCli: event.target.value })} /></label>
+        <label className="dt-field">{t('superagentAcpRole')}<Input value={draft.acpRoleId} onChange={event => setDraft({ ...draft, acpRoleId: event.target.value })} /></label>
+        <label className="dt-field">{t('superagentCompanionRole')}<Input value={draft.companionRoleId} onChange={event => setDraft({ ...draft, companionRoleId: event.target.value })} /></label>
         <label className="dt-field">{t('superagentPersona')}<textarea className="dt-textarea" rows={4} value={draft.persona} onChange={event => setDraft({ ...draft, persona: event.target.value })} /></label>
       </div>
     </Modal>
@@ -119,6 +123,8 @@ function EditSpecialistModal({ member, onClose, onSaved }: { member: SuperagentR
     directory: member.directory ?? '',
     repository: member.repository ?? '',
     feishuCli: member.feishuCli ?? '',
+    acpRoleId: member.acpRoleId ?? '',
+    companionRoleId: member.companionRoleId ?? '',
     persona: member.persona ?? '',
   })
   const save = useAction(async () => {
@@ -130,6 +136,9 @@ function EditSpecialistModal({ member, onClose, onSaved }: { member: SuperagentR
       repository: draft.repository.trim() || null,
       feishuCli: draft.feishuCli.trim() || null,
       persona: draft.persona.trim() || null,
+      // An empty field clears the binding. The route treats null as delete.
+      acpRoleId: draft.acpRoleId.trim() || null,
+      companionRoleId: draft.companionRoleId.trim() || null,
     } })
   }, { reload: async () => { onSaved() } })
   return <Modal open onClose={onClose} title={t('superagentEditTitle')} description={`@${member.id}`} closeLabel={t('close')}
@@ -145,6 +154,8 @@ function EditSpecialistModal({ member, onClose, onSaved }: { member: SuperagentR
       </Field>
       <label className="dt-field">{t('superagentRepository')}<Input value={draft.repository} placeholder="owner/name" onChange={event => setDraft({ ...draft, repository: event.target.value })} /></label>
       <label className="dt-field">{t('superagentFeishu')}<Input value={draft.feishuCli} placeholder={t('superagentFeishuHint')} onChange={event => setDraft({ ...draft, feishuCli: event.target.value })} /></label>
+      <label className="dt-field">{t('superagentAcpRole')}<Input value={draft.acpRoleId} onChange={event => setDraft({ ...draft, acpRoleId: event.target.value })} /></label>
+      <label className="dt-field">{t('superagentCompanionRole')}<Input value={draft.companionRoleId} onChange={event => setDraft({ ...draft, companionRoleId: event.target.value })} /></label>
       <label className="dt-field">{t('superagentPersona')}<textarea className="dt-textarea" rows={4} value={draft.persona} onChange={event => setDraft({ ...draft, persona: event.target.value })} /></label>
     </div>
   </Modal>
@@ -173,6 +184,8 @@ function SpecialistsSection({ members, onReload }: { members: SuperagentRow[]; o
             {member.builtin && <Tag tone="info">{t('rosterBuiltin')}</Tag>}
             {member.disabled && <Tag tone="quiet">{t('superagentDisabled')}</Tag>}
             {member.feishuCli && <Tag tone="quiet">{t('superagentFeishuTag')}</Tag>}
+            {member.acpRoleId && <Tag tone="quiet">{t('superagentAcpTag', { role: member.acpRoleId })}</Tag>}
+            {member.companionRoleId && <Tag tone="quiet">{t('superagentCompanionTag', { role: member.companionRoleId })}</Tag>}
           </div>
         </div>
         {member.persona && <p className="dt-member-persona">{member.persona}</p>}

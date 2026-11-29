@@ -240,6 +240,11 @@ export interface A2AExecutorHost {
   originSessionId(ticket: Ticket): string
   /** Registered gateway target used when the mandate does not name `targetId`. From `DSH_A2A_TARGET_ID` at runtime. */
   defaultTargetId?: string
+  /**
+   * How often to re-read running A2A jobs. A timer starts only when this is greater than zero, so tests that omit it
+   * do not leak an interval.
+   */
+  pollIntervalMs?: number
   now?: () => string
 }
 /** Thrown when a `.strict()` gateway rejects `includeDelegationMirror`. */
@@ -449,6 +454,10 @@ export function mirrorFrom(jobId: string, attemptId: string | undefined, run: Ga
  */
 export class A2AExecutor {
   private tail: Promise<void> = Promise.resolve()
+  /** Set only when `pollIntervalMs > 0`. `shutdown` and `dispose` both clear it. */
+  private pollTimer?: ReturnType<typeof setInterval>
+  /** A poll that is still reading the gateway. The next tick waits instead of overlapping it. */
+  private pollInFlight = false
   constructor(private readonly host: A2AExecutorHost) {
     host.effects.handle('a2a-launch', payload => this.launch(payload), { limit: () => host.paused() ? 0 : 4, retry: [5000, 300_000] })
     host.effects.handle('a2a-delivery', payload => this.deliverQueued(payload.ticketId), { limit: () => host.paused() ? 0 : 4, quiet: true })
@@ -480,14 +489,48 @@ export class A2AExecutor {
       if (running?.executor === 'a2a') this.track(this.reconcile(ticket, running))
       else if (latest?.executor === 'a2a' && latest.state === 'pending' && !waitsForPerson(ticket)) this.start(ticket, latest)
     }
+    this.armPolling()
   }
-  async shutdown(): Promise<void> { await this.settled() }
-  dispose(): void {}
+  /**
+   * Read every running A2A assignment once. A tick skips itself when the host is paused or closing, or when the previous
+   * poll has not finished. Tests call this directly instead of waiting for the interval.
+   */
+  pollOnce(): Promise<void> {
+    if (this.pollInFlight || this.host.paused() || this.host.closing()) return Promise.resolve()
+    this.pollInFlight = true
+    const work = this.pollRunning().then(() => {}, () => {}).finally(() => { this.pollInFlight = false })
+    this.track(work)
+    return work
+  }
+  async shutdown(): Promise<void> {
+    this.stopPolling()
+    await this.settled()
+  }
+  dispose(): void { this.stopPolling() }
   activeCount(): number {
     return this.host.store.tickets.open().filter(ticket => runningAssignment(ticket)?.executor === 'a2a').length
   }
   /** Resolves when resume reconciliations started so far have finished. */
   settled(): Promise<void> { return this.tail }
+  private armPolling(): void {
+    const interval = this.host.pollIntervalMs
+    if (this.pollTimer !== undefined || interval === undefined || !(interval > 0)) return
+    this.pollTimer = setInterval(() => { void this.pollOnce() }, interval)
+  }
+  private stopPolling(): void {
+    if (this.pollTimer === undefined) return
+    clearInterval(this.pollTimer)
+    this.pollTimer = undefined
+  }
+  /** Running A2A assignments only. A job that is pending, local, or already ended is left for `resume` and delivery. */
+  private async pollRunning(): Promise<void> {
+    const tickets = this.host.store.tickets.open().slice().sort((left, right) => left.createdAt.localeCompare(right.createdAt))
+    for (const ticket of tickets) {
+      if (this.host.paused() || this.host.closing()) return
+      const running = runningAssignment(ticket)
+      if (running?.executor === 'a2a') await this.reconcile(ticket, running)
+    }
+  }
   private now(): string { return this.host.now?.() ?? new Date().toISOString() }
   private track(work: Promise<void>): void { this.tail = this.tail.then(() => work, () => work) }
   private spec(ticket: Ticket): ResolvedDelegation { return delegationOf(ticket, id => this.host.superagent(id)) }

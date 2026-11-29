@@ -5,7 +5,7 @@ import { expect, it, vi } from 'vitest'
 import { zh } from '../src/client/locales.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
 import { Roster } from '../src/client/roster.tsx'
-import { settle, translator, usePanel } from './fixtures/panel.tsx'
+import { settle, translator, type, usePanel } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
 usePanel()
@@ -77,6 +77,43 @@ it('archives a worker and restores it from the archived list', async () => {
     ['tickets/t-live/archive', { archived: false }],
   ])
   expect(view.host.textContent).toContain('Fix the sidebar')
+  view.dispose()
+})
+
+it('sends ACP and companion roles when creating a specialist, and omits them when blank', async () => {
+  pm()
+  const view = await render(true, [])
+  const openCreate = () => [...view.host.querySelectorAll('button')].find(button => button.textContent === zh.superagentCreate)!
+  await act(async () => { openCreate().click() })
+  const dialog = () => document.querySelector('[role="dialog"]')!
+  expect(dialog().textContent).toContain(zh.superagentAcpRole)
+  expect(dialog().textContent).toContain(zh.superagentCompanionRole)
+  const field = (label: string) => {
+    const labelled = [...dialog().querySelectorAll('label')].find(item => item.textContent === label)
+    const input = labelled?.querySelector('input')
+    if (!input) throw new Error(`No input ${label}`)
+    return input
+  }
+  await type(field(zh.superagentId), 'nova')
+  await type(field(zh.superagentName), 'Nova')
+  await type(field(zh.superagentAcpRole), '  builder  ')
+  await type(field(zh.superagentCompanionRole), 'norms')
+  const save = [...dialog().querySelectorAll('button')].find(button => button.textContent === zh.superagentSave)!
+  await act(async () => { save.click() })
+  await settle()
+  const posted = server.requests.filter(request => request.method === 'POST' && request.path === 'superagents')
+  expect(posted.at(-1)?.body).toEqual({ id: 'nova', name: 'Nova', acpRoleId: 'builder', companionRoleId: 'norms' })
+  await act(async () => { openCreate().click() })
+  await type(field(zh.superagentId), 'plain')
+  await type(field(zh.superagentName), 'Plain')
+  await type(field(zh.superagentAcpRole), '   ')
+  const saveBlank = [...dialog().querySelectorAll('button')].find(button => button.textContent === zh.superagentSave)!
+  await act(async () => { saveBlank.click() })
+  await settle()
+  const blank = server.requests.filter(request => request.method === 'POST' && request.path === 'superagents').at(-1)
+  expect(blank?.body).toEqual({ id: 'plain', name: 'Plain' })
+  expect(blank?.body).not.toHaveProperty('acpRoleId')
+  expect(blank?.body).not.toHaveProperty('companionRoleId')
   view.dispose()
 })
 

@@ -72,6 +72,9 @@ const TALK_TOOLS = new Set(['superagent_team_message', 'superagent_team_read', '
   COMPANION_NOTE_TOOL])
 /** Read-only tools for a companion Session. It does not get a shell or file writes. */
 const COMPANION_TOOLS = ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'skill']
+const COMPANION_TOOL_SET = new Set<string>(COMPANION_TOOLS)
+/** Returned by the hard guard. `restrict` hides inherited tools; this still refuses one that a preset registers later. */
+const COMPANION_READ_ONLY = 'This companion Session is read-only. It cannot run commands or write files.'
 const COACH_TOOLS = new Set<string>(COACH_TOOL_NAMES)
 const SUPERAGENT_DISABLED = 'This superagent is disabled; new work waits until it is enabled'
 const SUPERAGENT_IDLE = 'No team task is running; new work needs a task the group owner proposed and dispatched. Answer a message with superagent_team_message.'
@@ -170,7 +173,8 @@ export class Sessions {
         role, model?.provider ?? '', model?.model ?? '', String(error))
     }
     await this.decorate(result.agent)
-    ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
+    // A companion stays on the preset's own permission. It never receives danger-full-access.
+    if (role !== 'companion') ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
     return result.agent
   }
@@ -433,7 +437,8 @@ export class Sessions {
       text: () => companionPrompt(this.host.store.team.superagents.get(pmId)) }))
     const parent = scopeParentOf(agent)
     const allow = COMPANION_TOOLS.filter(name => agent.ctx.tools.get(name) !== undefined || agent.ctx.tools.get(name, parent) !== undefined)
-    binding.disposers.push(agent.ctx.tools.restrict({ allow }))
+    binding.disposers.push(agent.ctx.tools.restrict({ allow }),
+      agent.ctx.tools.guard(execution => COMPANION_TOOL_SET.has(execution.name) ? undefined : COMPANION_READ_ONLY))
   }
   /**
    * A subagent of an Executor Session, or of one of its subagents, which runs under DSH's `standard` preset with the worker's

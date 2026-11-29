@@ -79,6 +79,11 @@ export interface CoachGatewayPort {
    * The HTTP client sends the live names: `toSessionId` / `mode` / `fromSessionId`. `mode` is only `queue`.
    */
   sessionMessageSend(input: { sessionId: string; text: string; deliveryMode: 'queue'; summary?: string; correlation?: { ticket_id?: string; job_id?: string }; originSessionId: string }): Promise<unknown>
+  /**
+   * Bind a standing DSH Session to the gateway. Optional so a test double that never binds does not have to implement it.
+   * The HTTP client validates `session_bind` only when the loaded manifest declares it.
+   */
+  sessionBind?(input: { originSessionId: string; host: string; sessionId: string }): Promise<unknown>
 }
 
 /** Local queue into a DSH Session. `mode` is only `queue` so a note cannot interrupt the specialist. */
@@ -227,6 +232,10 @@ export class HttpCoachGateway implements CoachGatewayPort {
       ...input.correlation ? { correlation: input.correlation } : {},
     })
   }
+  /** `session_bind` is checked against the manifest only when that manifest declares the method. */
+  sessionBind(input: { originSessionId: string; host: string; sessionId: string }): Promise<unknown> {
+    return this.invoke('session_bind', { originSessionId: input.originSessionId, host: input.host, sessionId: input.sessionId }, { ifDeclared: true })
+  }
   /** A manifest was supplied, or the caller asked to require one. Without either, the legacy client is unchanged. */
   private wantsContract(): boolean {
     return this.options.manifest !== undefined || this.options.manifestUrls !== undefined || this.options.requireManifest === true
@@ -263,9 +272,9 @@ export class HttpCoachGateway implements CoachGatewayPort {
     const base = (this.origin ?? this.contract?.baseUrl ?? COACH_GATEWAY_ORIGIN).replace(/\/+$/, '')
     return `${base}/invoke`
   }
-  private async invoke(method: string, params: Record<string, unknown>, options?: { missingTicket?: boolean }): Promise<unknown> {
+  private async invoke(method: string, params: Record<string, unknown>, options?: { missingTicket?: boolean; ifDeclared?: boolean }): Promise<unknown> {
     const contract = await this.contractForSend()
-    contract?.validateParams(method, params)
+    if (contract && (!options?.ifDeclared || contract.declares(method))) contract.validateParams(method, params)
     const response = await this.fetchImpl(this.endpoint(), { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ method, params }) })
     const text = await response.text()
@@ -443,6 +452,23 @@ function reviewOk(result: unknown, expected: 'accepted' | 'changes_requested', l
   if (lock?.digest && digest.value !== undefined && digest.value !== lock.digest) return false
   return true
 }
+/**
+ * Queue a low-noise note to the specialist's companion. A missing role sends nothing.
+ * Delivery is not awaited: a failure must not undo the review that already landed.
+ */
+function signalCompanion(host: CoachToolsHost, event: 'reopen' | 'accepted', ticketId: string, jobId: string, summary: string): void {
+  if (!host.superagent.companionRoleId?.trim()) return
+  const sessionId = `superagent-companion-${host.superagent.id}`
+  const text = [`Companion signal: ${event}`, `ticket_id: ${ticketId}`, `job_id: ${jobId}`, summary].join('\n')
+  const origin = `superagent-${host.superagent.id}`
+  try {
+    const pending = host.deliver
+      ? host.deliver.prompt(sessionId, `companion-signal:${event}:${ticketId}:${key(summary)}`, text, 'queue')
+      : host.gateway.sessionMessageSend({ sessionId, text, deliveryMode: 'queue', summary, originSessionId: origin,
+        correlation: { ticket_id: ticketId, job_id: jobId } })
+    void Promise.resolve(pending).catch(() => { /* The review is already recorded. */ })
+  } catch { /* A synchronous delivery failure is the same: the review stays. */ }
+}
 async function reviewed(run: Promise<unknown>, expected: 'accepted' | 'changes_requested', lock?: { revision?: string; digest?: string }): Promise<unknown> {
   let result: unknown
   try { result = await run } catch (error) {
@@ -504,7 +530,9 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         await reviewed(gateway.executionReview({ jobId, attemptId, reviewStatus: 'accepted', resultRevision: args.result_revision,
           resultDigest: args.result_digest, originSessionId: origin, decidedBy: coachActor(host, origin), ...args.note ? { note: args.note } : {} }), 'accepted',
           { revision: args.result_revision, digest: args.result_digest })
-        const updated = engine.report(ticket.id, { state: 'ready', summary: args.note ?? 'Accepted the worker result.' })
+        const summary = args.note ?? 'Accepted the worker result.'
+        const updated = engine.report(ticket.id, { state: 'ready', summary })
+        signalCompanion(host, 'accepted', updated.id, jobId, summary)
         return { ticket_id: updated.id, approved: 'final' as const, open: liveTicket(updated) }
       },
     }),
@@ -529,6 +557,7 @@ export function coachTools(host: CoachToolsHost): Tool[] {
           originSessionId: origin, decidedBy: coachActor(host, origin) }), 'changes_requested', { revision: resultRevision, digest: resultDigest })
         await gateway.executionContinue({ jobId, originSessionId: origin, prompt: summary, initiatedBy: coachActor(host, origin) })
         const updated = engine.report(ticket.id, { state: 'progress', summary })
+        signalCompanion(host, 'reopen', updated.id, jobId, summary)
         return { ticket_id: updated.id, open: liveTicket(updated), state: latestAssignment(updated)?.report?.state }
       },
     }),

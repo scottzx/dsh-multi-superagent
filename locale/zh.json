@@ -8,5 +8,9 @@
   "rosterCollapse": "收起",
   "rosterArchive": "归档",
   "rosterUnarchive": "取消归档",
-  "rosterArchived": "已归档 {count} 条（点击展开）"
+  "rosterArchived": "已归档 {count} 条（点击展开）",
+  "superagentAcpRole": "ACP 角色（可选）",
+  "superagentCompanionRole": "伴生角色（可选）",
+  "superagentAcpTag": "ACP {role}",
+  "superagentCompanionTag": "伴生 {role}"
 }

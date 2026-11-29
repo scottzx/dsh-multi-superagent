@@ -138,6 +138,54 @@ it('shows Bob as the HR-orchestrator outside groups and opens his Session', asyn
   expect(server.opened).toContain('master')
 })
 
+it('creates a specialist with ACP and companion roles, shows them, and clears them on edit', async () => {
+  server.superagents = { superagents: [
+    { id: 'me', name: 'You', role: 'human' },
+    { id: 'writer', name: 'Writer', role: 'specialist', acpRoleId: 'builder', companionRoleId: 'norms' },
+  ] }
+  await mount()
+  await click(tab(zh['tab.team']))
+  const writer = all('.dt-member-card').find(card => card.textContent?.includes('Writer'))!
+  expect(writer.textContent).toContain('ACP builder')
+  expect(writer.textContent).toContain('伴生 norms')
+  await click(zh.superagentCreate)
+  const dialog = document.querySelector('[role="dialog"]')!
+  const field = (label: string) => {
+    const labelled = [...dialog.querySelectorAll('label')].find(item => item.textContent === label)
+    const input = labelled?.querySelector('input')
+    if (!input) throw new Error(`No input ${label}`)
+    return input
+  }
+  await type(field(zh.superagentId), 'nova')
+  await type(field(zh.superagentName), 'Nova')
+  await type(field(zh.superagentAcpRole), 'reviewer')
+  await type(field(zh.superagentCompanionRole), 'coach')
+  await click(zh.superagentSave)
+  const created = server.requests.find(request => request.method === 'POST' && request.path === 'superagents')
+  expect(created?.body).toEqual({ id: 'nova', name: 'Nova', acpRoleId: 'reviewer', companionRoleId: 'coach' })
+  expect(text()).toContain('ACP reviewer')
+  expect(text()).toContain('伴生 coach')
+  const nova = all('.dt-member-card').find(card => card.textContent?.includes('Nova'))!
+  const edit = [...nova.querySelectorAll('button')].find(button => button.textContent?.trim() === zh.superagentEdit)!
+  await click(edit)
+  const editor = document.querySelector('[role="dialog"]')!
+  const editField = (label: string) => {
+    const labelled = [...editor.querySelectorAll('label')].find(item => item.textContent === label)
+    const input = labelled?.querySelector('input')
+    if (!input) throw new Error(`No input ${label}`)
+    return input
+  }
+  expect(editField(zh.superagentAcpRole).value).toBe('reviewer')
+  expect(editField(zh.superagentCompanionRole).value).toBe('coach')
+  await type(editField(zh.superagentAcpRole), '')
+  await type(editField(zh.superagentCompanionRole), 'notes')
+  await click(zh.superagentSave)
+  const saved = server.requests.find(request => request.method === 'POST' && request.path === 'superagents/nova')
+  expect(saved?.body).toMatchObject({ acpRoleId: null, companionRoleId: 'notes' })
+  expect(text()).toContain('伴生 notes')
+  expect(all('.dt-member-card').find(card => card.textContent?.includes('Nova'))!.textContent).not.toContain('ACP reviewer')
+})
+
 it('filters the human out of specialist cards and lets you edit a specialist or open its brief', async () => {
   server.superagents = { superagents: [
     { id: 'me', name: 'You', role: 'human' },

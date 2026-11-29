@@ -94,6 +94,8 @@ export class Runtime extends Service implements SourceHost {
   private stopping?: Promise<void>
   private readonly sourceDeps: SourceContextDeps
   private readonly toolHost: MainToolsHost & ExecutorToolsHost
+  /** Coach and `session_bind` share this client. A2A execution uses the loopback gateway beside it. */
+  private readonly coachGateway: HttpCoachGateway
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
   constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
@@ -135,7 +137,7 @@ export class Runtime extends Service implements SourceHost {
       const configuredGateway = process.env.DSH_A2A_GATEWAY_URL?.trim().replace(/\/+$/, '') || undefined
       const gatewayOrigin = configuredGateway ?? COACH_GATEWAY_ORIGIN
       const nodeManifest = process.env.DSH_NODE_MANIFEST_URL?.trim() || DEFAULT_NODE_MANIFEST_URL
-      const gateway = new HttpCoachGateway(configuredGateway, undefined, {
+      const gateway = this.coachGateway = new HttpCoachGateway(configuredGateway, undefined, {
         manifestUrls: [`${gatewayOrigin}/manifest`, nodeManifest],
         requireManifest: true,
         serviceId: COACH_GATEWAY_SERVICE_ID,
@@ -163,7 +165,9 @@ export class Runtime extends Service implements SourceHost {
       const dsh = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
-      const a2a = new A2AExecutor({ get engine() { return runtime.engine }, store, effects, gateway: createLoopbackGateway({ signal: () => runtime.lifetime }),
+      const a2a = new A2AExecutor({ get engine() { return runtime.engine }, store, effects,
+        gateway: createLoopbackGateway({ ...configuredGateway ? { baseUrl: configuredGateway } : {}, signal: () => runtime.lifetime }),
+        pollIntervalMs: 5000,
         paused: () => runtime.paused(), closing: () => runtime.closing(), superagent: id => runtime.engine.superagent(id),
         originSessionId: ticket => {
           const basis = ticket.mandate.basis
@@ -269,7 +273,16 @@ export class Runtime extends Service implements SourceHost {
     this.profiles.read(superagent)
     if (!this.configured() || this.closing()) return
     const workspace = superagentWorkspace(superagent, this.machine.stateDir)
-    await this.sessions.ensure(superagentSessionId(superagent.id), workspace, superagent.name, 'superagent')
+    const sid = superagentSessionId(superagent.id)
+    await this.sessions.ensure(sid, workspace, superagent.name, 'superagent')
+    const host = process.env.DSH_A2A_SESSION_HOST?.trim()
+    if (!host || !this.coachGateway.sessionBind) return
+    try {
+      await this.coachGateway.sessionBind({ originSessionId: sid, host, sessionId: sid })
+    } catch (error) {
+      // The Session is already open. A bind failure must not undo it or stop startup.
+      this.ctx.logger.warn('dsh-superagent could not bind superagent session %s: %s', sid, String(error))
+    }
   }
   /** Open the specialist's companion Session when one was configured. It is not added to the team. */
   async ensureCompanionSession(superagent: Superagent): Promise<void> {

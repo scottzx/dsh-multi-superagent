@@ -24,14 +24,16 @@ export interface StatusSource {
 function Create({ onDone }: { onDone: () => void }) {
   const { t, call } = usePanel()
   const [open, setOpen] = useState(false)
-  const [draft, setDraft] = useState({ id: '', name: '', persona: '', capabilities: '', directory: '', repository: '', feishuCli: '' })
+  const [draft, setDraft] = useState({ id: '', name: '', persona: '', capabilities: '', directory: '', repository: '', feishuCli: '', acpRoleId: '', companionRoleId: '' })
   const create = useAction(async () => {
     await call('POST superagents', { body: { id: draft.id.trim(), name: draft.name.trim(),
       ...draft.persona.trim() ? { persona: draft.persona.trim() } : {},
       ...draft.capabilities.trim() ? { capabilities: draft.capabilities.split(',').map(item => item.trim()).filter(Boolean) } : {},
       ...draft.directory.trim() ? { directory: draft.directory.trim() } : {},
       ...draft.repository.trim() ? { repository: draft.repository.trim() } : {},
-      ...draft.feishuCli.trim() ? { feishuCli: draft.feishuCli.trim() } : {} } })
+      ...draft.feishuCli.trim() ? { feishuCli: draft.feishuCli.trim() } : {},
+      ...draft.acpRoleId.trim() ? { acpRoleId: draft.acpRoleId.trim() } : {},
+      ...draft.companionRoleId.trim() ? { companionRoleId: draft.companionRoleId.trim() } : {} } })
   })
   return <>
     <button type="button" className="dt-roster-add" onClick={() => setOpen(true)}>{t('superagentCreate')}</button>
@@ -39,7 +41,7 @@ function Create({ onDone }: { onDone: () => void }) {
       footer={<><Button variant="ghost" onClick={() => setOpen(false)}>{t('cancel')}</Button>
         <Button variant="primary" disabled={create.busy} onClick={() => {
           void create.run().then(done => {
-            if (done) { setOpen(false); setDraft({ id: '', name: '', persona: '', capabilities: '', directory: '', repository: '', feishuCli: '' }); onDone() }
+            if (done) { setOpen(false); setDraft({ id: '', name: '', persona: '', capabilities: '', directory: '', repository: '', feishuCli: '', acpRoleId: '', companionRoleId: '' }); onDone() }
           })
         }}>{t('superagentSave')}</Button></>}>
       <label className="dt-field">{t('superagentId')}<Input value={draft.id} onChange={event => setDraft({ ...draft, id: event.target.value })} /></label>
@@ -48,6 +50,8 @@ function Create({ onDone }: { onDone: () => void }) {
       <label className="dt-field">{t('superagentDirectory')}<Input value={draft.directory} onChange={event => setDraft({ ...draft, directory: event.target.value })} /></label>
       <label className="dt-field">{t('superagentRepository')}<Input value={draft.repository} placeholder="owner/name" onChange={event => setDraft({ ...draft, repository: event.target.value })} /></label>
       <label className="dt-field">{t('superagentFeishu')}<Input value={draft.feishuCli} placeholder={t('superagentFeishuHint')} onChange={event => setDraft({ ...draft, feishuCli: event.target.value })} /></label>
+      <label className="dt-field">{t('superagentAcpRole')}<Input value={draft.acpRoleId} onChange={event => setDraft({ ...draft, acpRoleId: event.target.value })} /></label>
+      <label className="dt-field">{t('superagentCompanionRole')}<Input value={draft.companionRoleId} onChange={event => setDraft({ ...draft, companionRoleId: event.target.value })} /></label>
       <label className="dt-field">{t('superagentPersona')}<textarea className="dt-textarea" rows={4} value={draft.persona} onChange={event => setDraft({ ...draft, persona: event.target.value })} /></label>
     </Modal>
   </>

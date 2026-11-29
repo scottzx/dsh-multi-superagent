@@ -76,6 +76,13 @@ describe('JSON Schema subset', () => {
       '$.name is required', '$.count is required', '$.tags is required', '$.flag is required', '$.extra is required',
     ]))
   })
+
+  it('accepts a boolean schema without treating true as an object', () => {
+    expect(validateJsonSchema(true, { any: 'value' })).toEqual([])
+    expect(validateJsonSchema(true, false, '$.flag')).toEqual([])
+    expect(validateJsonSchema(false, { any: 'value' })).toEqual(['$ is not allowed'])
+    expect(validateJsonSchema(false, 1, '$.extra')).toEqual(['$.extra is not allowed'])
+  })
 })
 
 describe('extractService', () => {
@@ -309,7 +316,7 @@ describe('HttpCoachGateway manifest contract', () => {
 
 describe('loadGatewayContract', () => {
   it('reports every URL when none of them can supply the service', async () => {
-    const fetchImpl = vi.fn(async () => new Response('nope', { status: 404 }))
+    const fetchImpl = vi.fn(async (_url: string, _init?: RequestInit) => new Response('nope', { status: 404 }))
     await expect(loadGatewayContract({
       manifestUrls: [`${origin}/manifest`, DEFAULT_NODE_MANIFEST_URL],
       serviceId: COACH_GATEWAY_SERVICE_ID,
@@ -317,5 +324,7 @@ describe('loadGatewayContract', () => {
       requiredMethods: COACH_GATEWAY_METHODS,
     })).rejects.toMatchObject({ code: 'MANIFEST_UNAVAILABLE' })
     expect(fetchImpl).toHaveBeenCalledTimes(2)
+    const init = fetchImpl.mock.calls[0]?.[1] as RequestInit | undefined
+    expect(init?.signal).toBeInstanceOf(AbortSignal)
   })
 })

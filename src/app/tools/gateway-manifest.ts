@@ -172,7 +172,9 @@ function unionIssues(kind: 'anyOf' | 'oneOf', branches: unknown[], value: unknow
  * `anyOf`, `oneOf`, and `pattern` (used by the other gateway methods).
  * Unknown keywords are ignored. Returns one human-readable issue per failed constraint, each with a path.
  */
-export function validateJsonSchema(schema: Record<string, unknown>, value: unknown, path = '$'): string[] {
+export function validateJsonSchema(schema: boolean | Record<string, unknown>, value: unknown, path = '$'): string[] {
+  if (schema === true) return []
+  if (schema === false) return [`${path} is not allowed`]
   const issues = [
     ...typeIssues(schema.type, value, path),
     ...'const' in schema && !sameJson(value, schema.const) ? [`${path} must be ${JSON.stringify(schema.const)}`] : [],
@@ -243,6 +245,10 @@ export class GatewayContract {
     if (missing.length === 0) return
     throw new CoachContractError('UNKNOWN_METHOD', `a2a-gateway manifest is missing ${missing.join(', ')}`, { method: missing[0], issues: missing })
   }
+  /** Whether the manifest declares `method` with object parameters. Unknown methods do not. */
+  declares(method: string): boolean {
+    return objectParameters(this.descriptor(method)?.parameters)
+  }
   /** Whether `methods[method].parameters.properties` declares `paramName`. Unknown methods do not. */
   supportsParam(method: string, paramName: string): boolean {
     const properties = this.descriptor(method)?.parameters?.properties
@@ -284,7 +290,7 @@ export async function loadGatewayContract(options: LoadGatewayContractOptions): 
   const failures: string[] = []
   for (const url of options.manifestUrls) {
     try {
-      const response = await fetchImpl(url)
+      const response = await fetchImpl(url, { signal: AbortSignal.timeout?.(5000) })
       if (!response.ok) {
         failures.push(`${url} -> HTTP ${response.status}`)
         continue

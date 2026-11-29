@@ -8,5 +8,9 @@
   "rosterCollapse": "Collapse",
   "rosterArchive": "Archive",
   "rosterUnarchive": "Unarchive",
-  "rosterArchived": "{count} archived (show)"
+  "rosterArchived": "{count} archived (show)",
+  "superagentAcpRole": "ACP role (optional)",
+  "superagentCompanionRole": "Companion role (optional)",
+  "superagentAcpTag": "ACP {role}",
+  "superagentCompanionTag": "Companion {role}"
 }

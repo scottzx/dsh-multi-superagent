@@ -1,6 +1,11 @@
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
+import type { Service } from '@1agents/dreammate-network'
 import type { CoachGatewayPort } from '../src/app/tools/coach.ts'
 import { COACH_GATEWAY_ORIGIN, COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, HttpCoachGateway, coachTools } from '../src/app/tools/coach.ts'
+import { CoachContractError } from '../src/app/tools/gateway-manifest.ts'
 import { key } from '../src/core/ids.ts'
 import { hasOpenDelegatedTicket, superagentToolGuard } from '../src/app/sessions.ts'
 import { Engine, MemoryRepositories, UserError, type Assessor, type Executor, type OutboundMessage, type Policy, type Team, type TeamTask } from '../src/core/index.ts'
@@ -195,7 +200,7 @@ describe('Coach tools', () => {
     const tools = toolsOf(world, gateway.port)
     const result = await run(tools, 'superagent_ticket_reopen', { ticket_id: world.ticketId, feedback: 'Cover the rail.', issues: ['missing archive'] }) as { open: boolean; state: string }
     expect(result).toMatchObject({ open: true, state: 'progress' })
-    expect(gateway.calls.map(call => call.method)).toEqual(['execution_get', 'execution_review', 'execution_continue'])
+    expect(gateway.calls.map(call => call.method)).toEqual(['execution_get', 'execution_review', 'execution_continue', 'session_message_send'])
     expect(gateway.calls[1]!.args).toMatchObject({
       jobId: 'job-1', attemptId: 'attempt-1', resultRevision: 'rev-stored', resultDigest: 'dig-stored', reviewStatus: 'changes_requested',
       note: 'Cover the rail.\nmissing archive', decidedBy: { kind: 'coach', agent: 'pm', sessionId: 'superagent-pm' },
@@ -267,6 +272,75 @@ describe('Coach tools', () => {
     const queued = await run(toolsOf(world, remote.port), COMPANION_NOTE_TOOL, { summary: 'Check the archive control.', category: 'check' }) as { delivery_mode: string }
     expect(queued.delivery_mode).toBe('queue')
     expect(remote.calls[0]).toMatchObject({ method: 'session_message_send', args: { deliveryMode: 'queue', sessionId: 'superagent-companion-pm' } })
+  })
+
+  it('queues a low-noise companion signal after reopen and final accept', async () => {
+    const world = delegated()
+    const gateway = fakeGateway()
+    const prompt = vi.fn(async (_sessionId: string, _requestId: string, _text: string, mode: 'queue') => { expect(mode).toBe('queue') })
+    const tools = toolsOf(world, gateway.port, { prompt })
+    await run(tools, 'superagent_ticket_reopen', { ticket_id: world.ticketId, feedback: 'Cover the rail.', issues: ['missing archive'] })
+    expect(prompt).toHaveBeenCalledTimes(1)
+    const reopened = String(prompt.mock.calls[0]?.[2])
+    expect(reopened).toContain('Companion signal: reopen')
+    expect(reopened).toContain(`ticket_id: ${world.ticketId}`)
+    expect(reopened).toContain('job_id: job-1')
+    expect(reopened).toContain('Cover the rail.')
+    expect(reopened).toContain('missing archive')
+    expect(prompt.mock.calls[0]?.[0]).toBe('superagent-companion-pm')
+    expect(prompt.mock.calls[0]?.[3]).toBe('queue')
+    expect(gateway.calls.map(call => call.method)).not.toContain('session_message_send')
+
+    prompt.mockClear()
+    const accepted = await run(tools, 'superagent_ticket_approve', { ticket_id: world.ticketId, result_revision: 'rev-2', result_digest: 'dig-2', note: 'Looks right.' }) as { approved: string; open: boolean }
+    expect(accepted).toMatchObject({ approved: 'final', open: false })
+    const acceptedText = String(prompt.mock.calls[0]?.[2])
+    expect(acceptedText).toContain('Companion signal: accepted')
+    expect(acceptedText).toContain(`ticket_id: ${world.ticketId}`)
+    expect(acceptedText).toContain('job_id: job-1')
+    expect(acceptedText).toContain('Looks right.')
+    expect(prompt.mock.calls[0]?.[3]).toBe('queue')
+
+    const remote = delegated()
+    const remoteGate = fakeGateway()
+    await run(toolsOf(remote, remoteGate.port), 'superagent_ticket_reopen', { ticket_id: remote.ticketId, feedback: 'Use the gateway queue.' })
+    const sent = remoteGate.calls.find(call => call.method === 'session_message_send')
+    expect(sent?.args).toMatchObject({ deliveryMode: 'queue', sessionId: 'superagent-companion-pm', originSessionId: 'superagent-pm',
+      correlation: { ticket_id: remote.ticketId, job_id: 'job-1' } })
+    expect(String((sent?.args as { text: string }).text)).toContain('Companion signal: reopen')
+    expect(remoteGate.calls.some(call => call.method === 'session_message_send' && (call.args as { deliveryMode?: string }).deliveryMode !== 'queue')).toBe(false)
+
+    const quiet = delegated()
+    quiet.engine.updateSuperagent('pm', { companionRoleId: null })
+    const quietGate = fakeGateway()
+    const quietPrompt = vi.fn(async () => {})
+    await run(toolsOf(quiet, quietGate.port, { prompt: quietPrompt }), 'superagent_ticket_reopen', { ticket_id: quiet.ticketId, feedback: 'No companion.' })
+    expect(quietPrompt).not.toHaveBeenCalled()
+    expect(quietGate.calls.map(call => call.method)).not.toContain('session_message_send')
+    expect(quiet.repo.tickets.get(quiet.ticketId)?.assignments.at(-1)?.report?.state).toBe('progress')
+
+    const broken = delegated()
+    const brokenGate = fakeGateway()
+    const fail = vi.fn(async () => { throw new Error('queue down') })
+    const done = await run(toolsOf(broken, brokenGate.port, { prompt: fail }), 'superagent_ticket_approve', {
+      ticket_id: broken.ticketId, result_revision: 'rev-2', result_digest: 'dig-2', note: 'Ship it.' }) as { open: boolean; approved: string }
+    expect(done).toMatchObject({ approved: 'final', open: false })
+    expect(broken.repo.tickets.get(broken.ticketId)?.ended?.outcome).toBe('completed')
+    await Promise.resolve()
+
+    const reopenBroken = delegated()
+    const reopenFail = vi.fn(async () => { throw new Error('queue down') })
+    const reopenedTicket = await run(toolsOf(reopenBroken, fakeGateway().port, { prompt: reopenFail }), 'superagent_ticket_reopen', {
+      ticket_id: reopenBroken.ticketId, feedback: 'Still open.' }) as { open: boolean; state: string }
+    expect(reopenedTicket).toMatchObject({ open: true, state: 'progress' })
+    expect(reopenBroken.repo.tickets.get(reopenBroken.ticketId)?.ended).toBeUndefined()
+
+    const processWorld = delegated()
+    const processPrompt = vi.fn(async () => {})
+    const processGate = fakeGateway({ approvalsList: async () => [{ id: 'ap-ok', kind: 'permission' }] })
+    const processed = await run(toolsOf(processWorld, processGate.port, { prompt: processPrompt }), 'superagent_ticket_approve', { ticket_id: processWorld.ticketId, approval_id: 'ap-ok' }) as { approved: string }
+    expect(processed.approved).toBe('process')
+    expect(processPrompt).not.toHaveBeenCalled()
   })
 
   it('posts coach methods to the loopback gateway invoke entry', async () => {
@@ -407,6 +481,45 @@ describe('HttpCoachGateway wire format', () => {
     expect(gateway.seen[1]!.params.clientRequestId).toBe(expected)
     expect(gateway.seen[2]!.params).toMatchObject({ input: { prompt: 'Different.' }, clientRequestId: 'custom-continue' })
     expect(gateway.seen[0]!.params.clientRequestId).not.toBe(gateway.seen[2]!.params.clientRequestId)
+  })
+
+  it('binds a session, and checks session_bind only when the manifest declares it', async () => {
+    const seen: { method: string; params: Record<string, unknown> }[] = []
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      seen.push(JSON.parse(String(init?.body)) as { method: string; params: Record<string, unknown> })
+      return new Response(JSON.stringify({ ok: true }), { status: 200 })
+    })
+    const plain = new HttpCoachGateway(COACH_GATEWAY_ORIGIN, fetchImpl as unknown as typeof fetch)
+    await expect(plain.sessionBind({ originSessionId: 'superagent-pm', host: 'dsh-host', sessionId: 'superagent-pm' })).resolves.toEqual({ ok: true })
+    expect(seen).toEqual([{ method: 'session_bind', params: { originSessionId: 'superagent-pm', host: 'dsh-host', sessionId: 'superagent-pm' } }])
+
+    const service = structuredClone(JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), 'fixtures/a2a-gateway-coach-methods.json'), 'utf8')) as Service)
+    const missingFetch = vi.fn(async () => new Response(JSON.stringify({ bound: true }), { status: 200 }))
+    const missing = new HttpCoachGateway(COACH_GATEWAY_ORIGIN, missingFetch as unknown as typeof fetch, { manifest: service })
+    await expect(missing.sessionBind({ originSessionId: 'superagent-pm', host: 'dsh-host', sessionId: 'superagent-pm' })).resolves.toEqual({ bound: true })
+    expect(missingFetch).toHaveBeenCalledTimes(1)
+
+    const strict = structuredClone(service)
+    strict.methods!.session_bind = { description: 'bind', parameters: { type: 'object', additionalProperties: false, required: ['originSessionId'],
+      properties: { originSessionId: { type: 'string' } } } } as NonNullable<Service['methods']>[string]
+    const strictFetch = vi.fn(async () => new Response(JSON.stringify({ bound: true }), { status: 200 }))
+    const checked = new HttpCoachGateway(COACH_GATEWAY_ORIGIN, strictFetch as unknown as typeof fetch, { manifest: strict })
+    await expect(checked.sessionBind({ originSessionId: 'superagent-pm', host: 'dsh-host', sessionId: 'superagent-pm' })).rejects.toBeInstanceOf(CoachContractError)
+    expect(strictFetch).not.toHaveBeenCalled()
+
+    const allowed = structuredClone(service)
+    allowed.methods!.session_bind = { description: 'bind', parameters: { type: 'object', additionalProperties: false,
+      required: ['originSessionId', 'host', 'sessionId'],
+      properties: { originSessionId: { type: 'string' }, host: { type: 'string' }, sessionId: { type: 'string' } } } } as NonNullable<Service['methods']>[string]
+    const allowedSeen: { params: Record<string, unknown> }[] = []
+    const allowedFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const sent = JSON.parse(String(init?.body)) as { params: Record<string, unknown> }
+      allowedSeen.push(sent)
+      return new Response(JSON.stringify({ bound: true }), { status: 200 })
+    })
+    const passing = new HttpCoachGateway(COACH_GATEWAY_ORIGIN, allowedFetch as unknown as typeof fetch, { manifest: allowed })
+    await expect(passing.sessionBind({ originSessionId: 'superagent-pm', host: 'dsh-host', sessionId: 'superagent-pm' })).resolves.toEqual({ bound: true })
+    expect(allowedSeen[0]?.params).toEqual({ originSessionId: 'superagent-pm', host: 'dsh-host', sessionId: 'superagent-pm' })
   })
 
   it('sends a companion note with fromSessionId, toSessionId, and mode queue', async () => {
