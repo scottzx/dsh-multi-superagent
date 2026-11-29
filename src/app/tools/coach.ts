@@ -31,16 +31,52 @@ const PROCESS_KIND = new Set<string>(PROCESS_REQUEST_KINDS)
  */
 const CLOSED_PROPOSAL = new Set(['resolved', 'rejected', 'accepted', 'canceled', 'cancelled'])
 
+/** Who acted. The live gateway requires this object on review, process answers, and continue. */
+export interface CoachActor {
+  kind: 'coach'
+  agent: string
+  sessionId: string
+}
+
 /** What the Coach asks the a2a-gateway. The default posts `{ method, params }` to `/invoke`. */
 export interface CoachGatewayPort {
   executionGet(jobId: string, originSessionId: string): Promise<unknown>
   approvalsList(jobId: string, originSessionId: string): Promise<unknown>
-  ticketGet(ticketId: string, originSessionId: string): Promise<unknown>
-  processAnswer(input: { approvalId: string; outcome: 'approved' | 'rejected'; stopTask?: boolean; note?: string; originSessionId: string }): Promise<unknown>
-  executionReview(input: { jobId: string; reviewStatus: 'accepted' | 'changes_requested'; resultRevision?: string; resultDigest?: string; note?: string; originSessionId: string }): Promise<unknown>
-  executionContinue(jobId: string, originSessionId: string): Promise<unknown>
+  /** Real `ticket_get` is keyed by `jobId`. A job with no ticket yet resolves to `null`. */
+  ticketGet(jobId: string, originSessionId: string): Promise<unknown>
+  processAnswer(input: {
+    jobId: string
+    approvalId: string
+    outcome: 'approved' | 'rejected'
+    agent: string
+    originSessionId: string
+    stopTask?: boolean
+    note?: string
+    /** Defaults to `coach-answer:${jobId}:${approvalId}:${outcome}` when omitted. */
+    clientRequestId?: string
+  }): Promise<unknown>
+  executionReview(input: {
+    jobId: string
+    attemptId: string
+    resultRevision: string
+    resultDigest: string
+    reviewStatus: 'accepted' | 'changes_requested'
+    originSessionId: string
+    decidedBy: CoachActor
+    note?: string
+  }): Promise<unknown>
+  executionContinue(input: {
+    jobId: string
+    originSessionId: string
+    prompt: string
+    clientRequestId?: string
+    initiatedBy?: CoachActor
+  }): Promise<unknown>
   executionCancel(jobId: string, originSessionId: string): Promise<unknown>
-  /** `deliveryMode` is only `queue`. A companion note must not steer. */
+  /**
+   * The port still says `sessionId` / `deliveryMode` / `originSessionId`.
+   * The HTTP client sends the live names: `toSessionId` / `mode` / `fromSessionId`. `mode` is only `queue`.
+   */
   sessionMessageSend(input: { sessionId: string; text: string; deliveryMode: 'queue'; summary?: string; correlation?: { ticket_id?: string; job_id?: string }; originSessionId: string }): Promise<unknown>
 }
 
@@ -69,42 +105,101 @@ export interface CoachToolsHost {
 }
 
 /**
+ * Keys that mean the JSON body is already a gateway object. A job view's own `result`
+ * (revision and digest) must not be treated as an RPC envelope.
+ */
+const DOMAIN_BODY_KEYS = ['jobId', 'job_id', 'executionStatus', 'delegationMirror', 'requests', 'requestId', 'reviewStatus', 'messageId', 'receipt'] as const
+
+function isDomainBody(body: Record<string, unknown>): boolean {
+  return DOMAIN_BODY_KEYS.some(name => body[name] !== undefined)
+}
+function invalidMethodParameters(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error)
+  return message.includes('Invalid method parameters')
+}
+/** A job that has not opened a ticket yet. Only an HTTP 400 with one of these phrases is absence, not failure. */
+function ticketAbsent(text: string): boolean {
+  const lower = text.toLowerCase()
+  return text.includes('没有任务单') || lower.includes('no ticket') || lower.includes('not found')
+}
+function errorText(error: unknown): string {
+  if (typeof error === 'string') return error
+  const message = record(error)?.message
+  return typeof message === 'string' ? message : ''
+}
+
+/**
  * HTTP client for the a2a-gateway `/invoke` entry. The body is only `{ method, params }` — no `service_id`.
- * `originSessionId` and `jobId` use the camelCase the live gateway accepts.
+ * Method names and parameter keys match the deployed gateway's `.strict()` schemas.
  */
 export class HttpCoachGateway implements CoachGatewayPort {
   constructor(private readonly origin = COACH_GATEWAY_ORIGIN, private readonly fetchImpl: typeof fetch = fetch) {}
-  executionGet(jobId: string, originSessionId: string): Promise<unknown> { return this.invoke('execution_get', { originSessionId, jobId }) }
-  approvalsList(jobId: string, originSessionId: string): Promise<unknown> { return this.invoke('approvals_list', { originSessionId, jobId }) }
-  ticketGet(ticketId: string, originSessionId: string): Promise<unknown> { return this.invoke('ticket_get', { originSessionId, ticketId }) }
-  processAnswer(input: { approvalId: string; outcome: 'approved' | 'rejected'; stopTask?: boolean; note?: string; originSessionId: string }): Promise<unknown> {
-    return this.invoke('a2a_process_answer', { originSessionId: input.originSessionId, approvalId: input.approvalId, outcome: input.outcome,
-      ...input.stopTask ? { stopTask: true } : {}, ...input.note ? { note: input.note } : {} })
+  async executionGet(jobId: string, originSessionId: string): Promise<unknown> {
+    try { return await this.invoke('execution_get', { originSessionId, jobId, includeDelegationMirror: true }) }
+    catch (error) {
+      if (!invalidMethodParameters(error)) throw error
+      return this.invoke('execution_get', { originSessionId, jobId })
+    }
   }
-  executionReview(input: { jobId: string; reviewStatus: ReviewStatus; resultRevision?: string; resultDigest?: string; note?: string; originSessionId: string }): Promise<unknown> {
-    return this.invoke('execution_review', { originSessionId: input.originSessionId, jobId: input.jobId, reviewStatus: input.reviewStatus,
-      ...input.resultRevision ? { resultRevision: input.resultRevision } : {},
-      ...input.resultDigest ? { resultDigest: input.resultDigest } : {},
-      ...input.note ? { note: input.note } : {} })
+  approvalsList(jobId: string, originSessionId: string): Promise<unknown> {
+    return this.invoke('execution_process_requests', { originSessionId, jobId })
   }
-  executionContinue(jobId: string, originSessionId: string): Promise<unknown> { return this.invoke('execution_continue', { originSessionId, jobId }) }
+  ticketGet(jobId: string, originSessionId: string): Promise<unknown> {
+    return this.invoke('ticket_get', { originSessionId, jobId }, { missingTicket: true })
+  }
+  processAnswer(input: { jobId: string; approvalId: string; outcome: 'approved' | 'rejected'; agent: string; originSessionId: string; stopTask?: boolean; note?: string; clientRequestId?: string }): Promise<unknown> {
+    return this.invoke('execution_process_answer', {
+      originSessionId: input.originSessionId, jobId: input.jobId, requestId: input.approvalId,
+      clientRequestId: input.clientRequestId ?? `coach-answer:${input.jobId}:${input.approvalId}:${input.outcome}`,
+      outcome: input.outcome,
+      ...input.stopTask ? { stopTask: true } : {},
+      ...input.note ? { note: input.note } : {},
+      decidedBy: { kind: 'coach', agent: input.agent, sessionId: input.originSessionId },
+    })
+  }
+  executionReview(input: { jobId: string; attemptId: string; resultRevision: string; resultDigest: string; reviewStatus: ReviewStatus; originSessionId: string; decidedBy: CoachActor; note?: string }): Promise<unknown> {
+    return this.invoke('execution_review', {
+      originSessionId: input.originSessionId, jobId: input.jobId, attemptId: input.attemptId,
+      resultRevision: input.resultRevision, resultDigest: input.resultDigest, reviewStatus: input.reviewStatus,
+      ...input.note ? { note: input.note } : {},
+      decidedBy: input.decidedBy,
+    })
+  }
+  executionContinue(input: { jobId: string; originSessionId: string; prompt: string; clientRequestId?: string; initiatedBy?: CoachActor }): Promise<unknown> {
+    return this.invoke('execution_continue', {
+      originSessionId: input.originSessionId, jobId: input.jobId, input: { prompt: input.prompt },
+      clientRequestId: input.clientRequestId ?? `coach-continue:${input.jobId}:${key(input.prompt)}`,
+      ...input.initiatedBy ? { initiatedBy: input.initiatedBy } : {},
+    })
+  }
   executionCancel(jobId: string, originSessionId: string): Promise<unknown> { return this.invoke('execution_cancel', { originSessionId, jobId }) }
   sessionMessageSend(input: { sessionId: string; text: string; deliveryMode: 'queue'; summary?: string; correlation?: { ticket_id?: string; job_id?: string }; originSessionId: string }): Promise<unknown> {
-    return this.invoke('session_message_send', { originSessionId: input.originSessionId, sessionId: input.sessionId, text: input.text, deliveryMode: input.deliveryMode,
+    return this.invoke('session_message_send', {
+      fromSessionId: input.originSessionId, toSessionId: input.sessionId, text: input.text, mode: input.deliveryMode,
       ...input.summary ? { summary: input.summary } : {},
-      ...input.correlation ? { correlation: input.correlation } : {} })
+      ...input.correlation ? { correlation: input.correlation } : {},
+    })
   }
-  private async invoke(method: string, params: Record<string, unknown>): Promise<unknown> {
+  private async invoke(method: string, params: Record<string, unknown>, options?: { missingTicket?: boolean }): Promise<unknown> {
     const response = await this.fetchImpl(`${this.origin}/invoke`, { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ method, params }) })
     const text = await response.text()
+    if (options?.missingTicket && response.status === 400 && ticketAbsent(text)) return null
+    let parsed: unknown
+    try { parsed = text ? JSON.parse(text) as unknown : {} }
+    catch (error) {
+      if (!response.ok) throw new Error(`a2a-gateway ${method} failed (${response.status})${text ? `: ${text}` : ''}`)
+      throw error
+    }
     if (!response.ok) throw new Error(`a2a-gateway ${method} failed (${response.status})${text ? `: ${text}` : ''}`)
-    const body = text ? JSON.parse(text) as { result?: unknown; error?: { message?: string } | string } : {}
-    if (body && typeof body === 'object' && 'error' in body && body.error) {
-      const message = typeof body.error === 'string' ? body.error : body.error.message
+    const body = record(parsed)
+    if (body?.error) {
+      const message = errorText(body.error)
       throw new Error(message || `a2a-gateway ${method} failed`)
     }
-    return body && typeof body === 'object' && 'result' in body ? body.result : body
+    if (!body) return parsed
+    if (!isDomainBody(body) && 'result' in body) return body.result
+    return body
   }
 }
 
@@ -150,7 +245,7 @@ function proposalsOf(value: unknown): ProposalScan {
     const kind = typeof proposal?.kind === 'string' ? proposal.kind : typeof proposal?.proposal_kind === 'string' ? proposal.proposal_kind : undefined
     if (!proposal || !kind || (!DUAL_KEY.has(kind) && !PROCESS_KIND.has(kind))) { unrecognized = true; continue }
     const status = typeof proposal.status === 'string' ? proposal.status : undefined
-    const id = typeof proposal.id === 'string' ? proposal.id : typeof proposal.approval_id === 'string' ? proposal.approval_id : undefined
+    const id = proposalId(proposal)
     proposals.push({ kind, ...status ? { status } : {}, ...id ? { id } : {} })
   }
   return { proposals, unrecognized }
@@ -184,16 +279,44 @@ function approvalOf(sources: unknown[], approvalId: string): { kind: string } | 
   for (const item of items) {
     const row = record(item)
     if (!row) continue
-    const id = typeof row.id === 'string' ? row.id : typeof row.approval_id === 'string' ? row.approval_id : undefined
+    const id = proposalId(row)
     if (id !== approvalId) continue
     const kind = typeof row.kind === 'string' ? row.kind : typeof row.proposal_kind === 'string' ? row.proposal_kind : ''
     return { kind }
   }
   return undefined
 }
+/** `id`, the live `requestId` (`prc-...`), or the older `approval_id`. */
+function proposalId(row: Record<string, unknown>): string | undefined {
+  return presentString(row.id) ?? presentString(row.requestId) ?? presentString(row.approval_id)
+}
+function presentString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+function field(value: unknown, ...keys: string[]): string | undefined {
+  const row = record(value)
+  if (!row) return undefined
+  for (const name of keys) {
+    const found = presentString(row[name])
+    if (found) return found
+  }
+  return undefined
+}
 function jobIdOf(ticket: Ticket): string | undefined {
-  const job = latestAssignment(ticket)?.delegation?.job_id
-  return job && job.length > 0 ? job : undefined
+  return presentString(latestAssignment(ticket)?.delegation?.job_id)
+}
+/** `execution.currentAttemptId`, then `attemptId`, then the mirror, then the stored delegation. */
+function attemptIdOf(execution: unknown, delegation: { attempt_id?: string | null } | undefined): string | undefined {
+  return field(execution, 'currentAttemptId', 'attemptId') ?? field(record(execution)?.delegationMirror, 'attempt_id') ?? presentString(delegation?.attempt_id)
+}
+function revisionOf(execution: unknown, delegation: { result_revision?: string | null } | undefined): string | undefined {
+  return field(record(execution)?.result, 'resultRevision') ?? field(record(execution)?.delegationMirror, 'result_revision') ?? presentString(delegation?.result_revision)
+}
+function digestOf(execution: unknown, delegation: { result_digest?: string | null } | undefined): string | undefined {
+  return field(record(execution)?.result, 'resultDigest') ?? field(record(execution)?.delegationMirror, 'result_digest') ?? presentString(delegation?.result_digest)
+}
+function coachActor(host: CoachToolsHost, originSessionId: string): CoachActor {
+  return { kind: 'coach', agent: host.superagent.id, sessionId: originSessionId }
 }
 function owns(host: CoachToolsHost, ticket: Ticket): boolean {
   const basis = ticket.mandate.basis
@@ -208,17 +331,31 @@ function requireOwned(host: CoachToolsHost, ticketId: string): Ticket {
   if (!owns(host, ticket)) throw new UserError('ticketNotYours')
   return ticket
 }
+/** One echoed field. CamelCase and snake_case may both be present; if they disagree the review did not land. */
+function echoed(row: Record<string, unknown>, snake: string, camel: string): { value?: string; conflict: boolean } {
+  const left = row[snake]
+  const right = row[camel]
+  const snakeValue = typeof left === 'string' ? left : undefined
+  const camelValue = typeof right === 'string' ? right : undefined
+  if (snakeValue !== undefined && camelValue !== undefined && snakeValue !== camelValue) return { conflict: true }
+  return { value: snakeValue ?? camelValue, conflict: false }
+}
 /**
- * Fail closed. `null`, `{}`, and a body without `review_status` are not a successful review.
+ * Fail closed. `null`, `{}`, an error, and a body without a review status are not a successful review.
+ * CamelCase (`reviewStatus`, `resultRevision`, `resultDigest`) and snake_case are both accepted.
  * A returned revision or digest must match the one we sent.
  */
 function reviewOk(result: unknown, expected: 'accepted' | 'changes_requested', lock?: { revision?: string; digest?: string }): boolean {
   const row = record(result)
   if (!row) return false
   if (row.conflict === true || row.ok === false || row.error) return false
-  if (row.review_status !== expected) return false
-  if (lock?.revision && typeof row.result_revision === 'string' && row.result_revision !== lock.revision) return false
-  if (lock?.digest && typeof row.result_digest === 'string' && row.result_digest !== lock.digest) return false
+  const status = echoed(row, 'review_status', 'reviewStatus')
+  if (status.conflict || status.value !== expected) return false
+  const revision = echoed(row, 'result_revision', 'resultRevision')
+  const digest = echoed(row, 'result_digest', 'resultDigest')
+  if (revision.conflict || digest.conflict) return false
+  if (lock?.revision && revision.value !== undefined && revision.value !== lock.revision) return false
+  if (lock?.digest && digest.value !== undefined && digest.value !== lock.digest) return false
   return true
 }
 async function reviewed(run: Promise<unknown>, expected: 'accepted' | 'changes_requested', lock?: { revision?: string; digest?: string }): Promise<unknown> {
@@ -246,7 +383,7 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         const [execution, approvals, gatewayTicket] = await Promise.all([
           jobId ? gateway.executionGet(jobId, origin) : Promise.resolve(null),
           jobId ? gateway.approvalsList(jobId, origin) : Promise.resolve([]),
-          gateway.ticketGet(ticket.id, origin),
+          jobId ? gateway.ticketGet(jobId, origin) : Promise.resolve(null),
         ])
         return { ticket_id: ticket.id, title: ticket.title, open: liveTicket(ticket), mandate: ticket.mandate,
           delegation: assignment?.delegation ?? null, executor: assignment?.executor ?? (assignment?.delegation ? 'a2a' : 'dsh'),
@@ -266,19 +403,21 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         const origin = `superagent-${host.superagent.id}`
         const execution = await gateway.executionGet(jobId, origin)
         const approvals = await gateway.approvalsList(jobId, origin)
-        const gatewayTicket = await gateway.ticketGet(ticket.id, origin)
+        const gatewayTicket = await gateway.ticketGet(jobId, origin)
         const pending = dualKey([latestAssignment(ticket)?.delegation, execution, approvals, gatewayTicket])
         if (pending.blocked) throw new UserError('dualKeyBlocked', { kind: pending.kind })
         if (args.approval_id) {
           const approval = approvalOf([approvals, gatewayTicket], args.approval_id)
           const kind = approval?.kind ?? ''
           if (!approval || !PROCESS_KIND.has(kind) || DUAL_KEY.has(kind)) throw new UserError('dualKeyBlocked', { kind: kind || 'unrecognized' })
-          await gateway.processAnswer({ approvalId: args.approval_id, outcome: 'approved', originSessionId: origin, ...args.note ? { note: args.note } : {} })
+          await gateway.processAnswer({ jobId, approvalId: args.approval_id, outcome: 'approved', agent: host.superagent.id, originSessionId: origin, ...args.note ? { note: args.note } : {} })
           return { ticket_id: ticket.id, approved: 'process' as const, approval_id: args.approval_id }
         }
         if (!args.result_revision || !args.result_digest) throw new UserError('reviewLockRequired')
-        await reviewed(gateway.executionReview({ jobId, reviewStatus: 'accepted', resultRevision: args.result_revision,
-          resultDigest: args.result_digest, originSessionId: origin, ...args.note ? { note: args.note } : {} }), 'accepted',
+        const attemptId = attemptIdOf(execution, latestAssignment(ticket)?.delegation)
+        if (!attemptId) throw new UserError('reviewLockRequired')
+        await reviewed(gateway.executionReview({ jobId, attemptId, reviewStatus: 'accepted', resultRevision: args.result_revision,
+          resultDigest: args.result_digest, originSessionId: origin, decidedBy: coachActor(host, origin), ...args.note ? { note: args.note } : {} }), 'accepted',
           { revision: args.result_revision, digest: args.result_digest })
         const updated = engine.report(ticket.id, { state: 'ready', summary: args.note ?? 'Accepted the worker result.' })
         return { ticket_id: updated.id, approved: 'final' as const, open: liveTicket(updated) }
@@ -295,8 +434,15 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         if (!jobId) throw new UserError('delegationMissing')
         const summary = [args.feedback, ...(args.issues ?? [])].join('\n')
         const origin = `superagent-${host.superagent.id}`
-        await reviewed(gateway.executionReview({ jobId, reviewStatus: 'changes_requested', note: summary, originSessionId: origin }), 'changes_requested')
-        await gateway.executionContinue(jobId, origin)
+        const execution = await gateway.executionGet(jobId, origin)
+        const delegation = latestAssignment(ticket)?.delegation
+        const attemptId = attemptIdOf(execution, delegation)
+        const resultRevision = revisionOf(execution, delegation)
+        const resultDigest = digestOf(execution, delegation)
+        if (!attemptId || !resultRevision || !resultDigest) throw new UserError('reviewLockRequired')
+        await reviewed(gateway.executionReview({ jobId, attemptId, resultRevision, resultDigest, reviewStatus: 'changes_requested', note: summary,
+          originSessionId: origin, decidedBy: coachActor(host, origin) }), 'changes_requested', { revision: resultRevision, digest: resultDigest })
+        await gateway.executionContinue({ jobId, originSessionId: origin, prompt: summary, initiatedBy: coachActor(host, origin) })
         const updated = engine.report(ticket.id, { state: 'progress', summary })
         return { ticket_id: updated.id, open: liveTicket(updated), state: latestAssignment(updated)?.report?.state }
       },
@@ -316,8 +462,11 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         }
         const updated = engine.stopTicket(ticket.id, args.reason)
         const origin = `superagent-${host.superagent.id}`
-        if (args.approval_id) await gateway.processAnswer({ approvalId: args.approval_id, outcome: 'rejected', stopTask: true, note: args.reason, originSessionId: origin })
         const jobId = jobIdOf(ticket)
+        if (args.approval_id) {
+          if (!jobId) throw new UserError('delegationMissing')
+          await gateway.processAnswer({ jobId, approvalId: args.approval_id, outcome: 'rejected', stopTask: true, note: args.reason, agent: host.superagent.id, originSessionId: origin })
+        }
         if (jobId) await gateway.executionCancel(jobId, origin)
         return { ticket_id: updated.id, action: 'stop' as const, open: liveTicket(updated) }
       },
