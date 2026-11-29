@@ -195,7 +195,7 @@ export interface ExecutionSubmitRequest {
   targetId: string
   clientRequestId: string
   title?: string
-  input: { prompt: string; roleId?: string; cwd?: string; peerJobId?: string }
+  input: { prompt: string; roleId?: string; cwd?: string; peerJobId?: string; lifecycleMode?: LifecycleMode }
   replacesJobRef?: { sourceId: string; jobId: string }
   caseId?: string
 }
@@ -540,6 +540,7 @@ export class A2AExecutor {
       title: ticket.title,
       input: {
         prompt: delegationPrompt(text, spec),
+        lifecycleMode: spec.mode,
         ...spec.roleId ? { roleId: spec.roleId } : {},
         ...directory?.startsWith('/') ? { cwd: directory } : {},
         ...spec.peerJobId ? { peerJobId: spec.peerJobId } : {},

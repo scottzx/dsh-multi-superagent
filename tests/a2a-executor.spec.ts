@@ -176,7 +176,7 @@ describe('A2A executor', () => {
     expect(stored.assignments[0]).toMatchObject({ state: 'running', executor: 'a2a', delegation: { job_id: 'job-1', attempt_id: 'attempt-1', a2a_task_id: 'task-1', session_id: 'sess-1', lifecycle_mode: 'trial', role_id: 'architect', status: 'queued' } })
     expect(gateway.execution_submit).toHaveBeenCalledWith(expect.objectContaining({
       originSessionId: 'superagent-alice', targetId: 'acp-1', clientRequestId: submitClientRequestId('t1', 'a1'), caseId: 'case-1',
-      input: expect.objectContaining({ roleId: 'architect', peerJobId: 'peer-1', prompt: expect.stringContaining('A2A mode: trial') }),
+      input: expect.objectContaining({ roleId: 'architect', peerJobId: 'peer-1', lifecycleMode: 'trial', prompt: expect.stringContaining('A2A mode: trial') }),
     }))
     const submitted = (gateway.execution_submit as ReturnType<typeof vi.fn>).mock.calls[0]![0] as { input: { prompt: string } }
     expect(submitted.input.prompt).toContain('pnpm test')
@@ -225,7 +225,7 @@ describe('A2A executor', () => {
     expect(gateway.execution_continue).not.toHaveBeenCalled()
     expect(gateway.execution_submit).toHaveBeenCalledWith(expect.objectContaining({
       originSessionId: 'superagent-alice', clientRequestId: submitClientRequestId('t1', 'a1'),
-      input: expect.objectContaining({ roleId: 'reviewer', prompt: expect.stringContaining('A2A mode: formal') }),
+      input: expect.objectContaining({ roleId: 'reviewer', lifecycleMode: 'formal', prompt: expect.stringContaining('A2A mode: formal') }),
     }))
     expect((gateway.execution_submit as ReturnType<typeof vi.fn>).mock.calls[0]![0].replacesJobRef).toBeUndefined()
     const canceled = ticket({ id: 't3', assignments: [
