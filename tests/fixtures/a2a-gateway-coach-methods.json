@@ -1,0 +1,494 @@
+{
+  "id": "a2a-gateway",
+  "name": "DSH 远端智能体",
+  "access": [
+    {
+      "protocol": "http",
+      "base_url": "http://127.0.0.1:36814"
+    }
+  ],
+  "methods": {
+    "execution_get": {
+      "description": "读取任务、执行轮次、父子关系、交付阶段进度、已有产物及关闭回执；查询进度不唤醒主会话。在途/未决历史单列。includeDelegationMirror=true 时额外返回只读的 L0 DelegationMirror 投影（delegationMirror），不写入执行账本。",
+      "parameters": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "originSessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "jobId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "includeDelegationMirror": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "originSessionId",
+          "jobId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "execution_process_requests": {
+      "description": "读取任务上的过程请求（执行者的工具审批、提问、计划），含已回答的和谁回答的。",
+      "parameters": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "originSessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "jobId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        },
+        "required": [
+          "originSessionId",
+          "jobId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "ticket_get": {
+      "description": "读取执行者任务上的任务单（意见、状态、轮次、提议、历史）。每次改动都在 execution_events 里留有 ticket.* 事件。",
+      "parameters": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "originSessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "jobId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          }
+        },
+        "required": [
+          "originSessionId",
+          "jobId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "execution_process_answer": {
+      "description": "回答任务上的一条过程请求，和工作台页面同一记录；decidedBy 写明是人还是教练（教练写明所在的智能体会话），note 写理由。",
+      "parameters": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "originSessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "jobId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "requestId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "clientRequestId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "outcome": {
+            "type": "string",
+            "enum": [
+              "accepted",
+              "cancelled",
+              "approved",
+              "rejected",
+              "abandoned"
+            ]
+          },
+          "answers": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string",
+              "minLength": 1,
+              "maxLength": 4000
+            },
+            "additionalProperties": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "maxLength": 8000
+                },
+                {
+                  "maxItems": 20,
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "maxLength": 8000
+                  }
+                }
+              ]
+            }
+          },
+          "note": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "stopTask": {
+            "type": "boolean",
+            "const": true
+          },
+          "decidedBy": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "person",
+                  "coach"
+                ]
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "agent": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "sessionId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "via": {
+                "type": "string",
+                "enum": [
+                  "page",
+                  "relay"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "originSessionId",
+          "jobId",
+          "requestId",
+          "clientRequestId",
+          "outcome"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "execution_review": {
+      "description": "保存绑定当前执行轮次、结果版本和hash的业务接受/退回；decidedBy 必填，写明是人还是教练；不等于通知ack。",
+      "parameters": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "originSessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "jobId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "attemptId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "resultRevision": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "resultDigest": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "reviewStatus": {
+            "type": "string",
+            "enum": [
+              "pending",
+              "accepted",
+              "changes_requested"
+            ]
+          },
+          "note": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "decidedBy": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "person",
+                  "coach"
+                ]
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "agent": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "sessionId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "via": {
+                "type": "string",
+                "enum": [
+                  "page",
+                  "relay"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "originSessionId",
+          "jobId",
+          "attemptId",
+          "resultRevision",
+          "resultDigest",
+          "reviewStatus",
+          "decidedBy"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "execution_continue": {
+      "description": "同任务显式继续或返工，新建执行轮次；旧终态不重新打开，受理未知/关闭时禁止新派发。沿用既有 lifecycleMode，传入不同档位会被拒绝（跨档位须用 replacesJobRef 开新任务）。PPT仅重试验收用input:{recoveryMode:\"review_only\",reviewTargetId,sourceSnapshotDirectory?}，复用冻结成稿，不派制作。",
+      "parameters": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "originSessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "jobId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "input": {
+            "type": "object",
+            "propertyNames": {
+              "type": "string"
+            },
+            "additionalProperties": {}
+          },
+          "clientRequestId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "initiatedBy": {
+            "type": "object",
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": [
+                  "person",
+                  "coach"
+                ]
+              },
+              "id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "agent": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "sessionId": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "via": {
+                "type": "string",
+                "enum": [
+                  "page",
+                  "relay"
+                ]
+              }
+            },
+            "required": [
+              "kind"
+            ],
+            "additionalProperties": false
+          },
+          "deliveryMode": {
+            "type": "string",
+            "enum": [
+              "artifacts",
+              "workspace_git",
+              "workspace_files",
+              "none"
+            ]
+          }
+        },
+        "required": [
+          "originSessionId",
+          "jobId",
+          "input"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "execution_cancel": {
+      "description": "持久关闭任务并取消执行；PPT交付默认级联全部子任务，通用任务可显式cascade=true。未知受理或失联保留未决状态，确认全部停止后才完成关闭。",
+      "parameters": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "originSessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "jobId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "cascade": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "originSessionId",
+          "jobId"
+        ],
+        "additionalProperties": false
+      }
+    },
+    "session_message_send": {
+      "description": "跨会话留言：fromSessionId 必填，正文自动带 msg_from_session_id 让接收方看见发件方。目标已绑定时入该归属队列，与 A2A 任务通知在同一 FIFO 内自动合并为一次宿主投递；未绑定时直接入目标队列，无需接收方先 bind。messageId 是稳定幂等键，a2a-notice:/execution-notice:/process-request: 前缀保留给任务通知。",
+      "parameters": {
+        "$schema": "https://json-schema.org/draft/2020-12/schema",
+        "type": "object",
+        "properties": {
+          "fromSessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "toSessionId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "toHost": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "messageId": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 512
+          },
+          "text": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 262144
+          },
+          "mode": {
+            "type": "string",
+            "enum": [
+              "queue",
+              "steer"
+            ]
+          },
+          "summary": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 240
+          },
+          "correlation": {
+            "type": "object",
+            "properties": {
+              "ticket_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "team_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "job_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "a2a_task_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              },
+              "pending_approval_id": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512
+              }
+            },
+            "additionalProperties": false
+          }
+        },
+        "required": [
+          "fromSessionId",
+          "toSessionId",
+          "text"
+        ],
+        "additionalProperties": false
+      }
+    }
+  }
+}

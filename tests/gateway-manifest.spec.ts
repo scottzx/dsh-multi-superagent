@@ -1,0 +1,321 @@
+import { readFileSync } from 'node:fs'
+import { dirname, join } from 'node:path'
+import { fileURLToPath } from 'node:url'
+import { describe, expect, it, vi } from 'vitest'
+import type { Service } from '@1agents/dreammate-network'
+import { COACH_GATEWAY_ORIGIN, HttpCoachGateway } from '../src/app/tools/coach.ts'
+import {
+  COACH_GATEWAY_METHODS, COACH_GATEWAY_SERVICE_ID, CoachContractError, DEFAULT_NODE_MANIFEST_URL,
+  extractService, loadGatewayContract, validateJsonSchema, type Manifest,
+} from '../src/app/tools/gateway-manifest.ts'
+
+const origin = COACH_GATEWAY_ORIGIN
+const actor = { kind: 'coach' as const, agent: 'pm', sessionId: 'superagent-pm' }
+
+function coachService(): Service {
+  const path = join(dirname(fileURLToPath(import.meta.url)), 'fixtures/a2a-gateway-coach-methods.json')
+  return structuredClone(JSON.parse(readFileSync(path, 'utf8')) as Service)
+}
+function nodeManifest(service: Service): Manifest {
+  return { node_id: 'node', name: 'node', type: 'macos', services: [service] }
+}
+function props(service: Service, method: string): Record<string, unknown> {
+  const properties = service.methods?.[method]?.parameters.properties
+  if (!properties) throw new Error(`fixture ${method} has no properties`)
+  return properties
+}
+function invokeCount(fetchImpl: ReturnType<typeof vi.fn>, url = `${origin}/invoke`): number {
+  return fetchImpl.mock.calls.filter(call => String(call[0]) === url).length
+}
+async function contractError(run: Promise<unknown>): Promise<CoachContractError> {
+  try { await run }
+  catch (error) {
+    if (error instanceof CoachContractError) return error
+    throw error
+  }
+  throw new Error('expected a CoachContractError')
+}
+
+describe('JSON Schema subset', () => {
+  const schema = {
+    type: 'object',
+    additionalProperties: false,
+    required: ['name', 'count', 'tags', 'flag', 'extra'],
+    properties: {
+      name: { type: 'string', minLength: 1, maxLength: 4, pattern: '^[a-z]+$' },
+      count: { type: 'integer', minimum: 1, maximum: 3 },
+      tags: { type: 'array', minItems: 1, maxItems: 2, items: { type: ['string', 'null'] } },
+      flag: { type: 'boolean', const: true },
+      mode: { enum: ['a', 'b'] },
+      extra: { anyOf: [{ type: 'number' }, { type: 'null' }] },
+      choice: { oneOf: [
+        { type: 'object', required: ['form'], additionalProperties: false, properties: { form: { const: 'notice' } } },
+        { type: 'object', required: ['form'], additionalProperties: false, properties: { form: { const: 'relay' } } },
+      ] },
+      bag: { type: 'object', propertyNames: { type: 'string', minLength: 1, maxLength: 8 }, additionalProperties: { type: 'integer' } },
+    },
+  } as Record<string, unknown>
+  const ok = { name: 'ab', count: 2, tags: ['x', null], flag: true, extra: null, choice: { form: 'notice' }, bag: { n: 1 } }
+
+  it('accepts the keywords the live gateway uses and names the failing path', () => {
+    expect(validateJsonSchema(schema, ok)).toEqual([])
+    expect(validateJsonSchema(schema, { ...ok, name: 'Ab' }).join('\n')).toContain('$.name')
+    expect(validateJsonSchema(schema, { ...ok, count: 1.5 }).join('\n')).toContain('$.count must be integer')
+    expect(validateJsonSchema(schema, { ...ok, count: 0 }).join('\n')).toContain('$.count must be >= 1')
+    expect(validateJsonSchema(schema, { ...ok, tags: [] }).join('\n')).toContain('$.tags')
+    expect(validateJsonSchema(schema, { ...ok, tags: ['x', 'y', 'z'] }).join('\n')).toContain('$.tags')
+    expect(validateJsonSchema(schema, { ...ok, tags: [1] }).join('\n')).toContain('$.tags[0]')
+    expect(validateJsonSchema(schema, { ...ok, flag: false }).join('\n')).toContain('$.flag')
+    expect(validateJsonSchema(schema, { ...ok, mode: 'c' }).join('\n')).toContain('$.mode')
+    expect(validateJsonSchema(schema, { ...ok, extra: 'no' }).join('\n')).toContain('$.extra')
+    expect(validateJsonSchema(schema, { ...ok, choice: { form: 'other' } }).join('\n')).toContain('$.choice')
+    expect(validateJsonSchema(schema, { ...ok, bag: { '': 1 } }).join('\n')).toMatch(/\$\.bag\[/)
+    expect(validateJsonSchema(schema, { ...ok, bag: { n: 'x' } }).join('\n')).toContain('$.bag.n')
+    expect(validateJsonSchema(schema, { ...ok, bogus: true }).join('\n')).toContain('$.bogus is not allowed')
+    expect(validateJsonSchema(schema, {})).toEqual(expect.arrayContaining([
+      '$.name is required', '$.count is required', '$.tags is required', '$.flag is required', '$.extra is required',
+    ]))
+  })
+})
+
+describe('extractService', () => {
+  it('reads a node manifest or a single service and rejects a parameters schema that is not type object', () => {
+    const service = coachService()
+    expect(extractService(nodeManifest(service), COACH_GATEWAY_SERVICE_ID).id).toBe('a2a-gateway')
+    expect(extractService({ services: [service] }, COACH_GATEWAY_SERVICE_ID).id).toBe('a2a-gateway')
+    expect(extractService(service, COACH_GATEWAY_SERVICE_ID).methods?.execution_get?.parameters.type).toBe('object')
+    expect(() => extractService({ services: [] }, COACH_GATEWAY_SERVICE_ID)).toThrow(expect.objectContaining({ code: 'SERVICE_NOT_FOUND' }))
+    expect(() => extractService({ id: 'other' }, COACH_GATEWAY_SERVICE_ID)).toThrow(expect.objectContaining({ code: 'SERVICE_NOT_FOUND' }))
+    expect(() => extractService(null, COACH_GATEWAY_SERVICE_ID)).toThrow(expect.objectContaining({ code: 'INVALID_MANIFEST' }))
+    for (const parameters of [{}, { foo: 1 }, { type: 'string' }]) {
+      const broken = coachService()
+      Object.assign(broken.methods!.execution_cancel!, { parameters })
+      expect(() => extractService(broken, COACH_GATEWAY_SERVICE_ID)).toThrow(expect.objectContaining({ code: 'INVALID_MANIFEST', method: 'execution_cancel' }))
+    }
+  })
+})
+
+describe('HttpCoachGateway manifest contract', () => {
+  function gateway(service: Service, fetchImpl: typeof fetch) {
+    return new HttpCoachGateway(origin, fetchImpl, { manifest: nodeManifest(service) })
+  }
+  function okFetch() {
+    const seen: { method: string; params: Record<string, unknown> }[] = []
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      seen.push(JSON.parse(String(init?.body)) as { method: string; params: Record<string, unknown> })
+      return new Response(JSON.stringify({ jobId: 'job-1' }), { status: 200 })
+    })
+    return { seen, fetchImpl }
+  }
+
+  it('lets all eight coach methods through the live schemas and then posts /invoke', async () => {
+    const { seen, fetchImpl } = okFetch()
+    const client = gateway(coachService(), fetchImpl as unknown as typeof fetch)
+    await client.executionGet('job-1', 'superagent-pm')
+    await client.approvalsList('job-1', 'superagent-pm')
+    await client.ticketGet('job-1', 'superagent-pm')
+    await client.processAnswer({ jobId: 'job-1', approvalId: 'prc-1', outcome: 'approved', agent: 'pm', originSessionId: 'superagent-pm', stopTask: true, note: 'ok' })
+    await client.executionReview({ originSessionId: 'superagent-pm', jobId: 'job-1', attemptId: 'att-1', resultRevision: 'rev-1', resultDigest: 'dig-1', reviewStatus: 'accepted', decidedBy: actor, note: 'ok' })
+    await client.executionContinue({ jobId: 'job-1', originSessionId: 'superagent-pm', prompt: 'Cover the rail.', initiatedBy: actor })
+    await client.executionCancel('job-1', 'superagent-pm')
+    await client.sessionMessageSend({ originSessionId: 'superagent-pm', sessionId: 'superagent-companion-pm', text: 'note', deliveryMode: 'queue', summary: 'note', correlation: { ticket_id: 't1', job_id: 'job-1' } })
+    expect(seen.map(call => call.method)).toEqual([...COACH_GATEWAY_METHODS])
+    expect(invokeCount(fetchImpl)).toBe(8)
+    expect(seen[0]?.params).toEqual({ originSessionId: 'superagent-pm', jobId: 'job-1', includeDelegationMirror: true })
+    expect(seen[7]?.params).toMatchObject({ fromSessionId: 'superagent-pm', toSessionId: 'superagent-companion-pm', mode: 'queue', correlation: { ticket_id: 't1', job_id: 'job-1' } })
+  })
+
+  it('refuses a manifest that renames a required method before any /invoke', async () => {
+    const service = coachService()
+    const methods = service.methods!
+    methods.execution_process_request_renamed = methods.execution_process_requests!
+    delete methods.execution_process_requests
+    const fetchImpl = vi.fn(async () => new Response('{}', { status: 200 }))
+    const client = gateway(service, fetchImpl as unknown as typeof fetch)
+    await expect(client.loadContract()).rejects.toBeInstanceOf(CoachContractError)
+    await expect(client.loadContract()).rejects.toMatchObject({ code: 'UNKNOWN_METHOD' })
+    await expect(client.approvalsList('job-1', 'superagent-pm')).rejects.toMatchObject({ code: 'UNKNOWN_METHOD' })
+    expect(invokeCount(fetchImpl)).toBe(0)
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('rejects params that disagree with the manifest before /invoke', async () => {
+    const renamed = coachService()
+    const review = props(renamed, 'execution_review')
+    review.review_status = review.reviewStatus
+    delete review.reviewStatus
+    const fetchImpl = vi.fn(async () => new Response('{}', { status: 200 }))
+    const client = gateway(renamed, fetchImpl as unknown as typeof fetch)
+    await expect(client.executionReview({
+      originSessionId: 'superagent-pm', jobId: 'job-1', attemptId: 'att-1', resultRevision: 'rev-1', resultDigest: 'dig-1',
+      reviewStatus: 'accepted', decidedBy: actor,
+    })).rejects.toMatchObject({ code: 'INVALID_PARAMS', method: 'execution_review' })
+    const error = await contractError(client.executionReview({
+      originSessionId: 'superagent-pm', jobId: 'job-1', attemptId: 'att-1', resultRevision: 'rev-1', resultDigest: 'dig-1',
+      reviewStatus: 'accepted', decidedBy: actor,
+    }))
+    expect(error.issues?.join('\n')).toContain('$.reviewStatus')
+    expect(invokeCount(fetchImpl)).toBe(0)
+
+    const tightened = coachService()
+    const mode = props(tightened, 'session_message_send').mode as { enum: string[] }
+    mode.enum = ['steer']
+    const correlation = props(tightened, 'session_message_send').correlation as { properties: Record<string, unknown> }
+    delete correlation.properties.ticket_id
+    const messageFetch = vi.fn(async () => new Response('{}', { status: 200 }))
+    const messages = gateway(tightened, messageFetch as unknown as typeof fetch)
+    const rejected = await contractError(messages.sessionMessageSend({
+      originSessionId: 'superagent-pm', sessionId: 'superagent-companion-pm', text: 'note', deliveryMode: 'queue',
+      correlation: { ticket_id: 't1', job_id: 'job-1' },
+    }))
+    expect(rejected.code).toBe('INVALID_PARAMS')
+    expect(rejected.issues?.join('\n')).toContain('$.mode')
+    expect(rejected.issues?.join('\n')).toContain('$.correlation.ticket_id')
+    expect(invokeCount(messageFetch)).toBe(0)
+  })
+
+  it('does not load a method whose parameters omit type object', async () => {
+    const fetchImpl = vi.fn(async () => new Response('{}', { status: 200 }))
+    for (const parameters of [{}, { foo: 1 }]) {
+      const service = coachService()
+      Object.assign(service.methods!.ticket_get!, { parameters })
+      const client = gateway(service, fetchImpl as unknown as typeof fetch)
+      await expect(client.loadContract()).rejects.toMatchObject({ code: 'INVALID_MANIFEST' })
+      await expect(client.ticketGet('job-1', 'superagent-pm')).rejects.toMatchObject({ code: 'INVALID_MANIFEST' })
+    }
+    expect(fetchImpl).not.toHaveBeenCalled()
+  })
+
+  it('falls back from a 404 gateway manifest to the node manifest, and prefers a direct service document', async () => {
+    const service = coachService()
+    const seen: string[] = []
+    const fallback = vi.fn(async (url: string, init?: RequestInit) => {
+      const target = String(url)
+      seen.push(target)
+      if (target === `${origin}/manifest`) return new Response('missing', { status: 404 })
+      if (target === DEFAULT_NODE_MANIFEST_URL) return new Response(JSON.stringify({ services: [service] }), { status: 200 })
+      seen.push(String(init?.body))
+      return new Response(JSON.stringify({ jobId: 'job-1' }), { status: 200 })
+    })
+    const client = new HttpCoachGateway(origin, fallback as unknown as typeof fetch, {
+      manifestUrls: [`${origin}/manifest`, DEFAULT_NODE_MANIFEST_URL],
+      requireManifest: true,
+    })
+    await expect(client.executionCancel('job-1', 'superagent-pm')).resolves.toEqual({ jobId: 'job-1' })
+    expect(seen.filter(url => url.endsWith('/manifest'))).toEqual([`${origin}/manifest`, DEFAULT_NODE_MANIFEST_URL])
+    expect(invokeCount(fallback)).toBe(1)
+
+    const directSeen: string[] = []
+    const direct = vi.fn(async (url: string) => {
+      directSeen.push(String(url))
+      if (String(url) === `${origin}/manifest`) return new Response(JSON.stringify(service), { status: 200 })
+      return new Response(JSON.stringify({ jobId: 'job-1' }), { status: 200 })
+    })
+    const preferred = new HttpCoachGateway(origin, direct as unknown as typeof fetch, {
+      manifestUrls: [`${origin}/manifest`, DEFAULT_NODE_MANIFEST_URL],
+    })
+    await preferred.executionCancel('job-1', 'superagent-pm')
+    expect(directSeen).not.toContain(DEFAULT_NODE_MANIFEST_URL)
+    expect(invokeCount(direct)).toBe(1)
+  })
+
+  it('does not cache a failed manifest load', async () => {
+    let up = false
+    const service = coachService()
+    const fetchImpl = vi.fn(async (url: string) => {
+      if (!up) return new Response('down', { status: 503 })
+      if (String(url).endsWith('/manifest')) return new Response(JSON.stringify(service), { status: 200 })
+      return new Response(JSON.stringify({ jobId: 'job-1' }), { status: 200 })
+    })
+    const client = new HttpCoachGateway(origin, fetchImpl as unknown as typeof fetch, { manifestUrls: [`${origin}/manifest`] })
+    await expect(client.loadContract()).rejects.toMatchObject({ code: 'MANIFEST_UNAVAILABLE' })
+    up = true
+    await expect(client.loadContract()).resolves.toMatchObject({ service: { id: 'a2a-gateway' } })
+    await expect(client.executionCancel('job-1', 'superagent-pm')).resolves.toEqual({ jobId: 'job-1' })
+  })
+
+  it('sends execution_get without includeDelegationMirror when the manifest does not declare it', async () => {
+    const service = coachService()
+    delete props(service, 'execution_get').includeDelegationMirror
+    const seen: Record<string, unknown>[] = []
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { params: Record<string, unknown> }
+      seen.push(body.params)
+      if ('includeDelegationMirror' in body.params) return new Response(JSON.stringify({ error: 'Invalid method parameters' }), { status: 400 })
+      return new Response(JSON.stringify({ jobId: 'job-1', delegationMirror: { job_id: 'job-1' } }), { status: 200 })
+    })
+    const client = gateway(service, fetchImpl as unknown as typeof fetch)
+    await expect(client.executionGet('job-1', 'superagent-pm')).resolves.toMatchObject({ jobId: 'job-1' })
+    expect(seen).toEqual([{ originSessionId: 'superagent-pm', jobId: 'job-1' }])
+    expect(invokeCount(fetchImpl)).toBe(1)
+  })
+
+  it('fail-closes on a typed returns schema and skips that check when ticket_get reports no ticket', async () => {
+    const review = {
+      originSessionId: 'superagent-pm', jobId: 'job-1', attemptId: 'att-1', resultRevision: 'rev-1', resultDigest: 'dig-1',
+      reviewStatus: 'accepted' as const, decidedBy: actor,
+    }
+    const returns = {
+      type: 'object', required: ['reviewStatus', 'resultRevision'], additionalProperties: false,
+      properties: {
+        reviewStatus: { type: 'string', enum: ['accepted', 'changes_requested'] },
+        resultRevision: { type: 'string', minLength: 1 },
+      },
+    }
+    const valid = coachService()
+    valid.methods!.execution_review!.returns = returns
+    const validFetch = vi.fn(async () => new Response(JSON.stringify({ reviewStatus: 'accepted', resultRevision: 'rev-1' }), { status: 200 }))
+    await expect(gateway(valid, validFetch as unknown as typeof fetch).executionReview(review)).resolves.toEqual({ reviewStatus: 'accepted', resultRevision: 'rev-1' })
+    expect(invokeCount(validFetch)).toBe(1)
+
+    const wrongType = coachService()
+    wrongType.methods!.execution_review!.returns = returns
+    const wrongFetch = vi.fn(async () => new Response(JSON.stringify({ reviewStatus: 1, resultRevision: 'rev-1' }), { status: 200 }))
+    const wrong = await contractError(gateway(wrongType, wrongFetch as unknown as typeof fetch).executionReview(review))
+    expect(wrong.code).toBe('INVALID_RETURNS')
+    expect(wrong.issues?.join('\n')).toContain('$.reviewStatus')
+    expect(invokeCount(wrongFetch)).toBe(1)
+
+    const missingField = coachService()
+    missingField.methods!.execution_review!.returns = returns
+    const missingFetch = vi.fn(async () => new Response(JSON.stringify({ resultRevision: 'rev-1' }), { status: 200 }))
+    const missing = await contractError(gateway(missingField, missingFetch as unknown as typeof fetch).executionReview(review))
+    expect(missing.code).toBe('INVALID_RETURNS')
+    expect(missing.issues?.join('\n')).toContain('$.reviewStatus')
+    expect(invokeCount(missingFetch)).toBe(1)
+
+    const ticket = coachService()
+    ticket.methods!.ticket_get!.returns = { type: 'object', required: ['jobId'], properties: { jobId: { type: 'string' } } }
+    const ticketFetch = vi.fn(async () => new Response(JSON.stringify({ error: '没有任务单' }), { status: 400 }))
+    await expect(gateway(ticket, ticketFetch as unknown as typeof fetch).ticketGet('job-1', 'superagent-pm')).resolves.toBeNull()
+    expect(invokeCount(ticketFetch)).toBe(1)
+  })
+
+  it('uses the manifest base URL only when the caller did not pass an origin', async () => {
+    const service = coachService()
+    service.access = [{ protocol: 'http', base_url: 'http://10.1.2.3:36814/' }]
+    const seen: string[] = []
+    const fetchImpl = vi.fn(async (url: string) => {
+      seen.push(String(url))
+      return new Response(JSON.stringify({ jobId: 'job-1' }), { status: 200 })
+    })
+    const inferred = new HttpCoachGateway(undefined, fetchImpl as unknown as typeof fetch, { manifest: service })
+    await inferred.executionCancel('job-1', 'superagent-pm')
+    const pinned = new HttpCoachGateway('http://127.0.0.1:36814', fetchImpl as unknown as typeof fetch, { manifest: service })
+    await pinned.executionCancel('job-1', 'superagent-pm')
+    expect(seen).toEqual(['http://10.1.2.3:36814/invoke', 'http://127.0.0.1:36814/invoke'])
+  })
+})
+
+describe('loadGatewayContract', () => {
+  it('reports every URL when none of them can supply the service', async () => {
+    const fetchImpl = vi.fn(async () => new Response('nope', { status: 404 }))
+    await expect(loadGatewayContract({
+      manifestUrls: [`${origin}/manifest`, DEFAULT_NODE_MANIFEST_URL],
+      serviceId: COACH_GATEWAY_SERVICE_ID,
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      requiredMethods: COACH_GATEWAY_METHODS,
+    })).rejects.toMatchObject({ code: 'MANIFEST_UNAVAILABLE' })
+    expect(fetchImpl).toHaveBeenCalledTimes(2)
+  })
+})

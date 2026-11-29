@@ -4,6 +4,7 @@
  */
 import { GOVERNANCE_PROPOSAL_KINDS, PROCESS_REQUEST_KINDS, type ReviewStatus } from '@1agents/dreammate-network'
 import { z } from 'zod'
+import { COACH_GATEWAY_METHODS, COACH_GATEWAY_SERVICE_ID, CoachContractError, GatewayContract, extractService, loadGatewayContract, type Manifest, type Service } from './gateway-manifest.ts'
 import { latestAssignment, liveTicket, openTeam, UserError, type Superagent, type Team, type Ticket, type WorkerReport } from '../../core/index.ts'
 import { key } from '../../core/ids.ts'
 import type { Tool } from './tool.ts'
@@ -128,13 +129,59 @@ function errorText(error: unknown): string {
   return typeof message === 'string' ? message : ''
 }
 
+/** Where to read the L0 manifest, and whether a missing manifest must fail closed. */
+export interface HttpCoachGatewayOptions {
+  /** Preloaded node manifest or a single service. Used as-is; nothing is fetched. */
+  manifest?: Manifest | Service
+  /** Manifest URLs in priority order, for example `[`${origin}/manifest`, DEFAULT_NODE_MANIFEST_URL]`. */
+  manifestUrls?: readonly string[]
+  /**
+   * When a manifest cannot be loaded, fail closed instead of calling `/invoke`.
+   * Defaults to true when `manifest` or `manifestUrls` is set and this is not explicitly false.
+   */
+  requireManifest?: boolean
+  /** Service id inside the manifest. Defaults to `a2a-gateway`. */
+  serviceId?: string
+}
+
 /**
  * HTTP client for the a2a-gateway `/invoke` entry. The body is only `{ method, params }` — no `service_id`.
  * Method names and parameter keys match the deployed gateway's `.strict()` schemas.
+ * With a manifest, params are checked before `fetch` and a typed `returns` schema is checked after a success.
  */
 export class HttpCoachGateway implements CoachGatewayPort {
-  constructor(private readonly origin = COACH_GATEWAY_ORIGIN, private readonly fetchImpl: typeof fetch = fetch) {}
+  private readonly origin?: string
+  private readonly fetchImpl: typeof fetch
+  private readonly options: HttpCoachGatewayOptions
+  private contract?: GatewayContract
+  private loading?: Promise<GatewayContract>
+  constructor(origin?: string, fetchImpl: typeof fetch = fetch, options: HttpCoachGatewayOptions = {}) {
+    this.origin = origin
+    this.fetchImpl = fetchImpl
+    this.options = options
+  }
+  /**
+   * Resolve and cache the gateway contract. A failed load is not cached, so a later call can recover.
+   * An injected `manifest` is parsed without a network call. Otherwise `manifestUrls` are tried in order.
+   */
+  async loadContract(): Promise<GatewayContract> {
+    if (this.contract) return this.contract
+    if (!this.loading) {
+      this.loading = this.readContract().then(contract => {
+        this.contract = contract
+        return contract
+      }).finally(() => { this.loading = undefined })
+    }
+    return this.loading
+  }
   async executionGet(jobId: string, originSessionId: string): Promise<unknown> {
+    const contract = await this.contractForSend()
+    if (contract) {
+      const params = contract.supportsParam('execution_get', 'includeDelegationMirror')
+        ? { originSessionId, jobId, includeDelegationMirror: true }
+        : { originSessionId, jobId }
+      return this.invoke('execution_get', params)
+    }
     try { return await this.invoke('execution_get', { originSessionId, jobId, includeDelegationMirror: true }) }
     catch (error) {
       if (!invalidMethodParameters(error)) throw error
@@ -180,8 +227,46 @@ export class HttpCoachGateway implements CoachGatewayPort {
       ...input.correlation ? { correlation: input.correlation } : {},
     })
   }
+  /** A manifest was supplied, or the caller asked to require one. Without either, the legacy client is unchanged. */
+  private wantsContract(): boolean {
+    return this.options.manifest !== undefined || this.options.manifestUrls !== undefined || this.options.requireManifest === true
+  }
+  /** Fail closed unless the caller explicitly opted out. Supplying a manifest or URL list defaults this to true. */
+  private mustHaveContract(): boolean {
+    if (this.options.requireManifest === false) return false
+    if (this.options.requireManifest === true) return true
+    return this.options.manifest !== undefined || this.options.manifestUrls !== undefined
+  }
+  private async contractForSend(): Promise<GatewayContract | undefined> {
+    if (!this.wantsContract()) return undefined
+    try { return await this.loadContract() }
+    catch (error) {
+      if (this.mustHaveContract()) throw error
+      return undefined
+    }
+  }
+  private async readContract(): Promise<GatewayContract> {
+    const serviceId = this.options.serviceId?.trim() || COACH_GATEWAY_SERVICE_ID
+    if (this.options.manifest !== undefined) {
+      const service = extractService(this.options.manifest, serviceId)
+      const contract = new GatewayContract(service)
+      contract.assertRequiredMethods(COACH_GATEWAY_METHODS)
+      return contract
+    }
+    if (this.options.manifestUrls !== undefined) {
+      return loadGatewayContract({ manifestUrls: this.options.manifestUrls, serviceId, fetchImpl: this.fetchImpl, requiredMethods: COACH_GATEWAY_METHODS })
+    }
+    throw new CoachContractError('MANIFEST_UNAVAILABLE', 'no coach gateway manifest was provided')
+  }
+  /** Use an explicit origin. Otherwise prefer the manifest's HTTP `base_url`, then the loopback default. */
+  private endpoint(): string {
+    const base = (this.origin ?? this.contract?.baseUrl ?? COACH_GATEWAY_ORIGIN).replace(/\/+$/, '')
+    return `${base}/invoke`
+  }
   private async invoke(method: string, params: Record<string, unknown>, options?: { missingTicket?: boolean }): Promise<unknown> {
-    const response = await this.fetchImpl(`${this.origin}/invoke`, { method: 'POST', headers: { 'content-type': 'application/json' },
+    const contract = await this.contractForSend()
+    contract?.validateParams(method, params)
+    const response = await this.fetchImpl(this.endpoint(), { method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ method, params }) })
     const text = await response.text()
     if (options?.missingTicket && response.status === 400 && ticketAbsent(text)) return null
@@ -197,9 +282,9 @@ export class HttpCoachGateway implements CoachGatewayPort {
       const message = errorText(body.error)
       throw new Error(message || `a2a-gateway ${method} failed`)
     }
-    if (!body) return parsed
-    if (!isDomainBody(body) && 'result' in body) return body.result
-    return body
+    const result = !body ? parsed : !isDomainBody(body) && 'result' in body ? body.result : body
+    contract?.validateReturns(method, result)
+    return result
   }
 }
 

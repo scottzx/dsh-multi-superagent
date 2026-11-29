@@ -391,24 +391,32 @@ describe('superagent roles', () => {
 })
 
 describe('L0 consumer obligations', () => {
-  it('pins protocol 0.8.1, the published schema, and the ActorRef alias', () => {
-    expect(PROTOCOL_VERSION).toBe('0.8.1')
-    const schema = JSON.parse(readFileSync(createRequire(import.meta.url).resolve('@1agents/dreammate-network/schemas/delegation.schema.json'), 'utf8')) as {
+  it('pins protocol 0.10.0, the published schema, and the ActorRef alias', () => {
+    expect(PROTOCOL_VERSION).toBe('0.10.0')
+    const require = createRequire(import.meta.url)
+    const schema = JSON.parse(readFileSync(require.resolve('@1agents/dreammate-network/schemas/delegation.schema.json'), 'utf8')) as {
       $defs: { delegationSpec: { required?: string[] } }
     }
     expect(schema.$defs.delegationSpec.required ?? []).not.toContain('mode')
+    const serviceSchema = JSON.parse(readFileSync(require.resolve('@1agents/dreammate-network/schemas/service.schema.json'), 'utf8')) as {
+      properties: { methods: { additionalProperties: { required?: string[]; properties: { parameters: { required?: string[]; properties: { type: { const?: string } } } } } } }
+    }
+    const methodDescriptor = serviceSchema.properties.methods.additionalProperties
+    expect(methodDescriptor.required ?? []).toContain('parameters')
+    expect(methodDescriptor.properties.parameters.required ?? []).toContain('type')
+    expect(methodDescriptor.properties.parameters.properties.type.const).toBe('object')
     expect(EXECUTION_STATUSES).toEqual(['queued', 'running', 'waiting_for_user', 'completed', 'failed', 'canceled'])
     expect(GOVERNANCE_PROPOSAL_KINDS).toEqual(['eval_change', 'permission_escalation', 'promote_formal'])
     expect(PROTOCOL_LIFECYCLE_MODES).toEqual(['trial', 'formal'])
     expect(HIGH_RISK).toBe(GOVERNANCE_PROPOSAL_KINDS)
     expect(LIFECYCLE_MODES).toBe(PROTOCOL_LIFECYCLE_MODES)
-    const loaded = createRequire(import.meta.url)('@1agents/dreammate-network') as {
+    const loaded = require('@1agents/dreammate-network') as {
       PROTOCOL_VERSION: string
       EXECUTION_STATUSES: readonly string[]
       GOVERNANCE_PROPOSAL_KINDS: readonly string[]
       LIFECYCLE_MODES: readonly string[]
     }
-    expect(loaded.PROTOCOL_VERSION).toBe('0.8.1')
+    expect(loaded.PROTOCOL_VERSION).toBe('0.10.0')
     expect([...loaded.EXECUTION_STATUSES]).toEqual([...EXECUTION_STATUSES])
     expect([...loaded.GOVERNANCE_PROPOSAL_KINDS]).toEqual([...GOVERNANCE_PROPOSAL_KINDS])
     expect([...loaded.LIFECYCLE_MODES]).toEqual([...PROTOCOL_LIFECYCLE_MODES])

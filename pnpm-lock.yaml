@@ -9,8 +9,8 @@ importers:
   .:
     dependencies:
       '@1agents/dreammate-network':
-        specifier: ^0.8.1
-        version: 0.8.1
+        specifier: ^0.10.0
+        version: 0.10.0
       proper-lockfile:
         specifier: 4.1.2
         version: 4.1.2
@@ -129,8 +129,8 @@ importers:
 
 packages:
 
-  '@1agents/dreammate-network@0.8.1':
-    resolution: {integrity: sha512-gL8nl69t1BpYhmKTLo5SpRBIieiUPLU/3ZEp1k4M6KSllrN+F1oUBBJdY848mG7eIi0dKzch0z6pGTtneQj3hw==}
+  '@1agents/dreammate-network@0.10.0':
+    resolution: {integrity: sha512-i6OLZXwSsNOIbk7jFwqDjjm5IamOMG2eQG/fpoj/ZVAWeZl861pel5BANQQ92meEwwW+sAIkLdKPkSwHIENxkg==}
     engines: {node: '>=22.12'}
 
   '@asamuzakjp/css-color@5.1.11':
@@ -1833,7 +1833,7 @@ packages:
 
 snapshots:
 
-  '@1agents/dreammate-network@0.8.1': {}
+  '@1agents/dreammate-network@0.10.0': {}
 
   '@asamuzakjp/css-color@5.1.11':
     dependencies:

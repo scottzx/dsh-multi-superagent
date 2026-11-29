@@ -52,7 +52,8 @@ import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 import { Profiles } from './profiles.ts'
 import { superagentTools } from './tools/superagent.ts'
 import { companionSessionId, ensureCompanionSession } from './companion.ts'
-import { coachTools, HttpCoachGateway } from './tools/coach.ts'
+import { COACH_GATEWAY_ORIGIN, coachTools, HttpCoachGateway } from './tools/coach.ts'
+import { COACH_GATEWAY_SERVICE_ID, DEFAULT_NODE_MANIFEST_URL } from './tools/gateway-manifest.ts'
 
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
@@ -129,7 +130,16 @@ export class Runtime extends Service implements SourceHost {
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
-      const gateway = new HttpCoachGateway()
+      // Checked against the L0 manifest on the first Coach call. Construction itself does not dial the network.
+      // `DSH_A2A_GATEWAY_URL`, when set, is both the invoke origin and the first manifest URL.
+      const configuredGateway = process.env.DSH_A2A_GATEWAY_URL?.trim().replace(/\/+$/, '') || undefined
+      const gatewayOrigin = configuredGateway ?? COACH_GATEWAY_ORIGIN
+      const nodeManifest = process.env.DSH_NODE_MANIFEST_URL?.trim() || DEFAULT_NODE_MANIFEST_URL
+      const gateway = new HttpCoachGateway(configuredGateway, undefined, {
+        manifestUrls: [`${gatewayOrigin}/manifest`, nodeManifest],
+        requireManifest: true,
+        serviceId: COACH_GATEWAY_SERVICE_ID,
+      })
       const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
