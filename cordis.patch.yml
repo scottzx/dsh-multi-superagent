@@ -85,6 +85,10 @@
             config:
               - id: compaction-basic
                 name: '@deepseek-ai/dsh-compaction-basic'
+                # Compaction summaries are mechanical: run them on the cheap magpie group instead of the routed model.
+                config:
+                  summarizationProvider: magpie
+                  summarizationModel: group/daily-choice
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner
@@ -145,6 +149,10 @@
             config:
               - id: compaction-basic
                 name: '@deepseek-ai/dsh-compaction-basic'
+                # Compaction summaries are mechanical: run them on the cheap magpie group instead of the routed model.
+                config:
+                  summarizationProvider: magpie
+                  summarizationModel: group/daily-choice
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner
@@ -222,6 +230,10 @@
             config:
               - id: compaction-basic
                 name: '@deepseek-ai/dsh-compaction-basic'
+                # Compaction summaries are mechanical: run them on the cheap magpie group instead of the routed model.
+                config:
+                  summarizationProvider: magpie
+                  summarizationModel: group/daily-choice
               - id: command-compact
                 name: '@deepseek-ai/dsh-command-compact'
               - id: tool-result-pruner
