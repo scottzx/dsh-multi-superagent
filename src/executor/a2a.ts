@@ -2,18 +2,18 @@
  * Remote A2A executor. It never creates a local worktree. The Engine is the only writer of the Assignment mirror, and
  * that mirror's `status` is only an L0 `ExecutionStatus`.
  */
-import type { DelegationMirror, ExecutionStatus, GovernanceProposalKind, LifecycleMode, ReviewStatus } from '@1agents/dreammate-network'
+import { EXECUTION_STATUSES, GOVERNANCE_PROPOSAL_KINDS, LIFECYCLE_MODES, REVIEW_STATUSES } from '@1agents/dreammate-network'
+import type { DelegationMirror, ExecutionStatus, LifecycleMode, ReviewStatus } from '@1agents/dreammate-network'
 import { latestAssignment, liveTicket, runningAssignment, waitsForPerson, type Assignment, type Superagent, type Ticket } from '../core/index.ts'
 import type { EngineForExecutor } from '../core/index.ts'
 import { Later, type Effects } from '../app/effects.ts'
 
 /** Loopback a2a-gateway. Tests inject {@link A2AGatewayClient}. */
 export const A2A_GATEWAY_URL = 'http://127.0.0.1:36814'
-/** L0 governance kinds. Extend this list when `@1agents/dreammate-network` adds a member. */
-export const HIGH_RISK = ['eval_change', 'permission_escalation', 'promote_formal'] as const satisfies readonly GovernanceProposalKind[]
+/** L0 governance kinds, the same tuple the protocol package exports. */
+export const HIGH_RISK = GOVERNANCE_PROPOSAL_KINDS
 /** L0 lifecycle modes. The delegate tool's enum is this list. */
-export const LIFECYCLE_MODES = ['trial', 'formal'] as const satisfies readonly LifecycleMode[]
-const L0_STATUS = ['queued', 'running', 'waiting_for_user', 'completed', 'failed', 'canceled'] as const satisfies readonly ExecutionStatus[]
+export { LIFECYCLE_MODES }
 
 /** What the gateway reports about one job, after field names have been read off the real response. */
 export interface ExecutionSnapshot {
@@ -32,7 +32,10 @@ export interface ExecutionSnapshot {
 /** L1 report implied by an L2 snapshot. `mirrorOnly` updates the mirror and does not speak in the team. */
 export interface MappedReport {
   state: 'progress' | 'waiting' | 'ready' | 'blocked' | 'failed' | 'dropped'
-  /** Set only for `blocked`, which is what enters `Ticket.attention`. Waiting leaves this unset. */
+  /**
+   * Set for `blocked`, and for `waiting` when `waiting_for_user` carries a user action or pending proposals.
+   * That question is what enters `Ticket.attention`. A coach-only wait leaves it unset.
+   */
   question?: string
   mirrorOnly: boolean
 }
@@ -99,16 +102,12 @@ export function toL0ExecutionStatus(value: unknown): ExecutionStatus | undefined
 }
 function normalizeReview(value: unknown): ReviewStatus | undefined {
   switch (value) {
-    case 'pending':
-    case 'accepted':
-    case 'changes_requested':
-      return value
     default:
-      return undefined
+      return typeof value === 'string' && (REVIEW_STATUSES as readonly string[]).includes(value) ? value as ReviewStatus : undefined
   }
 }
 function isL0Status(value: unknown): value is ExecutionStatus {
-  return typeof value === 'string' && (L0_STATUS as readonly string[]).includes(value)
+  return typeof value === 'string' && (EXECUTION_STATUSES as readonly string[]).includes(value)
 }
 function submissionUnknown(value: unknown): boolean {
   return value === 'unknown' || value === 'submission_unknown'

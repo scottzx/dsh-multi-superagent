@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
-import { PROTOCOL_VERSION, type ActorRef as GovernanceActorRef, type ExecutionStatus } from '@1agents/dreammate-network'
+import { EXECUTION_STATUSES, GOVERNANCE_PROPOSAL_KINDS, LIFECYCLE_MODES as PROTOCOL_LIFECYCLE_MODES, PROTOCOL_VERSION, type ActorRef as GovernanceActorRef } from '@1agents/dreammate-network'
 import { Engine, MemoryRepositories, type A2ADelegationSpec, type Assignment, type Executor, type GovernanceActorRef as ExportedGovernanceActorRef, type Policy, type Ticket } from '../src/core/index.ts'
 import { A2AExecutor, A2A_GATEWAY_URL, HIGH_RISK, LIFECYCLE_MODES, continueClientRequestId, createLoopbackGateway, gatewayRun, jobBoundary, mapExecutionToReport, submitClientRequestId, toL0ExecutionStatus,
   type A2AExecutorHost, type A2AGatewayClient, type ExecutionSnapshot, type GatewayRun } from '../src/executor/a2a.ts'
@@ -391,20 +391,27 @@ describe('superagent roles', () => {
 })
 
 describe('L0 consumer obligations', () => {
-  it('pins protocol 0.7.0, the published schema, and the ActorRef alias', () => {
-    expect(PROTOCOL_VERSION).toBe('0.7.0')
+  it('pins protocol 0.8.1, the published schema, and the ActorRef alias', () => {
+    expect(PROTOCOL_VERSION).toBe('0.8.1')
     const schema = JSON.parse(readFileSync(createRequire(import.meta.url).resolve('@1agents/dreammate-network/schemas/delegation.schema.json'), 'utf8')) as {
       $defs: { delegationSpec: { required?: string[] } }
     }
     expect(schema.$defs.delegationSpec.required ?? []).not.toContain('mode')
-    const statuses = ['queued', 'running', 'waiting_for_user', 'completed', 'failed', 'canceled'] as const satisfies readonly ExecutionStatus[]
-    expect(statuses).toHaveLength(6)
-    expect(statuses).toContain('canceled')
-    const kinds = HIGH_RISK
-    const modes = LIFECYCLE_MODES
-    expect(kinds).toHaveLength(3)
-    expect(kinds).toEqual(['eval_change', 'permission_escalation', 'promote_formal'])
-    expect(modes).toEqual(['trial', 'formal'])
+    expect(EXECUTION_STATUSES).toEqual(['queued', 'running', 'waiting_for_user', 'completed', 'failed', 'canceled'])
+    expect(GOVERNANCE_PROPOSAL_KINDS).toEqual(['eval_change', 'permission_escalation', 'promote_formal'])
+    expect(PROTOCOL_LIFECYCLE_MODES).toEqual(['trial', 'formal'])
+    expect(HIGH_RISK).toBe(GOVERNANCE_PROPOSAL_KINDS)
+    expect(LIFECYCLE_MODES).toBe(PROTOCOL_LIFECYCLE_MODES)
+    const loaded = createRequire(import.meta.url)('@1agents/dreammate-network') as {
+      PROTOCOL_VERSION: string
+      EXECUTION_STATUSES: readonly string[]
+      GOVERNANCE_PROPOSAL_KINDS: readonly string[]
+      LIFECYCLE_MODES: readonly string[]
+    }
+    expect(loaded.PROTOCOL_VERSION).toBe('0.8.1')
+    expect([...loaded.EXECUTION_STATUSES]).toEqual([...EXECUTION_STATUSES])
+    expect([...loaded.GOVERNANCE_PROPOSAL_KINDS]).toEqual([...GOVERNANCE_PROPOSAL_KINDS])
+    expect([...loaded.LIFECYCLE_MODES]).toEqual([...PROTOCOL_LIFECYCLE_MODES])
     const ours = teamMandate().basis
     if (ours.via === 'team') expect(ours.a2a?.mode).toBe('trial')
     const actor: GovernanceActorRef = { kind: 'executor', id: 'alice' }

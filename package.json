@@ -63,7 +63,7 @@
   },
   "packageManager": "pnpm@11.7.0",
   "dependencies": {
-    "@1agents/dreammate-network": "^0.7.0",
+    "@1agents/dreammate-network": "^0.8.1",
     "proper-lockfile": "4.1.2",
     "zod": "4.4.3"
   },

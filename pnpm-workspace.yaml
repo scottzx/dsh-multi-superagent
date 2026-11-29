@@ -1,3 +1,4 @@
 minimumReleaseAgeExclude:
+  - '@1agents/dreammate-network'
   - '@1agents/dreammate-network@0.6.0'
   - '@1agents/dreammate-network@0.7.0'
