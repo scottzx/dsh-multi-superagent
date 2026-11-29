@@ -5,7 +5,7 @@ import { superagentPrompt } from '../src/app/context.ts'
 import { MISSING_TOOL_PLACEHOLDER, missingToolRecoveryText, type RecoveryRole } from '../src/app/missing-tool-recovery.ts'
 import { Sessions, type SessionsHost } from '../src/app/sessions.ts'
 
-const SUPERAGENT = 'Your previous turn stopped because you attempted to call a local tool (such as bash, grep, read, write, edit, glob, or skill) that this resident PM session does not have. Never call or test local file/shell/research tools. You have ONLY orchestration tools (superagent_delegate, superagent_team_message, superagent_team_read, superagent_ticket_inspect, superagent_ticket_approve, superagent_ticket_reopen, superagent_ticket_stop_or_escalate, superagent_companion_note). Continue handling the pending request now: delegate research or implementation via superagent_delegate (omit task_id and cwd), or reply in the group with superagent_team_message.'
+const SUPERAGENT = 'Your previous turn stopped because you attempted to call a local tool (such as bash, grep, read, write, edit, glob, or skill) that this resident PM session does not have. Never call or test local file/shell/research tools. You have ONLY your orchestration tools (such as superagent_delegate, superagent_team_message, superagent_team_read, superagent_team_report, superagent_ticket_*, superagent_companion_note, and group owner tools). Continue handling the pending request now: delegate research or implementation via superagent_delegate (omit task_id and cwd), or reply in the group with superagent_team_message.'
 const MASTER = 'Your previous turn stopped because you attempted to call an execution tool that Bob does not have. Never call local file/shell/research tools. Use only your orchestrator_* and lead_team_* tools to route or dispatch work, and continue now.'
 const COMPANION = 'Your previous turn stopped because you attempted to call a tool that this read-only companion session does not have. Continue using only read-only tools or reply directly.'
 const EXPECTED: Record<RecoveryRole, string> = { superagent: SUPERAGENT, master: MASTER, companion: COMPANION }
@@ -177,7 +177,7 @@ describe('missing-tool recovery', () => {
     expect(h.warn).toHaveBeenCalledWith('dsh-superagent: missing-tool recovery stopped for %s at seq %s', 'superagent-companion-pm', expect.any(Number))
   })
 
-  it('ignores discussion, aborted turns, workers, and a closing host', () => {
+  it('ignores discussion, a non-completed end, workers, and a closing host', () => {
     const discussed = `We saw: ${MISSING_TOOL_PLACEHOLDER}`
     h.assistant('superagent-pm', [{ type: 'text', text: discussed }], 1)
     h.end('superagent-pm', 1, { kind: 'completed' })
@@ -186,20 +186,43 @@ describe('missing-tool recovery', () => {
       { type: 'reasoning', text: 'not part of the text' },
       { type: 'text', text: 'doesn\'t have.)' },
     ], 2)
-    h.end('superagent-pm', 2, { kind: 'max-tokens' })
+    h.end('superagent-pm', 2, { kind: 'completed' })
     expect(h.prompt).toHaveBeenCalledTimes(1)
-    h.stop('master', 1)
-    h.end('master', 1, { kind: 'aborted' })
-    h.stop('master', 2)
-    h.end('master', 2, { kind: 'canceled' })
-    h.end('master', 3, { kind: 'completed' })
+    for (const [turn, kind] of [[3, 'aborted'], [4, 'canceled'], [5, 'error'], [6, 'blocked'], [7, 'max-tokens'], [8, 'interrupted'], [9, 'forked']] as const) {
+      h.stop('master', turn)
+      h.end('master', turn, { kind })
+    }
+    h.end('master', 10, { kind: 'completed' })
     expect(h.guards.has('worker-t1')).toBe(true)
     h.recover('worker-t1', 1)
     h.setClosing(true)
     h.recover('superagent-companion-pm', 1)
     h.setClosing(false)
-    expect(h.prompt).toHaveBeenCalledTimes(1)
+    h.stop('superagent-companion-pm', 2)
+    h.end('superagent-companion-pm', 2)
+    expect(h.prompt).toHaveBeenCalledTimes(2)
     expect(h.prompt).toHaveBeenCalledWith('superagent-pm', expect.stringMatching(/^missing-tool-recovery:superagent-pm:\d+$/), SUPERAGENT, 'queue')
+    expect(h.prompt).toHaveBeenCalledWith('superagent-companion-pm', expect.stringMatching(/^missing-tool-recovery:superagent-companion-pm:\d+$/), COMPANION, 'queue')
+  })
+
+  it('keeps the cap when a recovery is followed by time-context and a notice', () => {
+    const injected = (turn: number) => {
+      const requestId = h.prompt.mock.calls.at(-1)![1] as string
+      h.emit('superagent-pm', 'user/message', { id: String(h.sessions.promptedId(requestId)), role: 'user', content: [{ type: 'text', text: SUPERAGENT }], source: { kind: 'dsh-superagent', form: 'relay' } })
+      h.emit('superagent-pm', 'user/message', { id: `6f1c2a40-6b7e-4d2a-9c31-0a6e5b7d4c1${turn}`, role: 'user', content: [{ type: 'text', text: 'Current time: 2026-11-29T22:17:20+08:00' }], source: { kind: 'time-context', form: 'snapshot' } })
+      h.emit('superagent-pm', 'user/message', { id: `notice:prompts:${turn}`, role: 'user', content: [{ type: 'text', text: '{"prompts":1}' }], source: { kind: 'dsh-superagent', form: 'notice' } })
+      for (const kind of ['system', 'skill', 'compaction']) {
+        h.emit('superagent-pm', 'user/message', { id: `${kind}-${turn}`, role: 'user', content: [{ type: 'text', text: kind }], source: { kind } })
+      }
+    }
+    h.recover('superagent-pm', 1)
+    injected(1)
+    h.recover('superagent-pm', 2)
+    injected(2)
+    const third = h.recover('superagent-pm', 3)
+    expect(h.prompt).toHaveBeenCalledTimes(2)
+    expect(h.warn).toHaveBeenCalledTimes(1)
+    expect(h.warn).toHaveBeenCalledWith('dsh-superagent: missing-tool recovery stopped for %s at seq %s', 'superagent-pm', third)
   })
 
   it('forgets a superagent streak when Sessions is disposed', async () => {

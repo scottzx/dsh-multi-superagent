@@ -106,7 +106,7 @@ export function superagentToolGuard(input: { member: Pick<Superagent, 'disabled'
  * Creates and decorates orchestrator and worker DSH `Agent` sessions with role models, system prompt sections from `Prompts`, runtime skills, and restricted tool sets.
  * `Runtime`, `DshExecutor`, `MasterAssessor`, `Settings`, and management routes/tools use it to ensure sessions, deliver deduplicated messages via `AgentDelivery`, and process ordered `relay` and `notice` effects.
  * Feeds session events into `RetryHealth` to report model budget waits on the `models` `HealthEntry`, and durably records which prompt revisions each session has worked under in `Store` (`KV.sessions.prompts`) to authorize prompt version reads.
- * When a gateway replaces a missing tool call with its plain-text stop, queues one correction for a master, superagent, or companion Session.
+ * When a gateway replaces a missing tool call with its plain-text stop, queues bounded corrections (at most two consecutive) for a master, superagent, or companion Session.
  */
 export class Sessions {
   private readonly agentDelivery: AgentDelivery
@@ -497,8 +497,8 @@ export class Sessions {
     return undefined
   }
   /**
-   * Queue a correction when this turn's assistant text is only the gateway's missing-tool placeholder and the turn then
-   * completes. Aborted and canceled turns, a closing host, and a third consecutive stop do not send.
+   * Queue a correction when this turn's assistant text is only the gateway's missing-tool placeholder and the turn
+   * completes, or names no reason. Any other end, a closing host, and a third consecutive stop do not send.
    */
   private recoverMissingTool(sessionId: string, event: { type: string; seq: number; data: unknown }): void {
     const effect = this.missingTools.observe({ sessionId, role: this.recoveryRole(sessionId), closing: this.host.closing(), event })

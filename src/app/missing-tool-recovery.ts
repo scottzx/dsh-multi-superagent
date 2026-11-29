@@ -1,6 +1,6 @@
 /**
- * One bounded correction when a gateway drops an unknown tool call and ends the turn as ordinary text.
- * The runtime never sees a tool call, so `tools.guard` cannot answer; this queues a single follow-up instead.
+ * Bounded corrections (at most two consecutive) when a gateway drops an unknown tool call and ends the turn as ordinary text.
+ * The runtime never sees a tool call, so `tools.guard` cannot answer; this queues those follow-ups instead.
  */
 export const MAX_MISSING_TOOL_RECOVERIES = 2
 /** Gateway replacement for a tool call this session cannot run. Matched whole, not as a substring. */
@@ -17,7 +17,7 @@ export const missingToolRecoveryRequestId = (sessionId: string, seq: number): st
 
 /** What the stopped session is told, by the tools that session is actually allowed to keep. */
 export function missingToolRecoveryText(role: RecoveryRole): string {
-  if (role === 'superagent') return 'Your previous turn stopped because you attempted to call a local tool (such as bash, grep, read, write, edit, glob, or skill) that this resident PM session does not have. Never call or test local file/shell/research tools. You have ONLY orchestration tools (superagent_delegate, superagent_team_message, superagent_team_read, superagent_ticket_inspect, superagent_ticket_approve, superagent_ticket_reopen, superagent_ticket_stop_or_escalate, superagent_companion_note). Continue handling the pending request now: delegate research or implementation via superagent_delegate (omit task_id and cwd), or reply in the group with superagent_team_message.'
+  if (role === 'superagent') return 'Your previous turn stopped because you attempted to call a local tool (such as bash, grep, read, write, edit, glob, or skill) that this resident PM session does not have. Never call or test local file/shell/research tools. You have ONLY your orchestration tools (such as superagent_delegate, superagent_team_message, superagent_team_read, superagent_team_report, superagent_ticket_*, superagent_companion_note, and group owner tools). Continue handling the pending request now: delegate research or implementation via superagent_delegate (omit task_id and cwd), or reply in the group with superagent_team_message.'
   if (role === 'master') return 'Your previous turn stopped because you attempted to call an execution tool that Bob does not have. Never call local file/shell/research tools. Use only your orchestrator_* and lead_team_* tools to route or dispatch work, and continue now.'
   return 'Your previous turn stopped because you attempted to call a tool that this read-only companion session does not have. Continue using only read-only tools or reply directly.'
 }
@@ -57,6 +57,17 @@ function classifyAssistant(data: unknown): 'stop' | 'normal' | 'other' {
 function turnOf(data: unknown): number | undefined {
   const turn = record(data)?.turn
   return ordinal(turn) ? turn : undefined
+}
+
+/**
+ * A person's message, or a plugin relay, may break a run of missing-tool stops.
+ * Time context, skill bodies, compaction, and background notices are injected on every turn and must not.
+ */
+function externalUser(data: unknown): boolean {
+  const source = record(record(data)?.source)
+  if (source === undefined) return true
+  if (source.kind === 'user') return true
+  return source.kind === 'dsh-superagent' && source.form !== 'notice'
 }
 
 /**
@@ -120,6 +131,7 @@ export class MissingToolRecovery {
   private user(state: RecoveryState, data: unknown): undefined {
     const id = record(data)?.id
     if (typeof id === 'string' && state.recoveryIds.has(id)) return undefined
+    if (!externalUser(data)) return undefined
     state.streak = 0
     return undefined
   }
@@ -133,7 +145,8 @@ export class MissingToolRecovery {
     const hit = state.hitSeq!
     this.forgetHit(state)
     const kind = record(record(data)?.reason)?.kind
-    if (kind === 'aborted' || kind === 'canceled' || closing || state.done.has(hit)) return undefined
+    // Only a normal completion is the gateway's silent stop. error, blocked, max-tokens, interrupted, and forked are not.
+    if ((kind !== undefined && kind !== 'completed') || closing || state.done.has(hit)) return undefined
     state.done.add(hit)
     if (state.streak >= MAX_MISSING_TOOL_RECOVERIES) return { kind: 'give-up', sessionId, seq: hit }
     const requestId = missingToolRecoveryRequestId(sessionId, hit)
