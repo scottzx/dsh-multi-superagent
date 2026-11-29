@@ -63,6 +63,7 @@ export const USER_ERRORS = {
   unknownMessage: ['missing', 'Unknown team message {message}'],
   noProposedTasks: ['refused', 'This team has no proposed tasks to dispatch'],
   taskNotWorking: ['refused', 'This team task is not working'],
+  notTaskAssignee: ['refused', 'This team task is assigned to {assignee}'],
   outputsMissing: ['refused', 'A done task must report the deliverables it declared'],
   superagentDisabled: ['refused', 'This superagent is disabled; enable it before it can take a turn or a message'],
   subagentCannotSpawn: ['refused', 'A dynamically spawned subagent cannot spawn its own subagents'],

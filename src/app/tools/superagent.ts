@@ -205,10 +205,10 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
         replaces_job_id: MemberSchema.optional().describe('Optional job this delegation replaces.'),
         case_id: MemberSchema.optional().describe('Optional case id forwarded to the gateway.'),
         cwd: z.string().trim().min(1).max(1000).regex(/^\//, 'cwd must be an absolute path').optional()
-          .describe('Absolute working directory for the worker. Omit it to use your project directory.'),
+          .describe('Absolute working directory override for an A2A delegation. It does not by itself route the Ticket to A2A. Omit it to inherit your project directory.'),
       }).strict(),
       execute: async args => {
-        const a2a = args.mode || args.target_id || args.role_id || args.checks?.length || args.peer_job_id || args.replaces_job_id || args.case_id || args.cwd
+        const a2a = args.mode || args.target_id || args.role_id || args.checks?.length || args.peer_job_id || args.replaces_job_id || args.case_id || superagent.acpRoleId
           ? {
               mode: args.mode ?? ('formal' as const),
               ...args.target_id ? { targetId: args.target_id } : {},

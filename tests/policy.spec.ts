@@ -421,6 +421,22 @@ describe('team mandates', () => {
     expect(settingsPolicy(settings, scope(), lookup({}, { teamId: 'other' })).revalidate(teamMandate)).toBe(false)
     expect(settingsPolicy(settings, scope(), lookup({}, undefined)).revalidate(teamMandate)).toBe(false)
   })
+  it('keeps a direct delegation while the group is open and the delegator is still an active member', () => {
+    const direct = { strength: 'explicit' as const, policyVersion: 'v', actor: { source: 'team', id: 'alice' }, scope: 'Research',
+      basis: { via: 'team' as const, team: 'dev', task: 'direct:pm', direct: true as const, delegator: 'pm', lead: { source: 'team', id: 'alice' } } }
+    const open = {
+      team: () => ({ memberIds: ['alice', 'pm'] }),
+      task: () => undefined,
+      superagent: (id: string) => id === 'pm' ? {} : undefined,
+    }
+    expect(settingsPolicy(settings, scope(), open).revalidate(direct)).toBe(true)
+    const legacy = { ...direct, basis: { ...direct.basis, direct: undefined, task: 'direct:pm' } }
+    expect(settingsPolicy(settings, scope(), open).revalidate(legacy)).toBe(true)
+    expect(settingsPolicy(settings, scope(), { ...open, team: () => ({ closed: { at: 'x' }, memberIds: ['alice', 'pm'] }) }).revalidate(direct)).toBe(false)
+    expect(settingsPolicy(settings, scope(), { ...open, team: () => ({ memberIds: ['alice'] }) }).revalidate(direct)).toBe(false)
+    expect(settingsPolicy(settings, scope(), { ...open, superagent: () => ({ disabled: { at: 'x' } }) }).revalidate(direct)).toBe(false)
+    expect(settingsPolicy(settings, scope(), { ...open, superagent: () => undefined }).revalidate(direct)).toBe(false)
+  })
   it('reports a team mandate as withdrawn once the team has closed, and not while the team stays open', () => {
     const subject = { id: 'team', mandate: teamMandate } as unknown as Ticket
     const open = policyEffects([subject], settings, settings, scope, lookup({}, { teamId: 'dev' }))

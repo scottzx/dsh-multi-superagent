@@ -131,7 +131,7 @@ describe('companion session guard', () => {
           guard: (check: (execution: { name: string }) => string | undefined) => { guards.set(sessionId, check); return () => {} },
           register: () => () => {},
         })
-        agentCtx.reflect.provide('systemPrompt', { section: () => () => {} })
+        agentCtx.reflect.provide('systemPrompt', { section: (spec: { text: (context: object) => string }) => { identity = spec.text({}); return () => {} } })
         agentCtx.reflect.provide('skills', { register: () => () => {} })
         const session = { id: sessionId, header: {}, snapshotEvents: () => [] as [] }
         const agent = { id: sessionId, status: 'idle', ctx: agentCtx, session }
@@ -144,7 +144,8 @@ describe('companion session guard', () => {
     ctx.reflect.provide('sessionController', controller)
     ctx.reflect.provide('workspaceRegistry', { create: async (cwd: string) => ({ id: cwd }) })
     ctx.reflect.provide('permissionPresets', { set: (session: { id: string }, preset: string) => { presets.push({ id: session.id, preset }) } })
-    const pm = { id: 'pm', name: 'PM', role: 'specialist' as const, createdAt: '' }
+    let identity = ''
+    const pm = { id: 'pm', name: 'PM', role: 'specialist' as const, skills: ['review'], createdAt: '' }
     const host = {
       context: ctx,
       store: { tickets: { get: () => undefined, list: () => [] }, settings: () => ({ eval: { model: null }, executor: { model: null } }),
@@ -162,6 +163,8 @@ describe('companion session guard', () => {
     const guard = guards.get('superagent-pm')!
     for (const name of ['read', 'grep', 'glob', 'bash', 'write', 'edit', 'web_search', 'web_fetch']) expect(guard({ name }), name).toMatch(/superagent_delegate/)
     for (const name of orchestration) expect(guard({ name }), name).toBeUndefined()
+    expect(identity).toContain('Skills in your scope (assign to delegated workers as needed): review')
+    expect(identity).not.toContain('read with the skill tool')
     await sessions.ensure('worker-t1', '/srv/work', 'Worker', 'worker')
     expect(presets).toEqual([{ id: 'worker-t1', preset: 'danger-full-access' }])
     sessions.dispose()

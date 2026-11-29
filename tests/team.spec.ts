@@ -342,6 +342,23 @@ describe('the team of superagents', () => {
     engine.reportTeamTask(a.id, { state: 'done', summary: 'A done' })
     expect(() => engine.delegateTeamWork('t1', a.id, 'again', 'again')).toThrow(UserError)
   })
+
+  it('refuses to file a working task under a caller who is not its assignee', () => {
+    const { repo, engine } = harness()
+    engine.addSuperagent({ id: 'lead', name: 'Lead', role: 'specialist', createdAt: '' })
+    engine.addSuperagent({ id: 'a', name: 'A', role: 'specialist', createdAt: '' })
+    engine.addTeam(team('t1', ['lead', 'a']))
+    const [task] = engine.proposeTeam('t1', [{ assigneeId: 'a', text: 'do A' }]) as [TeamTask]
+    engine.dispatchTeam('t1')
+    expect(() => engine.delegateTeamWork('t1', task.id, 'build', 'build', undefined, undefined, 'lead')).toThrow(UserError)
+    try {
+      engine.delegateTeamWork('t1', task.id, 'build', 'build', undefined, undefined, 'lead')
+    } catch (error) {
+      expect((error as UserError).code).toBe('notTaskAssignee')
+    }
+    const filed = engine.delegateTeamWork('t1', task.id, 'build', 'build', undefined, undefined, 'a')
+    expect(repo.tickets.get(filed.ticketId)!.mandate.basis).toMatchObject({ delegator: 'a', task: task.id })
+  })
 })
 
 it('adds the person to a team created before it existed, so an older group can still be spoken to', () => {
@@ -792,5 +809,38 @@ describe('superagent turn delivery', () => {
     await box.handlers.get('superagent-inbox')!({ teamId: 'g', taskId: '', botId: 'pm' })
     expect(box.sessions.prompt).not.toHaveBeenCalled()
     expect(world.engine.inbox('pm', 'pending')).toEqual([])
+  })
+  it('leaves an inbox batch pending when a turn starts while the session opens', async () => {
+    const world = scenarioHarness(() => '2026-09-01T00:00:00.000Z')
+    world.engine.ensureHuman()
+    world.engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' })
+    world.engine.addSuperagent({ id: 'dev', name: 'Dev', role: 'specialist', createdAt: '' })
+    world.engine.addTeam(team('g', ['pm', 'dev']))
+    world.engine.sendTeamMessage('g', 'dev', 'pm please look', 'discussion', { mentions: ['pm'] })
+    const handlers = new Map<string, (payload: { teamId: string; taskId: string; botId: string }) => Promise<void>>()
+    const prompt = vi.fn(async () => {})
+    const host = {
+      context: { agents: { get: () => undefined } },
+      engine: world.engine,
+      store: world.repo,
+      effects: { enqueue: vi.fn(), handle: (kind: string, fn: (payload: { teamId: string; taskId: string; botId: string }) => Promise<void>) => { handlers.set(kind, fn) } },
+      sessions: {
+        ensure: vi.fn(async () => {
+          const [task] = world.engine.proposeTeam('g', [{ assigneeId: 'pm', text: 'now working' }]) as [TeamTask]
+          world.engine.dispatchTeam('g')
+          expect(task.state === 'proposed' || task.state === 'working' || task.state === 'waiting').toBe(true)
+        }),
+        prompt,
+        holds: vi.fn(async () => false),
+      },
+      machine: { stateDir: '/state' },
+      lifetime: new AbortController().signal,
+      closing: () => false,
+      paused: () => false,
+    }
+    new SuperagentRunnerImpl(host as unknown as SuperagentRunnerHost)
+    await expect(handlers.get('superagent-inbox')!({ teamId: 'g', taskId: '', botId: 'pm' })).rejects.toThrow(/busy with a task/)
+    expect(prompt).not.toHaveBeenCalled()
+    expect(world.engine.inbox('pm', 'pending').length).toBeGreaterThan(0)
   })
 })

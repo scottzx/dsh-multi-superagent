@@ -920,6 +920,7 @@ const TEXT = {
   'userError.unknownMessage': ['找不到这条群消息：{message}。', USER_ERRORS.unknownMessage[1]],
   'userError.noProposedTasks': ['这个团队没有待派发的分工。', USER_ERRORS.noProposedTasks[1]],
   'userError.taskNotWorking': ['这个团队任务不在执行中。', USER_ERRORS.taskNotWorking[1]],
+  'userError.notTaskAssignee': ['这个团队任务派给了 {assignee}。', USER_ERRORS.notTaskAssignee[1]],
   'userError.outputsMissing': ['完成的任务必须报告它声明的产物。', USER_ERRORS.outputsMissing[1]],
   'userError.superagentDisabled': ['这个 superagent 已停用；启用后才能接任务或收消息。', USER_ERRORS.superagentDisabled[1]],
   'userError.subagentCannotSpawn': ['动态派生的子智能体不能再继续派生下级子智能体。', USER_ERRORS.subagentCannotSpawn[1]],

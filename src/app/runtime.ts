@@ -192,6 +192,7 @@ export class Runtime extends Service implements SourceHost {
       const policy = () => settingsPolicy(store.settings(), sources, {
         team: id => store.team.teams.get(id),
         task: id => store.team.tasks.get(id),
+        superagent: id => store.team.superagents.get(id),
       })
       const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor, superagent: this.superagentRunner,
         outbox, leadId: masterId, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome),

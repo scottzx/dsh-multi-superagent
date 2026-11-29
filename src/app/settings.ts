@@ -177,7 +177,7 @@ export class Settings {
     const before = policyVersion(old), after = policyVersion(settings)
     const scope = (version: SettingsValue) => ({
       scope: (input: { source: string; meta: Record<string, unknown> }) => this.host.sources.scope(input, version) })
-    const teams = { team: (id: string) => store.team.teams.get(id), task: (id: string) => store.team.tasks.get(id) }
+    const teams = { team: (id: string) => store.team.teams.get(id), task: (id: string) => store.team.tasks.get(id), superagent: (id: string) => store.team.superagents.get(id) }
     const effects = before === after ? new Map() : policyEffects(store.tickets.open(), old, SettingsSchema.parse(settings), scope, teams)
     const notified = [...effects.keys()]
     store.atomic(() => {

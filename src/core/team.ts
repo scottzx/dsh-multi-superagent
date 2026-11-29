@@ -692,10 +692,11 @@ export class Teams extends EnginePart {
   /**
    * Delegate concrete implementation to a worker by creating a Ticket under a team mandate. The mandate names the team, the
    * task, the lead who authorized it, the delegator, and optional A2A mode/role/target/checks/cwd metadata.
-   * A non-empty `taskId` must name a working task; the delegator is that task's assignee. An empty `taskId` delegates
-   * directly as `delegatorId` (`task` is `direct:<delegatorId>`) with no task proposed first.
-   * @throws UserError when the team or task is unknown, a named task is not working, the team is closed, the lead is
-   * unknown, or a direct delegation names nobody, a non-member, or a disabled superagent.
+   * A non-empty `taskId` must name a working task; the delegator is that task's assignee. When `delegatorId` is also
+   * passed, it must be that assignee. An empty `taskId` delegates directly as `delegatorId` (`direct: true`, `task` is
+   * `direct:<delegatorId>`) with no task proposed first.
+   * @throws UserError when the team or task is unknown, a named task is not working, the caller is not that task's
+   * assignee, the team is closed, the lead is unknown, or a direct delegation names nobody, a non-member, or a disabled superagent.
    */
   delegate(teamId: string, taskId: string | undefined, text: string, name: string, outputs?: string[],
     a2a?: A2ADelegationSpec, delegatorId?: string): { ticketId: string; outputs: string[] } {
@@ -709,6 +710,7 @@ export class Teams extends EnginePart {
     if (!direct) {
       const task = this.requireTask(teamId, taskId)
       if (task.state !== 'working') throw new UserError('taskNotWorking')
+      if (delegatorId && delegatorId !== task.assigneeId) throw new UserError('notTaskAssignee', { assignee: task.assigneeId })
       taskKey = task.id
       delegator = task.assigneeId
     } else {
@@ -738,6 +740,7 @@ export class Teams extends EnginePart {
       task: taskKey,
       lead: { source: 'team', id: lead.id },
       delegator,
+      ...(direct ? { direct: true as const } : {}),
       ...(spec ? { a2a: spec } : {}),
     }
     const at = this.now()

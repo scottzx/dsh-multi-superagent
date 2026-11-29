@@ -160,16 +160,23 @@ export interface A2ADelegationSpec {
   peerJobId?: string
   replacesJobId?: string
   caseId?: string
-  /** Absolute working directory forwarded as `execution_submit.input.cwd`. A relative path is ignored. */
+  /** Absolute working directory forwarded as `execution_submit.input.cwd`. A relative path is skipped. */
   cwd?: string
 }
 
-/** A mandate granted by a team's lead to a specialist's delegation, naming the team, its task and the lead. */
+/**
+ * A mandate granted by a team's lead to a specialist's delegation, naming the team, its task and the lead.
+ * A direct delegation (`direct: true`, with `task` of `direct:<delegator>`) has no team task. Revalidation holds while
+ * the group is open, the delegator is still in it, and that superagent is not disabled. A task delegation holds while
+ * the group is open and `task` still belongs to that group.
+ */
 export type TeamMandateBasis = Received & {
   via: 'team'
   team: string
   task: string
   lead: ActorRef
+  /** Set when the specialist delegated with no team task. `task` is then `direct:<delegator>`. */
+  direct?: true
   /** The team member who initiated the delegation, if different from or more specific than `lead`. */
   delegator?: string
   /** A2A mode, target/role hints, and acceptance checks for this delegation. */

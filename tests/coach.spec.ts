@@ -580,7 +580,7 @@ describe('direct delegation without a task', () => {
     engine.addTeam({ id: 'g', name: 'g', kind: 'group', memberIds: ['lead', 'pm'], leadId: 'lead', createdAt: '' })
     const local = engine.delegateTeamWork('g', undefined, 'Research the sidebar', 'sidebar-research', undefined, undefined, 'pm')
     const localTicket = repo.tickets.get(local.ticketId)!
-    expect(localTicket.mandate.basis).toMatchObject({ via: 'team', team: 'g', task: 'direct:pm', delegator: 'pm', lead: { source: 'team', id: 'lead' } })
+    expect(localTicket.mandate.basis).toMatchObject({ via: 'team', team: 'g', task: 'direct:pm', direct: true, delegator: 'pm', lead: { source: 'team', id: 'lead' } })
     expect(localTicket.mandate.basis.via === 'team' && localTicket.mandate.basis.a2a).toBeUndefined()
     expect(executor.start).toHaveBeenCalled()
     const remote = engine.delegateTeamWork('g', '', 'Build the sidebar', 'sidebar-build', ['src/client/roster.tsx'],
@@ -608,6 +608,14 @@ describe('direct delegation without a task', () => {
     const fromTool = await delegate.execute({ team_id: 'g', text: 'Look up the route', name: 'route-research', cwd: '/srv/pm' }, new AbortController().signal) as { ticket_id: string; a2a: { cwd: string; mode: string } }
     expect(repo.tickets.get(fromTool.ticket_id)!.mandate.basis).toMatchObject({ task: 'direct:pm', delegator: 'pm', a2a: { cwd: '/srv/pm', mode: 'formal' } })
     expect(fromTool.a2a.cwd).toBe('/srv/pm')
+    engine.addSuperagent({ id: 'plain', name: 'Plain', role: 'specialist', createdAt: '' })
+    engine.addTeamMember('g', 'lead', 'plain')
+    const plain = superagentTools({ engine, store: repo, superagent: engine.superagent('plain')! }).find(tool => tool.name === 'superagent_delegate')!
+    const cwdOnly = await plain.execute({ team_id: 'g', text: 'Stay local', name: 'stay-local', cwd: '/srv/plain' }, new AbortController().signal) as { ticket_id: string }
+    const cwdBasis = repo.tickets.get(cwdOnly.ticket_id)!.mandate.basis
+    expect(cwdBasis.via === 'team' ? cwdBasis.a2a : 'routed').toBeUndefined()
+    const trial = await plain.execute({ team_id: 'g', text: 'Try it', name: 'try-it', mode: 'trial', cwd: '/srv/plain' }, new AbortController().signal) as { ticket_id: string }
+    expect(repo.tickets.get(trial.ticket_id)!.mandate.basis).toMatchObject({ a2a: { mode: 'trial', cwd: '/srv/plain' } })
     engine.updateSuperagent('pm', { disabled: { at: '2026-09-23T00:00:00.000Z', by: 'panel' } })
     expect(() => engine.delegateTeamWork('g', undefined, 'again', 'again', undefined, undefined, 'pm')).toThrow(UserError)
     expect(() => engine.delegateTeamWork('g', undefined, 'again', 'again')).toThrow(UserError)

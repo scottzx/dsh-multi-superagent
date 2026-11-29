@@ -842,15 +842,15 @@ export class SuperagentRunnerImpl implements SuperagentRunner {
     const requestId = `superagent-inbox:${batch.batchId}`
     const workspace = superagentWorkspace(superagent, this.host.machine.stateDir)
     await this.host.sessions.ensure(sessionId, workspace, superagent.name, 'superagent')
-    // A prompt this session already holds, or a turn that started while the session was opening, is a second delivery path.
+    // A prompt this session already holds is not sent again. A turn that started while the session was opening must not
+    // swallow the batch: leave it pending and retry once that turn has ended.
     const alreadyHeld = await this.host.sessions.holds(sessionId, requestId)
-    const duplicateTurn = this.workingTurn(botId)
-    if (!alreadyHeld && !duplicateTurn) {
+    if (this.workingTurn(botId)) throw new Later('The bot is busy with a task')
+    if (!alreadyHeld) {
       await this.host.sessions.prompt(sessionId, requestId, inboxMessage(batch), 'queue',
         () => { if (this.host.closing()) throw new Error('dsh-superagent stopped before its inbox was delivered') })
     }
-    // After the prompt lands, or when it was already there, mark the batch delivered so it is not prompted again.
-    if (alreadyHeld || duplicateTurn || await this.host.sessions.holds(sessionId, requestId)) this.host.engine.deliverBatch(botId, batch)
+    if (alreadyHeld || await this.host.sessions.holds(sessionId, requestId)) this.host.engine.deliverBatch(botId, batch)
   }
   /** Whether `botId` has a team turn that is still working and has not ended. */
   private workingTurn(botId: string): boolean {

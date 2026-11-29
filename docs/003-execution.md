@@ -81,13 +81,13 @@ These wrappers and directories establish defaults, not a security boundary. A wo
 
 ### Deployment variables
 
-The host process reads these deployment-level variables from the environment that starts it, once at startup. They apply to every Ticket, are not passed to prepare commands or Executor sessions, and none contains credentials.
+The host process reads `DSH_A2A_GATEWAY_URL`, `DSH_A2A_TARGET_ID`, and `DSH_NODE_MANIFEST_URL` once, from the environment that starts it. It reads `DSH_A2A_SESSION_HOST` when a specialist Session opens. These variables apply to every Ticket, are not passed to prepare commands or Executor sessions, and none contains credentials.
 
 | Variable | Registered by | Value |
 | --- | --- | --- |
 | `DSH_A2A_GATEWAY_URL` | Deployment | The A2A gateway origin, trimmed of white space and trailing slashes, used for gateway calls and for its own `/manifest`. Defaults to `http://127.0.0.1:36814` |
 | `DSH_A2A_TARGET_ID` | Deployment | The gateway target an A2A delegation falls back to when it names none. Unset leaves no default, and such a delegation fails |
-| `DSH_A2A_SESSION_HOST` | Deployment | The gateway session host each specialist Session is bound to once with `session_bind`, after it opens; it must name a host the gateway accepts. Unset skips the binding, and a failed binding only warns |
+| `DSH_A2A_SESSION_HOST` | Deployment | Read when a specialist Session opens. The gateway session host that Session is bound to once with `session_bind`; it must name a host the gateway accepts. Unset skips the binding, and a failed binding only warns |
 | `DSH_NODE_MANIFEST_URL` | Deployment | The node manifest, trimmed of white space, tried after the gateway's own `/manifest` when the first is unavailable or unusable. Defaults to `http://127.0.0.1:36908/manifest` |
 
 ## Merging

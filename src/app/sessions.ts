@@ -384,7 +384,7 @@ export class Sessions {
     if (!superagent) return ''
     const capabilities = superagent.capabilities?.length ? `\nCapabilities: ${superagent.capabilities.join('; ')}` : ''
     // The persona is the seed of AGENTS.md, which DSH injects from the working directory; naming it here too would say it twice.
-    const skills = superagent.skills?.length ? `\nSkills bound to you, read with the skill tool: ${superagent.skills.join(', ')}` : ''
+    const skills = superagent.skills?.length ? `\nSkills in your scope (assign to delegated workers as needed): ${superagent.skills.join(', ')}` : ''
     const repository = superagent.repository ? `\nGitHub repository you watch: ${superagent.repository}` : ''
     const feishu = superagent.feishuCli ? `\nYour Feishu bot CLI: ${superagent.feishuCli}` : ''
     const orchestration = '\nYou are a pure-orchestration project manager. You have no local file, shell, or research tools. Delegate every implementation and research task with superagent_delegate to a temporary worker. You do not need a team task first, and you may omit task_id.'

@@ -173,8 +173,9 @@ export function policyEffects(tickets: readonly Ticket[], old: Settings, now: Se
  * module stays out of `src/app` and does not take a dependency on the team aggregate.
  */
 export interface TeamMandateLookup {
-  team(id: string): { closed?: unknown } | undefined
+  team(id: string): { closed?: unknown; memberIds?: readonly string[] } | undefined
   task(id: string): { teamId: string } | undefined
+  superagent?(id: string): { disabled?: unknown } | undefined
 }
 export function settingsPolicy(settings: Settings, sources: SourceScope, teams?: TeamMandateLookup): Policy {
   const version = policyVersion(settings)
@@ -223,11 +224,22 @@ export function settingsPolicy(settings: Settings, sources: SourceScope, teams?:
     },
     admitsInferred: rules => mode === 'auto' && rules.length > 0 && rules.every(id => settings.policy.rules.some(rule => rule.enabled && rule.id === id)),
     revalidate(mandate: Mandate) {
-      // Revalidation rules follow docs/002 (Eval path; Resume revalidates). A team mandate follows docs/009: the team
-      // is open and the task belongs to it. It must not fall through to a Source allowed-sender check.
+      // Revalidation rules follow docs/002 (Eval path; Resume revalidates). A team mandate follows docs/009. A task
+      // delegation holds while the team is open and the task belongs to it. A direct delegation has no task: it holds
+      // while the team is open and the delegator is still an active member. Neither falls through to a Source sender check.
       const { basis } = mandate
       if (basis.via === 'team') {
         const team = teams?.team(basis.team)
+        const direct = basis.direct === true || basis.task.startsWith('direct:')
+        if (direct) {
+          if (!team || team.closed !== undefined || !basis.delegator) return false
+          if (team.memberIds && !team.memberIds.includes(basis.delegator)) return false
+          if (teams?.superagent) {
+            const member = teams.superagent(basis.delegator)
+            if (!member || member.disabled) return false
+          }
+          return true
+        }
         const task = teams?.task(basis.task)
         return !!team && team.closed === undefined && !!task && task.teamId === basis.team
       }
