@@ -12,7 +12,7 @@ import { Later, type Effects } from '../app/effects.ts'
 export const A2A_GATEWAY_URL = 'http://127.0.0.1:36814'
 /** L0 governance kinds, the same tuple the protocol package exports. */
 export const HIGH_RISK = GOVERNANCE_PROPOSAL_KINDS
-/** L0 lifecycle modes. The delegate tool's enum is this list. */
+/** L0 lifecycle modes. An explicit internal mode stays on this list; the delegate tool does not ask for one. */
 export { LIFECYCLE_MODES }
 
 /** What the gateway reports about one job, after field names have been read off the real response. */
@@ -40,7 +40,7 @@ export interface MappedReport {
   mirrorOnly: boolean
 }
 export interface ResolvedDelegation {
-  mode: LifecycleMode
+  mode?: LifecycleMode
   roleId?: string
   targetId?: string
   checks?: string[]
@@ -62,7 +62,7 @@ export interface JobBoundaryInput {
   ticketId: string
   /** The ticket has not ended. */
   live: boolean
-  next: { mode: LifecycleMode; roleId?: string }
+  next: { mode?: LifecycleMode; roleId?: string }
   previous?: DelegationMirror
   replacesJobId?: string
   /** From `Assignment.a2aSubmissionUnknown`, never from `delegation.status`. */
@@ -174,7 +174,7 @@ export function jobBoundary(input: JobBoundaryInput): JobBoundary {
   if (!previous?.job_id) return explicit ? { kind: 'submit', replacesJobRef: explicit } : { kind: 'submit' }
   const status = isL0Status(previous.status) ? previous.status : undefined
   const review = previous.review_status ?? undefined
-  const modeSwitched = !!previous.lifecycle_mode && previous.lifecycle_mode !== input.next.mode
+  const modeSwitched = !!input.next.mode && !!previous.lifecycle_mode && previous.lifecycle_mode !== input.next.mode
   const roleSwitched = !sameRole(previous, input.next)
   const rework = review === 'changes_requested'
   const sealed = input.submissionUnknown === true || status === 'canceled' || review === 'accepted' || (status === 'completed' && !rework)
@@ -190,7 +190,8 @@ export const continueClientRequestId = (ticketId: string, assignmentId: string, 
 
 /** Prompt plus the L1 mode, checks and outputs. The gateway's submit schema has no top-level field for those. */
 export function delegationPrompt(text: string, spec: Pick<ResolvedDelegation, 'mode' | 'roleId' | 'checks' | 'outputs'>): string {
-  const lines = [text.trim() || 'Continue the delegated work.', `A2A mode: ${spec.mode}`]
+  const lines = [text.trim() || 'Continue the delegated work.']
+  if (spec.mode) lines.push(`A2A mode: ${spec.mode}`)
   if (spec.roleId) lines.push(`A2A role: ${spec.roleId}`)
   if (spec.checks?.length) lines.push(`Checks:\n${spec.checks.join('\n')}`)
   if (spec.outputs?.length) lines.push(`Outputs:\n${spec.outputs.join('\n')}`)
@@ -418,7 +419,7 @@ export function delegationOf(ticket: Ticket, superagent: (id: string) => Pick<Su
   const delegator = basis.via === 'team' ? basis.delegator : undefined
   const roleId = spec?.roleId ?? (delegator ? superagent(delegator)?.acpRoleId : undefined)
   return {
-    mode: spec?.mode ?? 'formal',
+    ...spec?.mode ? { mode: spec.mode } : {},
     ...roleId ? { roleId } : {},
     ...spec?.targetId ? { targetId: spec.targetId } : {},
     ...spec?.checks?.length ? { checks: [...spec.checks] } : {},
@@ -465,7 +466,7 @@ export function mirrorFrom(jobId: string, attemptId: string | undefined, run: Ga
     ...session ? { session_id: session } : {},
     ...spec.targetId ? { target_id: spec.targetId } : previous?.target_id ? { target_id: previous.target_id } : {},
     ...spec.roleId ? { role_id: spec.roleId } : previous?.role_id ? { role_id: previous.role_id } : {},
-    lifecycle_mode: spec.mode,
+    lifecycle_mode: spec.mode ?? previous?.lifecycle_mode ?? 'trial',
     ...run.snapshot.status ? { status: run.snapshot.status } : {},
     ...run.snapshot.result_revision ? { result_revision: run.snapshot.result_revision } : previous?.result_revision ? { result_revision: previous.result_revision } : {},
     ...run.snapshot.result_digest ? { result_digest: run.snapshot.result_digest } : previous?.result_digest ? { result_digest: previous.result_digest } : {},
@@ -632,7 +633,7 @@ export class A2AExecutor {
       title: ticket.title,
       input: {
         prompt: delegationPrompt(text, spec),
-        lifecycleMode: spec.mode,
+        ...spec.mode ? { lifecycleMode: spec.mode } : {},
         ...spec.roleId ? { roleId: spec.roleId } : {},
         ...directory?.startsWith('/') ? { cwd: directory } : {},
         ...spec.peerJobId ? { peerJobId: spec.peerJobId } : {},

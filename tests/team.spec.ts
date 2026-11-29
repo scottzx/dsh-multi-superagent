@@ -590,11 +590,24 @@ describe('scenario-driven gap discovery', () => {
     expect(qMsg.eventType).toBe('ticket.blocked')
     expect(qMsg.text).toContain('Question: Use local SQLite or HTTP token?')
     expect(qMsg.mentions).toEqual(['alice'])
+    expect(qMsg.text.startsWith(`[A2A trial ${trialTicket.id}]`)).toBe(true)
 
     // Formal mode delegation also attaches A2A spec cleanly while the task is still working.
     const formal = engine.delegateTeamWork('dev', aliceTask.id, 'Implement CRM sync', 'crm-formal', ['src/crm.ts'],
       { mode: 'formal', checks: ['pnpm test'] })
     expect(repo.tickets.get(formal.ticketId)!.mandate.basis).toMatchObject({ a2a: { mode: 'formal', checks: ['pnpm test'] } })
+
+    const implicit = engine.delegateTeamWork('dev', aliceTask.id, 'Look up the route', 'route-implicit', undefined,
+      { targetId: 'legacy:scott-mac-dsh' })
+    const implicitTicket = repo.tickets.get(implicit.ticketId)!
+    expect(implicitTicket.mandate.basis.via === 'team' ? implicitTicket.mandate.basis.a2a?.mode : 'missing').toBeUndefined()
+    const implicitInput = implicitTicket.inputs[0]
+    expect(implicitInput?.kind === 'text' ? implicitInput.text : '').not.toContain('A2A mode')
+    engine.assignmentDelegation(implicitTicket.id, implicitTicket.assignments[0]!.id, {
+      job_id: 'job-implicit', lifecycle_mode: 'formal', updated_at: '2026-09-23T00:00:09.000Z',
+    })
+    engine.report(implicitTicket.id, { state: 'waiting', summary: 'Gateway kept formal', question: 'Continue?' })
+    expect(engine.messages('dev').at(-1)!.text.startsWith(`[A2A formal ${implicitTicket.id}]`)).toBe(true)
 
     // Once delegator's task ends (idle), ready + proposals wakes delegator's Session via runner.wake('alice').
     engine.reportTeamTask(aliceTask.id, { state: 'done', summary: 'Trial handed off; awaiting worker result' })

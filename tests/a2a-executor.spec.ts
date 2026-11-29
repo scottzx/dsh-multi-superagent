@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { EXECUTION_STATUSES, GOVERNANCE_PROPOSAL_KINDS, LIFECYCLE_MODES as PROTOCOL_LIFECYCLE_MODES, PROTOCOL_VERSION, type ActorRef as GovernanceActorRef } from '@1agents/dreammate-network'
 import { Engine, MemoryRepositories, type A2ADelegationSpec, type Assignment, type Executor, type GovernanceActorRef as ExportedGovernanceActorRef, type Policy, type Ticket } from '../src/core/index.ts'
-import { A2AExecutor, A2A_GATEWAY_URL, HIGH_RISK, LIFECYCLE_MODES, continueClientRequestId, createLoopbackGateway, gatewayRun, jobBoundary, mapExecutionToReport, mirrorFrom, submitClientRequestId, toL0ExecutionStatus,
+import { A2AExecutor, A2A_GATEWAY_URL, HIGH_RISK, LIFECYCLE_MODES, continueClientRequestId, createLoopbackGateway, delegationOf, delegationPrompt, gatewayRun, jobBoundary, mapExecutionToReport, mirrorFrom, submitClientRequestId, toL0ExecutionStatus,
   type A2AExecutorHost, type A2AGatewayClient, type ExecutionSnapshot, type GatewayRun } from '../src/executor/a2a.ts'
 import { CompositeExecutor, selectExecutor, type ManagedExecutor } from '../src/executor/composite.ts'
 
@@ -129,6 +129,15 @@ describe('job id boundary', () => {
     expect(boundary(mirror({ lifecycle_mode: 'formal' }))).toEqual({ kind: 'submit' })
     expect(boundary(mirror({ role_id: 'reviewer' }))).toEqual({ kind: 'submit' })
   })
+  it('does not treat an omitted next.mode as a switch off an existing trial or formal job', () => {
+    const next = { roleId: 'architect' }
+    const continued = (lifecycle_mode: 'trial' | 'formal') =>
+      jobBoundary({ ticketId: 't1', live: true, next, previous: mirror({ lifecycle_mode }) })
+    expect(continued('trial')).toEqual({ kind: 'continue', jobId: 'job-old' })
+    expect(continued('formal')).toEqual({ kind: 'continue', jobId: 'job-old' })
+    expect(jobBoundary({ ticketId: 't1', live: true, next: { mode: 'formal', roleId: 'architect' }, previous: mirror({ lifecycle_mode: 'trial' }) }))
+      .toEqual({ kind: 'submit' })
+  })
   it('opens a replacement job after an accepted or completed result', () => {
     expect(boundary(mirror({ status: 'completed', review_status: 'accepted', result_revision: 'rev-1', result_digest: 'dig-1' }))).toEqual({
       kind: 'submit', replacesJobRef: { sourceId: 't1', jobId: 'job-old' } })
@@ -228,6 +237,40 @@ describe('loopback gateway', () => {
     expect(moved.result_revision).toBe('result-2')
     expect(moved.result_digest).toBe('dig-2')
     expect(moved.review_status).toBeUndefined()
+  })
+})
+
+describe('implicit lifecycle mode', () => {
+  it('omits input.lifecycleMode when the spec names none and falls back to trial without a gateway mirror', async () => {
+    const gateway: A2AGatewayClient = { execution_submit: vi.fn(async () => run()), execution_continue: vi.fn(), execution_get: vi.fn(), execution_cancel: vi.fn(async () => {}) }
+    const box = harness(gateway)
+    const stored = await launch(box, ticket({ mandate: teamMandate({ targetId: 'legacy:scott-mac-dsh', roleId: 'architect' }) }))
+    const submitted = (gateway.execution_submit as ReturnType<typeof vi.fn>).mock.calls[0]![0] as { input: { lifecycleMode?: string; prompt: string } }
+    expect(submitted.input).not.toHaveProperty('lifecycleMode')
+    expect(submitted.input.prompt).not.toContain('A2A mode')
+    expect(submitted.input.prompt).toContain('A2A role: architect')
+    expect(stored.assignments[0]!.delegation).toMatchObject({ lifecycle_mode: 'trial', role_id: 'architect', target_id: 'legacy:scott-mac-dsh' })
+    expect(delegationOf(stored, () => undefined).mode).toBeUndefined()
+    expect(delegationPrompt('do the work', {})).not.toContain('A2A mode')
+    expect(delegationPrompt('do the work', { mode: 'trial' })).toContain('A2A mode: trial')
+    expect(delegationPrompt('do the work', { mode: 'formal' })).toContain('A2A mode: formal')
+    expect(mirrorFrom('job-1', 'attempt-1', run(), { targetId: 'legacy:scott-mac-dsh' }, at).lifecycle_mode).toBe('trial')
+    expect(mirrorFrom('job-1', 'attempt-1', run(), { targetId: 'legacy:scott-mac-dsh' }, at, mirror({ lifecycle_mode: 'formal' })).lifecycle_mode).toBe('formal')
+    expect(mirrorFrom('job-1', 'attempt-1', run(), { mode: 'formal' }, at, mirror({ lifecycle_mode: 'trial' })).lifecycle_mode).toBe('formal')
+    expect(mirrorFrom('job-1', 'attempt-1', run({ delegationMirror: { job_id: 'job-1', updated_at: at, lifecycle_mode: 'formal' } }), {}, at).lifecycle_mode).toBe('formal')
+  })
+  it('still forwards an explicit trial or formal lifecycleMode', async () => {
+    const gateway: A2AGatewayClient = { execution_submit: vi.fn(async () => run()), execution_continue: vi.fn(), execution_get: vi.fn(), execution_cancel: vi.fn(async () => {}) }
+    const box = harness(gateway)
+    const sent = () => (gateway.execution_submit as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as { input: { lifecycleMode?: string; prompt: string } }
+    await launch(box, ticket({ id: 't-trial', mandate: teamMandate({ mode: 'trial', targetId: 'legacy:scott-mac-dsh' }) }))
+    expect(sent().input.lifecycleMode).toBe('trial')
+    expect(sent().input.prompt).toContain('A2A mode: trial')
+    expect(box.repo.tickets.get('t-trial')!.assignments[0]!.delegation?.lifecycle_mode).toBe('trial')
+    await launch(box, ticket({ id: 't-formal', mandate: teamMandate({ mode: 'formal', targetId: 'legacy:scott-mac-dsh' }) }))
+    expect(sent().input.lifecycleMode).toBe('formal')
+    expect(sent().input.prompt).toContain('A2A mode: formal')
+    expect(box.repo.tickets.get('t-formal')!.assignments[0]!.delegation?.lifecycle_mode).toBe('formal')
   })
 })
 

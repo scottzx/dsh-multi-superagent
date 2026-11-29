@@ -1,7 +1,6 @@
 /** Team tools: the lead proposes, dispatches and closes a division; a specialist reports, talks and delegates. */
 import { z } from 'zod'
 import { ALICE_ID, ALL_HANDS_ID, UserError, superagentActive, type EngineForLead, type EngineForSpecialist, type Superagent } from '../../core/index.ts'
-import { LIFECYCLE_MODES } from '../../executor/a2a.ts'
 import type { Store } from '../store.ts'
 import { tool, type Tool } from './tool.ts'
 
@@ -197,7 +196,6 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
         text: z.string().trim().min(1).max(4000),
         name: z.string().trim().min(1).max(160).describe('A short English worktree name for the worker.'),
         outputs: z.array(z.string().trim().min(1).max(500)).max(32).optional(),
-        mode: z.enum(LIFECYCLE_MODES).optional().describe('A2A execution mode: trial (explore standards) or formal (deliver under established standards).'),
         target_id: MemberSchema.optional().describe('Optional ACP/A2A target worker identifier.'),
         role_id: MemberSchema.optional().describe('Optional ACP/A2A role identifier.'),
         checks: z.array(z.string().trim().min(1).max(500)).max(32).optional().describe('Optional acceptance checks for the delegated ticket.'),
@@ -208,9 +206,8 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
           .describe('Absolute working directory override for an A2A delegation. It does not by itself route the Ticket to A2A. Omit it to inherit your project directory.'),
       }).strict(),
       execute: async args => {
-        const a2a = args.mode || args.target_id || args.role_id || args.checks?.length || args.peer_job_id || args.replaces_job_id || args.case_id || superagent.acpRoleId
+        const a2a = args.target_id || args.role_id || args.checks?.length || args.peer_job_id || args.replaces_job_id || args.case_id || superagent.acpRoleId
           ? {
-              mode: args.mode ?? ('formal' as const),
               ...args.target_id ? { targetId: args.target_id } : {},
               ...args.role_id ? { roleId: args.role_id } : {},
               ...args.checks?.length ? { checks: args.checks } : {},

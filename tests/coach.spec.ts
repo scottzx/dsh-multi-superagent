@@ -605,17 +605,35 @@ describe('direct delegation without a task', () => {
     expect(delegate.schema.safeParse({ team_id: 'g', text: 'Look up the route', name: 'route-research' }).success).toBe(true)
     expect(delegate.schema.safeParse({ team_id: 'g', text: 'Look up the route', name: 'route-research', cwd: 'relative' }).success).toBe(false)
     expect(delegate.schema.safeParse({ team_id: 'g', text: 'Look up the route', name: 'route-research', cwd: '/srv/pm' }).success).toBe(true)
-    const fromTool = await delegate.execute({ team_id: 'g', text: 'Look up the route', name: 'route-research', cwd: '/srv/pm' }, new AbortController().signal) as { ticket_id: string; a2a: { cwd: string; mode: string } }
-    expect(repo.tickets.get(fromTool.ticket_id)!.mandate.basis).toMatchObject({ task: 'direct:pm', delegator: 'pm', a2a: { cwd: '/srv/pm', mode: 'formal' } })
+    const fromTool = await delegate.execute({ team_id: 'g', text: 'Look up the route', name: 'route-research', cwd: '/srv/pm' }, new AbortController().signal) as { ticket_id: string; a2a: { cwd: string; mode?: string } }
+    expect(repo.tickets.get(fromTool.ticket_id)!.mandate.basis).toMatchObject({ task: 'direct:pm', delegator: 'pm', a2a: { cwd: '/srv/pm' } })
     expect(fromTool.a2a.cwd).toBe('/srv/pm')
+    expect(fromTool.a2a.mode).toBeUndefined()
+    const fromBasis = repo.tickets.get(fromTool.ticket_id)!.mandate.basis
+    expect(fromBasis.via === 'team' ? fromBasis.a2a?.mode : 'routed').toBeUndefined()
     engine.addSuperagent({ id: 'plain', name: 'Plain', role: 'specialist', createdAt: '' })
     engine.addTeamMember('g', 'lead', 'plain')
     const plain = superagentTools({ engine, store: repo, superagent: engine.superagent('plain')! }).find(tool => tool.name === 'superagent_delegate')!
     const cwdOnly = await plain.execute({ team_id: 'g', text: 'Stay local', name: 'stay-local', cwd: '/srv/plain' }, new AbortController().signal) as { ticket_id: string }
     const cwdBasis = repo.tickets.get(cwdOnly.ticket_id)!.mandate.basis
     expect(cwdBasis.via === 'team' ? cwdBasis.a2a : 'routed').toBeUndefined()
-    const trial = await plain.execute({ team_id: 'g', text: 'Try it', name: 'try-it', mode: 'trial', cwd: '/srv/plain' }, new AbortController().signal) as { ticket_id: string }
-    expect(repo.tickets.get(trial.ticket_id)!.mandate.basis).toMatchObject({ a2a: { mode: 'trial', cwd: '/srv/plain' } })
+    const routed = await plain.execute({ team_id: 'g', text: 'Try it', name: 'try-it', role_id: 'architect', cwd: '/srv/plain' }, new AbortController().signal) as { ticket_id: string }
+    const routedBasis = repo.tickets.get(routed.ticket_id)!.mandate.basis
+    expect(routedBasis).toMatchObject({ a2a: { roleId: 'architect', cwd: '/srv/plain' } })
+    expect(routedBasis.via === 'team' ? routedBasis.a2a?.mode : 'routed').toBeUndefined()
+    expect(plain.schema.safeParse({ team_id: 'g', text: 'Try it', name: 'try-it', mode: 'formal' }).success).toBe(false)
+    expect(plain.schema.safeParse({ team_id: 'g', text: 'Try it', name: 'try-it', mode: 'trial' }).success).toBe(false)
+    expect(plain.schema.safeParse({ team_id: 'g', text: 'Try it', name: 'try-it', target_id: 'legacy:scott-mac-dsh' }).success).toBe(true)
+    const implicit = await plain.execute({ team_id: 'g', text: 'Ship the sidebar lookup', name: 'sidebar-target', target_id: 'legacy:scott-mac-dsh' }, new AbortController().signal) as { ticket_id: string; a2a?: { mode?: string; targetId?: string } }
+    const implicitTicket = repo.tickets.get(implicit.ticket_id)!
+    const implicitBasis = implicitTicket.mandate.basis
+    expect(implicit.a2a).toEqual({ targetId: 'legacy:scott-mac-dsh' })
+    expect(implicitBasis.via === 'team' ? implicitBasis.a2a : undefined).toEqual({ targetId: 'legacy:scott-mac-dsh' })
+    expect(implicitBasis.via === 'team' ? implicitBasis.a2a?.mode : 'routed').toBeUndefined()
+    const implicitInput = implicitTicket.inputs[0]
+    expect(implicitInput?.kind === 'text' ? implicitInput.text : '').not.toContain('A2A mode')
+    engine.report(implicit.ticket_id, { state: 'blocked', summary: 'Need a store', question: 'Which store?' })
+    expect(engine.messages('g').at(-1)!.text.startsWith(`[A2A ${implicit.ticket_id}]`)).toBe(true)
     engine.updateSuperagent('pm', { disabled: { at: '2026-09-23T00:00:00.000Z', by: 'panel' } })
     expect(() => engine.delegateTeamWork('g', undefined, 'again', 'again', undefined, undefined, 'pm')).toThrow(UserError)
     expect(() => engine.delegateTeamWork('g', undefined, 'again', 'again')).toThrow(UserError)

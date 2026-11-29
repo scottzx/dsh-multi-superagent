@@ -724,7 +724,7 @@ export class Teams extends EnginePart {
     }
     const declared = outputs?.length ? [...outputs] : a2a?.outputs?.length ? [...a2a.outputs] : undefined
     const spec: A2ADelegationSpec | undefined = a2a ? {
-      mode: a2a.mode,
+      ...(a2a.mode ? { mode: a2a.mode } : {}),
       ...(a2a.targetId ? { targetId: a2a.targetId } : {}),
       ...(a2a.roleId ? { roleId: a2a.roleId } : {}),
       ...(a2a.checks?.length ? { checks: [...a2a.checks] } : {}),
@@ -772,7 +772,9 @@ export class Teams extends EnginePart {
       const member = this.superagent(id)
       return !!member && member.role !== 'human' && team.memberIds.includes(id) && superagentActive(member)
     })
-    const lines = [`[${basis.a2a?.mode ? `A2A ${basis.a2a.mode}` : 'Ticket'} ${ticket.id}] ${report.state}: ${report.summary}`]
+    const lifecycleMode = latestAssignment(ticket)?.delegation?.lifecycle_mode ?? basis.a2a?.mode
+    const label = basis.a2a ? (lifecycleMode ? `A2A ${lifecycleMode}` : 'A2A') : 'Ticket'
+    const lines = [`[${label} ${ticket.id}] ${report.state}: ${report.summary}`]
     if (report.question) lines.push(`Question: ${report.question}`)
     if (report.proposals?.length) {
       lines.push(`Proposals (${report.proposals.length}):`)

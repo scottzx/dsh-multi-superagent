@@ -69,7 +69,7 @@ export class Tickets extends EnginePart {
     const a2a = delegation.a2a
     const meta: string[] = []
     if (a2a) {
-      meta.push(`A2A mode: ${a2a.mode}`)
+      if (a2a.mode) meta.push(`A2A mode: ${a2a.mode}`)
       if (a2a.targetId) meta.push(`A2A target: ${a2a.targetId}`)
       if (a2a.roleId) meta.push(`A2A role: ${a2a.roleId}`)
       if (a2a.checks?.length) meta.push(`Checks:\n${a2a.checks.join('\n')}`)

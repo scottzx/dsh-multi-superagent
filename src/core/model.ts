@@ -147,11 +147,14 @@ export interface A2ATicketProposal {
 
 /**
  * A2A delegation parameters attached to a team mandate and its first Ticket Input.
- * `mode` is the L0 {@link LifecycleMode}. `peerJobId`, `replacesJobId` and `caseId` are optional caller hints the
- * A2A executor forwards when it opens a job; they are not a second status vocabulary.
+ * `mode` is an implicit L0 {@link LifecycleMode}. Omit it so the gateway inherits the target or role's published
+ * channel (an online formal target stays formal; a trial-channel target stays trial). A first ad-hoc dispatch
+ * defaults to trial and must not hard-code formal. `peerJobId`, `replacesJobId` and `caseId` are optional caller
+ * hints the A2A executor forwards when it opens a job; they are not a second status vocabulary.
  */
 export interface A2ADelegationSpec {
-  mode: LifecycleMode
+  /** Implicit lifecycle tier. Omit it to inherit the target's published channel; a first ad-hoc dispatch defaults to trial. */
+  mode?: LifecycleMode
   targetId?: string
   roleId?: string
   checks?: string[]
@@ -179,7 +182,7 @@ export type TeamMandateBasis = Received & {
   direct?: true
   /** The team member who initiated the delegation, if different from or more specific than `lead`. */
   delegator?: string
-  /** A2A mode, target/role hints, and acceptance checks for this delegation. */
+  /** Optional implicit lifecycle tier, target/role hints, and acceptance checks for this delegation. */
   a2a?: A2ADelegationSpec
 }
 
