@@ -2,7 +2,7 @@
  * Standing companion Session for a specialist that set `companionRoleId`.
  * The Session is a real DSH Session the person opens from the sidebar. It is not a Superagent and it is not in all-hands.
  */
-import { clashesWithCompanion, superagentActive, superagentWorkspace, type Superagent } from '../core/index.ts'
+import { clashesWithCompanion, superagentActive, superagentRoleDirectory, type Superagent } from '../core/index.ts'
 
 export { clashesWithCompanion }
 
@@ -31,7 +31,7 @@ export interface CompanionSessions {
 export async function ensureCompanionSession(pm: Superagent, sessions: CompanionSessions, stateDir: string): Promise<string | undefined> {
   if (pm.role === 'human' || !superagentActive(pm) || !pm.companionRoleId?.trim()) return undefined
   const id = companionSessionId(pm.id)
-  await sessions.ensure(id, superagentWorkspace(pm, stateDir), `${pm.name} companion`, 'companion')
+  await sessions.ensure(id, superagentRoleDirectory(pm, stateDir), `${pm.name} companion`, 'companion')
   return id
 }
 

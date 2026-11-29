@@ -1,6 +1,6 @@
 import { Context } from '@deepseek-ai/cordis'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { join } from 'node:path'
@@ -9,6 +9,7 @@ import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
 import { jobRegistry } from './fixtures/host.ts'
+import { workingDirectoryFake } from './fixtures/working-directory.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions } from '../src/executor/dsh.ts'
 import { masterPrompt } from '../src/app/context.ts'
@@ -75,6 +76,8 @@ async function receive(trigger: Trigger, target = runtime) {
   return result
 }
 let services: Record<string, unknown>
+/** The working directory of each Session, and every change to it. */
+let workingDirectory: ReturnType<typeof workingDirectoryFake>
 /** DSH's job registry the Runtime's Executor reads its workers' shell jobs from. */
 let jobs: ReturnType<typeof jobRegistry>
 /** What worker commands of the startup checks print, by argv; an Error makes the command fail with its message. */
@@ -160,8 +163,10 @@ beforeEach(async () => {
   restricts = new Map()
   deliveries = vi.fn()
   controller = {
-    create: vi.fn(async ({ sessionId, agentPreset }) => {
+    create: vi.fn(async ({ sessionId, agentPreset, workspaceId }: { sessionId: string; agentPreset: string; workspaceId: string }) => {
       if (agents.has(sessionId)) return
+      // A Session starts in the workspace it was created for, as DSH does.
+      workingDirectory.current.set(sessionId, workspaceId)
       const agentCtx = new Context()
       const preset = {}
       const inherited = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
@@ -203,7 +208,8 @@ beforeEach(async () => {
     inspect: vi.fn(async () => ({ events: [] })),
   }
   jobs = jobRegistry()
-  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }, jobs: jobs.service }
+  workingDirectory = workingDirectoryFake()
+  services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, workingDirectory, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }, jobs: jobs.service }
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [AGENT(), OTHER(), BOT()]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
   const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store); store.close()
@@ -1777,4 +1783,42 @@ it('eagerly provisions specialist Sessions on startup and on creation, and falls
   await runTool(runtime.masterId, 'lead_team_create_superagent', { id: 'qa', name: 'QA' })
   expect(agents.has('superagent-qa')).toBe(true)
   expect(controller.rename).toHaveBeenCalledWith({ sessionId: 'superagent-qa', title: 'QA' })
+})
+
+it('runs a specialist in its own role directory, and moves a live Session that still runs elsewhere', async () => {
+  const project = join(directory, 'projects', 'copy')
+  mkdirSync(project, { recursive: true })
+  writeFileSync(join(project, 'AGENTS.md'), '# The project rules\n')
+  const post = async (path: string, body: unknown) => {
+    let status = 0, text = ''
+    const req = { method: 'POST', url: `/orchestrator/api/${path}`, headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' },
+      async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(body)) } }
+    await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
+    return { status, body: JSON.parse(text) }
+  }
+  // A specialist bound to a project still runs in its own role directory, so it never reads the project's rules.
+  await post('superagents', { id: 'design', name: 'Design', directory: project })
+  const role = join(directory, '.agents', 'role', 'design')
+  expect(workingDirectory.current.get('superagent-design')).toBe(role)
+  expect(existsSync(join(role, 'AGENTS.md'))).toBe(false)
+  expect(runtime.store.team.superagents.get('design')?.directory).toBe(project)
+
+  // A Session that still runs in the old directory is moved, so its next request reads the role directory's brief.
+  workingDirectory.current.set('superagent-design', join(directory, 'superagents', 'design'))
+  const next = await restart()
+  await next.ready
+  expect(workingDirectory.moves).toContainEqual({ agentId: 'superagent-design', path: role })
+  expect(workingDirectory.current.get('superagent-design')).toBe(role)
+})
+
+it('clears a directory that was a specialist\'s own directory, so it is not read as a project', async () => {
+  runtime.store.team.superagents.save({ ...runtime.store.team.superagents.get('alice')!, directory: join(directory, 'specialists', 'alice') })
+  runtime.store.team.superagents.save({ id: 'writer', name: 'Writer', role: 'specialist', createdAt: '', directory: join(directory, 'superagents', 'writer') })
+  runtime.store.team.superagents.save({ id: 'editor', name: 'Editor', role: 'specialist', createdAt: '', directory: join(directory, 'projects', 'site') })
+  const next = await restart()
+  await next.ready
+  expect(next.store.team.superagents.get('alice')?.directory).toBeUndefined()
+  expect(next.store.team.superagents.get('writer')?.directory).toBeUndefined()
+  // A project the specialist really owns stays.
+  expect(next.store.team.superagents.get('editor')?.directory).toBe(join(directory, 'projects', 'site'))
 })

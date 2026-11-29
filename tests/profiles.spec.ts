@@ -1,5 +1,5 @@
-// A superagent's own files: its directory, its AGENTS.md, and the skills it can read.
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+// A superagent's own files: its role directory, its AGENTS.md, and the skills it can read.
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, expect, it } from 'vitest'
@@ -13,17 +13,29 @@ afterEach(() => { rmSync(stateDir, { recursive: true, force: true }) })
 const member = (fields: Partial<Superagent> = {}): Superagent =>
   ({ id: 'writer', name: 'Writer', role: 'specialist', createdAt: '', ...fields })
 
-it('gives each unbound superagent its own directory, so each has its own AGENTS.md', () => {
+/** The directory a specialist's Session runs in. */
+const role = (id: string): string => join(stateDir, '.agents', 'role', id)
+
+it('gives each superagent its own role directory, so each has its own AGENTS.md', () => {
   const profiles = new Profiles(stateDir)
   const one = profiles.read(member())
   const two = profiles.read(member({ id: 'researcher', name: 'Researcher' }))
-  expect(one.directory).toBe(join(stateDir, 'superagents', 'writer'))
-  expect(two.directory).toBe(join(stateDir, 'superagents', 'researcher'))
+  expect(one.directory).toBe(role('writer'))
+  expect(two.directory).toBe(role('researcher'))
   // The directory is created on read, so its AGENTS.md can be written straight away.
   expect(one.agentsMd).toBeNull()
-  // A bound directory wins over the per-member default.
-  const bound = profiles.read(member({ directory: join(stateDir, 'checkout') }))
-  expect(bound.directory).toBe(join(stateDir, 'checkout'))
+})
+
+it('keeps the bound project out of the directory the Session runs in', () => {
+  const profiles = new Profiles(stateDir)
+  const project = join(stateDir, 'checkout')
+  mkdirSync(project, { recursive: true })
+  writeFileSync(join(project, 'AGENTS.md'), '# The project rules\n')
+  const profile = profiles.read(member({ directory: project }))
+  // The project it is responsible for is not where its Session works: it never reads the project's rules.
+  expect(profile.directory).toBe(role('writer'))
+  expect(profile.agentsMd).toBeNull()
+  expect(existsSync(join(role('writer'), 'AGENTS.md'))).toBe(false)
 })
 
 it('writes and reads AGENTS.md as the file DSH injects from the working directory', () => {
@@ -31,7 +43,7 @@ it('writes and reads AGENTS.md as the file DSH injects from the working director
   const first = profiles.read(member())
   const written = profiles.writeAgentsMd(member(), { content: '# Writer\n\nYou write the copy.', baseMtime: first.agentsMd?.mtime ?? 0 })
   expect(written.agentsMd?.content).toBe('# Writer\n\nYou write the copy.')
-  expect(readFileSync(join(stateDir, 'superagents', 'writer', 'AGENTS.md'), 'utf8')).toBe('# Writer\n\nYou write the copy.')
+  expect(readFileSync(join(role('writer'), 'AGENTS.md'), 'utf8')).toBe('# Writer\n\nYou write the copy.')
   // Reading it back sees the same text, which is what the next request injects.
   expect(profiles.read(member()).agentsMd?.content).toBe('# Writer\n\nYou write the copy.')
 })
@@ -45,7 +57,7 @@ it('refuses a save over a change it did not see, so an edit is never silently lo
   const current = profiles.read(member()).agentsMd!.mtime
   if (current === stale) {
     // A coarse filesystem clock can leave the mtime equal; touch it forward so the conflict is still exercised.
-    writeFileSync(join(stateDir, 'superagents', 'writer', 'AGENTS.md'), 'other')
+    writeFileSync(join(role('writer'), 'AGENTS.md'), 'other')
     const touched = profiles.read(member()).agentsMd!.mtime + 1
     expect(() => profiles.writeAgentsMd(member(), { content: 'mine', baseMtime: touched - 2 })).toThrow(AgentsMdConflict)
   } else {
@@ -62,7 +74,7 @@ it('refuses a brief larger than the limit', () => {
 it('lists the skills a superagent can read: bound, the deployment\'s own, and its directory\'s', () => {
   const shipped = join(stateDir, 'shipped-skill.md')
   writeFileSync(shipped, '---\nname: feishu\ndescription: Work with Feishu\n---\n\nBody')
-  const local = join(stateDir, 'superagents', 'writer', '.agents', 'skills', 'house-style')
+  const local = join(role('writer'), '.agents', 'skills', 'house-style')
   mkdirSync(local, { recursive: true })
   writeFileSync(join(local, 'SKILL.md'), '---\nname: house-style\ndescription: The house voice\n---\n\nBody')
   const profiles = new Profiles(stateDir, () => [{ name: 'feishu', description: 'Work with Feishu', source: 'deployment', path: shipped }])
@@ -86,4 +98,43 @@ it('seeds AGENTS.md from a persona once, and never overwrites a brief a person a
     { content: '# Writer\n\nA brief a person wrote.', baseMtime: seeded.agentsMd!.mtime })
   // The persona is only a seed: reading again keeps the person's brief rather than restoring the persona.
   expect(profiles.read(member({ persona: 'A different persona.' })).agentsMd?.content).toBe('# Writer\n\nA brief a person wrote.')
+})
+
+it('carries the brief of the directory the specialist used before over, exactly once', () => {
+  const legacy = join(stateDir, 'superagents', 'writer')
+  mkdirSync(legacy, { recursive: true })
+  writeFileSync(join(legacy, 'AGENTS.md'), '# Writer\n\nThe old brief.\n')
+  const profiles = new Profiles(stateDir)
+  expect(profiles.read(member()).agentsMd?.content).toBe('# Writer\n\nThe old brief.\n')
+  // A later change in the old directory does not overwrite the brief the role directory now holds.
+  writeFileSync(join(legacy, 'AGENTS.md'), '# Writer\n\nA newer old brief.\n')
+  expect(profiles.read(member()).agentsMd?.content).toBe('# Writer\n\nThe old brief.\n')
+})
+
+it('carries Alice\'s brief over from her own old directory', () => {
+  const legacy = join(stateDir, 'specialists', 'alice')
+  mkdirSync(legacy, { recursive: true })
+  writeFileSync(join(legacy, 'AGENTS.md'), '# Alice\n\nAlice\'s brief.\n')
+  const profiles = new Profiles(stateDir)
+  expect(profiles.read(member({ id: 'alice', name: 'Alice' })).agentsMd?.content).toBe('# Alice\n\nAlice\'s brief.\n')
+})
+
+it('does not carry a project AGENTS.md over: those are the project\'s rules', () => {
+  const project = join(stateDir, 'checkout')
+  mkdirSync(project, { recursive: true })
+  writeFileSync(join(project, 'AGENTS.md'), '# The project rules\n')
+  const profiles = new Profiles(stateDir)
+  const profile = profiles.read(member({ directory: project }))
+  expect(profile.agentsMd).toBeNull()
+  expect(profile.directory).toBe(role('writer'))
+})
+
+it('carries the specialist\'s own skills over when the role directory has none', () => {
+  const legacy = join(stateDir, 'superagents', 'writer', '.agents', 'skills', 'house-style')
+  mkdirSync(legacy, { recursive: true })
+  writeFileSync(join(legacy, 'SKILL.md'), '---\nname: house-style\ndescription: The house voice\n---\n\nBody')
+  const profiles = new Profiles(stateDir)
+  const profile = profiles.read(member())
+  expect(profile.skills.map(skill => skill.name)).toContain('house-style')
+  expect(profile.skills.find(skill => skill.name === 'house-style')?.source).toBe('directory')
 })

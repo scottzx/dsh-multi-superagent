@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { Engine, ALL_HANDS_ID, HUMAN_ID, MemoryRepositories, TEAM_BOT_LIMIT, TEAM_HOP_LIMIT, UserError, inCycle, superagentWorkspace,
+import { Engine, ALL_HANDS_ID, HUMAN_ID, MemoryRepositories, TEAM_BOT_LIMIT, TEAM_HOP_LIMIT, UserError, inCycle, superagentRoleDirectory,
   type Assessor, type EngineOptions, type Executor, type OutboundMessage, type Policy, type SuperagentRunner, type Team, type TeamTask } from '../src/core/index.ts'
 import { SuperagentRunnerImpl, type SuperagentRunnerHost } from '../src/executor/dsh.ts'
 
@@ -38,18 +38,19 @@ describe('the team of superagents', () => {
     expect(engine.addTeam({ id: 'd', name: 'd', kind: 'direct', memberIds: ['a', 'lead'], createdAt: '' }).kind).toBe('direct')
   })
 
-  it('binds a superagent to its own project directory and falls back to the state directory', () => {
+  it('keeps a superagent\'s own directory apart from the project it is responsible for', () => {
     const { engine } = harness()
     engine.addSuperagent({ id: 'lead', name: 'Lead', role: 'specialist', createdAt: '' })
     engine.addSuperagent({ id: 'a', name: 'A', role: 'specialist', directory: '/srv/copy', createdAt: '' })
     engine.addSuperagent({ id: 'b', name: 'B', role: 'specialist', createdAt: '' })
     expect(engine.superagent('a')?.directory).toBe('/srv/copy')
-    // A bound directory wins; an absent or blank one falls back to the state directory.
-    expect(superagentWorkspace(engine.superagent('a'), '/state')).toBe('/srv/copy')
-    // An unbound superagent gets its own directory under the state directory, so its AGENTS.md is its own.
-    expect(superagentWorkspace(engine.superagent('b'), '/state')).toBe('/state/superagents/b')
-    expect(superagentWorkspace({ id: 'x', name: 'X', role: 'specialist', directory: '   ', createdAt: '' }, '/state')).toBe('/state/superagents/x')
-    expect(superagentWorkspace(undefined, '/state')).toBe('/state')
+    // The bound project is not the working directory: every specialist works in its own role directory, so it never reads the
+    // project's AGENTS.md.
+    expect(superagentRoleDirectory(engine.superagent('a'), '/state')).toBe('/state/.agents/role/a')
+    expect(superagentRoleDirectory(engine.superagent('b'), '/state')).toBe('/state/.agents/role/b')
+    expect(superagentRoleDirectory({ id: 'x', name: 'X', role: 'specialist', directory: '   ', createdAt: '' }, '/state')).toBe('/state/.agents/role/x')
+    // Bob's main Session has no role directory of its own; it works in the state directory.
+    expect(superagentRoleDirectory(undefined, '/state')).toBe('/state')
   })
 
   it('dispatches a division, starts ready tasks, and marks the rest waiting', () => {
@@ -299,7 +300,9 @@ describe('the team of superagents', () => {
   it('starts with Alice as the all-hands owner and keeps Bob out of the group', () => {
     const { engine } = harness()
     engine.ensureHuman()
-    expect(engine.ensureAlice('/state/alice')).toMatchObject({ id: 'alice', name: 'Alice', builtin: true, directory: '/state/alice' })
+    // Alice carries no directory: a directory names the project she is responsible for, and she has none.
+    expect(engine.ensureAlice()).toMatchObject({ id: 'alice', name: 'Alice', builtin: true })
+    expect(engine.superagent('alice')?.directory).toBeUndefined()
     expect(engine.team(ALL_HANDS_ID)?.leadId).toBe('alice')
     expect(engine.team(ALL_HANDS_ID)?.memberIds).toEqual(['alice', HUMAN_ID])
     engine.addSuperagent({ id: 'a', name: 'A', role: 'specialist', createdAt: '' })

@@ -3,9 +3,9 @@
  * skills it can read. The profile is what makes a superagent a person with a standing brief rather than a prompt string: the
  * brief is a file the person can read and edit, and the next request uses it.
  */
-import { existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
+import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { superagentWorkspace, type Superagent } from '../core/index.ts'
+import { legacySuperagentDirectories, superagentRoleDirectory, type Superagent } from '../core/index.ts'
 
 /** The most `AGENTS.md` may hold; a brief longer than this is a document, not a briefing. */
 export const AGENTS_MD_LIMIT = 64 * 1024
@@ -44,25 +44,26 @@ const splitFrontMatter = (text: string): { name?: string; description?: string }
 }
 
 /**
- * Reads and writes a superagent's profile. The directory comes from the same rule the Session uses, so the file this edits is
- * the file DSH injects: a bound project directory when the lead bound one, its own directory under the state directory when not.
+ * Reads and writes a superagent's profile. The directory is the role directory its Session runs in, so the file this edits is
+ * the file DSH injects: `<stateDir>/.agents/role/<id>`, never the project the specialist is responsible for.
  */
 export class Profiles {
   /**
-   * @param stateDir The deployment's state directory, the fallback workspace and the root of each unbound superagent's directory.
+   * @param stateDir The deployment's state directory, the root of each superagent's role directory.
    * @param skills The deployment's own skills, by name, read-only here.
    */
   constructor(private readonly stateDir: string, private readonly skills: () => SkillRow[] = () => []) {}
 
   /** The directory a superagent runs in, created when missing so its `AGENTS.md` can be written. */
   workspace(superagent: Superagent): string {
-    const directory = superagentWorkspace(superagent, this.stateDir)
+    const directory = superagentRoleDirectory(superagent, this.stateDir)
     if (!existsSync(directory)) mkdirSync(directory, { recursive: true })
     return directory
   }
   /** A superagent's profile: its directory, its `AGENTS.md` if it has one, and the skills it can read. */
   read(superagent: Superagent): ProfileView {
     const directory = this.workspace(superagent)
+    this.carryOver(superagent, directory)
     const path = join(directory, AGENTS_MD)
     // A persona registered before AGENTS.md existed is the brief: seed the file once, so the panel edits the same text DSH
     // injects, and a later edit of the file is never overwritten by the old persona.
@@ -71,6 +72,32 @@ export class Profiles {
       ? { path, content: readFileSync(path, 'utf8'), mtime: Math.round(statSync(path).mtimeMs) }
       : null
     return { id: superagent.id, name: superagent.name, directory, agentsMd, skills: this.skillsOf(superagent, directory) }
+  }
+  /**
+   * Move the specialist's own files over from the directory it used before the role directory existed. Only its own brief and
+   * skills move: an `AGENTS.md` in the bound project directory is that project's rules, and the specialist must not read them.
+   * The copy happens only while the role directory has none, so it repeats safely on every startup.
+   */
+  private carryOver(superagent: Superagent, directory: string): void {
+    const legacy = legacySuperagentDirectories(superagent.id, this.stateDir)
+    const path = join(directory, AGENTS_MD)
+    if (!existsSync(path)) {
+      for (const old of legacy) {
+        const source = join(old, AGENTS_MD)
+        if (!existsSync(source)) continue
+        copyFileSync(source, path)
+        break
+      }
+    }
+    const skills = join(directory, '.agents', 'skills')
+    if (existsSync(skills)) return
+    for (const old of legacy) {
+      const source = join(old, '.agents', 'skills')
+      if (!existsSync(source)) continue
+      mkdirSync(join(directory, '.agents'), { recursive: true })
+      cpSync(source, skills, { recursive: true })
+      break
+    }
   }
   /**
    * Write a superagent's `AGENTS.md`. An empty body deletes nothing: it writes an empty brief, which is what a person clearing

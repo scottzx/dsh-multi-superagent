@@ -299,7 +299,7 @@ describe('A2A executor', () => {
     expect(gateway.execution_continue).not.toHaveBeenCalled()
     expect(stored.assignments[0]!.report).toBeUndefined()
   })
-  it('fills input.cwd from the delegator directory when the ticket has none, and lets spec.cwd override it', async () => {
+  it('fills input.cwd from the project the delegator is responsible for when the ticket has none, and lets spec.cwd override it', async () => {
     const gateway: A2AGatewayClient = { execution_submit: vi.fn(async () => run()), execution_continue: vi.fn(), execution_get: vi.fn(), execution_cancel: vi.fn(async () => {}) }
     const box = harness(gateway, {}, 'legacy:scott-mac-dsh', { directories: { alice: '/srv/alice' } })
     const submitted = () => (gateway.execution_submit as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as { input: { cwd?: string } }

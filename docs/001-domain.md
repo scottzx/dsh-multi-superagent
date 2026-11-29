@@ -97,6 +97,7 @@ A reference list of the terms this and the later documents use, with their Chine
 | Fan-out | 扇出 | Delivering Triggers of a subscribed Thread to a Ticket as context |
 | Executor | 执行器 | The port that runs Assignments: one Executor Session and one directory per Ticket |
 | Execution environment | 执行环境 | Where Executor Sessions and the prepare command run: variables that the Executor and the Sources register, each with a key, a value and a description |
+| Role directory | 专家目录 | The directory a superagent's Session runs in, `<stateDir>/.agents/role/<id>`, holding the `AGENTS.md` DSH injects into every request. It is never the project the superagent is responsible for |
 | Report | 报告 | The state an Assignment reports to its Ticket |
 | Attention | 待人工决定 | A question on a Ticket that waits for a person's answer |
 | Disposition | 去向 | The record of a Trigger being filtered, evaluated or fanned out |

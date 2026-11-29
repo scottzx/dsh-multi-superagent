@@ -334,6 +334,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
 | `src/app/sessions.ts` | Sessions |
+| `src/app/missing-tool-recovery.ts` | `MissingToolRecovery`: bounded corrections (at most two consecutive) when a gateway replaces a missing tool call with its plain-text stop |
 | `src/app/companion.ts` | Companion session ids and the standing norms Session for a specialist that set `companionRoleId`; it is not a superagent and it is not in all-hands |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
@@ -396,7 +397,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/presence.ts` | The status a roster row shows (idle, asking, working, done) and the local memory of which finished rows a person has not opened yet |
 | `src/client/chat.tsx`, `chat.css` | The team chat: bubbles and cards, the mention picker that turns a choice into the structured `at` list, each superagent's live status, and the composer |
 | `src/client/group-chat.tsx`, `group-chat.css` | The full-height group chat workspace, separate from the settings panel |
-| `src/app/profiles.ts` | A superagent's own files: the directory its Session runs in, the `AGENTS.md` DSH injects from it (read, written, and guarded by mtime), and the skills it can read |
+| `src/app/profiles.ts` | A superagent's own files: the role directory its Session runs in, the `AGENTS.md` DSH injects from it (read, written, and guarded by mtime), and the skills it can read |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
 | `src/client/settings.tsx` | The Settings tab: the group navigation and the group on screen |
@@ -450,6 +451,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/coach.spec.ts` | Coach tools: dual-key refusal, L2-before-L1 review, sending a ticket back, stop, escalate, and the delegated-ticket tool guard |
 | `tests/gateway-manifest.spec.ts` | Coach gateway manifest: the eight live methods, a renamed method or parameter refused before `/invoke`, manifest fallback, and typed return values |
 | `tests/companion.spec.ts` | Companion session ids, the norms prompt, and that the companion is not a superagent or an all-hands member |
+| `tests/missing-tool-recovery.spec.ts` | A missing-tool stop queues at most two corrections for master, superagent, and companion Sessions, and does not loop |
 | `tests/panel-roster.spec.tsx` | The sidebar tree: companion and worker rows, archive and unarchive |
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to |
@@ -471,7 +473,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/class-docs.spec.ts` | Every class in `src` has a JSDoc block before it |
 | `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module and every test |
 
-`tests/fixtures/` holds what several tests share: `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; and `async.ts`.
+`tests/fixtures/` holds what several tests share: `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; `working-directory.ts`, the fake working-directory service that records every Session's directory and every change to it; and `async.ts`.
 
 ## Persistence
 

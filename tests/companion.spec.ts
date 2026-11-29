@@ -11,6 +11,7 @@ import { Store } from '../src/app/store.ts'
 import { superagentList } from '../src/app/views/teams.ts'
 import { ALL_HANDS_ID, Engine, MemoryRepositories, UserError, type Assessor, type Executor, type OutboundMessage, type Policy, type Ticket } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
+import { workingDirectoryFake } from './fixtures/working-directory.ts'
 
 const policy = (): Policy => ({ version: 'v1', paused: false, evalTimeoutMs: 60_000, gate: () => ({ admissible: false, reason: 'n/a' }),
   revalidate: () => true, admitsInferred: () => false })
@@ -38,7 +39,7 @@ it('opens the companion session without adding it to the superagent table or all
   const opened: unknown[][] = []
   const id = await ensureCompanionSession(pm, { ensure: async (...args) => { opened.push(args); return {} } }, '/state')
   expect(id).toBe('superagent-companion-pm')
-  expect(opened).toEqual([['superagent-companion-pm', join('/state', 'superagents', 'pm'), 'PM companion', 'companion']])
+  expect(opened).toEqual([['superagent-companion-pm', join('/state', '.agents', 'role', 'pm'), 'PM companion', 'companion']])
   expect(engine.superagents().map(superagent => superagent.id)).not.toContain('superagent-companion-pm')
   expect(engine.team(ALL_HANDS_ID)?.memberIds).toContain('pm')
   expect(engine.team(ALL_HANDS_ID)?.memberIds).not.toContain('superagent-companion-pm')
@@ -64,9 +65,12 @@ describe('companion session guard', () => {
     const agents = new Map<string, { id: string; status: string; ctx: Context; session: { id: string; snapshotEvents: () => [] } }>()
     const known = ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'skill', 'bash', 'write', 'edit', 'pwsh']
     const ctx = new Context()
+    const workingDirectory = workingDirectoryFake()
     const controller = {
-      create: vi.fn(async ({ sessionId }: { sessionId: string }) => {
+      create: vi.fn(async ({ sessionId, workspaceId }: { sessionId: string; workspaceId: string }) => {
         if (agents.has(sessionId)) return
+        // A Session starts in the workspace it was created for, as DSH does.
+        workingDirectory.current.set(sessionId, workspaceId)
         const preset = {}
         const agentCtx = new Context()
         agentCtx.reflect.provide('tools', {
@@ -90,6 +94,7 @@ describe('companion session guard', () => {
     const pm = { id: 'pm', name: 'PM', role: 'specialist' as const, companionRoleId: 'norms', createdAt: '' }
     const host = {
       context: ctx,
+      workingDirectory,
       store: { tickets: { get: () => undefined, list: () => [] }, settings: () => ({ eval: { model: null }, executor: { model: null } }),
         team: { superagents: { get: (id: string) => id === 'pm' ? pm : undefined }, teams: { list: () => [] }, tasks: { list: () => [] } },
         get: () => undefined, set: () => {}, keys: () => [] },
@@ -120,9 +125,12 @@ describe('companion session guard', () => {
       'superagent_team_dispatch', ...COACH_TOOL_NAMES, COMPANION_NOTE_TOOL]
     const known = [...orchestration, 'read', 'grep', 'glob', 'bash', 'write', 'edit', 'web_search', 'web_fetch']
     const ctx = new Context()
+    const workingDirectory = workingDirectoryFake()
     const controller = {
-      create: vi.fn(async ({ sessionId }: { sessionId: string }) => {
+      create: vi.fn(async ({ sessionId, workspaceId }: { sessionId: string; workspaceId: string }) => {
         if (agents.has(sessionId)) return
+        // A Session starts in the workspace it was created for, as DSH does.
+        workingDirectory.current.set(sessionId, workspaceId)
         const preset = {}
         const agentCtx = new Context()
         agentCtx.reflect.provide('tools', {
@@ -148,6 +156,7 @@ describe('companion session guard', () => {
     const pm = { id: 'pm', name: 'PM', role: 'specialist' as const, skills: ['review'], createdAt: '' }
     const host = {
       context: ctx,
+      workingDirectory,
       store: { tickets: { get: () => undefined, list: () => [] }, settings: () => ({ eval: { model: null }, executor: { model: null } }),
         team: { superagents: { get: (id: string) => id === 'pm' ? pm : undefined }, teams: { list: () => [] }, tasks: { list: () => [] } },
         get: () => undefined, set: () => {}, keys: () => [] },
@@ -159,11 +168,14 @@ describe('companion session guard', () => {
     const sessions = new Sessions(host)
     await sessions.ensure('superagent-pm', '/srv/pm', 'PM', 'superagent')
     expect(presets).toEqual([])
-    expect(allows.get('superagent-pm')).toEqual(orchestration)
+    // Scoped orchestration tools stay visible. restrict({ allow: [] }) hides inherited and preset tools only.
+    expect(allows.get('superagent-pm')).toEqual([])
     const guard = guards.get('superagent-pm')!
     for (const name of ['read', 'grep', 'glob', 'bash', 'write', 'edit', 'web_search', 'web_fetch']) expect(guard({ name }), name).toMatch(/superagent_delegate/)
     for (const name of orchestration) expect(guard({ name }), name).toBeUndefined()
     expect(identity).toContain('Skills in your scope (assign to delegated workers as needed): review')
+    expect(identity).toContain('Do not probe or call bash, read, grep, glob, write, edit, web_search, web_fetch, or skill')
+    expect(identity).toContain('calling any local tool aborts the turn')
     expect(identity).not.toContain('read with the skill tool')
     await sessions.ensure('worker-t1', '/srv/work', 'Worker', 'worker')
     expect(presets).toEqual([{ id: 'worker-t1', preset: 'danger-full-access' }])

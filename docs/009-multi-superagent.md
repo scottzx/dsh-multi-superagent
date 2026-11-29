@@ -50,10 +50,11 @@ A first-class agent identity in the domain: `{ id, name, role: 'lead' | 'special
 - `role: 'lead'` names the admission authority. At most one lead exists, and it is the main Session.
 - `role: 'specialist'` names a professional superagent. Capabilities are prompt text the lead uses to
   divide work; the core does not interpret them.
-- `directory` optionally binds the superagent to its own project directory, so a specialist can be pointed at
-  its own checkout or module (one directory per superagent). When it is absent or blank, the runner starts the
-  superagent's Session in the machine's **state directory**, as before. The lead sets it through
-  `lead_team_create_superagent`; the panel shows it on the team's detail page.
+- `directory` optionally names the project the superagent is **responsible for**, so a specialist can be pointed at
+  its own checkout or module (one directory per superagent). It is not where the superagent's Session works: every
+  specialist runs in its own directory under the state directory, so it never reads the project's `AGENTS.md`. The
+  bound path is used by the panel and as the working directory of a remote worker the specialist delegates to. The
+  lead sets it through `lead_team_create_superagent`; the panel shows it on the team's detail page.
 - `persona` is prompt text injected into that superagent's Session, after the shared superagent prompt, so a
   product manager starts knowing it is a product manager. `capabilities` are named in the same section. The core
   still does not interpret either. `skills` names skills bound to that superagent; they are named in its prompt,
@@ -190,11 +191,11 @@ within its task. New admission stays with the lead.
 
 | Part | Module | Does |
 | --- | --- | --- |
-| Domain types | `src/core/model.ts` | `Superagent`, `Team`, `TeamMessage`, `TeamTask`, `SuperagentTurn`, the `team` mandate basis, and `superagentWorkspace` (a superagent's directory or the fallback) |
+| Domain types | `src/core/model.ts` | `Superagent`, `Team`, `TeamMessage`, `TeamTask`, `SuperagentTurn`, the `team` mandate basis, and `superagentRoleDirectory` (the specialist's own directory under the state directory) |
 | Port | `src/core/ports.ts` | `SuperagentRunner`: start, deliver and stop a superagent turn; the team repositories |
 | Engine part | `src/core/team.ts` | `Teams`: superagent and team records, message routing, the dispatch state machine, the all-hands group, closing |
 | Engine | `src/core/engine.ts` | The Teams part, the lead and specialist role interfaces, delegation to a Ticket |
-| Runner | `src/executor/dsh.ts` | `DshExecutor` implements `SuperagentRunner`: one superagent Session and its turns, launched in the superagent's bound directory or the state directory |
+| Runner | `src/executor/dsh.ts` | `DshExecutor` implements `SuperagentRunner`: one superagent Session and its turns, launched in the superagent's own role directory |
 | Sessions | `src/app/sessions.ts` | The `superagent` role, its preset, its prompt and tools |
 | Runtime | `src/app/runtime.ts` | Registers the main Session's lead identity and the all-hands group at startup |
 | Lead tools | `src/app/tools/main.ts` (and `src/app/tools/superagent.ts`) | `lead_team_create_superagent` (including its `directory`, `persona` and `skills`), `lead_team_list_superagents`, `lead_team_update_superagent`, `lead_team_create`, `lead_team_propose`, `lead_team_dispatch`, `lead_team_message`, `lead_team_close`, `lead_team_read`, `lead_team_wait` |
@@ -265,19 +266,36 @@ team, and it speaks through the panel. It is never a group's lead: the lead is t
 ## A superagent's own brief
 
 A superagent's `AGENTS.md` is what it is told before every request, and DSH reads it from the Session's working directory. So
-each superagent runs in its own directory: its bound project directory when the lead bound one, and
-`<stateDir>/superagents/<id>/` otherwise. A shared directory would give every superagent the same brief.
+each superagent runs in its own directory: `<stateDir>/.agents/role/<id>/`, always. A shared directory would give every
+superagent the same brief, and the project a superagent is responsible for would give it that project's rules instead of its
+own.
+
+The directory a superagent is responsible for (`directory`) is a separate thing: the panel shows it, and a delegation to a
+remote worker inherits it as the worker's working directory. It never becomes the specialist's own working directory.
 
 `profiles.ts` reads and writes that file, refusing a save over a version it did not read, and lists the skills a superagent can
 read: the ones bound to it, the deployment's own, and any under its directory's `.agents/skills`.
+
+### Migration from the older layout
+
+A deployment that ran before the role directory existed keeps its briefs where they were. On startup each specialist's brief
+and its own skills are carried over once, from `<stateDir>/superagents/<id>/` (the previous default) or
+`<stateDir>/specialists/<id>/` (Alice's), into the role directory. A brief that only ever existed in the **project** directory
+is not carried over: that file is the project's rules, and reading it is exactly what this layout ends.
+
+A Session that already runs keeps its old working directory, so the runner moves it: the live Session's directory is changed to
+the role directory, which DSH records in the Session log, and the next request reads the role directory's `AGENTS.md`.
+
+A specialist whose stored `directory` still names one of its own old directories is cleared on startup: that path was its own
+working directory, not a project it owns, and leaving it would read it as a project.
 
 ## Skeleton status
 
 The `multi-superagent` fork delivers the design above as a **runnable skeleton**:
 
 - the four domain concepts, the dispatch state machine, dependency ordering and cycle detection, closing,
-  the team-mandate basis, and a superagent's bound project directory (optional, falling back to the state
-  directory), with unit tests over in-memory repositories;
+  the team-mandate basis, and a superagent's own role directory (always `<stateDir>/.agents/role/<id>/`,
+  separate from the project directory it is responsible for), with unit tests over in-memory repositories;
 - the standing all-hands group: every bot belongs to it, so the lead dispatches to any of them without
   building a group first;
 - the `SuperagentRunner` port and its `DshExecutor` implementation, with superagent Sessions;

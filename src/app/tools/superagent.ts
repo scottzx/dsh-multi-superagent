@@ -27,8 +27,12 @@ export interface SuperagentToolsHost {
 const MemberSchema = z.string().trim().min(1).max(200)
 const CapabilitySchema = z.string().trim().min(1).max(200)
 const TeamNameSchema = z.string().trim().min(1).max(160)
-/** A superagent's project directory: an absolute path the lead binds to it, so it runs in its own checkout. */
+/**
+ * A superagent's project directory: an absolute path the lead binds to it, so it is responsible for that project. It is not the
+ * specialist's Session working directory, which is always its own role directory under the state directory.
+ */
 const DirectorySchema = z.string().trim().min(1).max(1000).optional()
+  .describe('The absolute path of the project this specialist is responsible for. It does not change where its Session works.')
 const RepoSchema = z.string().trim().regex(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?$/)
 const PersonaSchema = z.string().trim().min(1).max(4000)
 const SkillSchema = z.string().trim().min(1).max(80)
@@ -62,7 +66,7 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
   return [
     tool({
       name: 'lead_team_create_superagent',
-      description: 'Hire a business superagent. It joins the all-hands group. Alice already exists; do not hire her again.',
+      description: 'Hire a business superagent. It joins the all-hands group. Alice already exists; do not hire her again. Its directory names the project it is responsible for; its Session always works in its own directory under the state directory.',
       schema: z.object({ id: MemberSchema, name: z.string().trim().min(1).max(160),
         capabilities: z.array(CapabilitySchema).max(16).optional(), persona: PersonaSchema.optional(),
         skills: z.array(SkillSchema).max(16).optional(), directory: DirectorySchema,
@@ -89,7 +93,7 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
     }),
     tool({
       name: 'lead_team_update_superagent',
-      description: 'Change a superagent. A field left out is kept; null clears an optional one.',
+      description: 'Change a superagent. A field left out is kept; null clears an optional one. Its directory names the project it is responsible for; its Session always works in its own directory under the state directory.',
       schema: z.object({ id: MemberSchema, name: z.string().trim().min(1).max(160).optional(),
         capabilities: z.array(CapabilitySchema).max(16).nullable().optional(), persona: PersonaSchema.nullable().optional(),
         skills: z.array(SkillSchema).max(16).nullable().optional(), directory: z.string().trim().min(1).max(1000).nullable().optional(),
@@ -203,7 +207,7 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
         replaces_job_id: MemberSchema.optional().describe('Optional job this delegation replaces.'),
         case_id: MemberSchema.optional().describe('Optional case id forwarded to the gateway.'),
         cwd: z.string().trim().min(1).max(1000).regex(/^\//, 'cwd must be an absolute path').optional()
-          .describe('Absolute working directory override for an A2A delegation. It does not by itself route the Ticket to A2A. Omit it to inherit your project directory.'),
+          .describe('Absolute working directory override for an A2A delegation. It does not by itself route the Ticket to A2A. Omit it to inherit the project directory you are responsible for.'),
       }).strict(),
       execute: async args => {
         const a2a = args.target_id || args.role_id || args.checks?.length || args.peer_job_id || args.replaces_job_id || args.case_id || superagent.acpRoleId
@@ -235,7 +239,7 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
     }),
     tool({
       name: 'superagent_team_spawn_subagent',
-      description: 'As this group\'s owner, spawn a new specialist subagent and add it directly to this group. Dynamically spawned subagents cannot spawn further subagents.',
+      description: 'As this group\'s owner, spawn a new specialist subagent and add it directly to this group. Dynamically spawned subagents cannot spawn further subagents. Its directory names the project it is responsible for; its Session always works in its own directory under the state directory.',
       schema: z.object({
         team_id: MemberSchema,
         id: MemberSchema,

@@ -102,7 +102,7 @@ function CreateSpecialist({ onCreated }: { onCreated: () => void }) {
         <label className="dt-field">{t('superagentId')}<Input value={draft.id} onChange={event => setDraft({ ...draft, id: event.target.value })} /></label>
         <label className="dt-field">{t('superagentName')}<Input value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} /></label>
         <label className="dt-field">{t('superagentCapabilities')}<Input value={draft.capabilities} onChange={event => setDraft({ ...draft, capabilities: event.target.value })} /></label>
-        <Field label={t('superagentDirectory')} hint={t('superagentDirectoryHint')}>
+        <Field label={t('superagentProject')} hint={t('superagentProjectHint')}>
           <Input value={draft.directory} onChange={event => setDraft({ ...draft, directory: event.target.value })} />
         </Field>
         <label className="dt-field">{t('superagentRepository')}<Input value={draft.repository} placeholder="owner/name" onChange={event => setDraft({ ...draft, repository: event.target.value })} /></label>
@@ -149,7 +149,7 @@ function EditSpecialistModal({ member, onClose, onSaved }: { member: SuperagentR
     <div className="dt-modal-form">
       <label className="dt-field">{t('superagentName')}<Input value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} /></label>
       <label className="dt-field">{t('superagentCapabilities')}<Input value={draft.capabilities} onChange={event => setDraft({ ...draft, capabilities: event.target.value })} /></label>
-      <Field label={t('superagentDirectory')} hint={t('superagentDirectoryHint')}>
+      <Field label={t('superagentProject')} hint={t('superagentProjectHint')}>
         <Input value={draft.directory} onChange={event => setDraft({ ...draft, directory: event.target.value })} />
       </Field>
       <label className="dt-field">{t('superagentRepository')}<Input value={draft.repository} placeholder="owner/name" onChange={event => setDraft({ ...draft, repository: event.target.value })} /></label>
@@ -193,7 +193,7 @@ function SpecialistsSection({ members, onReload }: { members: SuperagentRow[]; o
           {member.capabilities.map(cap => <Tag key={cap} tone="neutral">{cap}</Tag>)}
         </div> : null}
         {(member.directory || member.repository) && <div className="dt-member-meta">
-          {member.directory && <span className="dt-lv"><span className="dt-lv-label">{t('superagentWorkspace')} </span><span className="dt-mono">{member.directory}</span></span>}
+          {member.directory && <span className="dt-lv"><span className="dt-lv-label">{t('superagentProject')} </span><span className="dt-mono">{member.directory}</span></span>}
           {member.repository && <span className="dt-lv"><span className="dt-lv-label">{t('superagentRepo')} </span><span className="dt-mono">{member.repository}</span></span>}
         </div>}
         <div className="dt-member-actions">
@@ -420,8 +420,8 @@ function TeamDetail({ id }: { id: string }) {
         </dd></div>
         <div style={{ display: 'contents' }}><dt>{t('teamMembers')}</dt>
           <dd>{(bots.length ? bots : data.team.members).map(member => member.name).join(t('listSeparator'))}</dd></div>
-        <div style={{ display: 'contents' }}><dt>{t('teamWorkspace')}</dt>
-          <dd>{data.team.members.filter(member => member.directory).map(member => `${member.name}：${member.directory}`).join(t('listSeparator')) || t('teamWorkspaceNone')}</dd></div>
+        <div style={{ display: 'contents' }}><dt>{t('teamProjects')}</dt>
+          <dd>{data.team.members.filter(member => member.directory).map(member => `${member.name}：${member.directory}`).join(t('listSeparator')) || t('teamProjectsNone')}</dd></div>
         {data.team.leadId && <div style={{ display: 'contents' }}><dt>{t('teamLead')}</dt>
           <dd>{data.team.members.find(member => member.id === data.team.leadId)?.name ?? data.team.leadId}</dd></div>}
         {data.team.closed && <div style={{ display: 'contents' }}><dt>{t('teamClosedAt')}</dt>

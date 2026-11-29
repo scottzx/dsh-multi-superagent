@@ -50,17 +50,17 @@ export class Teams extends EnginePart {
   /**
    * Alice, the business superagent a deployment starts with. Created once; a later start keeps the name and persona someone
    * gave her and only restores the protection that she cannot be disabled. She is the first owner of the all-hands group.
+   * She carries no directory: a directory names the project she is responsible for, and she has none.
    */
-  ensureAlice(directory?: string): Superagent {
+  ensureAlice(): Superagent {
     const existing = this.repo.team.superagents.get(ALICE_ID)
     if (existing) {
-      const next: Superagent = { ...existing, role: 'specialist', builtin: true, ...existing.directory || !directory ? {} : { directory } }
+      const next: Superagent = { ...existing, role: 'specialist', builtin: true }
       this.repo.team.superagents.save(next)
       this.ensureAllHands()
       return next
     }
-    return this.addSuperagent({ id: ALICE_ID, name: 'Alice', role: 'specialist', builtin: true, persona: ALICE_PERSONA,
-      ...directory ? { directory } : {}, createdAt: '' })
+    return this.addSuperagent({ id: ALICE_ID, name: 'Alice', role: 'specialist', builtin: true, persona: ALICE_PERSONA, createdAt: '' })
   }
   /**
    * The standing all-hands group: every business superagent belongs to it, and the person does too. Bob does not. Its owner

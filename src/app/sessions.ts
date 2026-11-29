@@ -3,7 +3,8 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
-import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import { existsSync, mkdirSync, realpathSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, superagentActive, type Superagent, type Ticket } from '../core/index.ts'
@@ -14,6 +15,7 @@ import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
 import type { Variable } from './execution-environment.ts'
+import { MissingToolRecovery, type RecoveryRole } from './missing-tool-recovery.ts'
 import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
@@ -23,10 +25,28 @@ import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
 import type { DirectMessageRow } from './views/teams.ts'
 
+/**
+ * The part of DSH's working-directory service this plugin uses: the directory a Session runs in, and a durable change of it.
+ */
+export interface WorkingDirectory {
+  /** The Session's effective directory, read without filesystem I/O. */
+  get(session: Session): string
+  /** Change the Session's directory and commit it to its log. The directory must exist. */
+  set(agent: Agent, path: string, signal?: AbortSignal): Promise<string>
+}
+
+/** Whether two paths name the same directory, even when one of them reaches the other through a symbolic link. */
+const sameDirectory = (left: string, right: string): boolean => {
+  if (left === right) return true
+  try { return realpathSync(left) === realpathSync(right) } catch { return false }
+}
+
 /** Host dependencies used by `Sessions`. */
 export interface SessionsHost {
   /** DSH Cordis context: sessions, agents, persistence, and their events. */
   readonly context: Context
+  /** DSH's working-directory service, which owns the directory each Session runs in. */
+  readonly workingDirectory: WorkingDirectory
   readonly store: Pick<Store, 'tickets' | 'settings' | 'team' | 'get' | 'set' | 'keys'>
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
@@ -105,12 +125,15 @@ export function superagentToolGuard(input: { member: Pick<Superagent, 'disabled'
  * Creates and decorates orchestrator and worker DSH `Agent` sessions with role models, system prompt sections from `Prompts`, runtime skills, and restricted tool sets.
  * `Runtime`, `DshExecutor`, `MasterAssessor`, `Settings`, and management routes/tools use it to ensure sessions, deliver deduplicated messages via `AgentDelivery`, and process ordered `relay` and `notice` effects.
  * Feeds session events into `RetryHealth` to report model budget waits on the `models` `HealthEntry`, and durably records which prompt revisions each session has worked under in `Store` (`KV.sessions.prompts`) to authorize prompt version reads.
+ * When a gateway replaces a missing tool call with its plain-text stop, queues bounded corrections (at most two consecutive) for a master, superagent, or companion Session.
  */
 export class Sessions {
   private readonly agentDelivery: AgentDelivery
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
   private readonly retryHealth = new RetryHealth()
+  /** Corrections for gateway stops that never become a tool call, so `tools.guard` cannot answer them. */
+  private readonly missingTools = new MissingToolRecovery(requestId => String(this.promptedId(requestId)))
   private readonly ctx: Context
   /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
   constructor(private readonly host: SessionsHost) {
@@ -126,6 +149,7 @@ export class Sessions {
     ctx.on('agent/disposed', ({ agent }) => {
       this.release(agent)
       this.retryHealth.clear(agent.id); this.updateModelHealth()
+      this.missingTools.clear(agent.id)
     })
     ctx.on('session/event', (session, event) => {
       const agent = ctx.agents.get(session.id)
@@ -133,6 +157,7 @@ export class Sessions {
       if (!agent || !binding || binding.subagent) return
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
+      this.recoverMissingTool(agent.id, event)
     })
     ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
     // Opening a Session in DSH's Web UI before its first turn may select the default preset for it: select ours again. After
@@ -158,6 +183,7 @@ export class Sessions {
   async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker' | 'superagent' | 'companion'): Promise<Agent> {
     const ctx = this.ctx
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
+    const existed = !('error' in result)
     if ('error' in result && result.error.code === 'session/not-found') {
       const workspace = await ctx.workspaceRegistry.create(cwd)
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
@@ -166,6 +192,9 @@ export class Sessions {
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }
     if ('error' in result) throw result.error
+    // A specialist and a companion own their directory: a Session that still runs in another one is moved, so its next request
+    // reads the brief of its own directory rather than the one it had.
+    if (existed && (role === 'superagent' || role === 'companion')) await this.moveTo(result.agent, cwd)
     const settings = this.host.store.settings()
     const model = role === 'orchestrator' ? settings.eval.model : settings.executor.model
     try {
@@ -185,6 +214,20 @@ export class Sessions {
   async holds(sessionId: string, requestId: string): Promise<boolean> {
     const result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
     return !('error' in result) && await this.agentDelivery.holds(result.agent, key(requestId))
+  }
+  /**
+   * Move a live Session to the directory its role owns, when it still runs in another one. DSH reads `AGENTS.md` from the
+   * working directory, so a specialist that stays in its old directory keeps reading the old brief.
+   */
+  private async moveTo(agent: Agent, cwd: string): Promise<void> {
+    if (sameDirectory(this.host.workingDirectory.get(agent.session), cwd)) return
+    try {
+      // DSH refuses to move a Session to a directory that does not exist.
+      if (!existsSync(cwd)) mkdirSync(cwd, { recursive: true })
+      await this.host.workingDirectory.set(agent, cwd, this.host.lifetime)
+    } catch (error) {
+      this.ctx.logger.warn('dsh-superagent could not move %s to %s: %s', agent.id, cwd, String(error))
+    }
   }
   /** Deliver a message once per request id: to the next turn, the current one, or `inject`ed with its label without waking the agent. */
   async prompt(sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, authorize?: () => void,
@@ -387,7 +430,7 @@ export class Sessions {
     const skills = superagent.skills?.length ? `\nSkills in your scope (assign to delegated workers as needed): ${superagent.skills.join(', ')}` : ''
     const repository = superagent.repository ? `\nGitHub repository you watch: ${superagent.repository}` : ''
     const feishu = superagent.feishuCli ? `\nYour Feishu bot CLI: ${superagent.feishuCli}` : ''
-    const orchestration = '\nYou are a pure-orchestration project manager. You have no local file, shell, or research tools. Delegate every implementation and research task with superagent_delegate to a temporary worker. You do not need a team task first, and you may omit task_id.'
+    const orchestration = '\nYou are a pure-orchestration project manager. You have no local file, shell, or research tools. Delegate every implementation and research task with superagent_delegate to a temporary worker. You do not need a team task first, and you may omit task_id. Do not probe or call bash, read, grep, glob, write, edit, web_search, web_fetch, or skill. Those tools have been removed from this session, and calling any local tool aborts the turn. All code checks, research, and implementation go to a temporary worker through superagent_delegate.'
     return `\n\nYou are ${superagent.name} (${superagent.role}).${capabilities}${skills}${repository}${feishu}${orchestration}`
   }
   /** The superagent identity of `agent`'s Session, or undefined when it is not a superagent Session. */
@@ -411,15 +454,14 @@ export class Sessions {
     })]
   }
   /**
-   * A superagent Session's tools: orchestration, delegation, coach review, and the companion note. It does not keep the
-   * profile's work tools. Those calls are refused even when a team task is working, so implementation goes to a worker.
+   * A superagent Session's tools: orchestration, delegation, coach review, and the companion note. Those are registered
+   * on this Session and stay visible. `restrict` only names inherited tools, so an empty allow list hides every preset
+   * and global tool — including one that reuses an orchestration name — the same way Bob's Session does. The guard still
+   * refuses a shell, file, or research call, even while a team task is working, so implementation goes to a worker.
    */
   private superagentOnly(agent: Agent, superagentId: string): (() => void)[] {
     const store = this.host.store
-    const parent = scopeParentOf(agent)
-    const present = (name: string) => agent.ctx.tools.get(name) !== undefined || agent.ctx.tools.get(name, parent) !== undefined
-    const allow = SUPERAGENT_TOOLS.filter(present)
-    return [agent.ctx.tools.restrict({ allow }), agent.ctx.tools.guard(execution => {
+    return [agent.ctx.tools.restrict({ allow: [] }), agent.ctx.tools.guard(execution => {
       const working = store.team.teams.list().some(team => store.team.tasks.list(team.id)
         .some(task => task.assigneeId === superagentId && task.state === 'working' && task.turn && task.turn.state !== 'ended'))
       // Orchestration tools do not consult `working`. The facts stay on the call so a later guard can.
@@ -483,8 +525,36 @@ export class Sessions {
     if (revisions.at(-1) !== version.revision) store.set(KV.sessions.prompts(agent.id), bound)
     return version
   }
+  /** Master, superagent, and companion only. A worker is restricted too, but its tools are real and this stop is not its bug. */
+  private recoveryRole(sessionId: string): RecoveryRole | undefined {
+    if (sessionId === this.host.masterId) return 'master'
+    // A companion id also starts with `superagent-`, so it has to win over the superagent prefix.
+    if (pmOfCompanionSession(sessionId)) return 'companion'
+    if (superagentOfSession(sessionId)) return 'superagent'
+    return undefined
+  }
+  /**
+   * Queue a correction when this turn's assistant text is only the gateway's missing-tool placeholder and the turn
+   * completes, or names no reason. Any other end, a closing host, and a third consecutive stop do not send.
+   */
+  private recoverMissingTool(sessionId: string, event: { type: string; seq: number; data: unknown }): void {
+    const effect = this.missingTools.observe({ sessionId, role: this.recoveryRole(sessionId), closing: this.host.closing(), event })
+    if (!effect) return
+    if (effect.kind === 'give-up') {
+      this.ctx.logger.warn('dsh-superagent: missing-tool recovery stopped for %s at seq %s', effect.sessionId, effect.seq)
+      return
+    }
+    try {
+      void Promise.resolve(this.prompt(sessionId, effect.requestId, effect.text, 'queue')).catch(error => {
+        this.ctx.logger.warn('dsh-superagent: could not send missing-tool recovery to %s: %s', sessionId, String(error))
+      })
+    } catch (error) {
+      this.ctx.logger.warn('dsh-superagent: could not send missing-tool recovery to %s: %s', sessionId, String(error))
+    }
+  }
   /** Releases registrations for `agent` in reverse order (LIFO); disposing its skill scope releases its skills as well. */
   private release(agent: Agent): void {
+    this.missingTools.clear(agent.id)
     const binding = this.bindings.get(agent)
     if (!binding) return
     this.bindings.delete(agent)
@@ -494,5 +564,8 @@ export class Sessions {
     }
   }
   /** Releases prompt sections, skills, and tools registered by `Sessions` across all decorated agents. */
-  dispose(): void { for (const agent of [...this.bindings.keys()]) this.release(agent) }
+  dispose(): void {
+    for (const agent of [...this.bindings.keys()]) this.release(agent)
+    this.missingTools.dispose()
+  }
 }

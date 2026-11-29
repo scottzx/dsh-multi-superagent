@@ -12,7 +12,7 @@ Opening the panel answers three questions, in this order:
 
 ## Tabs
 
-The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, **Execution**, and **Settings**. Until repository and account setup succeeds, Overview shows what is missing and links to the relevant setting.
+The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, **Execution**, **Team**, and **Settings**. Until repository and account setup succeeds, Overview shows what is missing and links to the relevant setting.
 
 | Tab | Shows |
 | --- | --- |
@@ -21,7 +21,15 @@ The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, *
 | Trigger | Threads filtered by Subscribed, Evaluating, New Triggers in 24 h, or All Threads. Each Thread shows its Triggers newest first, Decisions and Subscriptions |
 | Eval | Decisions with their reason and matched rules |
 | Execution | Executor state, Pause processing, and Tickets filtered by Open, Pending, Working, Waiting for a Trigger or Ended. Ticket details show actions, authorization, waiting Inputs, Subscriptions and Assignments |
+| Team | The business superagents, the groups they work in, and each group's tasks and messages |
 | Settings | Sources, Eval, Execution, Prompts and Deployment. Each group includes its save history |
+
+### Superagents
+
+A specialist's card shows the project it is **responsible for**, not the directory its Session works in. Every specialist works in
+its own directory, `<stateDir>/.agents/role/<id>`, and never loads the `AGENTS.md` of the project it owns. Its **Brief &
+skills** dialog opens that directory: the `AGENTS.md` DSH injects into every request of that specialist, and the skills it can
+read.
 
 ### Reading individual records
 

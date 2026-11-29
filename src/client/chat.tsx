@@ -193,7 +193,7 @@ export function TeamChat({ team, detail, onReload }: {
 }
 
 /**
- * A superagent's profile: the brief it works under and the skills it can read. The brief is `AGENTS.md` in its working
+ * A superagent's profile: the brief it works under and the skills it can read. The brief is the `AGENTS.md` of its own role
  * directory, which DSH injects into every request, so a change here reaches the next turn rather than the next deploy.
  */
 function ProfileForm({ member, onClose }: { member: SuperagentRow; onClose: () => void }) {

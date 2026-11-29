@@ -616,7 +616,8 @@ export class A2AExecutor {
   }
   /**
    * Absolute `input.cwd`, or undefined when none of the candidates is absolute.
-   * `spec.cwd` wins, then the ticket directory, then the delegating superagent's project directory.
+   * `spec.cwd` wins, then the ticket directory, then the delegating superagent's project directory: the project it is
+   * responsible for, never its own Session directory.
    */
   private directoryOf(ticket: Ticket, spec: ResolvedDelegation): string | undefined {
     const basis = ticket.mandate.basis

@@ -15,7 +15,7 @@ export interface RosterWorkerRow {
   updatedAt: string
 }
 /** A superagent identity as the panel shows it. */
-export interface SuperagentRow { id: string; name: string; role: string; builtin?: boolean; /** Its bound project directory, when one was set. */ directory?: string;
+export interface SuperagentRow { id: string; name: string; role: string; builtin?: boolean; /** The project path it is responsible for, when one was set. */ directory?: string;
   capabilities?: string[]; persona?: string; skills?: string[]; repository?: string; feishuCli?: string; disabled?: { at: string; by: string };
   /** ACP role bound to this superagent, when one was set. */ acpRoleId?: string; /** Companion role bound to this superagent, when one was set. */ companionRoleId?: string
   /** Standing companion Session, when this specialist has a companion role. */

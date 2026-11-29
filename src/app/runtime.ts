@@ -10,10 +10,11 @@ import type {} from '@deepseek-ai/dsh-system-prompt'
 import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-subprocess'
+import type {} from '@deepseek-ai/dsh-working-directory'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, reasonText, superagentActive, superagentWorkspace, type EngineForSettings, type ReceiveResult, type Superagent, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, key, legacySuperagentDirectories, reasonText, superagentActive, superagentRoleDirectory, type EngineForSettings, type ReceiveResult, type Superagent, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -144,7 +145,7 @@ export class Runtime extends Service implements SourceHost {
         requireManifest: true,
         serviceId: COACH_GATEWAY_SERVICE_ID,
       })
-      const sessions = this.sessions = new Sessions({ context: ctx, store, prompts, effects, health: board.claim('models'), masterId,
+      const sessions = this.sessions = new Sessions({ context: ctx, workingDirectory: ctx.workingDirectory, store, prompts, effects, health: board.claim('models'), masterId,
         lifetime: this.lifetime,
         closing: () => this.closing(), environment,
         tools: (agent, target) => target.superagent
@@ -275,7 +276,7 @@ export class Runtime extends Service implements SourceHost {
     if (superagent.role === 'human' || !superagentActive(superagent)) return
     this.profiles.read(superagent)
     if (!this.configured() || this.closing()) return
-    const workspace = superagentWorkspace(superagent, this.machine.stateDir)
+    const workspace = superagentRoleDirectory(superagent, this.machine.stateDir)
     const sid = superagentSessionId(superagent.id)
     await this.sessions.ensure(sid, workspace, superagent.name, 'superagent')
     const host = process.env.DSH_A2A_SESSION_HOST?.trim()
@@ -292,6 +293,17 @@ export class Runtime extends Service implements SourceHost {
   async ensureCompanionSession(superagent: Superagent): Promise<void> {
     if (!this.configured() || this.closing()) return
     await ensureCompanionSession(superagent, this.sessions, this.machine.stateDir)
+  }
+  /**
+   * Clear a directory that names one of the specialist's own old Session directories rather than a project it owns. A
+   * directory names the project a specialist is responsible for, so a leftover own-directory would be read as a project.
+   */
+  private clearLegacyDirectory(superagent: Superagent): void {
+    if (superagent.role === 'human') return
+    const directory = superagent.directory?.trim()
+    if (!directory) return
+    if (!legacySuperagentDirectories(superagent.id, this.machine.stateDir).includes(directory)) return
+    this.engine.updateSuperagent(superagent.id, { directory: null })
   }
   private closing(): boolean { return this.closingFlag }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
@@ -310,7 +322,9 @@ export class Runtime extends Service implements SourceHost {
     // The person is a member of every team it joins, so it must exist before a team is created or a message is sent.
     this.engine.ensureHuman()
     // Alice is the default business superagent. Bob, the main Session, is not a member of any group, including all-hands.
-    this.engine.ensureAlice(join(this.machine.stateDir, 'specialists', 'alice'))
+    this.engine.ensureAlice()
+    // A directory that names one of a specialist's own old Session directories is not a project it owns.
+    for (const superagent of this.store.team.superagents.list()) this.clearLegacyDirectory(superagent)
     // A persona registered before AGENTS.md existed is that superagent's brief. Seed it once, so dropping it from the prompt
     // does not leave an existing superagent without the identity it was given.
     for (const superagent of this.store.team.superagents.list()) if (superagent.role !== 'human') this.profiles.read(superagent)

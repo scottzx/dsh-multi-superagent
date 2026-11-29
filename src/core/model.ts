@@ -424,9 +424,10 @@ export interface Superagent {
   /** A person paused this superagent: it keeps its identity, but starts no turn and receives no message. Alice cannot be paused. */
   disabled?: { at: string; by: string }
   /**
-   * The project directory this superagent's Session runs in, when one was bound to it. One directory may host one
-   * superagent, so a specialist can be pointed at its own checkout or module. Optional: when it is absent (or blank),
-   * the runner falls back to the machine's state directory.
+   * The project path this superagent is responsible for, when the lead bound one. It is not its Session's working
+   * directory: a specialist's Session always runs in its own directory under the state directory, so DSH never injects the
+   * project's `AGENTS.md` into its requests. The bound path is used for the panel and as the working directory of a remote
+   * worker this superagent delegates to.
    */
   directory?: string
   /**
@@ -450,13 +451,18 @@ export interface Superagent {
 /** Whether a superagent may take a turn or a message: it has not been disabled. */
 export const superagentActive = (superagent: Pick<Superagent, 'disabled'>): boolean => !superagent.disabled
 /**
- * The directory a superagent's Session runs in: its bound project directory, or its own directory under `fallback` when the
- * none was bound. One directory per superagent matters beyond tidiness: DSH injects the `AGENTS.md` of the working directory
- * into the Session, so a shared directory would give every superagent the same one.
+ * The directory a superagent's own Session runs in: `<stateDir>/.agents/role/<id>`, always. It is deliberately not the
+ * project directory the superagent is responsible for: DSH injects the `AGENTS.md` of the working directory into every
+ * request, so a specialist bound to a checkout would read that checkout's rules instead of its own brief.
  */
-export const superagentWorkspace = (superagent: Superagent | undefined, fallback: string): string =>
-  superagent?.directory?.trim() ? superagent.directory.trim()
-    : superagent === undefined ? fallback : join(fallback, 'superagents', superagent.id)
+export const superagentRoleDirectory = (superagent: Superagent | undefined, stateDir: string): string =>
+  superagent === undefined ? stateDir : join(stateDir, '.agents', 'role', superagent.id)
+/**
+ * The directories a superagent's own files lived in before the role directory existed, in the order they are tried: the
+ * default one under `superagents/`, then the `specialists/` one Alice used. They hold the briefs of older deployments.
+ */
+export const legacySuperagentDirectories = (id: string, stateDir: string): string[] =>
+  [join(stateDir, 'superagents', id), join(stateDir, 'specialists', id)]
 /** A team is a conversation between superagents: a group of several, or a direct conversation between two. */
 export type TeamKind = 'group' | 'direct'
 /** Delivery preference for external Channel 2 events: native direct session first (`auto`), direct session only (`direct`), or group (`group`). */

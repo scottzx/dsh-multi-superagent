@@ -4,7 +4,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { mkdir, rmdir, stat } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
-import { key, latestAssignment, latestReport, liveTicket, runningAssignment, superagentWorkspace, threadKey, waitsForPerson,
+import { key, latestAssignment, latestReport, liveTicket, runningAssignment, superagentRoleDirectory, threadKey, waitsForPerson,
   type InboxBatch } from '../core/index.ts'
 import type { AssessmentOutcome, Assignment, EngineForExecutor, EngineForSuperagentRunner, Execution, Executor, Mandate, PolicyEffect,
   SuperagentRunner, Team, TeamMessage, TeamTask, Ticket, TicketInput, Trigger } from '../core/index.ts'
@@ -785,9 +785,9 @@ export class SuperagentRunnerImpl implements SuperagentRunner {
       }
       return
     }
-    // The superagent's own project directory when the lead bound one; otherwise the shared state directory.
+    // The specialist's own role directory, which never holds the bound project's rules.
     const superagent = this.host.store.team.superagents.get(task.assigneeId)
-    const workspace = superagentWorkspace(superagent, this.host.machine.stateDir)
+    const workspace = superagentRoleDirectory(superagent, this.host.machine.stateDir)
     await this.host.sessions.ensure(sessionId, workspace, superagent?.name ?? task.assigneeId, 'superagent')
     const current = this.host.store.team.tasks.get(taskId)
     if (!current || current.teamId !== teamId || current.state !== 'working' || !current.turn || current.turn.state !== 'pending') return
@@ -812,9 +812,9 @@ export class SuperagentRunnerImpl implements SuperagentRunner {
     const messages = this.host.store.team.messages.list(teamId).filter(message => message.from !== task.assigneeId && (!delivered || message.at > delivered))
     if (!messages.length) return
     const sessionId = superagentSessionId(task.assigneeId)
-    // A superagent keeps its bound project directory across deliveries, or the shared state directory when unbound.
+    // A superagent keeps its role directory across deliveries, so it reads the same brief every time.
     const superagent = this.host.store.team.superagents.get(task.assigneeId)
-    const workspace = superagentWorkspace(superagent, this.host.machine.stateDir)
+    const workspace = superagentRoleDirectory(superagent, this.host.machine.stateDir)
     if (!this.host.context.agents.get(sessionId as SessionId)) await this.host.sessions.ensure(sessionId, workspace, superagent?.name ?? task.assigneeId, 'superagent')
     await this.host.sessions.prompt(sessionId, `superagent-deliver:${task.id}:${messages.at(-1)!.id}`,
       messages.map(message => `${message.from}: ${message.text}`).join('\n'), 'steer')
@@ -840,7 +840,7 @@ export class SuperagentRunnerImpl implements SuperagentRunner {
     if (!batch) return
     const sessionId = superagentSessionId(botId)
     const requestId = `superagent-inbox:${batch.batchId}`
-    const workspace = superagentWorkspace(superagent, this.host.machine.stateDir)
+    const workspace = superagentRoleDirectory(superagent, this.host.machine.stateDir)
     await this.host.sessions.ensure(sessionId, workspace, superagent.name, 'superagent')
     // A prompt this session already holds is not sent again. A turn that started while the session was opening must not
     // swallow the batch: leave it pending and retry once that turn has ended.

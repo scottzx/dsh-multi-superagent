@@ -10,6 +10,7 @@ import { Button, Input, Modal } from './controls.tsx'
 import { isViewing, usePresence, type Presence } from './presence.ts'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { requestGroupChat, requestTeam } from './route.ts'
+import { Field } from './settings-kit.tsx'
 import { errorText, teamName } from './text.ts'
 
 const REQUESTS = new Set(['approval', 'plan-review', 'question'])
@@ -47,7 +48,9 @@ function Create({ onDone }: { onDone: () => void }) {
       <label className="dt-field">{t('superagentId')}<Input value={draft.id} onChange={event => setDraft({ ...draft, id: event.target.value })} /></label>
       <label className="dt-field">{t('superagentName')}<Input value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} /></label>
       <label className="dt-field">{t('superagentCapabilities')}<Input value={draft.capabilities} onChange={event => setDraft({ ...draft, capabilities: event.target.value })} /></label>
-      <label className="dt-field">{t('superagentDirectory')}<Input value={draft.directory} onChange={event => setDraft({ ...draft, directory: event.target.value })} /></label>
+      <Field label={t('superagentProject')} hint={t('superagentProjectHint')}>
+        <Input value={draft.directory} onChange={event => setDraft({ ...draft, directory: event.target.value })} />
+      </Field>
       <label className="dt-field">{t('superagentRepository')}<Input value={draft.repository} placeholder="owner/name" onChange={event => setDraft({ ...draft, repository: event.target.value })} /></label>
       <label className="dt-field">{t('superagentFeishu')}<Input value={draft.feishuCli} placeholder={t('superagentFeishuHint')} onChange={event => setDraft({ ...draft, feishuCli: event.target.value })} /></label>
       <label className="dt-field">{t('superagentAcpRole')}<Input value={draft.acpRoleId} onChange={event => setDraft({ ...draft, acpRoleId: event.target.value })} /></label>
