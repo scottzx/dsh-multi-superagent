@@ -97,10 +97,20 @@ describe('L2 to L1 status mapping', () => {
   })
   it('maps an accepted frozen result to ready, and terminal failures to failed or dropped', () => {
     expect(mapped({ status: 'running', review_status: 'accepted', result_revision: 'rev-1', result_digest: 'dig-1' })).toEqual({ state: 'ready', mirrorOnly: false })
+    expect(mapped({ status: 'completed', review_status: 'accepted', result_revision: 'result-1', result_digest: 'dig-1' })).toEqual({ state: 'ready', mirrorOnly: false })
     expect(mapped({ review_status: 'accepted' })).toEqual({ state: 'progress', mirrorOnly: true })
     expect(mapped({ status: 'failed', summary: 'boom' })).toEqual({ state: 'failed', mirrorOnly: false })
     expect(mapped({ status: 'canceled' })).toEqual({ state: 'dropped', mirrorOnly: false })
     expect(mapped({ status: 'failed', review_status: 'accepted', result_revision: 'rev-1', result_digest: 'dig-1' }).state).toBe('failed')
+  })
+  it('wakes Coach acceptance when a completed job has a frozen result and review is not accepted', () => {
+    const waiting = { state: 'waiting', mirrorOnly: false }
+    expect(mapped({ status: 'completed', result_revision: 'result-1', result_digest: 'dig-1' })).toEqual(waiting)
+    expect(mapped({ status: 'completed', result_revision: 'result-1', result_digest: 'dig-1', review_status: null })).toEqual(waiting)
+    expect(mapped({ status: 'completed', result_revision: 'result-1', result_digest: 'dig-1', review_status: null })).not.toHaveProperty('question')
+    expect(mapped({ status: 'completed', result_revision: 'result-1' })).toEqual({ state: 'progress', mirrorOnly: true })
+    expect(mapped({ status: 'completed', result_digest: 'dig-1' })).toEqual({ state: 'progress', mirrorOnly: true })
+    expect(mapped({ status: 'completed', result_revision: 'result-1', result_digest: 'dig-1', escalated: true }).state).toBe('blocked')
   })
 })
 
@@ -165,6 +175,23 @@ describe('loopback gateway', () => {
     expect(read.snapshot).toMatchObject({ status: 'waiting_for_user', review_status: 'pending', result_revision: 'rev-9', result_digest: 'dig-9' })
     expect(gatewayRun({ executionStatus: 'rejected', businessAcceptance: { reviewStatus: 'accepted' }, result: { resultRevision: 'r', resultDigest: 'd' } }, 'job-2').snapshot)
       .toMatchObject({ status: 'failed', review_status: 'accepted', result_revision: 'r', result_digest: 'd' })
+  })
+  it('reads an accepted review from delegationMirror when the body omits it', () => {
+    const parsed = gatewayRun({
+      jobId: 'job-mirror', executionStatus: 'completed', resultSummary: 'built',
+      delegationMirror: {
+        job_id: 'job-mirror', updated_at: at, status: 'completed', review_status: 'accepted',
+        result_revision: 'result-1', result_digest: 'dig-1', pending_approval_id: null, pending_proposal_count: 0,
+      },
+    })
+    expect(parsed.snapshot.review_status).toBe('accepted')
+    expect(parsed.snapshot).toMatchObject({ status: 'completed', summary: 'built' })
+    expect(parsed.delegationMirror?.review_status).toBe('accepted')
+    const pendingWins = gatewayRun({
+      jobId: 'job-top', businessAcceptance: { reviewStatus: 'pending' },
+      delegationMirror: { job_id: 'job-top', updated_at: at, review_status: 'accepted' },
+    })
+    expect(pendingWins.snapshot.review_status).toBe('pending')
   })
 })
 
@@ -441,6 +468,55 @@ describe('A2A executor', () => {
     engine.assignmentDelegation(ticketId, assignmentId, mirror({ result_revision: 'rev-2', result_digest: 'dig-2', status: 'running' }))
     engine.report(ticketId, { state: 'waiting', summary: 'hold' })
     expect(engine.messages('dev').filter(message => message.text.includes('hold'))).toHaveLength(2)
+  })
+  it('reports waiting once when a completed poll freezes a result, and stays quiet on the same result', async () => {
+    const gateway: A2AGatewayClient = {
+      execution_submit: vi.fn(), execution_continue: vi.fn(), execution_cancel: vi.fn(async () => {}),
+      execution_get: vi.fn(async () => run({ snapshot: {
+        status: 'completed', result_revision: 'result-1', result_digest: 'dig-1', review_status: null, summary: 'shipped',
+      } })),
+    }
+    const box = harness(gateway)
+    box.repo.tickets.save(ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a', delegation: mirror({ status: 'running' }) }] }))
+    const report = vi.spyOn(box.engine, 'report')
+    box.a2a.resume()
+    await box.a2a.settled()
+    expect(report).toHaveBeenCalledTimes(1)
+    expect(report).toHaveBeenCalledWith('t1', { state: 'waiting', summary: 'shipped' })
+    expect(box.repo.tickets.get('t1')!.assignments[0]!.report?.state).toBe('waiting')
+    expect(box.repo.tickets.get('t1')!.attention).toBeUndefined()
+    expect(box.repo.tickets.get('t1')!.ended).toBeUndefined()
+    report.mockClear()
+    await box.a2a.pollOnce()
+    expect(report).not.toHaveBeenCalled()
+    expect(box.repo.tickets.get('t1')!.assignments[0]!.delegation).toMatchObject({ status: 'completed', result_revision: 'result-1', result_digest: 'dig-1' })
+  })
+  it('reports waiting again when a process approval is followed by a new frozen result', async () => {
+    let snapshot: ExecutionSnapshot = { status: 'running', pending_approval_id: 'apr-1' }
+    const gateway: A2AGatewayClient = {
+      execution_submit: vi.fn(), execution_continue: vi.fn(), execution_cancel: vi.fn(async () => {}),
+      execution_get: vi.fn(async () => run({ snapshot: { ...snapshot } })),
+    }
+    const box = harness(gateway)
+    box.repo.tickets.save(ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a', delegation: mirror({ status: 'running' }) }] }))
+    const report = vi.spyOn(box.engine, 'report')
+    await box.a2a.pollOnce()
+    expect(report).toHaveBeenCalledTimes(1)
+    expect(report).toHaveBeenCalledWith('t1', { state: 'waiting', summary: 'The remote execution is waiting.' })
+    expect(box.repo.tickets.get('t1')!.assignments[0]!.delegation?.result_revision).toBeUndefined()
+    report.mockClear()
+    snapshot = { status: 'completed', result_revision: 'result-1', result_digest: 'dig-1', review_status: null, summary: 'round 1' }
+    await box.a2a.pollOnce()
+    expect(report).toHaveBeenCalledTimes(1)
+    expect(report).toHaveBeenCalledWith('t1', { state: 'waiting', summary: 'round 1' })
+    report.mockClear()
+    await box.a2a.pollOnce()
+    expect(report).not.toHaveBeenCalled()
+    snapshot = { status: 'completed', result_revision: 'result-2', result_digest: 'dig-2', review_status: null, summary: 'round 2' }
+    await box.a2a.pollOnce()
+    expect(report).toHaveBeenCalledTimes(1)
+    expect(report).toHaveBeenCalledWith('t1', { state: 'waiting', summary: 'round 2' })
+    expect(box.repo.tickets.get('t1')!.attention).toBeUndefined()
   })
 })
 

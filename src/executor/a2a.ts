@@ -119,6 +119,9 @@ function submissionUnknown(value: unknown): boolean {
  * `queued` / `running` and any unknown status are `progress` and mirror-only.
  * `waiting_for_user` with a user action or pending proposals sets `question` so the ticket asks a person.
  * A coach approval with no user action stays `waiting` and does not. A dual-key proposal or an escalation is `blocked`.
+ * `completed` with a frozen result (`result_revision` and `result_digest`) that is not yet `accepted` is `waiting`
+ * without a question: the remote job is done and the delegating PM must take it to Coach. `completed` without both
+ * frozen fields stays `progress` and mirror-only, because the result is not frozen yet.
  * `input_required`, `auth_required` and `rejected` are mapped before this function, so they cannot sit in `progress`.
  */
 export function mapExecutionToReport(snapshot: ExecutionSnapshot): MappedReport {
@@ -152,7 +155,9 @@ export function mapExecutionToReport(snapshot: ExecutionSnapshot): MappedReport 
       || `${snapshot.pending_proposal_count} proposal${snapshot.pending_proposal_count === 1 ? '' : 's'} need a decision before this delegation can continue.`
     return { state: 'waiting', question, mirrorOnly: false }
   }
+  const frozen = !!snapshot.result_revision && !!snapshot.result_digest
   const pending = status === 'waiting_for_user' || review === 'pending' || !!snapshot.pending_approval_id || (snapshot.pending_proposal_count ?? 0) > 0
+    || (status === 'completed' && frozen)
   if (pending) return { state: 'waiting', mirrorOnly: false }
   return { state: 'progress', mirrorOnly: true }
 }
@@ -321,8 +326,8 @@ export function gatewayRun(body: unknown, fallbackJobId?: string, now = new Date
     ...mirror ? { delegationMirror: mirror } : {},
     snapshot: {
       ...toL0ExecutionStatus(rawStatus) ? { status: toL0ExecutionStatus(rawStatus) } : {},
-      ...normalizeReview(acceptance?.reviewStatus ?? record.review_status ?? record.reviewStatus)
-        ? { review_status: normalizeReview(acceptance?.reviewStatus ?? record.review_status ?? record.reviewStatus) } : {},
+      ...normalizeReview(acceptance?.reviewStatus ?? record.review_status ?? record.reviewStatus ?? mirror?.review_status)
+        ? { review_status: normalizeReview(acceptance?.reviewStatus ?? record.review_status ?? record.reviewStatus ?? mirror?.review_status) } : {},
       ...pickString(result, 'resultRevision') ?? pickString(record, 'resultRevision', 'result_revision')
         ? { result_revision: pickString(result, 'resultRevision') ?? pickString(record, 'resultRevision', 'result_revision') } : {},
       ...pickString(result, 'resultDigest') ?? pickString(record, 'resultDigest', 'result_digest')
@@ -637,17 +642,21 @@ export class A2AExecutor {
     if (current && stored && stored.state !== 'running' && stored.state !== 'ended') {
       this.host.engine.assignmentStarted(ticket.id, assignment.id, { executor: 'a2a', delegation: mirror })
     }
-    this.apply(ticket.id, assignment.id, run.snapshot)
+    this.apply(ticket.id, assignment.id, run.snapshot, previous)
   }
-  private apply(ticketId: string, assignmentId: string, snapshot: ExecutionSnapshot): void {
+  /**
+   * Turn a snapshot into a team report. `previous` is the delegation from before `writeMirror`: that write has already
+   * copied this snapshot onto `assignment.delegation`, so reading the stored mirror would compare the result with itself.
+   */
+  private apply(ticketId: string, assignmentId: string, snapshot: ExecutionSnapshot, previous?: DelegationMirror): void {
     const mapped = mapExecutionToReport(snapshot)
     if (mapped.mirrorOnly) return
     const ticket = this.host.store.tickets.get(ticketId)
     const assignment = ticket?.assignments.find(item => item.id === assignmentId)
     if (!ticket || !liveTicket(ticket) || !assignment || assignment.state === 'ended') return
     if (mapped.state === 'ready') {
-      const same = assignment.report?.state === 'ready' && assignment.delegation?.result_revision === snapshot.result_revision
-        && assignment.delegation?.result_digest === snapshot.result_digest
+      const same = assignment.report?.state === 'ready' && previous?.result_revision === snapshot.result_revision
+        && previous?.result_digest === snapshot.result_digest
       if (same) return
       this.host.engine.report(ticketId, { state: 'ready', summary: snapshot.summary?.trim() || 'The remote result was accepted.' })
       return
@@ -658,7 +667,9 @@ export class A2AExecutor {
       return
     }
     if (mapped.state === 'waiting') {
-      if (assignment.report?.state === 'waiting' && (!mapped.question || ticket.attention?.question === mapped.question)) return
+      const newResult = !!snapshot.result_revision && !!snapshot.result_digest
+        && (previous?.result_revision !== snapshot.result_revision || previous?.result_digest !== snapshot.result_digest)
+      if (assignment.report?.state === 'waiting' && (!mapped.question || ticket.attention?.question === mapped.question) && !newResult) return
       this.host.engine.report(ticketId, { state: 'waiting', summary: snapshot.summary?.trim() || mapped.question || 'The remote execution is waiting.',
         ...(mapped.question ? { question: mapped.question } : {}) })
       return
@@ -700,7 +711,7 @@ export class A2AExecutor {
         const next = mirrorFrom(boundary.kind === 'continue' ? boundary.jobId : run.jobId, run.attemptId, run, spec, this.now(), mirror)
         this.writeMirror(ticketId, assignment.id, next, run.submissionUnknown)
         this.host.engine.inputsDelivered(ticketId, assignment.id, [inputId])
-        this.apply(ticketId, assignment.id, run.snapshot)
+        this.apply(ticketId, assignment.id, run.snapshot, mirror)
       }
     } catch (error) {
       if (this.host.closing() || error instanceof Later) throw error
@@ -716,12 +727,13 @@ export class A2AExecutor {
       if (this.host.closing()) return
       const run = await this.host.gateway.execution_get({ originSessionId: this.origin(ticket), jobId })
       const spec = this.spec(ticket)
-      const mirror = mirrorFrom(jobId, run.attemptId ?? (assignment.delegation?.attempt_id ?? undefined), run, spec, this.now(), assignment.delegation)
+      const previous = assignment.delegation
+      const mirror = mirrorFrom(jobId, run.attemptId ?? (previous?.attempt_id ?? undefined), run, spec, this.now(), previous)
       const unknown = assignment.a2aSubmissionUnknown === true
-      if (!mirrorUnchanged(assignment.delegation, mirror) || unknown !== run.submissionUnknown) {
+      if (!mirrorUnchanged(previous, mirror) || unknown !== run.submissionUnknown) {
         this.writeMirror(ticket.id, assignment.id, mirror, run.submissionUnknown)
       }
-      this.apply(ticket.id, assignment.id, run.snapshot)
+      this.apply(ticket.id, assignment.id, run.snapshot, previous)
     } catch {
       // The assignment stays running. Interrupting it would discard a job the gateway may still be executing.
     }
