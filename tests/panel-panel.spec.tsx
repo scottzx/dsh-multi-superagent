@@ -49,7 +49,7 @@ it('shows domain terms in the interface language only and lists both languages i
   await click('Glossary')
   const dialog = document.querySelector('[role="dialog"]')!
   const row = [...dialog.querySelectorAll('tr')].find(item => item.textContent?.startsWith('Ticket'))!
-  expect([...row.querySelectorAll('td')].map(cell => cell.textContent)).toEqual(['Ticket', '工单', 'An authorized unit of work'])
+  expect([...row.querySelectorAll('td')].map(cell => cell.textContent)).toEqual(['Ticket', '授权工单', 'An authorized unit of work'])
   expect(dialog.textContent).toContain('Accept 接单')
   // Terms are grouped the way the tabs follow the flow, after the roles that act in it.
   expect([...dialog.querySelectorAll('th.dt-glossary-group')].map(cell => cell.textContent)).toEqual(['Roles', 'Team', 'Source', 'Trigger',

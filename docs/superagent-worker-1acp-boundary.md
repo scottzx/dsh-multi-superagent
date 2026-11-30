@@ -5,6 +5,7 @@
 > - **L1/L2 运行时协议与通道边界真相源**：[1acp/docs/superagent-1acp-boundary.md](file:///Users/scott/Documents/01-开发项目/1agents/network/1acp/docs/superagent-1acp-boundary.md)（事实/结论、三通道、自动/人工、反向通道）
 > - **业务线组织、上下文归属与三阶段模板演进真相源**：本文档（`dsh-superagent/docs/superagent-worker-1acp-boundary.md`）
 > - **1ACP 标杆捕获与复现保留提案**：[1acp/docs/proposals/exemplar-capture-distill-reproduce-20261129.md](file:///Users/scott/Documents/01-开发项目/1agents/network/1acp/docs/proposals/exemplar-capture-distill-reproduce-20261129.md)
+> - **跨仓统一术语真源（Glossary）**：`1acp/docs/glossary.md`（前端词典：`packages/service/workbench-ui/src/glossary.ts`）
 > - **参考历史会话**：`session-1a8bba4d-0387-469c-b995-3d6c24a01f78`（Mac 存储瘦身 / `mole` 实案）、`session-2c6a48ea-f817-42b5-b9cf-84c948a9fda4`（早期框架讨论）
 > - **代码基线**：`dsh-superagent` `main @ 42285fa`（已内置 per-specialist `tdai-memory`：`4d077bf` / `42285fa`）；`@1agents/acp-service@1.1.4`。
 
@@ -87,3 +88,33 @@ flowchart TD
 | **Phase 0：实案共验**<br/>（先不写重代码，实案驱动） | 围绕 `session-1a8bba4d` 手工走通 ① Capture → ② Distill → ③ 干净上下文 Reproduce-Verify → ④ 人确认标准，记录真实摩擦 | - **1ACP**：从 `session-1a8bba4d` + `~/Desktop/storage-audit/` 冻结首份只读 Exemplar；在 `~/.1agents/library/.1agents/roles/mac-storage-slim/` 产最小 `trial` 角色包（环境参数化），并向 Superagent 输出 <500 字业务卡+环境档案。<br/>- **dsh-superagent**：在 `:3082` 用 `ops-mac-storage` 业务线 Superagent 仅凭 `tdai-memory` 极简卡派 `mac-storage-slim` `trial` 单，**严格只跑 `--dry-run`/只读审计（绝不二次删文件）** + 跑 1 次变体输入（如单目录或模拟 NAS 未挂载降级），核验 0 重搜工具 / 0 拼错 / 0 死磕 TUI。 |
 | **Phase 1：双边最小接口补齐**<br/>（基于 Phase 0 摩擦清单拆 PR） | 打通程序化模板发现、业务线记忆索引与 Capture/Distill 调用面 | - **1ACP**：补 `method-returns.ts`（5 方法 `returns`）、`targets.ts`（`tags/domain` + `lifecycle` 透出）、轻量 `exemplar_capture` RPC 与 `role-distiller` 固定目标。<br/>- **dsh-superagent**：封装模板发现工具（`execution_target_list/get/probe`）、补 `A2AExecutor` 固定角色跳过自动 `cwd`、封装提名 Capture/Distill 薄工具、在 `prompts/superagent.md` 固化「第 1/2/3 次分流 + 极简索引卡」规范。 |
 | **Phase 2：推送订阅与事件唤起** | 降延迟与空轮询；对接外部事件触发 | - **1ACP**：修复 `gateway.ts:701` 跳过 owner session 后开放 `notification_subscribe`。<br/>- **dsh-superagent**：接入订阅通知（保留 5s 轮询兜底）；按需推进 `2c6a48ea` 的 Webhook/事件唤起。 |
+
+---
+
+## 6. 统一术语映射（跨仓真源）
+
+跨仓用户可见层统一术语以 `1acp/docs/glossary.md` 为单一真源（1ACP 工作台前端单点映射位于 `packages/service/workbench-ui/src/glossary.ts`，本仓中文 UI 文案对齐于 `src/client/locales.ts`）。
+
+### 三条消歧铁律
+
+1. **`Ticket` 跨仓消歧**：`dsh-superagent` 的 `Ticket` 统一称 **授权工单（简称工单，Work Order）**；`1acp` 的 `Ticket` 统一称 **质检单（QA Sheet）**。
+2. **「渠道」永久专留给通讯侧**：`trial / formal` 统一称 **版本阶段（试跑版 / 正式版）**；**通讯渠道（Channel）** 仅指飞书、企微、GitHub 等消息收发与回复通道。
+3. **`ticket_proposal` 视觉拆分**：界面中按风险分为 **规则改进建议（Rule Suggestion）** 与 **高危治理审批（Governance Approval）**，不再混称「规范提议」。
+
+### 核心 L1 中文 ↔ L3 协议映射表
+
+| L1 标准中文名 | 职责 / 含义 | L3 协议与代码标识（向后兼容冻结） |
+|---|---|---|
+| **业务主理** | 负责某条业务线的长期智能体，管记忆、派单和把关 | `Superagent` / `specialist` |
+| **只读参谋** | 1:1 陪人复盘和审草案的只读参谋，只给建议不动手 | `superagent-companion-*` / `companionRoleId` |
+| **执行工位**（或**执行器**） | 领单干活的一次性智能体，干完交成品 | `Worker` / `Executor` |
+| **执行角色** | 可接单干活的已登记目标（绑定角色模板或托管机器） | `ExecutionTarget` / `resident_agent` / `acpRoleId` |
+| **把关教练**（简称**教练**） | 代表业务主理答复执行求助、做初步验收的监督者 | `actor.kind = "coach"` / `superagent_ticket_*` |
+| **授权工单（简称工单）** vs **质检单** | 前者管准入授权立项与最终汇报；后者挂在单次执行上管自检与退修 | `dsh-superagent` `Ticket` + `Mandate` vs `1acp` `Ticket` / `ticket_*` |
+| **版本阶段（试跑版 / 正式版）** vs **通讯渠道** | 前者是角色模板的生命周期阶段；后者是飞书、GitHub 等消息通道 | `lifecycle` / `development.channel` (`trial`/`formal`) vs `dsh-superagent` `Channel` |
+| **执行求助** | 执行工位中途卡住，向人或教练发起的临时确认（权限/计划/提问） | `process_request` / `execution_process_*` |
+| **收藏样板** | 将跑顺的好结果冻结存为只读样板供提炼 | `exemplar_capture` / `exemplar_*` / `superagent_exemplar_*` |
+| **模板提炼器** | 从收藏样板剔除噪音，提炼参数化试跑版模板与业务记忆卡 | `role-distiller` |
+| **规则改进建议** vs **高危治理审批** | 前者为常规规则/自检改进；后者为必须真人双钥匙批准的高危变更 | `ticket_proposal` (`check`/`role`/`qa`/`locked`) vs `GovernanceProposalKind` (`eval_change`/`permission_escalation`/`promote_formal`) |
+
+> **向后兼容冻结声明**：L3 底层协议方法名、L0 `snake_case` 契约字段、HTTP 路由、落盘账本结构，以及本仓 `docs/001-domain.md` 中的英文内部领域术语（如 `Superagent`、`Ticket`、`Channel`、`Eval`、`Mandate`）保持冻结不变，仅在 L1 用户可见层与新增文档中通过词典完成对齐。

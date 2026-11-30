@@ -927,9 +927,9 @@ describe('superagent_exemplar_capture and superagent_exemplars tools', () => {
     const listTool = tools.find(tool => tool.name === EXEMPLARS_TOOL)!
     expect(z.toJSONSchema(listTool.schema)).toMatchObject({ type: 'object' })
 
-    // Default scopes to superagent.id.
+    // Default scopes to superagent.id and defaults limit to 20.
     const defaultList = await run(tools, EXEMPLARS_TOOL, {}) as { total: number; exemplars: Record<string, unknown>[] }
-    expect(exemplarList).toHaveBeenLastCalledWith({ businessLine: 'pm' })
+    expect(exemplarList).toHaveBeenLastCalledWith({ businessLine: 'pm', limit: 20 })
     expect(defaultList.total).toBe(1)
     expect(defaultList.exemplars[0]).toEqual({
       exemplarId: 'ex-1',
@@ -947,9 +947,9 @@ describe('superagent_exemplar_capture and superagent_exemplars tools', () => {
     })
     expect(defaultList.exemplars[0]).not.toHaveProperty('hugeListPayload')
 
-    // all_business_lines omits businessLine.
+    // all_business_lines omits businessLine while still sending default limit 20.
     await run(tools, EXEMPLARS_TOOL, { all_business_lines: true })
-    expect(exemplarList).toHaveBeenLastCalledWith({})
+    expect(exemplarList).toHaveBeenLastCalledWith({ limit: 20 })
 
     // Explicit filters forward cleanly.
     await run(tools, EXEMPLARS_TOOL, { business_line: 'growth', target_role_id: 'analyst', source_kind: 'dsh_session', limit: 10 })
@@ -999,6 +999,62 @@ describe('superagent_exemplar_capture and superagent_exemplars tools', () => {
     const bareTools = toolsOf(world, fakeGateway().port)
     await expect(run(bareTools, EXEMPLARS_TOOL, {})).rejects.toThrow(/exemplar_list/)
     await expect(run(bareTools, EXEMPLARS_TOOL, { exemplar_id: 'ex-1' })).rejects.toThrow(/exemplar_get/)
+  })
+
+  it('surfaces schemaVersion across capture, list, and get, and defaults list limit to 20 on the wire', async () => {
+    const world = delegated()
+    const seen: { method: string; params: Record<string, unknown> }[] = []
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      const sent = JSON.parse(String(init?.body)) as { method: string; params: Record<string, unknown> }
+      seen.push(sent)
+      if (sent.method === 'exemplar_capture') {
+        return new Response(JSON.stringify({
+          ...sampleRecord,
+          schemaVersion: '1.0.0',
+        }), { status: 200 })
+      }
+      if (sent.method === 'exemplar_list') {
+        return new Response(JSON.stringify({
+          exemplars: [
+            { exemplarId: 'ex-phase0', schemaVersion: '0.1.0-phase0', capturedAt: '2026-11-29T00:00:00Z', lifecycle: 'frozen_readonly' },
+            { exemplarId: 'ex-v1', schemaVersion: '1.0.0', capturedAt: '2026-11-30T00:00:00Z', lifecycle: 'frozen_readonly' },
+            { exemplarId: 'ex-blank', schemaVersion: '   ', capturedAt: '2026-11-30T01:00:00Z', lifecycle: 'frozen_readonly' },
+          ],
+          total: 3,
+        }), { status: 200 })
+      }
+      if (sent.method === 'exemplar_get') {
+        return new Response(JSON.stringify({
+          ...sampleRecord,
+          exemplarId: 'ex-phase0',
+          schemaVersion: '0.1.0-phase0',
+        }), { status: 200 })
+      }
+      return new Response(JSON.stringify({}), { status: 200 })
+    })
+    const client = new HttpCoachGateway(COACH_GATEWAY_ORIGIN, fetchImpl as unknown as typeof fetch)
+    const tools = toolsOf(world, client)
+
+    const captured = await run(tools, EXEMPLAR_CAPTURE_TOOL, {
+      job_id: 'job-1',
+      why_worth_distilling: 'Keep schemaVersion visible',
+    }) as Record<string, unknown>
+    expect(captured.schemaVersion).toBe('1.0.0')
+
+    const listed = await run(tools, EXEMPLARS_TOOL, {}) as { total: number; exemplars: Record<string, unknown>[] }
+    expect(seen.at(-1)).toEqual({ method: 'exemplar_list', params: { businessLine: 'pm', limit: 20 } })
+    expect(listed.exemplars.map(item => [item.exemplarId, item.schemaVersion])).toEqual([
+      ['ex-phase0', '0.1.0-phase0'],
+      ['ex-v1', '1.0.0'],
+      ['ex-blank', undefined],
+    ])
+    expect(listed.exemplars[2]).not.toHaveProperty('schemaVersion')
+
+    await run(tools, EXEMPLARS_TOOL, { limit: 7 })
+    expect(seen.at(-1)).toEqual({ method: 'exemplar_list', params: { businessLine: 'pm', limit: 7 } })
+
+    const inspected = await run(tools, EXEMPLARS_TOOL, { exemplar_id: 'ex-phase0' }) as { exemplar: Record<string, unknown> }
+    expect(inspected.exemplar.schemaVersion).toBe('0.1.0-phase0')
   })
 
   it('keeps exemplar domain bodies intact without unwrapping result fields on HttpCoachGateway', async () => {

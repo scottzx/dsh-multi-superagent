@@ -726,11 +726,17 @@ function summarizeSignalArtifact(raw: unknown): Record<string, unknown> | undefi
     ...sha256 ? { sha256 } : {},
   }
 }
+function trimmedString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
 function summarizeExemplarCapture(raw: unknown): Record<string, unknown> {
   const row = unwrapExemplar(raw)
   if (!row) return {}
   const source = record(row.source)
   const exemplarId = presentString(row.exemplarId)
+  const schemaVersion = trimmedString(row.schemaVersion)
   const lifecycle = presentString(row.lifecycle)
   const businessLine = presentString(row.businessLine)
   const targetRoleId = presentString(row.targetRoleId)
@@ -745,6 +751,7 @@ function summarizeExemplarCapture(raw: unknown): Record<string, unknown> {
   const idempotentReplay = typeof row.idempotentReplay === 'boolean' ? row.idempotentReplay : undefined
   return {
     ...exemplarId ? { exemplarId } : {},
+    ...schemaVersion ? { schemaVersion } : {},
     ...lifecycle ? { lifecycle } : {},
     ...businessLine ? { businessLine } : {},
     ...targetRoleId ? { targetRoleId } : {},
@@ -764,6 +771,7 @@ function summarizeExemplarSummary(raw: unknown): Record<string, unknown> {
   if (!row) return {}
   const source = record(row.source)
   const exemplarId = presentString(row.exemplarId)
+  const schemaVersion = trimmedString(row.schemaVersion)
   const capturedAt = presentString(row.capturedAt)
   const lifecycle = presentString(row.lifecycle)
   const businessLine = presentString(row.businessLine)
@@ -777,6 +785,7 @@ function summarizeExemplarSummary(raw: unknown): Record<string, unknown> {
   const digest = presentString(row.digest)
   return {
     ...exemplarId ? { exemplarId } : {},
+    ...schemaVersion ? { schemaVersion } : {},
     ...capturedAt ? { capturedAt } : {},
     ...lifecycle ? { lifecycle } : {},
     ...businessLine ? { businessLine } : {},
@@ -1083,14 +1092,15 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         }
         if (!gateway.exemplarList) throw new Error('Gateway does not support exemplar listing (exemplar_list)')
         const businessLine = args.all_business_lines ? undefined : (args.business_line ?? host.superagent.id)
+        const limit = args.limit ?? 20
         const raw = await gateway.exemplarList({
           ...businessLine !== undefined ? { businessLine } : {},
           ...args.target_role_id !== undefined ? { targetRoleId: args.target_role_id } : {},
           ...args.source_kind !== undefined ? { sourceKind: args.source_kind } : {},
-          ...args.limit !== undefined ? { limit: args.limit } : {},
+          limit,
         })
         const { items, total } = extractExemplarList(raw)
-        const exemplars = items.slice(0, args.limit ?? 50).map(summarizeExemplarSummary)
+        const exemplars = items.slice(0, limit).map(summarizeExemplarSummary)
         return { total, exemplars }
       },
     }),

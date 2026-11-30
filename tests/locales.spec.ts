@@ -44,3 +44,20 @@ it('has words for every reason code the core records', () => {
 it('words the reasons agents read in the glossary\'s words: a sender on the list, a Thread', () => {
   expect(Object.values(REASONS).filter(text => /\b(member|members|topic)\b/i.test(text))).toEqual([])
 })
+
+it('aligns Chinese UI copy to the cross-repo glossary and forbids deprecated ambiguous terms', () => {
+  const deprecated = ['过程请求', '规范提议', '交接提议', '程序检查', '晋升 Formal', '全部渠道']
+  const hits = Object.entries(zh).flatMap(([key, text]) => deprecated.filter(word => text.includes(word)).map(word => `${key}: ${word}`))
+  expect(hits).toEqual([])
+  expect(zh['term.ticket']).toBe('授权工单')
+  expect(zh['meaning.ticket']).toContain('质检单')
+  expect(zh['term.channel']).toBe('通讯渠道')
+  expect(zh['meaning.channel']).toContain('版本阶段')
+  expect(zh['term.superagent']).toBe('业务主理')
+  expect(zh.rosterCompanion).toBe('只读参谋')
+  expect(zh.superagentAcpRole).toContain('执行角色')
+  expect(zh['userError.dualKeyBlocked']).toContain('高危治理审批')
+  expect(zh['userError.dualKeyBlocked']).toContain('把关教练')
+  expect(zh['userError.companionMissing']).toContain('只读参谋')
+  expect(zh['userError.companionMissing']).toContain('规则改进建议')
+})
