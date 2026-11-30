@@ -312,6 +312,59 @@ describe('HttpCoachGateway manifest contract', () => {
     await pinned.executionCancel('job-1', 'superagent-pm')
     expect(seen).toEqual(['http://10.1.2.3:36814/invoke', 'http://127.0.0.1:36814/invoke'])
   })
+
+  it('keeps older 8-method manifests loadable, fails closed when target methods are absent, and validates params and optional returns when declared', async () => {
+    const baseline = coachService()
+    const baselineFetch = vi.fn(async () => new Response(JSON.stringify({ targets: [] }), { status: 200 }))
+    const legacyClient = gateway(baseline, baselineFetch as unknown as typeof fetch)
+    await expect(legacyClient.loadContract()).resolves.toMatchObject({ service: { id: 'a2a-gateway' } })
+    await expect(legacyClient.targetList()).rejects.toMatchObject({ code: 'UNKNOWN_METHOD', method: 'execution_target_list' })
+    await expect(legacyClient.targetGet('t1')).rejects.toMatchObject({ code: 'UNKNOWN_METHOD', method: 'execution_target_get' })
+    await expect(legacyClient.targetProbe('t1')).rejects.toMatchObject({ code: 'UNKNOWN_METHOD', method: 'execution_target_probe' })
+    expect(invokeCount(baselineFetch)).toBe(0)
+
+    const withTargets = coachService()
+    withTargets.methods!.execution_target_list = {
+      description: 'list targets',
+      parameters: { type: 'object', additionalProperties: false, properties: {} },
+    } as NonNullable<Service['methods']>[string]
+    withTargets.methods!.execution_target_get = {
+      description: 'get target',
+      parameters: { type: 'object', additionalProperties: false, required: ['targetId'], properties: { targetId: { type: 'string', minLength: 1 } } },
+    } as NonNullable<Service['methods']>[string]
+    withTargets.methods!.execution_target_probe = {
+      description: 'probe target',
+      parameters: { type: 'object', additionalProperties: false, required: ['targetId'], properties: { targetId: { type: 'string', minLength: 1 } } },
+    } as NonNullable<Service['methods']>[string]
+
+    const untypedFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const sent = JSON.parse(String(init?.body)) as { method: string }
+      if (sent.method === 'execution_target_list') return new Response(JSON.stringify({ targets: [{ targetId: 't1' }] }), { status: 200 })
+      if (sent.method === 'execution_target_get') return new Response(JSON.stringify({ targetId: 't1', kind: 'host' }), { status: 200 })
+      return new Response(JSON.stringify({ targetId: 't1', health: 'ok' }), { status: 200 })
+    })
+    const untyped = gateway(withTargets, untypedFetch as unknown as typeof fetch)
+    await expect(untyped.targetList()).resolves.toEqual({ targets: [{ targetId: 't1' }] })
+    await expect(untyped.targetGet('t1')).resolves.toEqual({ targetId: 't1', kind: 'host' })
+    await expect(untyped.targetProbe('t1')).resolves.toEqual({ targetId: 't1', health: 'ok' })
+    await expect(untyped.targetGet('')).rejects.toMatchObject({ code: 'INVALID_PARAMS', method: 'execution_target_get' })
+    expect(invokeCount(untypedFetch)).toBe(3)
+
+    const typed = structuredClone(withTargets)
+    typed.methods!.execution_target_probe!.returns = {
+      type: 'object',
+      required: ['targetId', 'health'],
+      properties: { targetId: { type: 'string' }, health: { type: 'string' } },
+    }
+    const okTypedFetch = vi.fn(async () => new Response(JSON.stringify({ targetId: 't1', health: 'healthy' }), { status: 200 }))
+    await expect(gateway(typed, okTypedFetch as unknown as typeof fetch).targetProbe('t1')).resolves.toEqual({ targetId: 't1', health: 'healthy' })
+
+    const badTypedFetch = vi.fn(async () => new Response(JSON.stringify({ targetId: 't1', health: 123 }), { status: 200 }))
+    const bad = await contractError(gateway(typed, badTypedFetch as unknown as typeof fetch).targetProbe('t1'))
+    expect(bad.code).toBe('INVALID_RETURNS')
+    expect(bad.method).toBe('execution_target_probe')
+    expect(bad.issues?.join('\n')).toContain('$.health')
+  })
 })
 
 describe('loadGatewayContract', () => {

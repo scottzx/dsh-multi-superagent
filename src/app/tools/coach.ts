@@ -20,6 +20,7 @@ export const COACH_TOOL_NAMES = [
   'superagent_ticket_stop_or_escalate',
 ] as const
 export const COMPANION_NOTE_TOOL = 'superagent_companion_note'
+export const TARGETS_TOOL = 'superagent_targets'
 
 /** Loopback a2a-gateway. Tests inject a fake port instead of dialing this. */
 export const COACH_GATEWAY_ORIGIN = 'http://127.0.0.1:36814'
@@ -84,6 +85,12 @@ export interface CoachGatewayPort {
    * The HTTP client validates `session_bind` only when the loaded manifest declares it.
    */
   sessionBind?(input: { originSessionId: string; host: string; sessionId: string }): Promise<unknown>
+  /** List registered A2A execution targets/templates. Optional so minimal test doubles do not have to implement it. */
+  targetList?(): Promise<unknown>
+  /** Inspect one A2A execution target/template by id. Optional so minimal test doubles do not have to implement it. */
+  targetGet?(targetId: string): Promise<unknown>
+  /** Probe one A2A execution target's live health and connection status. Optional so minimal test doubles do not have to implement it. */
+  targetProbe?(targetId: string): Promise<unknown>
 }
 
 /** Local queue into a DSH Session. `mode` is only `queue` so a note cannot interrupt the specialist. */
@@ -114,7 +121,10 @@ export interface CoachToolsHost {
  * Keys that mean the JSON body is already a gateway object. A job view's own `result`
  * (revision and digest) must not be treated as an RPC envelope.
  */
-const DOMAIN_BODY_KEYS = ['jobId', 'job_id', 'executionStatus', 'delegationMirror', 'requests', 'requestId', 'reviewStatus', 'messageId', 'receipt'] as const
+const DOMAIN_BODY_KEYS = [
+  'jobId', 'job_id', 'executionStatus', 'delegationMirror', 'requests', 'requestId', 'reviewStatus', 'messageId', 'receipt',
+  'targets', 'target', 'targetId', 'health', 'connectionStatus', 'targetStatus',
+] as const
 
 function isDomainBody(body: Record<string, unknown>): boolean {
   return DOMAIN_BODY_KEYS.some(name => body[name] !== undefined)
@@ -235,6 +245,16 @@ export class HttpCoachGateway implements CoachGatewayPort {
   /** `session_bind` is checked against the manifest only when that manifest declares the method. */
   sessionBind(input: { originSessionId: string; host: string; sessionId: string }): Promise<unknown> {
     return this.invoke('session_bind', { originSessionId: input.originSessionId, host: input.host, sessionId: input.sessionId }, { ifDeclared: true })
+  }
+  /** Optional target discovery RPCs: not required to load older manifests, but fail closed if absent from a loaded manifest when called. */
+  targetList(): Promise<unknown> {
+    return this.invoke('execution_target_list', {})
+  }
+  targetGet(targetId: string): Promise<unknown> {
+    return this.invoke('execution_target_get', { targetId })
+  }
+  targetProbe(targetId: string): Promise<unknown> {
+    return this.invoke('execution_target_probe', { targetId })
   }
   /** A manifest was supplied, or the caller asked to require one. Without either, the legacy client is unchanged. */
   private wantsContract(): boolean {
@@ -478,7 +498,108 @@ async function reviewed(run: Promise<unknown>, expected: 'accepted' | 'changes_r
   return result
 }
 
-/** The specialist's Coach tools and the queued companion note. */
+/** Compact summary of one A2A execution target/template returned by `superagent_targets`. */
+export interface TargetSummary {
+  targetId?: string
+  kind?: string
+  name?: string
+  description?: string
+  enabled?: boolean
+  lifecycle?: string
+  domain?: string
+  tags?: string[]
+  roleId?: string
+  targetStatus?: string
+  connectionStatus?: string
+}
+function clip(value: string | undefined, max = 500): string | undefined {
+  if (!value) return undefined
+  return value.length > max ? `${value.slice(0, max - 3)}...` : value
+}
+function unwrapTarget(raw: unknown): Record<string, unknown> | undefined {
+  const row = record(raw)
+  if (!row) return undefined
+  return record(row.target) ?? row
+}
+function extractTargetList(raw: unknown): unknown[] {
+  if (Array.isArray(raw)) return raw
+  const row = record(raw)
+  if (!row) return []
+  if (Array.isArray(row.targets)) return row.targets
+  if (Array.isArray(row.items)) return row.items
+  return []
+}
+function summarizeTarget(raw: unknown): TargetSummary {
+  const row = unwrapTarget(raw)
+  if (!row) return {}
+  const targetId = presentString(row.targetId) ?? presentString(row.id) ?? presentString(row.target_id)
+  const kind = presentString(row.kind)
+  const name = presentString(row.name) ?? presentString(row.displayName) ?? presentString(row.label)
+  const description = clip(presentString(row.description))
+  const enabled = typeof row.enabled === 'boolean' ? row.enabled : undefined
+  const lifecycle = presentString(row.lifecycle) ?? presentString(record(row.development)?.channel)
+  const domain = presentString(row.domain)
+  const tags = Array.isArray(row.tags)
+    ? row.tags.filter((item): item is string => typeof item === 'string' && item.trim().length > 0).map(item => item.trim())
+    : undefined
+  const roleId = presentString(row.roleId) ?? presentString(record(row.binding)?.roleId) ?? presentString(record(row.defaults)?.roleId)
+  const status = record(row.status)
+  const health = record(row.health)
+  const targetStatus = presentString(row.targetStatus) ?? presentString(status?.targetStatus) ?? presentString(health?.targetStatus)
+  const connectionStatus = presentString(row.connectionStatus) ?? presentString(status?.connectionStatus) ?? presentString(health?.connectionStatus)
+  return {
+    ...targetId ? { targetId } : {},
+    ...kind ? { kind } : {},
+    ...name ? { name } : {},
+    ...description ? { description } : {},
+    ...enabled !== undefined ? { enabled } : {},
+    ...lifecycle ? { lifecycle } : {},
+    ...domain ? { domain } : {},
+    ...tags?.length ? { tags } : {},
+    ...roleId ? { roleId } : {},
+    ...targetStatus ? { targetStatus } : {},
+    ...connectionStatus ? { connectionStatus } : {},
+  }
+}
+function summarizeProbe(raw: unknown): Record<string, unknown> {
+  const outer = record(raw)
+  if (!outer) return {}
+  const row = record(outer.probe) ?? outer
+  const healthObj = record(row.health)
+  const health = presentString(row.health) ?? presentString(healthObj?.status)
+  const ok = typeof row.ok === 'boolean' ? row.ok : typeof healthObj?.ok === 'boolean' ? healthObj.ok : undefined
+  const reachable = typeof row.reachable === 'boolean' ? row.reachable : typeof healthObj?.reachable === 'boolean' ? healthObj.reachable : undefined
+  const healthy = typeof row.healthy === 'boolean' ? row.healthy : typeof healthObj?.healthy === 'boolean' ? healthObj.healthy : undefined
+  const targetStatus = presentString(row.targetStatus) ?? presentString(healthObj?.targetStatus)
+  const connectionStatus = presentString(row.connectionStatus) ?? presentString(healthObj?.connectionStatus)
+  const latencyMs = typeof row.latencyMs === 'number' && Number.isFinite(row.latencyMs) ? row.latencyMs
+    : typeof healthObj?.latencyMs === 'number' && Number.isFinite(healthObj.latencyMs) ? healthObj.latencyMs : undefined
+  const checkedAt = presentString(row.checkedAt) ?? presentString(healthObj?.checkedAt)
+  const error = clip(presentString(row.error) ?? presentString(healthObj?.error))
+  const message = clip(presentString(row.message) ?? presentString(healthObj?.message))
+  return {
+    ...ok !== undefined ? { ok } : {},
+    ...reachable !== undefined ? { reachable } : {},
+    ...healthy !== undefined ? { healthy } : {},
+    ...health ? { health } : {},
+    ...targetStatus ? { targetStatus } : {},
+    ...connectionStatus ? { connectionStatus } : {},
+    ...latencyMs !== undefined ? { latencyMs } : {},
+    ...checkedAt ? { checkedAt } : {},
+    ...error ? { error } : {},
+    ...message ? { message } : {},
+  }
+}
+function matchesTargetFilters(item: TargetSummary, filters: { domain?: string; tag?: string; lifecycle?: 'trial' | 'formal'; kind?: string; enabled_only?: boolean }): boolean {
+  if (filters.enabled_only && item.enabled === false) return false
+  if (filters.kind && item.kind?.toLowerCase() !== filters.kind.toLowerCase()) return false
+  if (filters.lifecycle && item.lifecycle !== filters.lifecycle) return false
+  if (filters.domain && item.domain?.toLowerCase() !== filters.domain.toLowerCase()) return false
+  if (filters.tag && !item.tags?.some(tag => tag.toLowerCase() === filters.tag!.toLowerCase())) return false
+  return true
+}
+
+/** The specialist's Coach tools, the queued companion note, and read-only target discovery. */
 export function coachTools(host: CoachToolsHost): Tool[] {
   const { engine, gateway } = host
   return [
@@ -609,6 +730,34 @@ export function coachTools(host: CoachToolsHost): Tool[] {
               ...evidence.job_id ? { job_id: evidence.job_id } : {} } } : {} })
         }
         return { queued: true, session_id: sessionId, delivery_mode: 'queue' as const }
+      },
+    }),
+    tool({
+      name: TARGETS_TOOL,
+      description: 'List or inspect A2A execution targets/templates. Omit target_id to list with optional filters; pass target_id to inspect one (set probe=true to check live health).',
+      schema: z.object({
+        target_id: z.string().trim().min(1).max(200).optional(),
+        probe: z.boolean().optional(),
+        domain: z.string().trim().min(1).max(200).optional(),
+        tag: z.string().trim().min(1).max(200).optional(),
+        lifecycle: z.enum(['trial', 'formal']).optional(),
+        kind: z.string().trim().min(1).max(100).optional(),
+        enabled_only: z.boolean().optional(),
+      }).strict().refine(args => !args.probe || Boolean(args.target_id), 'probe requires target_id'),
+      execute: async args => {
+        if (args.probe && !args.target_id) throw new Error('probe requires target_id')
+        if (args.target_id) {
+          if (!gateway.targetGet) throw new Error('Gateway does not support target inspection (execution_target_get)')
+          const target = summarizeTarget(await gateway.targetGet(args.target_id))
+          if (!args.probe) return { target }
+          if (!gateway.targetProbe) throw new Error('Gateway does not support target probing (execution_target_probe)')
+          const probe = summarizeProbe(await gateway.targetProbe(args.target_id))
+          return { target, probe }
+        }
+        if (!gateway.targetList) throw new Error('Gateway does not support target discovery (execution_target_list)')
+        const all = extractTargetList(await gateway.targetList()).map(summarizeTarget)
+        const targets = all.filter(item => matchesTargetFilters(item, args))
+        return { total: all.length, count: targets.length, targets }
       },
     }),
   ]

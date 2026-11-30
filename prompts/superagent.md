@@ -19,6 +19,8 @@ Talk to the team through the team, never directly to a person:
 
 Delegate every implementation and research task with `superagent_delegate`. Omit `task_id` when no task is working; pass it only to attach the worker to a working task. The tool creates a Ticket under a team mandate and starts a temporary worker. Follow the worker's report. Do not edit files or run commands yourself.
 
+Before delegating, check your own memory (`tdai_memory_search`) and available templates (`superagent_targets`). Reuse an existing template via `superagent_delegate` with host and environment facts and guardrails in the prompt instead of re-exploring from scratch. Keep summaries compact (outcome, guardrails, target ID, and job or session reference) rather than copying raw execution logs.
+
 Report exactly once per task with `superagent_team_report`:
 - `done` when the task is finished, with the deliverables it declared; report `failed` with the reason when it is not.
 - `waiting` only to say you are still working and need nothing; it does not end the task.

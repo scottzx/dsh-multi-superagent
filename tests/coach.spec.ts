@@ -4,7 +4,7 @@ import { fileURLToPath } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
 import type { Service } from '@1agents/dreammate-network'
 import type { CoachGatewayPort } from '../src/app/tools/coach.ts'
-import { COACH_GATEWAY_ORIGIN, COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, HttpCoachGateway, coachTools } from '../src/app/tools/coach.ts'
+import { COACH_GATEWAY_ORIGIN, COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, TARGETS_TOOL, HttpCoachGateway, coachTools } from '../src/app/tools/coach.ts'
 import { CoachContractError } from '../src/app/tools/gateway-manifest.ts'
 import { key } from '../src/core/ids.ts'
 import { hasOpenDelegatedTicket, superagentToolGuard } from '../src/app/sessions.ts'
@@ -561,10 +561,158 @@ describe('delegated-ticket guard', () => {
       expect(superagentToolGuard({ member, tool: name, working, openDelegated: true }), name).toMatch(/superagent_delegate/)
     }
     expect(superagentToolGuard({ member, tool: 'bash', working: true, openDelegated: true })).toMatch(/superagent_delegate/)
-    for (const name of ['superagent_delegate', 'superagent_team_message', 'superagent_team_report', 'superagent_team_propose', 'superagent_team_dispatch', ...COACH_TOOL_NAMES, COMPANION_NOTE_TOOL]) {
+    for (const name of ['superagent_delegate', 'superagent_team_message', 'superagent_team_report', 'superagent_team_propose', 'superagent_team_dispatch', ...COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, TARGETS_TOOL]) {
       expect(superagentToolGuard({ member, tool: name, working: false, openDelegated: false }), name).toBeUndefined()
     }
     expect(superagentToolGuard({ member: { disabled: { at: '', by: 'panel' } }, tool: 'superagent_ticket_inspect', working: false, openDelegated: true })).toMatch(/disabled/)
+    expect(superagentToolGuard({ member: { disabled: { at: '', by: 'panel' } }, tool: TARGETS_TOOL, working: false, openDelegated: false })).toMatch(/disabled/)
+  })
+})
+
+describe('superagent_targets tool', () => {
+  const sampleTargets = [
+    {
+      targetId: 'resident:ppt-maker',
+      kind: 'resident_agent',
+      name: 'PPT Maker',
+      description: 'Builds slide decks',
+      enabled: true,
+      lifecycle: 'formal',
+      domain: 'presentation',
+      tags: ['ppt', 'slides'],
+      binding: { roleId: 'ppt-author', agentFile: '/agents/ppt.md' },
+      targetStatus: 'ready',
+      connectionStatus: 'connected',
+      hugeRawPayload: 'x'.repeat(10_000),
+    },
+    {
+      targetId: 'host:dev-box',
+      kind: 'host',
+      name: 'Dev Box',
+      description: 'General coding host',
+      enabled: true,
+      development: { channel: 'trial' },
+      domain: 'engineering',
+      tags: ['code', 'ts'],
+      roleId: 'coder',
+      status: { targetStatus: 'online', connectionStatus: 'healthy' },
+    },
+    {
+      targetId: 'legacy:old-worker',
+      kind: 'legacy',
+      name: 'Old Worker',
+      enabled: false,
+    },
+  ]
+
+  it('lists targets with client-side filters, matches development.channel for lifecycle, and returns compact summaries', async () => {
+    const world = delegated()
+    const gateway = fakeGateway({
+      targetList: async () => ({ targets: sampleTargets }),
+    })
+    const tools = toolsOf(world, gateway.port)
+
+    const all = await run(tools, TARGETS_TOOL, {}) as { total: number; count: number; targets: Record<string, unknown>[] }
+    expect(all.total).toBe(3)
+    expect(all.count).toBe(3)
+    expect(all.targets[0]).toEqual({
+      targetId: 'resident:ppt-maker',
+      kind: 'resident_agent',
+      name: 'PPT Maker',
+      description: 'Builds slide decks',
+      enabled: true,
+      lifecycle: 'formal',
+      domain: 'presentation',
+      tags: ['ppt', 'slides'],
+      roleId: 'ppt-author',
+      targetStatus: 'ready',
+      connectionStatus: 'connected',
+    })
+    expect(all.targets[0]).not.toHaveProperty('hugeRawPayload')
+    expect(all.targets[1]).toMatchObject({ targetId: 'host:dev-box', lifecycle: 'trial', targetStatus: 'online', connectionStatus: 'healthy' })
+    expect(all.targets[2]).toEqual({ targetId: 'legacy:old-worker', kind: 'legacy', name: 'Old Worker', enabled: false })
+
+    const byDomain = await run(tools, TARGETS_TOOL, { domain: 'PRESENTATION' }) as { count: number; targets: { targetId: string }[] }
+    expect(byDomain.targets.map(t => t.targetId)).toEqual(['resident:ppt-maker'])
+
+    const byTag = await run(tools, TARGETS_TOOL, { tag: 'TS' }) as { targets: { targetId: string }[] }
+    expect(byTag.targets.map(t => t.targetId)).toEqual(['host:dev-box'])
+
+    const byTrial = await run(tools, TARGETS_TOOL, { lifecycle: 'trial' }) as { targets: { targetId: string }[] }
+    expect(byTrial.targets.map(t => t.targetId)).toEqual(['host:dev-box'])
+
+    const byFormal = await run(tools, TARGETS_TOOL, { lifecycle: 'formal' }) as { targets: { targetId: string }[] }
+    expect(byFormal.targets.map(t => t.targetId)).toEqual(['resident:ppt-maker'])
+
+    const byKind = await run(tools, TARGETS_TOOL, { kind: 'legacy' }) as { targets: { targetId: string }[] }
+    expect(byKind.targets.map(t => t.targetId)).toEqual(['legacy:old-worker'])
+
+    const enabledOnly = await run(tools, TARGETS_TOOL, { enabled_only: true }) as { targets: { targetId: string }[] }
+    expect(enabledOnly.targets.map(t => t.targetId)).toEqual(['resident:ppt-maker', 'host:dev-box'])
+  })
+
+  it('inspects one target by target_id, optionally probes live health, and rejects probe without target_id', async () => {
+    const world = delegated()
+    const targetGet = vi.fn(async (targetId: string) => ({ target: sampleTargets.find(t => t.targetId === targetId) }))
+    const targetProbe = vi.fn(async (targetId: string) => ({
+      targetId,
+      ok: true,
+      reachable: true,
+      health: 'healthy',
+      targetStatus: 'ready',
+      connectionStatus: 'connected',
+      latencyMs: 18,
+      checkedAt: '2026-11-30T00:00:00Z',
+      rawStdout: 'y'.repeat(10_000),
+    }))
+    const gateway = fakeGateway({ targetGet, targetProbe })
+    const tools = toolsOf(world, gateway.port)
+    const targetsTool = tools.find(tool => tool.name === TARGETS_TOOL)!
+
+    const inspected = await run(tools, TARGETS_TOOL, { target_id: 'resident:ppt-maker' }) as { target: Record<string, unknown>; probe?: unknown }
+    expect(targetGet).toHaveBeenCalledWith('resident:ppt-maker')
+    expect(targetProbe).not.toHaveBeenCalled()
+    expect(inspected.target).toMatchObject({ targetId: 'resident:ppt-maker', kind: 'resident_agent', roleId: 'ppt-author' })
+    expect(inspected.probe).toBeUndefined()
+
+    const probed = await run(tools, TARGETS_TOOL, { target_id: 'resident:ppt-maker', probe: true }) as { target: Record<string, unknown>; probe: Record<string, unknown> }
+    expect(targetProbe).toHaveBeenCalledWith('resident:ppt-maker')
+    expect(probed.probe).toEqual({
+      ok: true,
+      reachable: true,
+      health: 'healthy',
+      targetStatus: 'ready',
+      connectionStatus: 'connected',
+      latencyMs: 18,
+      checkedAt: '2026-11-30T00:00:00Z',
+    })
+    expect(probed.probe).not.toHaveProperty('rawStdout')
+
+    expect(targetsTool.schema.safeParse({ probe: true }).success).toBe(false)
+    await expect(run(tools, TARGETS_TOOL, { probe: true })).rejects.toThrow(/probe requires target_id/)
+  })
+
+  it('keeps target domain bodies intact without unwrapping result fields on HttpCoachGateway', async () => {
+    const responses: Record<string, unknown> = {
+      execution_target_list: { targets: [{ targetId: 't1' }], result: { shouldNotUnwrap: true } },
+      execution_target_get: { targetId: 't1', targetStatus: 'ready', connectionStatus: 'connected', result: { shouldNotUnwrap: true } },
+      execution_target_probe: { targetId: 't1', health: 'ok', connectionStatus: 'connected', result: { shouldNotUnwrap: true } },
+    }
+    const seen: { method: string; params: Record<string, unknown> }[] = []
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      const sent = JSON.parse(String(init?.body)) as { method: string; params: Record<string, unknown> }
+      seen.push(sent)
+      return new Response(JSON.stringify(responses[sent.method]), { status: 200 })
+    })
+    const client = new HttpCoachGateway(COACH_GATEWAY_ORIGIN, fetchImpl as unknown as typeof fetch)
+    await expect(client.targetList()).resolves.toEqual(responses.execution_target_list)
+    await expect(client.targetGet('t1')).resolves.toEqual(responses.execution_target_get)
+    await expect(client.targetProbe('t1')).resolves.toEqual(responses.execution_target_probe)
+    expect(seen).toEqual([
+      { method: 'execution_target_list', params: {} },
+      { method: 'execution_target_get', params: { targetId: 't1' } },
+      { method: 'execution_target_probe', params: { targetId: 't1' } },
+    ])
   })
 })
 

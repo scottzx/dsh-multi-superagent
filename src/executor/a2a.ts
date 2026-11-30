@@ -215,6 +215,7 @@ export interface ExecutionContinueRequest {
 }
 export interface ExecutionGetRequest { originSessionId: string; jobId: string }
 export interface ExecutionCancelRequest { originSessionId: string; jobId: string }
+export interface ExecutionTargetGetRequest { targetId: string }
 /** Identifiers and snapshot returned by the gateway. `sessionId` is `backendRunRef.sessionId`. */
 export interface GatewayRun {
   jobId: string
@@ -226,12 +227,14 @@ export interface GatewayRun {
   delegationMirror?: DelegationMirror
   snapshot: ExecutionSnapshot
 }
-/** The four a2a-gateway methods. `execution_get` asks for `delegationMirror` and retries without it on a strict gateway. */
+/** The a2a-gateway methods. `execution_get` asks for `delegationMirror` and retries without it on a strict gateway. */
 export interface A2AGatewayClient {
   execution_submit(request: ExecutionSubmitRequest): Promise<GatewayRun>
   execution_continue(request: ExecutionContinueRequest): Promise<GatewayRun>
   execution_get(request: ExecutionGetRequest): Promise<GatewayRun>
   execution_cancel(request: ExecutionCancelRequest): Promise<void>
+  /** Optional target metadata lookup used to detect fixed-role targets before `execution_submit`. */
+  execution_target_get?(request: ExecutionTargetGetRequest): Promise<unknown>
 }
 export interface A2AExecutorHost {
   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'assignmentDelegation' | 'report' | 'inputsDelivered'>
@@ -390,7 +393,34 @@ export function createLoopbackGateway(options: { baseUrl?: string; fetch?: typeo
       const message = isRecord(body) && typeof body.error === 'string' ? body.error : ''
       if (!response.ok || message) throw new Error(message || `a2a-gateway execution_cancel failed: ${response.status}`)
     },
+    async execution_target_get(request) {
+      const response = await fetchImpl(`${baseUrl}/invoke`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ method: 'execution_target_get', params: request }),
+        ...options.signal?.() ? { signal: options.signal() } : {},
+      })
+      const body = await response.json().catch(() => ({})) as unknown
+      const message = isRecord(body) && typeof body.error === 'string' ? body.error : ''
+      if (!response.ok || message) throw new Error(message || `a2a-gateway execution_target_get failed: ${response.status}`)
+      return body
+    },
   }
+}
+
+/**
+ * Whether a gateway target payload describes a fixed-role target (`kind === 'resident_agent'` or a non-empty `binding.agentFile`).
+ * Handles direct target objects, `{ target: ... }`, and `{ result | data: ... }` envelopes safely.
+ */
+export function isFixedRoleTarget(raw: unknown): boolean {
+  if (!isRecord(raw)) return false
+  const hasTargetKey = raw.targetId !== undefined || raw.kind !== undefined || raw.target !== undefined || raw.binding !== undefined
+  const outer = !hasTargetKey && isRecord(raw.result) ? raw.result
+    : !hasTargetKey && isRecord(raw.data) ? raw.data
+      : raw
+  const target = isRecord(outer.target) ? outer.target : outer
+  if (target.kind === 'resident_agent') return true
+  const binding = isRecord(target.binding) ? target.binding : undefined
+  return typeof binding?.agentFile === 'string' && binding.agentFile.trim().length > 0
 }
 
 function workText(ticket: Ticket): string {
@@ -488,6 +518,8 @@ function mirrorUnchanged(previous: DelegationMirror | undefined, next: Delegatio
   return true
 }
 
+const TARGET_CACHE_TTL_MS = 60_000
+
 /**
  * Runs team delegations on the a2a-gateway. Launch and delivery are effects; `stop` cancels after commit.
  * `resume` reads `execution_get` and never calls `assignmentInterrupted`.
@@ -498,6 +530,8 @@ export class A2AExecutor {
   private pollTimer?: ReturnType<typeof setInterval>
   /** A poll that is still reading the gateway. The next tick waits instead of overlapping it. */
   private pollInFlight = false
+  /** Per-targetId cache of fixed-role status with a short TTL. Errors are never cached; cleared on `dispose()`. */
+  private readonly targetRoleCache = new Map<string, { fixedRole: boolean; expiresAt: number }>()
   constructor(private readonly host: A2AExecutorHost) {
     host.effects.handle('a2a-launch', payload => this.launch(payload), { limit: () => host.paused() ? 0 : 4, retry: [5000, 300_000] })
     host.effects.handle('a2a-delivery', payload => this.deliverQueued(payload.ticketId), { limit: () => host.paused() ? 0 : 4, quiet: true })
@@ -546,7 +580,10 @@ export class A2AExecutor {
     this.stopPolling()
     await this.settled()
   }
-  dispose(): void { this.stopPolling() }
+  dispose(): void {
+    this.stopPolling()
+    this.targetRoleCache.clear()
+  }
   activeCount(): number {
     return this.host.store.tickets.open().filter(ticket => runningAssignment(ticket)?.executor === 'a2a').length
   }
@@ -572,6 +609,29 @@ export class A2AExecutor {
     }
   }
   private now(): string { return this.host.now?.() ?? new Date().toISOString() }
+  private nowMs(): number {
+    if (this.host.now) {
+      const parsed = Date.parse(this.host.now())
+      if (Number.isFinite(parsed)) return parsed
+    }
+    return Date.now()
+  }
+  private async isFixedRole(targetId: string): Promise<boolean> {
+    const getter = this.host.gateway.execution_target_get
+    if (!getter) return false
+    const nowMs = this.nowMs()
+    const cached = this.targetRoleCache.get(targetId)
+    if (cached && cached.expiresAt > nowMs) return cached.fixedRole
+    if (cached) this.targetRoleCache.delete(targetId)
+    try {
+      const raw = await getter({ targetId })
+      const fixedRole = isFixedRoleTarget(raw)
+      this.targetRoleCache.set(targetId, { fixedRole, expiresAt: nowMs + TARGET_CACHE_TTL_MS })
+      return fixedRole
+    } catch {
+      return false
+    }
+  }
   private track(work: Promise<void>): void { this.tail = this.tail.then(() => work, () => work) }
   private spec(ticket: Ticket): ResolvedDelegation { return delegationOf(ticket, id => this.host.superagent(id)) }
   private origin(ticket: Ticket): string { return this.host.originSessionId(ticket) }
@@ -607,7 +667,7 @@ export class A2AExecutor {
       const text = pendingText(ticket)
       const run = boundary.kind === 'continue'
         ? await this.continueJob(ticket, assignment, boundary.jobId, text, 'launch')
-        : await this.host.gateway.execution_submit(this.submitBody(ticket, assignment, spec, text, boundary))
+        : await this.submitJob(ticket, assignment, spec, text, boundary)
       this.observe(ticket, assignment, run, boundary.kind === 'continue' ? boundary.jobId : undefined)
     } catch (error) {
       if (this.host.closing() || error instanceof Later) throw error
@@ -625,8 +685,14 @@ export class A2AExecutor {
     const inherited = delegator ? this.host.superagent(delegator)?.directory : undefined
     return [spec.cwd, ticket.execution?.directory, inherited].find(value => !!value?.startsWith('/'))
   }
-  private submitBody(ticket: Ticket, assignment: Assignment, spec: ResolvedDelegation, text: string, boundary: JobBoundary, inputId?: string): ExecutionSubmitRequest {
-    const directory = this.directoryOf(ticket, spec)
+  private async submitJob(ticket: Ticket, assignment: Assignment, spec: ResolvedDelegation, text: string, boundary: JobBoundary, inputId?: string): Promise<GatewayRun> {
+    const targetId = this.target(ticket, spec)
+    const fixedRole = await this.isFixedRole(targetId)
+    return this.host.gateway.execution_submit(this.submitBody(ticket, assignment, spec, text, boundary, inputId, fixedRole))
+  }
+  private submitBody(ticket: Ticket, assignment: Assignment, spec: ResolvedDelegation, text: string, boundary: JobBoundary, inputId?: string, fixedRole = false): ExecutionSubmitRequest {
+    const directory = fixedRole ? undefined : this.directoryOf(ticket, spec)
+    const roleId = fixedRole ? undefined : spec.roleId
     return {
       originSessionId: this.origin(ticket),
       targetId: this.target(ticket, spec),
@@ -635,7 +701,7 @@ export class A2AExecutor {
       input: {
         prompt: delegationPrompt(text, spec),
         ...spec.mode ? { lifecycleMode: spec.mode } : {},
-        ...spec.roleId ? { roleId: spec.roleId } : {},
+        ...roleId ? { roleId } : {},
         ...directory?.startsWith('/') ? { cwd: directory } : {},
         ...spec.peerJobId ? { peerJobId: spec.peerJobId } : {},
       },
@@ -729,7 +795,7 @@ export class A2AExecutor {
         const text = inputText(ticket, inputId)
         const run = boundary.kind === 'continue'
           ? await this.continueJob(ticket, assignment, boundary.jobId, text, inputId)
-          : await this.host.gateway.execution_submit(this.submitBody(ticket, assignment, spec, text || workText(ticket), boundary, inputId))
+          : await this.submitJob(ticket, assignment, spec, text || workText(ticket), boundary, inputId)
         const next = mirrorFrom(boundary.kind === 'continue' ? boundary.jobId : run.jobId, run.attemptId, run, spec, this.now(), mirror)
         this.writeMirror(ticketId, assignment.id, next, run.submissionUnknown)
         this.host.engine.inputsDelivered(ticketId, assignment.id, [inputId])

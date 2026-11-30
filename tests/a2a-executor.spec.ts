@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { EXECUTION_STATUSES, GOVERNANCE_PROPOSAL_KINDS, LIFECYCLE_MODES as PROTOCOL_LIFECYCLE_MODES, PROTOCOL_VERSION, type ActorRef as GovernanceActorRef } from '@1agents/dreammate-network'
 import { Engine, MemoryRepositories, type A2ADelegationSpec, type Assignment, type Executor, type GovernanceActorRef as ExportedGovernanceActorRef, type Policy, type Ticket } from '../src/core/index.ts'
-import { A2AExecutor, A2A_GATEWAY_URL, HIGH_RISK, LIFECYCLE_MODES, continueClientRequestId, createLoopbackGateway, delegationOf, delegationPrompt, gatewayRun, jobBoundary, mapExecutionToReport, mirrorFrom, submitClientRequestId, toL0ExecutionStatus,
+import { A2AExecutor, A2A_GATEWAY_URL, HIGH_RISK, LIFECYCLE_MODES, continueClientRequestId, createLoopbackGateway, delegationOf, delegationPrompt, gatewayRun, isFixedRoleTarget, jobBoundary, mapExecutionToReport, mirrorFrom, submitClientRequestId, toL0ExecutionStatus,
   type A2AExecutorHost, type A2AGatewayClient, type ExecutionSnapshot, type GatewayRun } from '../src/executor/a2a.ts'
 import { CompositeExecutor, selectExecutor, type ManagedExecutor } from '../src/executor/composite.ts'
 
@@ -761,5 +761,138 @@ describe('L0 consumer obligations', () => {
     const hosted = harness(configured, {}, 'legacy:dsh-host')
     await launch(hosted, ticket({ id: 't-default', mandate: teamMandate({ mode: 'formal' }) }))
     expect(configured.execution_submit).toHaveBeenCalledWith(expect.objectContaining({ targetId: 'legacy:dsh-host' }))
+  })
+})
+
+describe('fixed-role authority invariant', () => {
+  it('detects resident_agent and binding.agentFile targets across direct and wrapped payloads', () => {
+    expect(isFixedRoleTarget({ targetId: 'r1', kind: 'resident_agent' })).toBe(true)
+    expect(isFixedRoleTarget({ target: { targetId: 'r1', kind: 'resident_agent' } })).toBe(true)
+    expect(isFixedRoleTarget({ result: { target: { targetId: 'r1', kind: 'resident_agent' } } })).toBe(true)
+    expect(isFixedRoleTarget({ targetId: 'f1', kind: 'host', binding: { agentFile: '/agents/ppt.md' } })).toBe(true)
+    expect(isFixedRoleTarget({ target: { targetId: 'f1', kind: 'custom', binding: { agentFile: 'roles/qa.md' } } })).toBe(true)
+    expect(isFixedRoleTarget({ targetId: 'h1', kind: 'host', binding: { agentFile: '' } })).toBe(false)
+    expect(isFixedRoleTarget({ targetId: 'h1', kind: 'host' })).toBe(false)
+    expect(isFixedRoleTarget({ target: { targetId: 'l1', kind: 'legacy' } })).toBe(false)
+    expect(isFixedRoleTarget(null)).toBe(false)
+  })
+
+  it('implements execution_target_get on createLoopbackGateway', async () => {
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      const sent = JSON.parse(String(init?.body)) as { method: string; params: { targetId: string } }
+      expect(sent).toEqual({ method: 'execution_target_get', params: { targetId: 'resident:ppt' } })
+      return new Response(JSON.stringify({ targetId: 'resident:ppt', kind: 'resident_agent' }), { status: 200 })
+    })
+    const client = createLoopbackGateway({ fetch: fetchImpl as typeof globalThis.fetch })
+    await expect(client.execution_target_get!({ targetId: 'resident:ppt' })).resolves.toEqual({ targetId: 'resident:ppt', kind: 'resident_agent' })
+  })
+
+  it('omits both input.cwd and input.roleId for resident_agent and binding.agentFile targets, and preserves them for general hosts', async () => {
+    const targets: Record<string, unknown> = {
+      'resident:ppt': { targetId: 'resident:ppt', kind: 'resident_agent', binding: { roleId: 'ppt' } },
+      'bound:file': { target: { targetId: 'bound:file', kind: 'host', binding: { agentFile: '/agents/writer.md' } } },
+      'host:general': { targetId: 'host:general', kind: 'host' },
+      'legacy:dsh': { target: { targetId: 'legacy:dsh', kind: 'legacy' } },
+    }
+    const gateway: A2AGatewayClient = {
+      execution_submit: vi.fn(async () => run()),
+      execution_continue: vi.fn(),
+      execution_get: vi.fn(),
+      execution_cancel: vi.fn(async () => {}),
+      execution_target_get: vi.fn(async ({ targetId }) => targets[targetId]),
+    }
+    const box = harness(gateway, { alice: 'default-role' }, undefined, { directories: { alice: '/srv/alice' } })
+    const lastInput = () => (gateway.execution_submit as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0].input as Record<string, unknown>
+
+    await launch(box, ticket({
+      id: 't-resident',
+      mandate: teamMandate({ targetId: 'resident:ppt', roleId: 'architect', cwd: '/override' }),
+      execution: { name: 'local', directory: '/ticket/dir', assignment: '' },
+    }))
+    expect(lastInput()).not.toHaveProperty('cwd')
+    expect(lastInput()).not.toHaveProperty('roleId')
+
+    await launch(box, ticket({
+      id: 't-agent-file',
+      mandate: teamMandate({ targetId: 'bound:file', roleId: 'writer', cwd: '/override' }),
+      execution: { name: 'local', directory: '/ticket/dir', assignment: '' },
+    }))
+    expect(lastInput()).not.toHaveProperty('cwd')
+    expect(lastInput()).not.toHaveProperty('roleId')
+
+    await launch(box, ticket({
+      id: 't-host',
+      mandate: teamMandate({ targetId: 'host:general', roleId: 'architect', cwd: '/override' }),
+      execution: { name: 'local', directory: '/ticket/dir', assignment: '' },
+    }))
+    expect(lastInput()).toMatchObject({ cwd: '/override', roleId: 'architect' })
+
+    await launch(box, ticket({
+      id: 't-legacy',
+      mandate: teamMandate({ targetId: 'legacy:dsh' }),
+    }))
+    expect(lastInput()).toMatchObject({ cwd: '/srv/alice', roleId: 'default-role' })
+  })
+
+  it('caches target lookups within the 60s TTL, clears cache on dispose, and degrades cleanly without caching errors', async () => {
+    vi.useFakeTimers()
+    try {
+      let failLookup = false
+      const targetGet = vi.fn(async ({ targetId }: { targetId: string }) => {
+        if (failLookup) throw new Error('gateway blip')
+        return { targetId, kind: 'resident_agent' }
+      })
+      const gateway: A2AGatewayClient = {
+        execution_submit: vi.fn(async () => run()),
+        execution_continue: vi.fn(),
+        execution_get: vi.fn(),
+        execution_cancel: vi.fn(async () => {}),
+        execution_target_get: targetGet,
+      }
+      const box = harness(gateway, { alice: 'architect' }, undefined, { directories: { alice: '/srv/alice' } })
+      const lastInput = () => (gateway.execution_submit as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0].input as Record<string, unknown>
+
+      // First call fails: degrades to non-fixed-role and does NOT cache the error.
+      failLookup = true
+      await launch(box, ticket({ id: 't-err', mandate: teamMandate({ targetId: 'resident:cached', roleId: 'architect', cwd: '/srv/work' }) }))
+      expect(targetGet).toHaveBeenCalledTimes(1)
+      expect(lastInput()).toMatchObject({ cwd: '/srv/work', roleId: 'architect' })
+
+      // Next call succeeds and populates the cache.
+      failLookup = false
+      await launch(box, ticket({ id: 't-hit-1', mandate: teamMandate({ targetId: 'resident:cached', roleId: 'architect', cwd: '/srv/work' }) }))
+      expect(targetGet).toHaveBeenCalledTimes(2)
+      expect(lastInput()).not.toHaveProperty('cwd')
+      expect(lastInput()).not.toHaveProperty('roleId')
+
+      // Within 60s TTL: uses cache without another execution_target_get call.
+      await vi.advanceTimersByTimeAsync(30_000)
+      await launch(box, ticket({ id: 't-hit-2', mandate: teamMandate({ targetId: 'resident:cached', roleId: 'architect', cwd: '/srv/work' }) }))
+      expect(targetGet).toHaveBeenCalledTimes(2)
+      expect(lastInput()).not.toHaveProperty('cwd')
+      expect(lastInput()).not.toHaveProperty('roleId')
+
+      // After 60s TTL: re-fetches.
+      await vi.advanceTimersByTimeAsync(31_000)
+      await launch(box, ticket({ id: 't-expired', mandate: teamMandate({ targetId: 'resident:cached', roleId: 'architect', cwd: '/srv/work' }) }))
+      expect(targetGet).toHaveBeenCalledTimes(3)
+
+      // dispose() clears cache immediately.
+      box.a2a.dispose()
+      await launch(box, ticket({ id: 't-after-dispose', mandate: teamMandate({ targetId: 'resident:cached', roleId: 'architect', cwd: '/srv/work' }) }))
+      expect(targetGet).toHaveBeenCalledTimes(4)
+
+      // When execution_target_get is absent on the gateway client, preserves cwd and roleId.
+      const minimalGateway: A2AGatewayClient = {
+        execution_submit: vi.fn(async () => run()),
+        execution_continue: vi.fn(),
+        execution_get: vi.fn(),
+        execution_cancel: vi.fn(async () => {}),
+      }
+      const minimalBox = harness(minimalGateway, { alice: 'architect' }, undefined, { directories: { alice: '/srv/alice' } })
+      await launch(minimalBox, ticket({ id: 't-minimal', mandate: teamMandate({ targetId: 'resident:any', roleId: 'architect', cwd: '/srv/work' }) }))
+      const minimalInput = (minimalGateway.execution_submit as ReturnType<typeof vi.fn>).mock.calls[0]![0].input as Record<string, unknown>
+      expect(minimalInput).toMatchObject({ cwd: '/srv/work', roleId: 'architect' })
+    } finally { vi.useRealTimers() }
   })
 })

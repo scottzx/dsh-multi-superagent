@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
 import { clashesWithCompanion, companionPrompt, companionSessionId, ensureCompanionSession, pmOfCompanionSession } from '../src/app/companion.ts'
-import { COACH_TOOL_NAMES, COMPANION_NOTE_TOOL } from '../src/app/tools/coach.ts'
+import { COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, TARGETS_TOOL } from '../src/app/tools/coach.ts'
 import { Sessions, type SessionsHost } from '../src/app/sessions.ts'
 import { Store } from '../src/app/store.ts'
 import { superagentList } from '../src/app/views/teams.ts'
@@ -122,7 +122,7 @@ describe('companion session guard', () => {
     const agents = new Map<string, { id: string; status: string; ctx: Context; session: { id: string; snapshotEvents: () => [] } }>()
     const orchestration = ['superagent_team_report', 'superagent_team_message', 'superagent_team_read', 'superagent_delegate',
       'superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent', 'superagent_team_propose',
-      'superagent_team_dispatch', ...COACH_TOOL_NAMES, COMPANION_NOTE_TOOL]
+      'superagent_team_dispatch', ...COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, TARGETS_TOOL]
     const known = [...orchestration, 'read', 'grep', 'glob', 'bash', 'write', 'edit', 'web_search', 'web_fetch']
     const ctx = new Context()
     const workingDirectory = workingDirectoryFake()
