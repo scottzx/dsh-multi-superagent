@@ -365,6 +365,136 @@ describe('HttpCoachGateway manifest contract', () => {
     expect(bad.method).toBe('execution_target_probe')
     expect(bad.issues?.join('\n')).toContain('$.health')
   })
+
+  it('keeps older 8-method manifests loadable, fails closed when exemplar methods are absent, and validates params and optional returns when declared', async () => {
+    const baseline = coachService()
+    const baselineFetch = vi.fn(async () => new Response(JSON.stringify({ exemplars: [], total: 0 }), { status: 200 }))
+    const legacyClient = gateway(baseline, baselineFetch as unknown as typeof fetch)
+    await expect(legacyClient.loadContract()).resolves.toMatchObject({ service: { id: 'a2a-gateway' } })
+    await expect(legacyClient.exemplarCapture({
+      originSessionId: 'superagent-pm',
+      source: { kind: 'job', jobId: 'job-1' },
+      annotation: { whyWorthDistilling: 'Good run' },
+    })).rejects.toMatchObject({ code: 'UNKNOWN_METHOD', method: 'exemplar_capture' })
+    await expect(legacyClient.exemplarGet('ex-1')).rejects.toMatchObject({ code: 'UNKNOWN_METHOD', method: 'exemplar_get' })
+    await expect(legacyClient.exemplarList()).rejects.toMatchObject({ code: 'UNKNOWN_METHOD', method: 'exemplar_list' })
+    expect(invokeCount(baselineFetch)).toBe(0)
+
+    const withExemplars = coachService()
+    withExemplars.methods!.exemplar_capture = {
+      description: 'capture exemplar',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['source', 'annotation'],
+        properties: {
+          originSessionId: { type: 'string', minLength: 1 },
+          source: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['kind'],
+            properties: {
+              kind: { type: 'string', enum: ['job', 'dsh_session'] },
+              jobId: { type: 'string', minLength: 1 },
+              sessionId: { type: 'string', minLength: 1 },
+              host: { type: 'string', minLength: 1 },
+              cwd: { type: 'string', minLength: 1 },
+            },
+          },
+          artifactPaths: { type: 'array', items: { type: 'string', minLength: 1 } },
+          annotation: {
+            type: 'object',
+            additionalProperties: false,
+            required: ['whyWorthDistilling'],
+            properties: {
+              whyWorthDistilling: { type: 'string', minLength: 1 },
+              humanRedlines: { type: 'array', items: { type: 'string', minLength: 1 } },
+            },
+          },
+          businessLine: { type: 'string', minLength: 1 },
+          targetRoleId: { type: 'string', minLength: 1 },
+          exemplarId: { type: 'string', minLength: 1 },
+        },
+      },
+    } as NonNullable<Service['methods']>[string]
+    withExemplars.methods!.exemplar_get = {
+      description: 'get exemplar',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['exemplarId'],
+        properties: { exemplarId: { type: 'string', minLength: 1 } },
+      },
+    } as NonNullable<Service['methods']>[string]
+    withExemplars.methods!.exemplar_list = {
+      description: 'list exemplars',
+      parameters: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          businessLine: { type: 'string', minLength: 1 },
+          targetRoleId: { type: 'string', minLength: 1 },
+          sourceKind: { type: 'string', enum: ['job', 'dsh_session'] },
+          limit: { type: 'integer', minimum: 1, maximum: 100 },
+        },
+      },
+    } as NonNullable<Service['methods']>[string]
+
+    const untypedFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const sent = JSON.parse(String(init?.body)) as { method: string }
+      if (sent.method === 'exemplar_capture') return new Response(JSON.stringify({ exemplarId: 'ex-1', lifecycle: 'frozen_readonly' }), { status: 200 })
+      if (sent.method === 'exemplar_get') return new Response(JSON.stringify({ exemplarId: 'ex-1', capturedAt: 't' }), { status: 200 })
+      return new Response(JSON.stringify({ exemplars: [{ exemplarId: 'ex-1' }], total: 1 }), { status: 200 })
+    })
+    const untyped = gateway(withExemplars, untypedFetch as unknown as typeof fetch)
+    await expect(untyped.exemplarCapture({
+      originSessionId: 'superagent-pm',
+      source: { kind: 'job', jobId: 'job-1' },
+      annotation: { whyWorthDistilling: 'Good run' },
+      businessLine: 'pm',
+    })).resolves.toEqual({ exemplarId: 'ex-1', lifecycle: 'frozen_readonly' })
+    await expect(untyped.exemplarGet('ex-1')).resolves.toEqual({ exemplarId: 'ex-1', capturedAt: 't' })
+    await expect(untyped.exemplarList({ businessLine: 'pm', sourceKind: 'job', limit: 10 })).resolves.toEqual({ exemplars: [{ exemplarId: 'ex-1' }], total: 1 })
+    await expect(untyped.exemplarCapture({
+      source: { kind: 'job', jobId: 'job-1' },
+      annotation: { whyWorthDistilling: '' },
+    })).rejects.toMatchObject({ code: 'INVALID_PARAMS', method: 'exemplar_capture' })
+    await expect(untyped.exemplarGet('')).rejects.toMatchObject({ code: 'INVALID_PARAMS', method: 'exemplar_get' })
+    await expect(untyped.exemplarList({ limit: 0 })).rejects.toMatchObject({ code: 'INVALID_PARAMS', method: 'exemplar_list' })
+    expect(invokeCount(untypedFetch)).toBe(3)
+
+    const typed = structuredClone(withExemplars)
+    typed.methods!.exemplar_capture!.returns = {
+      type: 'object',
+      required: ['exemplarId', 'lifecycle'],
+      properties: { exemplarId: { type: 'string' }, lifecycle: { const: 'frozen_readonly' } },
+    }
+    typed.methods!.exemplar_list!.returns = {
+      type: 'object',
+      required: ['exemplars', 'total'],
+      properties: { exemplars: { type: 'array' }, total: { type: 'integer' } },
+    }
+    const okTypedFetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const sent = JSON.parse(String(init?.body)) as { method: string }
+      if (sent.method === 'exemplar_capture') return new Response(JSON.stringify({ exemplarId: 'ex-1', lifecycle: 'frozen_readonly' }), { status: 200 })
+      return new Response(JSON.stringify({ exemplars: [], total: 0 }), { status: 200 })
+    })
+    const okTyped = gateway(typed, okTypedFetch as unknown as typeof fetch)
+    await expect(okTyped.exemplarCapture({
+      source: { kind: 'dsh_session', sessionId: 's-1' },
+      annotation: { whyWorthDistilling: 'Good run' },
+    })).resolves.toEqual({ exemplarId: 'ex-1', lifecycle: 'frozen_readonly' })
+    await expect(okTyped.exemplarList()).resolves.toEqual({ exemplars: [], total: 0 })
+
+    const badTypedFetch = vi.fn(async () => new Response(JSON.stringify({ exemplarId: 'ex-1', lifecycle: 'mutable' }), { status: 200 }))
+    const badCapture = await contractError(gateway(typed, badTypedFetch as unknown as typeof fetch).exemplarCapture({
+      source: { kind: 'dsh_session', sessionId: 's-1' },
+      annotation: { whyWorthDistilling: 'Good run' },
+    }))
+    expect(badCapture.code).toBe('INVALID_RETURNS')
+    expect(badCapture.method).toBe('exemplar_capture')
+    expect(badCapture.issues?.join('\n')).toContain('$.lifecycle')
+  })
 })
 
 describe('loadGatewayContract', () => {

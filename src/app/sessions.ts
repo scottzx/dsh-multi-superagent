@@ -9,7 +9,7 @@ import { dirname } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, superagentActive, type Superagent, type Ticket } from '../core/index.ts'
 import { companionPrompt, pmOfCompanionSession } from './companion.ts'
-import { COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, TARGETS_TOOL } from './tools/coach.ts'
+import { COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, EXEMPLAR_CAPTURE_TOOL, EXEMPLARS_TOOL, TARGETS_TOOL } from './tools/coach.ts'
 import { mandateInstructions, superagentOfSession, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
@@ -99,7 +99,7 @@ const MEMORY_TOOL_SET = new Set<string>(MEMORY_TOOLS)
  */
 const SUPERAGENT_TOOLS = ['superagent_team_report', 'superagent_team_message', 'superagent_team_read', 'superagent_delegate',
   'superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent', 'superagent_team_propose',
-  'superagent_team_dispatch', ...COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, TARGETS_TOOL, ...MEMORY_TOOLS]
+  'superagent_team_dispatch', ...COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, TARGETS_TOOL, EXEMPLAR_CAPTURE_TOOL, EXEMPLARS_TOOL, ...MEMORY_TOOLS]
 const SUPERAGENT_TOOL_SET = new Set<string>(SUPERAGENT_TOOLS)
 /** Read-only tools for a companion Session. It does not get a shell or file writes. */
 const COMPANION_TOOLS = ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'skill']

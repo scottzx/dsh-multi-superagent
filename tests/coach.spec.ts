@@ -2,9 +2,10 @@ import { readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it, vi } from 'vitest'
+import { z } from 'zod'
 import type { Service } from '@1agents/dreammate-network'
 import type { CoachGatewayPort } from '../src/app/tools/coach.ts'
-import { COACH_GATEWAY_ORIGIN, COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, TARGETS_TOOL, HttpCoachGateway, coachTools } from '../src/app/tools/coach.ts'
+import { COACH_GATEWAY_ORIGIN, COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, EXEMPLAR_CAPTURE_TOOL, EXEMPLARS_TOOL, TARGETS_TOOL, HttpCoachGateway, coachTools } from '../src/app/tools/coach.ts'
 import { CoachContractError } from '../src/app/tools/gateway-manifest.ts'
 import { key } from '../src/core/ids.ts'
 import { hasOpenDelegatedTicket, superagentToolGuard } from '../src/app/sessions.ts'
@@ -561,11 +562,13 @@ describe('delegated-ticket guard', () => {
       expect(superagentToolGuard({ member, tool: name, working, openDelegated: true }), name).toMatch(/superagent_delegate/)
     }
     expect(superagentToolGuard({ member, tool: 'bash', working: true, openDelegated: true })).toMatch(/superagent_delegate/)
-    for (const name of ['superagent_delegate', 'superagent_team_message', 'superagent_team_report', 'superagent_team_propose', 'superagent_team_dispatch', ...COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, TARGETS_TOOL]) {
+    for (const name of ['superagent_delegate', 'superagent_team_message', 'superagent_team_report', 'superagent_team_propose', 'superagent_team_dispatch', ...COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, TARGETS_TOOL, EXEMPLAR_CAPTURE_TOOL, EXEMPLARS_TOOL]) {
       expect(superagentToolGuard({ member, tool: name, working: false, openDelegated: false }), name).toBeUndefined()
     }
     expect(superagentToolGuard({ member: { disabled: { at: '', by: 'panel' } }, tool: 'superagent_ticket_inspect', working: false, openDelegated: true })).toMatch(/disabled/)
     expect(superagentToolGuard({ member: { disabled: { at: '', by: 'panel' } }, tool: TARGETS_TOOL, working: false, openDelegated: false })).toMatch(/disabled/)
+    expect(superagentToolGuard({ member: { disabled: { at: '', by: 'panel' } }, tool: EXEMPLAR_CAPTURE_TOOL, working: false, openDelegated: false })).toMatch(/disabled/)
+    expect(superagentToolGuard({ member: { disabled: { at: '', by: 'panel' } }, tool: EXEMPLARS_TOOL, working: false, openDelegated: false })).toMatch(/disabled/)
   })
 })
 
@@ -712,6 +715,325 @@ describe('superagent_targets tool', () => {
       { method: 'execution_target_list', params: {} },
       { method: 'execution_target_get', params: { targetId: 't1' } },
       { method: 'execution_target_probe', params: { targetId: 't1' } },
+    ])
+  })
+})
+
+describe('superagent_exemplar_capture and superagent_exemplars tools', () => {
+  const sampleRecord = {
+    schemaVersion: 1,
+    exemplarId: 'ex-1',
+    capturedAt: '2026-11-30T10:00:00Z',
+    lifecycle: 'frozen_readonly',
+    businessLine: 'pm',
+    targetRoleId: 'ppt-author',
+    source: {
+      kind: 'job',
+      jobId: 'job-1',
+      originSessionId: 'superagent-pm',
+      targetId: 'legacy:dsh-host',
+      resultRevision: 'rev-1',
+      resultDigest: 'dig-1',
+    },
+    observedCost: {
+      turns: 4,
+      steps: 12,
+      attempts: 1,
+      totalTokens: 24_000,
+      outputTokens: 3_200,
+      durationMs: 42_000,
+      bogusField: 'ignored',
+    },
+    annotation: {
+      whyWorthDistilling: 'Clean repeatable slide pipeline with deterministic layout checks.',
+      humanRedlines: ['Never edit brand palette tokens', 'Always verify PNG exports'],
+    },
+    signalArtifactCount: 2,
+    discardedNoiseCount: 5,
+    signalArtifacts: [
+      { name: 'deck.pptx', path: '/exemplars/ex-1/deck.pptx', kind: 'deliverable', bytes: 120_400, sha256: 'abc123', rawBlob: 'z'.repeat(20_000) },
+      { name: 'checks.json', path: '/exemplars/ex-1/checks.json', kind: 'report', bytes: 840 },
+    ],
+    discardedNoise: Array.from({ length: 50 }, (_, index) => ({ path: `/tmp/noise-${index}.log`, content: 'n'.repeat(5_000) })),
+    exemplarDir: '/var/1acp/exemplars/ex-1',
+    manifestPath: '/var/1acp/exemplars/ex-1/manifest.json',
+    digest: 'sha256:deadbeef',
+    idempotentReplay: false,
+  }
+
+  it('captures via ticket_id (enforcing ownership and job_id), via job_id, and via session_id with compact bounded output', async () => {
+    const world = delegated()
+    const exemplarCapture = vi.fn(async (input: unknown) => ({
+      ...sampleRecord,
+      idempotentReplay: (input as { exemplarId?: string }).exemplarId === 'ex-replay',
+      source: (input as { source: Record<string, unknown> }).source,
+      businessLine: (input as { businessLine?: string }).businessLine,
+    }))
+    const gateway = fakeGateway({ exemplarCapture })
+    const tools = toolsOf(world, gateway.port)
+    const captureTool = tools.find(tool => tool.name === EXEMPLAR_CAPTURE_TOOL)!
+    expect(z.toJSONSchema(captureTool.schema)).toMatchObject({ type: 'object' })
+
+    const fromTicket = await run(tools, EXEMPLAR_CAPTURE_TOOL, {
+      ticket_id: world.ticketId,
+      why_worth_distilling: 'Strong end-to-end delivery',
+      human_redlines: ['Keep strict types'],
+      artifact_paths: ['/srv/out/report.md'],
+      target_role_id: 'ppt-author',
+    }) as Record<string, unknown>
+    expect(exemplarCapture).toHaveBeenLastCalledWith({
+      originSessionId: 'superagent-pm',
+      source: { kind: 'job', jobId: 'job-1' },
+      artifactPaths: ['/srv/out/report.md'],
+      annotation: { whyWorthDistilling: 'Strong end-to-end delivery', humanRedlines: ['Keep strict types'] },
+      businessLine: 'pm',
+      targetRoleId: 'ppt-author',
+    })
+    expect(fromTicket).toEqual({
+      exemplarId: 'ex-1',
+      lifecycle: 'frozen_readonly',
+      businessLine: 'pm',
+      targetRoleId: 'ppt-author',
+      sourceKind: 'job',
+      sourceId: 'job-1',
+      observedCost: { turns: 4, steps: 12, attempts: 1, totalTokens: 24_000, outputTokens: 3_200, durationMs: 42_000 },
+      signalArtifactCount: 2,
+      discardedNoiseCount: 5,
+      exemplarDir: '/var/1acp/exemplars/ex-1',
+      manifestPath: '/var/1acp/exemplars/ex-1/manifest.json',
+      digest: 'sha256:deadbeef',
+      idempotentReplay: false,
+    })
+    expect(fromTicket).not.toHaveProperty('signalArtifacts')
+    expect(fromTicket).not.toHaveProperty('discardedNoise')
+
+    // Open-group lead may also capture a ticket in the group; outsider and unknown ticket are refused.
+    await expect(run(toolsOf(world, gateway.port, undefined, 'lead'), EXEMPLAR_CAPTURE_TOOL, {
+      ticket_id: world.ticketId,
+      why_worth_distilling: 'Lead capture',
+    })).resolves.toMatchObject({ exemplarId: 'ex-1', businessLine: 'lead' })
+    await expect(run(toolsOf(world, gateway.port, undefined, 'outsider'), EXEMPLAR_CAPTURE_TOOL, {
+      ticket_id: world.ticketId,
+      why_worth_distilling: 'Nope',
+    })).rejects.toMatchObject({ code: 'ticketNotYours' })
+    await expect(run(tools, EXEMPLAR_CAPTURE_TOOL, {
+      ticket_id: 'nonexistent-ticket',
+      why_worth_distilling: 'Nope',
+    })).rejects.toMatchObject({ code: 'unknownTicket' })
+
+    // Ticket without A2A delegation job_id fails with delegationMissing.
+    const noJob = delegated()
+    const rawTicket = noJob.repo.tickets.get(noJob.ticketId)!
+    delete rawTicket.assignments[0]!.delegation
+    noJob.repo.tickets.save(rawTicket)
+    await expect(run(toolsOf(noJob, gateway.port), EXEMPLAR_CAPTURE_TOOL, {
+      ticket_id: noJob.ticketId,
+      why_worth_distilling: 'Local DSH ticket',
+    })).rejects.toMatchObject({ code: 'delegationMissing' })
+
+    // Direct job_id passes originSessionId and preserves explicit business_line & exemplar_id (replay).
+    const fromJob = await run(tools, EXEMPLAR_CAPTURE_TOOL, {
+      job_id: 'job-direct-9',
+      why_worth_distilling: 'Direct job capture',
+      business_line: 'growth',
+      exemplar_id: 'ex-replay',
+    }) as Record<string, unknown>
+    expect(exemplarCapture).toHaveBeenLastCalledWith({
+      originSessionId: 'superagent-pm',
+      source: { kind: 'job', jobId: 'job-direct-9' },
+      annotation: { whyWorthDistilling: 'Direct job capture' },
+      businessLine: 'growth',
+      exemplarId: 'ex-replay',
+    })
+    expect(fromJob).toMatchObject({ sourceKind: 'job', sourceId: 'job-direct-9', businessLine: 'growth', idempotentReplay: true })
+
+    // Native dsh_session omits originSessionId and forwards host/cwd.
+    const fromSession = await run(tools, EXEMPLAR_CAPTURE_TOOL, {
+      session_id: 'dsh-sess-7',
+      host: 'mac-studio',
+      cwd: '/Users/scott/work',
+      why_worth_distilling: 'Great interactive exploration',
+    }) as Record<string, unknown>
+    const lastSessionCall = exemplarCapture.mock.calls.at(-1)?.[0] as Record<string, unknown>
+    expect(lastSessionCall).toEqual({
+      source: { kind: 'dsh_session', sessionId: 'dsh-sess-7', host: 'mac-studio', cwd: '/Users/scott/work' },
+      annotation: { whyWorthDistilling: 'Great interactive exploration' },
+      businessLine: 'pm',
+    })
+    expect(lastSessionCall).not.toHaveProperty('originSessionId')
+    expect(fromSession).toMatchObject({ sourceKind: 'dsh_session', sourceId: 'dsh-sess-7' })
+  })
+
+  it('enforces source exclusivity, host/cwd restrictions, absolute paths, and missing gateway support on superagent_exemplar_capture', async () => {
+    const world = delegated()
+    const tools = toolsOf(world, fakeGateway().port)
+    const captureTool = tools.find(tool => tool.name === EXEMPLAR_CAPTURE_TOOL)!
+
+    const invalidCases: [Record<string, unknown>, RegExp][] = [
+      [{ why_worth_distilling: 'No source' }, /exactly one source/i],
+      [{ ticket_id: world.ticketId, job_id: 'job-1', why_worth_distilling: 'Two sources' }, /exactly one source/i],
+      [{ job_id: 'job-1', session_id: 'sess-1', why_worth_distilling: 'Two sources' }, /exactly one source/i],
+      [{ ticket_id: world.ticketId, session_id: 'sess-1', why_worth_distilling: 'Two sources' }, /exactly one source/i],
+      [{ job_id: 'job-1', host: 'mac', why_worth_distilling: 'Host with job' }, /only valid with session_id/i],
+      [{ ticket_id: world.ticketId, cwd: '/srv/app', why_worth_distilling: 'Cwd with ticket' }, /only valid with session_id/i],
+      [{ session_id: 'sess-1', cwd: 'relative/path', why_worth_distilling: 'Relative cwd' }, /absolute path/i],
+      [{ job_id: 'job-1', artifact_paths: ['relative/file.md'], why_worth_distilling: 'Relative artifact' }, /absolute path/i],
+    ]
+    for (const [args, pattern] of invalidCases) {
+      expect(captureTool.schema.safeParse(args).success, JSON.stringify(args)).toBe(false)
+      await expect(run(tools, EXEMPLAR_CAPTURE_TOOL, args), JSON.stringify(args)).rejects.toThrow(pattern)
+    }
+
+    // Missing gateway method fails clearly.
+    await expect(run(tools, EXEMPLAR_CAPTURE_TOOL, {
+      job_id: 'job-1',
+      why_worth_distilling: 'No gateway support',
+    })).rejects.toThrow(/exemplar_capture/)
+  })
+
+  it('lists and inspects exemplars via superagent_exemplars with business_line scoping, filters, bounded artifacts, and guardrails', async () => {
+    const world = delegated()
+    const manyArtifacts = Array.from({ length: 25 }, (_, i) => ({
+      name: `artifact-${i}.txt`,
+      path: `/exemplars/ex-1/artifact-${i}.txt`,
+      kind: 'file',
+      bytes: 100 + i,
+      rawContent: 'x'.repeat(10_000),
+    }))
+    const exemplarList = vi.fn(async () => ({
+      exemplars: [{
+        exemplarId: 'ex-1',
+        capturedAt: '2026-11-30T10:00:00Z',
+        lifecycle: 'frozen_readonly',
+        businessLine: 'pm',
+        targetRoleId: 'ppt-author',
+        source: { kind: 'job', jobId: 'job-1' },
+        annotation: { whyWorthDistilling: 'Repeatable pipeline' },
+        observedCost: { turns: 4, totalTokens: 24_000 },
+        signalArtifactCount: 2,
+        discardedNoiseCount: 5,
+        digest: 'sha256:deadbeef',
+        hugeListPayload: 'y'.repeat(10_000),
+      }],
+      total: 1,
+    }))
+    const exemplarGet = vi.fn(async () => ({
+      ...sampleRecord,
+      signalArtifactCount: 25,
+      signalArtifacts: manyArtifacts,
+    }))
+    const gateway = fakeGateway({ exemplarList, exemplarGet })
+    const tools = toolsOf(world, gateway.port)
+    const listTool = tools.find(tool => tool.name === EXEMPLARS_TOOL)!
+    expect(z.toJSONSchema(listTool.schema)).toMatchObject({ type: 'object' })
+
+    // Default scopes to superagent.id.
+    const defaultList = await run(tools, EXEMPLARS_TOOL, {}) as { total: number; exemplars: Record<string, unknown>[] }
+    expect(exemplarList).toHaveBeenLastCalledWith({ businessLine: 'pm' })
+    expect(defaultList.total).toBe(1)
+    expect(defaultList.exemplars[0]).toEqual({
+      exemplarId: 'ex-1',
+      capturedAt: '2026-11-30T10:00:00Z',
+      lifecycle: 'frozen_readonly',
+      businessLine: 'pm',
+      targetRoleId: 'ppt-author',
+      sourceKind: 'job',
+      sourceId: 'job-1',
+      whyWorthDistilling: 'Repeatable pipeline',
+      observedCost: { turns: 4, totalTokens: 24_000 },
+      signalArtifactCount: 2,
+      discardedNoiseCount: 5,
+      digest: 'sha256:deadbeef',
+    })
+    expect(defaultList.exemplars[0]).not.toHaveProperty('hugeListPayload')
+
+    // all_business_lines omits businessLine.
+    await run(tools, EXEMPLARS_TOOL, { all_business_lines: true })
+    expect(exemplarList).toHaveBeenLastCalledWith({})
+
+    // Explicit filters forward cleanly.
+    await run(tools, EXEMPLARS_TOOL, { business_line: 'growth', target_role_id: 'analyst', source_kind: 'dsh_session', limit: 10 })
+    expect(exemplarList).toHaveBeenLastCalledWith({
+      businessLine: 'growth',
+      targetRoleId: 'analyst',
+      sourceKind: 'dsh_session',
+      limit: 10,
+    })
+
+    // Get by exemplar_id returns compact bounded record without raw content or discardedNoise.
+    const detail = await run(tools, EXEMPLARS_TOOL, { exemplar_id: 'ex-1' }) as { exemplar: Record<string, unknown> }
+    expect(exemplarGet).toHaveBeenCalledWith('ex-1')
+    expect(detail.exemplar).toMatchObject({
+      exemplarId: 'ex-1',
+      capturedAt: '2026-11-30T10:00:00Z',
+      lifecycle: 'frozen_readonly',
+      sourceKind: 'job',
+      sourceId: 'job-1',
+      signalArtifactCount: 25,
+      signalArtifactsTruncated: true,
+      annotation: {
+        whyWorthDistilling: 'Clean repeatable slide pipeline with deterministic layout checks.',
+        humanRedlines: ['Never edit brand palette tokens', 'Always verify PNG exports'],
+      },
+    })
+    const artifacts = detail.exemplar.signalArtifacts as Record<string, unknown>[]
+    expect(artifacts).toHaveLength(20)
+    expect(artifacts[0]).toEqual({ name: 'artifact-0.txt', path: '/exemplars/ex-1/artifact-0.txt', kind: 'file', bytes: 100 })
+    expect(artifacts[0]).not.toHaveProperty('rawContent')
+    expect(detail.exemplar).not.toHaveProperty('discardedNoise')
+
+    // Reject list filters combined with exemplar_id, and all_business_lines combined with business_line.
+    for (const badArgs of [
+      { exemplar_id: 'ex-1', business_line: 'pm' },
+      { exemplar_id: 'ex-1', all_business_lines: true },
+      { exemplar_id: 'ex-1', target_role_id: 'ppt-author' },
+      { exemplar_id: 'ex-1', source_kind: 'job' },
+      { exemplar_id: 'ex-1', limit: 5 },
+      { all_business_lines: true, business_line: 'pm' },
+    ]) {
+      expect(listTool.schema.safeParse(badArgs).success, JSON.stringify(badArgs)).toBe(false)
+      await expect(run(tools, EXEMPLARS_TOOL, badArgs), JSON.stringify(badArgs)).rejects.toThrow()
+    }
+
+    // Missing gateway methods fail clearly.
+    const bareTools = toolsOf(world, fakeGateway().port)
+    await expect(run(bareTools, EXEMPLARS_TOOL, {})).rejects.toThrow(/exemplar_list/)
+    await expect(run(bareTools, EXEMPLARS_TOOL, { exemplar_id: 'ex-1' })).rejects.toThrow(/exemplar_get/)
+  })
+
+  it('keeps exemplar domain bodies intact without unwrapping result fields on HttpCoachGateway', async () => {
+    const responses: Record<string, unknown> = {
+      exemplar_capture: { exemplarId: 'ex-1', capturedAt: 't', signalArtifactCount: 1, result: { shouldNotUnwrap: true } },
+      exemplar_get: { exemplarId: 'ex-1', capturedAt: 't', result: { shouldNotUnwrap: true } },
+      exemplar_list: { exemplars: [{ exemplarId: 'ex-1' }], total: 1, result: { shouldNotUnwrap: true } },
+    }
+    const seen: { method: string; params: Record<string, unknown> }[] = []
+    const fetchImpl = vi.fn(async (_url: string, init?: RequestInit) => {
+      const sent = JSON.parse(String(init?.body)) as { method: string; params: Record<string, unknown> }
+      seen.push(sent)
+      return new Response(JSON.stringify(responses[sent.method]), { status: 200 })
+    })
+    const client = new HttpCoachGateway(COACH_GATEWAY_ORIGIN, fetchImpl as unknown as typeof fetch)
+    await expect(client.exemplarCapture({
+      originSessionId: 'superagent-pm',
+      source: { kind: 'job', jobId: 'job-1' },
+      annotation: { whyWorthDistilling: 'Good run' },
+      businessLine: 'pm',
+    })).resolves.toEqual(responses.exemplar_capture)
+    await expect(client.exemplarGet('ex-1')).resolves.toEqual(responses.exemplar_get)
+    await expect(client.exemplarList({ businessLine: 'pm', sourceKind: 'job', limit: 10 })).resolves.toEqual(responses.exemplar_list)
+    expect(seen).toEqual([
+      {
+        method: 'exemplar_capture',
+        params: {
+          originSessionId: 'superagent-pm',
+          source: { kind: 'job', jobId: 'job-1' },
+          annotation: { whyWorthDistilling: 'Good run' },
+          businessLine: 'pm',
+        },
+      },
+      { method: 'exemplar_get', params: { exemplarId: 'ex-1' } },
+      { method: 'exemplar_list', params: { businessLine: 'pm', sourceKind: 'job', limit: 10 } },
     ])
   })
 })

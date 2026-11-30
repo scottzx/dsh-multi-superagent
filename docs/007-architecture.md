@@ -349,7 +349,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/tools/main.ts` | The main Session's tools |
 | `src/app/tools/executor.ts` | An Executor Session's tools |
 | `src/app/tools/superagent.ts` | The lead's and a specialist's team tools: propose, dispatch, close, read, report, talk and delegate |
-| `src/app/tools/coach.ts` | The four Coach tools, the queued companion note, and read-only target discovery (`superagent_targets`), with the loopback gateway port |
+| `src/app/tools/coach.ts` | The four Coach tools, the queued companion note, read-only target discovery (`superagent_targets`), and exemplar capture/inspection (`superagent_exemplar_capture`, `superagent_exemplars`), with the loopback gateway port |
 | `src/app/tools/gateway-manifest.ts` | The L0 manifest contract: load `a2a-gateway`, check method parameters before `/invoke`, and check a typed return value after a success |
 | `src/app/http.ts` | The `/orchestrator/api` routes: the same-origin check, request limits and one status per kind of failure |
 | `src/app/api.ts` | `Api`, every route with its parameters, query, body and response, and the filters of the lists; it imports only types, so the panel bundles it |

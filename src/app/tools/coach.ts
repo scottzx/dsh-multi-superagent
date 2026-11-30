@@ -21,6 +21,34 @@ export const COACH_TOOL_NAMES = [
 ] as const
 export const COMPANION_NOTE_TOOL = 'superagent_companion_note'
 export const TARGETS_TOOL = 'superagent_targets'
+export const EXEMPLAR_CAPTURE_TOOL = 'superagent_exemplar_capture'
+export const EXEMPLARS_TOOL = 'superagent_exemplars'
+
+export type ExemplarSourceKind = 'job' | 'dsh_session'
+
+export type ExemplarCaptureSource =
+  | { kind: 'job'; jobId: string }
+  | { kind: 'dsh_session'; sessionId: string; host?: string; cwd?: string }
+
+export interface ExemplarCaptureRequest {
+  originSessionId?: string
+  source: ExemplarCaptureSource
+  artifactPaths?: string[]
+  annotation: {
+    whyWorthDistilling: string
+    humanRedlines?: string[]
+  }
+  businessLine?: string
+  targetRoleId?: string
+  exemplarId?: string
+}
+
+export interface ExemplarListRequest {
+  businessLine?: string
+  targetRoleId?: string
+  sourceKind?: ExemplarSourceKind
+  limit?: number
+}
 
 /** Loopback a2a-gateway. Tests inject a fake port instead of dialing this. */
 export const COACH_GATEWAY_ORIGIN = 'http://127.0.0.1:36814'
@@ -91,6 +119,12 @@ export interface CoachGatewayPort {
   targetGet?(targetId: string): Promise<unknown>
   /** Probe one A2A execution target's live health and connection status. Optional so minimal test doubles do not have to implement it. */
   targetProbe?(targetId: string): Promise<unknown>
+  /** Freeze a strong prior job or DSH session into a read-only Exemplar. Optional so minimal test doubles do not have to implement it. */
+  exemplarCapture?(input: ExemplarCaptureRequest): Promise<unknown>
+  /** Inspect one frozen Exemplar by id. Optional so minimal test doubles do not have to implement it. */
+  exemplarGet?(exemplarId: string): Promise<unknown>
+  /** List frozen Exemplars with optional filters. Optional so minimal test doubles do not have to implement it. */
+  exemplarList?(input?: ExemplarListRequest): Promise<unknown>
 }
 
 /** Local queue into a DSH Session. `mode` is only `queue` so a note cannot interrupt the specialist. */
@@ -124,6 +158,7 @@ export interface CoachToolsHost {
 const DOMAIN_BODY_KEYS = [
   'jobId', 'job_id', 'executionStatus', 'delegationMirror', 'requests', 'requestId', 'reviewStatus', 'messageId', 'receipt',
   'targets', 'target', 'targetId', 'health', 'connectionStatus', 'targetStatus',
+  'exemplarId', 'exemplars', 'capturedAt', 'signalArtifactCount',
 ] as const
 
 function isDomainBody(body: Record<string, unknown>): boolean {
@@ -255,6 +290,40 @@ export class HttpCoachGateway implements CoachGatewayPort {
   }
   targetProbe(targetId: string): Promise<unknown> {
     return this.invoke('execution_target_probe', { targetId })
+  }
+  /** Optional exemplar RPCs: not required to load older manifests, but fail closed if absent from a loaded manifest when called. */
+  exemplarCapture(input: ExemplarCaptureRequest): Promise<unknown> {
+    const source = input.source.kind === 'job'
+      ? { kind: 'job' as const, jobId: input.source.jobId }
+      : {
+          kind: 'dsh_session' as const,
+          sessionId: input.source.sessionId,
+          ...input.source.host !== undefined ? { host: input.source.host } : {},
+          ...input.source.cwd !== undefined ? { cwd: input.source.cwd } : {},
+        }
+    return this.invoke('exemplar_capture', {
+      ...input.originSessionId !== undefined ? { originSessionId: input.originSessionId } : {},
+      source,
+      ...input.artifactPaths !== undefined ? { artifactPaths: input.artifactPaths } : {},
+      annotation: {
+        whyWorthDistilling: input.annotation.whyWorthDistilling,
+        ...input.annotation.humanRedlines !== undefined ? { humanRedlines: input.annotation.humanRedlines } : {},
+      },
+      ...input.businessLine !== undefined ? { businessLine: input.businessLine } : {},
+      ...input.targetRoleId !== undefined ? { targetRoleId: input.targetRoleId } : {},
+      ...input.exemplarId !== undefined ? { exemplarId: input.exemplarId } : {},
+    })
+  }
+  exemplarGet(exemplarId: string): Promise<unknown> {
+    return this.invoke('exemplar_get', { exemplarId })
+  }
+  exemplarList(input: ExemplarListRequest = {}): Promise<unknown> {
+    return this.invoke('exemplar_list', {
+      ...input.businessLine !== undefined ? { businessLine: input.businessLine } : {},
+      ...input.targetRoleId !== undefined ? { targetRoleId: input.targetRoleId } : {},
+      ...input.sourceKind !== undefined ? { sourceKind: input.sourceKind } : {},
+      ...input.limit !== undefined ? { limit: input.limit } : {},
+    })
   }
   /** A manifest was supplied, or the caller asked to require one. Without either, the legacy client is unchanged. */
   private wantsContract(): boolean {
@@ -599,7 +668,159 @@ function matchesTargetFilters(item: TargetSummary, filters: { domain?: string; t
   return true
 }
 
-/** The specialist's Coach tools, the queued companion note, and read-only target discovery. */
+const OBSERVED_COST_KEYS = [
+  'turns', 'steps', 'attempts', 'totalTokens', 'cacheReadTokens', 'decodeTokens',
+  'uncachedInputTokens', 'outputTokens', 'llmMs', 'toolMs', 'durationMs',
+] as const
+const MAX_SIGNAL_ARTIFACTS = 20
+
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+function unwrapExemplar(raw: unknown): Record<string, unknown> | undefined {
+  const row = record(raw)
+  if (!row) return undefined
+  return record(row.exemplar) ?? row
+}
+function summarizeObservedCost(raw: unknown): Record<string, number> | undefined {
+  const row = record(raw)
+  if (!row) return undefined
+  const cost: Record<string, number> = {}
+  for (const name of OBSERVED_COST_KEYS) {
+    const value = finiteNumber(row[name])
+    if (value !== undefined) cost[name] = value
+  }
+  return Object.keys(cost).length > 0 ? cost : undefined
+}
+function summarizeAnnotation(raw: unknown): { whyWorthDistilling?: string; humanRedlines?: string[] } | undefined {
+  const row = record(raw)
+  if (!row) return undefined
+  const whyWorthDistilling = clip(presentString(row.whyWorthDistilling), 500)
+  const humanRedlines = Array.isArray(row.humanRedlines)
+    ? row.humanRedlines
+        .filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+        .slice(0, 20)
+        .map(item => clip(item.trim(), 200)!)
+    : undefined
+  if (!whyWorthDistilling && !humanRedlines?.length) return undefined
+  return {
+    ...whyWorthDistilling ? { whyWorthDistilling } : {},
+    ...humanRedlines?.length ? { humanRedlines } : {},
+  }
+}
+function summarizeSignalArtifact(raw: unknown): Record<string, unknown> | undefined {
+  if (typeof raw === 'string' && raw.trim()) return { path: clip(raw.trim(), 300) }
+  const row = record(raw)
+  if (!row) return undefined
+  const name = clip(presentString(row.name) ?? presentString(row.relativePath) ?? presentString(row.filename), 200)
+  const path = clip(presentString(row.path) ?? presentString(row.copiedPath) ?? presentString(row.sourcePath), 300)
+  const kind = presentString(row.kind) ?? presentString(row.category) ?? presentString(row.mimeType)
+  const bytes = finiteNumber(row.bytes) ?? finiteNumber(row.size) ?? finiteNumber(row.sizeBytes)
+  const sha256 = clip(presentString(row.sha256), 64)
+  if (!name && !path && !kind && bytes === undefined && !sha256) return undefined
+  return {
+    ...name ? { name } : {},
+    ...path ? { path } : {},
+    ...kind ? { kind } : {},
+    ...bytes !== undefined ? { bytes } : {},
+    ...sha256 ? { sha256 } : {},
+  }
+}
+function summarizeExemplarCapture(raw: unknown): Record<string, unknown> {
+  const row = unwrapExemplar(raw)
+  if (!row) return {}
+  const source = record(row.source)
+  const exemplarId = presentString(row.exemplarId)
+  const lifecycle = presentString(row.lifecycle)
+  const businessLine = presentString(row.businessLine)
+  const targetRoleId = presentString(row.targetRoleId)
+  const sourceKind = presentString(source?.kind) ?? presentString(row.sourceKind)
+  const sourceId = presentString(source?.jobId) ?? presentString(source?.sessionId) ?? presentString(row.sourceId)
+  const observedCost = summarizeObservedCost(row.observedCost)
+  const signalArtifactCount = finiteNumber(row.signalArtifactCount)
+  const discardedNoiseCount = finiteNumber(row.discardedNoiseCount)
+  const exemplarDir = clip(presentString(row.exemplarDir), 1000)
+  const manifestPath = clip(presentString(row.manifestPath), 1000)
+  const digest = presentString(row.digest)
+  const idempotentReplay = typeof row.idempotentReplay === 'boolean' ? row.idempotentReplay : undefined
+  return {
+    ...exemplarId ? { exemplarId } : {},
+    ...lifecycle ? { lifecycle } : {},
+    ...businessLine ? { businessLine } : {},
+    ...targetRoleId ? { targetRoleId } : {},
+    ...sourceKind ? { sourceKind } : {},
+    ...sourceId ? { sourceId } : {},
+    ...observedCost ? { observedCost } : {},
+    ...signalArtifactCount !== undefined ? { signalArtifactCount } : {},
+    ...discardedNoiseCount !== undefined ? { discardedNoiseCount } : {},
+    ...exemplarDir ? { exemplarDir } : {},
+    ...manifestPath ? { manifestPath } : {},
+    ...digest ? { digest } : {},
+    ...idempotentReplay !== undefined ? { idempotentReplay } : {},
+  }
+}
+function summarizeExemplarSummary(raw: unknown): Record<string, unknown> {
+  const row = unwrapExemplar(raw)
+  if (!row) return {}
+  const source = record(row.source)
+  const exemplarId = presentString(row.exemplarId)
+  const capturedAt = presentString(row.capturedAt)
+  const lifecycle = presentString(row.lifecycle)
+  const businessLine = presentString(row.businessLine)
+  const targetRoleId = presentString(row.targetRoleId)
+  const sourceKind = presentString(source?.kind) ?? presentString(row.sourceKind)
+  const sourceId = presentString(source?.jobId) ?? presentString(source?.sessionId) ?? presentString(row.sourceId)
+  const whyWorthDistilling = clip(presentString(row.whyWorthDistilling) ?? presentString(record(row.annotation)?.whyWorthDistilling), 300)
+  const observedCost = summarizeObservedCost(row.observedCost)
+  const signalArtifactCount = finiteNumber(row.signalArtifactCount)
+  const discardedNoiseCount = finiteNumber(row.discardedNoiseCount)
+  const digest = presentString(row.digest)
+  return {
+    ...exemplarId ? { exemplarId } : {},
+    ...capturedAt ? { capturedAt } : {},
+    ...lifecycle ? { lifecycle } : {},
+    ...businessLine ? { businessLine } : {},
+    ...targetRoleId ? { targetRoleId } : {},
+    ...sourceKind ? { sourceKind } : {},
+    ...sourceId ? { sourceId } : {},
+    ...whyWorthDistilling ? { whyWorthDistilling } : {},
+    ...observedCost ? { observedCost } : {},
+    ...signalArtifactCount !== undefined ? { signalArtifactCount } : {},
+    ...discardedNoiseCount !== undefined ? { discardedNoiseCount } : {},
+    ...digest ? { digest } : {},
+  }
+}
+function summarizeExemplarRecord(raw: unknown): Record<string, unknown> {
+  const row = unwrapExemplar(raw)
+  if (!row) return {}
+  const base = summarizeExemplarCapture(row)
+  const capturedAt = presentString(row.capturedAt)
+  const annotation = summarizeAnnotation(row.annotation)
+  const rawArtifacts = Array.isArray(row.signalArtifacts) ? row.signalArtifacts : undefined
+  const signalArtifacts = rawArtifacts
+    ? rawArtifacts.slice(0, MAX_SIGNAL_ARTIFACTS).map(summarizeSignalArtifact).filter((item): item is Record<string, unknown> => item !== undefined)
+    : undefined
+  const truncated = rawArtifacts !== undefined && rawArtifacts.length > MAX_SIGNAL_ARTIFACTS
+  return {
+    ...base,
+    ...capturedAt ? { capturedAt } : {},
+    ...annotation ? { annotation } : {},
+    ...signalArtifacts ? { signalArtifacts } : {},
+    ...truncated ? { signalArtifactsTruncated: true } : {},
+  }
+}
+function extractExemplarList(raw: unknown): { items: unknown[]; total: number } {
+  if (Array.isArray(raw)) return { items: raw, total: raw.length }
+  const row = record(raw)
+  if (!row) return { items: [], total: 0 }
+  const items = Array.isArray(row.exemplars) ? row.exemplars : Array.isArray(row.items) ? row.items : []
+  const total = finiteNumber(row.total) ?? items.length
+  return { items, total }
+}
+
+const AbsolutePath = z.string().trim().min(1).max(1000).regex(/^\//, 'must be an absolute path starting with /')
+
+/** The specialist's Coach tools, the queued companion note, target discovery, and exemplar capture/inspection. */
 export function coachTools(host: CoachToolsHost): Tool[] {
   const { engine, gateway } = host
   return [
@@ -758,6 +979,119 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         const all = extractTargetList(await gateway.targetList()).map(summarizeTarget)
         const targets = all.filter(item => matchesTargetFilters(item, args))
         return { total: all.length, count: targets.length, targets }
+      },
+    }),
+    tool({
+      name: EXEMPLAR_CAPTURE_TOOL,
+      description: 'Freeze a strong prior A2A job (via ticket_id or job_id) or native DSH session (via session_id) into a read-only Exemplar for role distillation.',
+      schema: z.object({
+        ticket_id: TicketId.optional(),
+        job_id: z.string().trim().min(1).max(200).optional(),
+        session_id: z.string().trim().min(1).max(200).optional(),
+        host: z.string().trim().min(1).max(200).optional(),
+        cwd: AbsolutePath.optional(),
+        why_worth_distilling: z.string().trim().min(1).max(2000),
+        human_redlines: z.array(z.string().trim().min(1).max(500)).max(20).optional(),
+        artifact_paths: z.array(AbsolutePath).max(32).optional(),
+        business_line: z.string().trim().min(1).max(200).optional(),
+        target_role_id: z.string().trim().min(1).max(200).optional(),
+        exemplar_id: z.string().trim().min(1).max(200).optional(),
+      }).strict().superRefine((args, ctx) => {
+        const sources = [args.ticket_id, args.job_id, args.session_id].filter(Boolean).length
+        if (sources !== 1) ctx.addIssue({ code: 'custom', message: 'Provide exactly one source: ticket_id, job_id, or session_id' })
+        if ((args.host !== undefined || args.cwd !== undefined) && !args.session_id) {
+          ctx.addIssue({ code: 'custom', message: 'host and cwd are only valid with session_id' })
+        }
+      }),
+      execute: async args => {
+        const sources = [args.ticket_id, args.job_id, args.session_id].filter(Boolean).length
+        if (sources !== 1) throw new Error('Provide exactly one source: ticket_id, job_id, or session_id')
+        if ((args.host !== undefined || args.cwd !== undefined) && !args.session_id) {
+          throw new Error('host and cwd are only valid with session_id')
+        }
+        if (args.cwd !== undefined && !args.cwd.startsWith('/')) {
+          throw new Error('cwd must be an absolute path starting with /')
+        }
+        if (args.artifact_paths?.some(path => !path.startsWith('/'))) {
+          throw new Error('artifact_paths entries must be absolute paths starting with /')
+        }
+        if (!gateway.exemplarCapture) throw new Error('Gateway does not support exemplar capture (exemplar_capture)')
+        const origin = `superagent-${host.superagent.id}`
+        let source: ExemplarCaptureSource
+        let originSessionId: string | undefined
+        if (args.ticket_id) {
+          const ticket = requireOwned(host, args.ticket_id)
+          const jobId = jobIdOf(ticket)
+          if (!jobId) throw new UserError('delegationMissing')
+          source = { kind: 'job', jobId }
+          originSessionId = origin
+        } else if (args.job_id) {
+          source = { kind: 'job', jobId: args.job_id }
+          originSessionId = origin
+        } else {
+          source = {
+            kind: 'dsh_session',
+            sessionId: args.session_id!,
+            ...args.host ? { host: args.host } : {},
+            ...args.cwd ? { cwd: args.cwd } : {},
+          }
+        }
+        const request: ExemplarCaptureRequest = {
+          ...originSessionId ? { originSessionId } : {},
+          source,
+          ...args.artifact_paths?.length ? { artifactPaths: args.artifact_paths } : {},
+          annotation: {
+            whyWorthDistilling: args.why_worth_distilling,
+            ...args.human_redlines?.length ? { humanRedlines: args.human_redlines } : {},
+          },
+          businessLine: args.business_line ?? host.superagent.id,
+          ...args.target_role_id ? { targetRoleId: args.target_role_id } : {},
+          ...args.exemplar_id ? { exemplarId: args.exemplar_id } : {},
+        }
+        return summarizeExemplarCapture(await gateway.exemplarCapture(request))
+      },
+    }),
+    tool({
+      name: EXEMPLARS_TOOL,
+      description: 'List or inspect frozen Exemplars. Omit exemplar_id to list (scoped to your business line by default, or set all_business_lines=true); pass exemplar_id to inspect one.',
+      schema: z.object({
+        exemplar_id: z.string().trim().min(1).max(200).optional(),
+        business_line: z.string().trim().min(1).max(200).optional(),
+        all_business_lines: z.boolean().optional(),
+        target_role_id: z.string().trim().min(1).max(200).optional(),
+        source_kind: z.enum(['job', 'dsh_session']).optional(),
+        limit: z.number().int().min(1).max(50).optional(),
+      }).strict().superRefine((args, ctx) => {
+        if (args.exemplar_id && (args.business_line !== undefined || args.all_business_lines !== undefined || args.target_role_id !== undefined || args.source_kind !== undefined || args.limit !== undefined)) {
+          ctx.addIssue({ code: 'custom', message: 'list filters cannot be combined with exemplar_id' })
+        }
+        if (args.all_business_lines && args.business_line !== undefined) {
+          ctx.addIssue({ code: 'custom', message: 'all_business_lines cannot be combined with business_line' })
+        }
+      }),
+      execute: async args => {
+        if (args.exemplar_id && (args.business_line !== undefined || args.all_business_lines !== undefined || args.target_role_id !== undefined || args.source_kind !== undefined || args.limit !== undefined)) {
+          throw new Error('list filters cannot be combined with exemplar_id')
+        }
+        if (args.all_business_lines && args.business_line !== undefined) {
+          throw new Error('all_business_lines cannot be combined with business_line')
+        }
+        if (args.exemplar_id) {
+          if (!gateway.exemplarGet) throw new Error('Gateway does not support exemplar inspection (exemplar_get)')
+          const exemplar = summarizeExemplarRecord(await gateway.exemplarGet(args.exemplar_id))
+          return { exemplar }
+        }
+        if (!gateway.exemplarList) throw new Error('Gateway does not support exemplar listing (exemplar_list)')
+        const businessLine = args.all_business_lines ? undefined : (args.business_line ?? host.superagent.id)
+        const raw = await gateway.exemplarList({
+          ...businessLine !== undefined ? { businessLine } : {},
+          ...args.target_role_id !== undefined ? { targetRoleId: args.target_role_id } : {},
+          ...args.source_kind !== undefined ? { sourceKind: args.source_kind } : {},
+          ...args.limit !== undefined ? { limit: args.limit } : {},
+        })
+        const { items, total } = extractExemplarList(raw)
+        const exemplars = items.slice(0, args.limit ?? 50).map(summarizeExemplarSummary)
+        return { total, exemplars }
       },
     }),
   ]
