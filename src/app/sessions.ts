@@ -87,12 +87,19 @@ const WORK_TOOLS = ['read', 'write', 'edit', 'read_image', 'glob', 'grep', 'bash
 const DISPATCH_ONLY = 'Bob has no execution tools; dispatch work through a ticket or a superagent group instead of running commands or reading files directly.'
 
 /**
- * Tools a resident superagent may call: orchestration, group chat, delegation, coach review, and the companion note.
- * It has no file, shell, or research tools. Those stay on temporary workers.
+ * The two memory search tools inherited from the tdai-memory profile plugin. Memory is written per agent but readable
+ * across every specialist's store, so Bob and each specialist may call them with `scope: all`; they are the only
+ * inherited tools either role gets.
+ */
+const MEMORY_TOOLS = ['tdai_memory_search', 'tdai_conversation_search']
+const MEMORY_TOOL_SET = new Set<string>(MEMORY_TOOLS)
+/**
+ * Tools a resident superagent may call: orchestration, group chat, delegation, coach review, the companion note, and the
+ * inherited cross-agent memory search. It has no file, shell, or research tools. Those stay on temporary workers.
  */
 const SUPERAGENT_TOOLS = ['superagent_team_report', 'superagent_team_message', 'superagent_team_read', 'superagent_delegate',
   'superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent', 'superagent_team_propose',
-  'superagent_team_dispatch', ...COACH_TOOL_NAMES, COMPANION_NOTE_TOOL]
+  'superagent_team_dispatch', ...COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, ...MEMORY_TOOLS]
 const SUPERAGENT_TOOL_SET = new Set<string>(SUPERAGENT_TOOLS)
 /** Read-only tools for a companion Session. It does not get a shell or file writes. */
 const COMPANION_TOOLS = ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'skill']
@@ -112,9 +119,9 @@ export function hasOpenDelegatedTicket(tickets: readonly Ticket[], superagentId:
 
 /**
  * Why a superagent tool call is refused, or undefined when it may run.
- * Orchestration, delegation, coach, and companion-note tools need no working task. Coach tools still check ownership
- * themselves. Every other tool, including the shell, file edits, and local research, is refused: a resident superagent
- * delegates that work.
+ * Orchestration, delegation, coach, companion-note, and memory search tools need no working task. Coach tools still check
+ * ownership themselves. Every other tool, including the shell, file edits, and local research, is refused: a resident
+ * superagent delegates that work.
  */
 export function superagentToolGuard(input: { member: Pick<Superagent, 'disabled'> | undefined; tool: string; working: boolean; openDelegated: boolean }): string | undefined {
   if (!input.member || !superagentActive(input.member)) return SUPERAGENT_DISABLED
@@ -408,9 +415,10 @@ export class Sessions {
     }
     if (master) {
       // Mask every inherited/preset execution tool (shell, files, jobs, skills, web, subagent, ...) even on pre-existing sessions;
-      // tools registered directly above on agent.ctx.tools (orchestrator_* and lead_team_*) remain available.
-      binding.disposers.push(agent.ctx.tools.restrict({ allow: [] }),
-        agent.ctx.tools.guard(execution => ownTools.has(execution.name) ? undefined : DISPATCH_ONLY))
+      // tools registered directly above on agent.ctx.tools (orchestrator_* and lead_team_*) remain available, and so do the
+      // inherited memory search tools. Bob has no local execution tools either way.
+      binding.disposers.push(agent.ctx.tools.restrict({ allow: this.inheritedMemoryTools(agent) }),
+        agent.ctx.tools.guard(execution => ownTools.has(execution.name) || MEMORY_TOOL_SET.has(execution.name) ? undefined : DISPATCH_ONLY))
     } else if (superagent) {
       binding.disposers.push(...this.superagentOnly(agent, superagent.id))
     } else {
@@ -454,14 +462,23 @@ export class Sessions {
     })]
   }
   /**
-   * A superagent Session's tools: orchestration, delegation, coach review, and the companion note. Those are registered
-   * on this Session and stay visible. `restrict` only names inherited tools, so an empty allow list hides every preset
-   * and global tool — including one that reuses an orchestration name — the same way Bob's Session does. The guard still
-   * refuses a shell, file, or research call, even while a team task is working, so implementation goes to a worker.
+   * The memory search tools this Session actually inherits. `restrict()` refuses an unknown tool name, so a profile
+   * without the tdai-memory plugin keeps an empty allow-list instead of failing to decorate the Session.
+   */
+  private inheritedMemoryTools(agent: Agent): string[] {
+    const parent = scopeParentOf(agent)
+    return MEMORY_TOOLS.filter(name => agent.ctx.tools.get(name) !== undefined || agent.ctx.tools.get(name, parent) !== undefined)
+  }
+  /**
+   * A superagent Session's tools: orchestration, delegation, coach review, the companion note, and the inherited memory
+   * search. Those are registered on this Session or inherited and stay visible. `restrict` only names inherited tools, so
+   * an empty allow list hides every preset and global tool — including one that reuses an orchestration name — the same
+   * way Bob's Session does. The guard still refuses a shell, file, or research call, even while a team task is working,
+   * so implementation goes to a worker.
    */
   private superagentOnly(agent: Agent, superagentId: string): (() => void)[] {
     const store = this.host.store
-    return [agent.ctx.tools.restrict({ allow: [] }), agent.ctx.tools.guard(execution => {
+    return [agent.ctx.tools.restrict({ allow: this.inheritedMemoryTools(agent) }), agent.ctx.tools.guard(execution => {
       const working = store.team.teams.list().some(team => store.team.tasks.list(team.id)
         .some(task => task.assigneeId === superagentId && task.state === 'working' && task.turn && task.turn.state !== 'ended'))
       // Orchestration tools do not consult `working`. The facts stay on the call so a later guard can.
