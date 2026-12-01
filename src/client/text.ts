@@ -19,10 +19,47 @@ export function valueLabel(t: T, group: string, key: string | undefined): string
   const text = t(name)
   return text === name ? key : text
 }
+/** Detail of a reason: a concise localized label, plus a tucked-away raw error and next step when the host sent a known English error. */
+export interface ReasonDetail { label: string; raw?: string; hint?: string; code?: string }
+/** Kinds of raw English backend/gateway errors that the panel folds into a localized label. */
+type RawErrorKind = 'replacesJobRef' | 'timeout' | 'invalidParams' | 'lifecycleMode' | 'escalationDeclined' | 'sessionNotListed'
+/** Patterns run against a normalized (lowercase, punctuation-folded) copy of a raw error string; first match wins. */
+const RAW_ERROR_PATTERNS: readonly (readonly [RawErrorKind, RegExp])[] = [
+  ['replacesJobRef', /replacesjobref/],
+  ['invalidParams', /invalid method parameters/],
+  ['lifecycleMode', /formal lifecycle\s*mode/],
+  ['escalationDeclined', /escalation\s*(?:was\s*)?declined/],
+  ['sessionNotListed', /sessionnotlisted|session reference.*released|session.*not listed/],
+  ['timeout', /aborted due to timeout|timed out/],
+]
+/** Fold case, punctuation and camelCase word boundaries into one comparable form. */
+function normalizeRawError(value: string): string {
+  return value.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim()
+}
+function classifyRawError(value: string): RawErrorKind | undefined {
+  const normalized = normalizeRawError(value)
+  return normalized ? RAW_ERROR_PATTERNS.find(([, pattern]) => pattern.test(normalized))?.[0] : undefined
+}
+/** Whether a string is one of the known raw English errors that have a localized label and a next step. */
+export function isLocalizedRawError(value: string): boolean {
+  return classifyRawError(value) !== undefined
+}
 /** Format one or more structured or raw reasons in the active UI language, truncating multi-line host errors to their first line. */
 export function reasonLabel(t: T, reason: string | Reason | readonly Reason[] | undefined): string {
-  if (typeof reason === 'string') return reason ? label(t, { code: reason }) : ''
+  if (typeof reason === 'string') {
+    if (!reason) return ''
+    const kind = classifyRawError(reason)
+    return kind ? t(`errorLocal.${kind}`) : label(t, { code: reason })
+  }
   return [reason ?? []].flat().map(item => label(t, item)).filter(Boolean).join('；')
+}
+/** Localized label with, for known raw errors only, the original text and an actionable next step for a subtle disclosure. */
+export function reasonDetail(t: T, reason: string | Reason | readonly Reason[] | undefined): ReasonDetail {
+  if (typeof reason === 'string' && reason) {
+    const kind = classifyRawError(reason)
+    if (kind) return { label: t(`errorLocal.${kind}`), raw: reason, hint: t(`errorLocalHint.${kind}`), code: kind }
+  }
+  return { label: reasonLabel(t, reason) }
 }
 function label(t: T, reason: Reason): string {
   const key = `reason.${reason.code}` as DshSuperagentKey

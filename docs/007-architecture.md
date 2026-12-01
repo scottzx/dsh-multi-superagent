@@ -402,7 +402,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/roster.tsx`, `roster.css` | The specialist roster that takes the sidebar's session list: who is on the team, each one's status, the group chats, and the first-letter avatars |
 | `src/client/presence.ts` | The status a roster row shows (idle, asking, working, done) and the local memory of which finished rows a person has not opened yet |
 | `src/client/chat.tsx`, `chat.css` | The team chat: bubbles and cards, the mention picker that turns a choice into the structured `at` list, each superagent's live status, and the composer |
-| `src/client/group-chat.tsx`, `group-chat.css` | The full-height group chat workspace, separate from the settings panel |
+| `src/client/group-chat.tsx`, `group-chat.css` | The full-height group chat workspace, separate from the settings panel, with its return breadcrumb and inspector dock |
+| `src/client/right-sidebar.tsx`, `right-sidebar.css` | The Muse-style conversation inspector: `任务 / 状态 / 记忆` tabs for group chats and 1:1 superagent Sessions, with a read-only handbook digest and A2A Workbench links |
 | `src/app/profiles.ts` | A superagent's own files: the role directory its Session runs in, the `AGENTS.md` DSH injects from it (read, written, and guarded by mtime), and the skills it can read |
 | `src/client/source.tsx`, `trigger.tsx`, `eval.tsx`, `execution.tsx` | One file per stage: its status, and its settings where it has some |
 | `src/client/thread.tsx`, `ticket.tsx` | The record pages: a Thread with its timeline, and a Ticket with its authorization, Inputs and Assignments |
@@ -462,6 +463,10 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/panel-roster.spec.tsx` | The sidebar tree: companion and worker rows, archive and unarchive, title tooltips and the initial-load skeleton |
 | `tests/group-chat.spec.tsx` | The dedicated Group Chat workspace: localized composer hint and active send state |
 | `tests/wave1-ui.spec.ts` | Wave 1 CSS geometry, AA contrast tokens and localized headings, empty states and confirmation copy |
+| `tests/wave2-views.spec.ts` | Wave 2 ticket briefs, A2A delegation metadata and the local/A2A executor load split |
+| `tests/wave2-error-localization.spec.ts` | Localized host and gateway error phrases with an actionable hint and a folded raw original |
+| `tests/right-sidebar.spec.tsx` | The three inspector tabs in group and specialist modes, handbook and outcomes, and the A2A Workbench URL helper |
+| `tests/wave2-ui.spec.tsx` | A2A worker routing, a released local Session, the roster filter and state shapes, the group-chat breadcrumb and inspector mounts, and the grouped Team/prompt sections |
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to |
 | `tests/timeline.spec.ts` | A Thread's pages and a Trigger's neighbours by time and then id, with every received Trigger's time in one form |

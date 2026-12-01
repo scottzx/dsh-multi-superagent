@@ -17,7 +17,7 @@ export function ExecutionStatus({ filter: current, state, reload }: {
   const { t, call, navigate } = usePanel()
   const [limit, setLimit] = useState(20)
   const { data, error, reload: reloadTickets } = usePoll(() => call('GET tickets', { query: { state: current, limit } }), [current, limit])
-  const { paused, load: { running, queued, maxWorkers } } = state
+  const { paused, load: { running, queued, maxWorkers, a2aRunning } } = state
   // `running` counts in-flight sessions and may exceed the worker cap; idle is the remaining slots, never negative.
   const idle = Math.max(0, maxWorkers - running)
   // Pausing uses its own block revision so toggling pause does not invalidate an open Execution settings draft.
@@ -31,7 +31,8 @@ export function ExecutionStatus({ filter: current, state, reload }: {
     <div className="dt-row-meta dt-status-line">
       <span className="dt-status-text" data-state={status.tone}>{status.label}</span>
       {!state.setup.problem && <>
-        <LabelValue label={t('executingLabel')} value={running} /><LabelValue label={t('maxWorkersLabel')} value={maxWorkers} />
+        <LabelValue label={t('executingLabel')} value={running} /><LabelValue label={t('a2aRunningLabel')} value={a2aRunning ?? 0} />
+        <LabelValue label={t('maxWorkersLabel')} value={maxWorkers} />
         <LabelValue label={t('idleWorkersLabel')} value={idle} /><LabelValue label={t('queuedLabel')} value={queued} />
         <InfoTip text={t('loadMetricsHint')} />
       </>}

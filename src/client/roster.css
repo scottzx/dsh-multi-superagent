@@ -59,3 +59,19 @@
 @media (hover: none) { .dt-roster-archive { opacity: 1; pointer-events: auto; } }
 .dt-roster-archived { width: 100%; border: 0; background: none; padding: 4px 8px; text-align: left; font: inherit; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); cursor: pointer; }
 .dt-roster-archived:hover { color: var(--dsw-alias-label-secondary); }
+/* Wave 2: filter and shape-redundant status markers (color is never the only signal). */
+.dt-roster-filter { display: flex; align-items: center; gap: 4px; min-width: 0; margin: 0 4px 4px; padding: 0 7px; border: 0.5px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.08)); border-radius: 7px; color: var(--dsw-alias-label-tertiary); }
+.dt-roster-filter:focus-within { border-color: var(--dsw-alias-brand-primary, #2f6feb); }
+.dt-roster-filter .dt-input { flex: 1; min-width: 0; }
+.dt-roster-filter input { width: 100%; border: 0; background: none; color: inherit; font: inherit; font-size: 12px; line-height: 24px; outline: none; }
+.dt-roster-lamp[data-shape='ring'] { background: transparent; border: 2px solid var(--dsw-alias-brand-primary, #2f6feb); box-shadow: 0 0 0 1px color-mix(in srgb, var(--dsw-alias-brand-primary, #2f6feb) 30%, transparent); animation: dt-roster-working 1.6s ease-in-out infinite; }
+.dt-roster-lamp[data-shape='square'] { border-radius: 2px; }
+.dt-roster-lamp[data-shape='cross'] { position: relative; border-radius: 2px; color: #fff; }
+.dt-roster-lamp[data-shape='cross']::after { content: '×'; position: absolute; inset: -3px 0 0; text-align: center; font-size: 11px; line-height: 12px; font-weight: 700; }
+.dt-roster-lamp[data-state='blocked'][data-shape='cross']::after { color: var(--dsw-alias-state-warn-primary, #c47b12); }
+@keyframes dt-roster-working { 0%, 100% { box-shadow: 0 0 0 1px color-mix(in srgb, var(--dsw-alias-brand-primary, #2f6feb) 22%, transparent); } 50% { box-shadow: 0 0 0 3px color-mix(in srgb, var(--dsw-alias-brand-primary, #2f6feb) 18%, transparent); } }
+@media (prefers-reduced-motion: reduce) { .dt-roster-lamp[data-shape='ring'] { animation: none; } }
+.dt-roster-presence[data-shape='square'] { border-radius: 2px; }
+.dt-roster-presence[data-shape='ring'] { background: transparent; border-color: var(--dsw-alias-brand-primary, #2f6feb); box-shadow: inset 0 0 0 1px var(--dsw-alias-brand-primary, #2f6feb); }
+.dt-roster-workbench { position: absolute; right: 42px; top: 50%; transform: translateY(-50%); display: inline-flex; color: var(--dsw-alias-label-tertiary); opacity: 0.65; }
+.dt-roster-workbench:hover { color: var(--dsw-alias-brand-primary, #2f6feb); opacity: 1; }

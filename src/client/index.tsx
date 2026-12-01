@@ -17,7 +17,9 @@ import { PluginConfig, usePageForm } from './deployment.tsx'
 import { GroupChatPage } from './group-chat.tsx'
 import { en, zh } from './locales.ts'
 import { Roster } from './roster.tsx'
-import { PanelProvider } from './provider.tsx'
+import { useAction, usePanel, usePanelData, PanelProvider } from './provider.tsx'
+import { usePoll } from './api.ts'
+import { ConversationRightSidebar, sidebarStyles } from './right-sidebar.tsx'
 import { GROUP_OPEN, currentGroupChat, requestGroupChat } from './route.ts'
 import rosterStyles from './roster.css?raw'
 import type { T } from './text.ts'
@@ -77,6 +79,48 @@ function useActivePanelId(ctx: ClientContext): MainPanelId | null {
   return active
 }
 
+/** True only for the plugin's own native 1:1 Sessions; DSH's other Sessions keep their built-in right column. */
+export function isSuperagentSessionId(id: string | undefined): boolean {
+  return !!id && /^(superagent-|orchestrator-)/.test(id)
+}
+function specialistIdFromSession(id: string | undefined): string | undefined {
+  if (!isSuperagentSessionId(id)) return undefined
+  const value = id!.replace(/^superagent-|^orchestrator-/, '')
+  return value && !value.startsWith('companion-') ? value : undefined
+}
+function SessionInspectorBody({ sessionId }: { sessionId?: string }) {
+  const { t, call, navigate } = usePanel()
+  const { state } = usePanelData()
+  const id = specialistIdFromSession(sessionId)
+  const roster = usePoll(() => id ? call('GET superagents') : Promise.resolve(undefined), [id])
+  const member = id ? (roster.data?.superagents ?? state?.superagents ?? []).find(item => item.id === id) : undefined
+  if (!id || !member) return null
+  return <div className="dt-session-inspector">
+    <style>{sidebarStyles}</style>
+    <ConversationRightSidebar mode={{ kind: 'specialist', member, presence: 'idle' }}
+      onOpenTicket={ticketId => navigate({ page: 'execution', id: ticketId })} />
+  </div>
+}
+/** Optional right-column body for a superagent Session, used when DSH leaves `rightbar.session` unowned. */
+export function SuperagentSessionInspector({ t, sessionId }: { t: T; sessionId?: string }) {
+  return <PanelProvider t={t}><SessionInspectorBody sessionId={sessionId} /></PanelProvider>
+}
+type SlotAccess = {
+  inject?: (name: string, register: () => void) => () => void
+  register?: (options: Record<string, unknown>, component: (props: { sessionId?: string }) => ReactNode) => () => void
+  entries?: (key: string) => readonly unknown[]
+}
+/**
+ * Register into DSH's native session rightbar only when the slot has no owner. The shipped Right Sidebar owns that seat
+ * in a full DSH client; shadowing it would break every non-superagent Session, so this stays strictly additive/optional.
+ */
+export function registerSessionSidebar(ctx: ClientContext, t: T): () => void {
+  const slots = ctx.slots as unknown as SlotAccess | undefined
+  if (!slots?.inject || !slots.register || !slots.entries || slots.entries('rightbar.session').length > 0) return () => {}
+  return slots.inject('rightbar.session', () => slots.register!({ name: 'rightbar.session', locale: NS },
+    (props: { sessionId?: string }) => <SuperagentSessionInspector t={t} sessionId={props.sessionId} />))
+}
+
 /** Mounted management/settings panel wrapper. */
 function Mounted({ ctx, t }: { ctx: ClientContext; t: T }) {
   const openSession = useOpenSession(ctx, t)
@@ -125,6 +169,7 @@ export function apply(ctx: ClientContext): void {
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: 10, label: () => t('panel'), locale: NS }, HammerIcon))
   ctx.slots.inject('plugins.row.config', () => ctx.slots.register({ name: 'plugins.row.config', key: `${ENTRY}#${ENTRY}`, locale: NS },
     (props: PluginConfigViewProps & { t: T }) => <PluginConfig t={props.t} view={props.view} form={props.form} />))
+  ctx.effect(() => registerSessionSidebar(ctx, t), 'dsh-superagent: session inspector')
   // The shipped session browser registers first at the default priority and keeps the seat.
   // A lower priority sorts first and replaces it. A throw still falls back to that list.
   ctx.slots.inject('sidebar.workspaces', () => ctx.slots.register({ name: 'sidebar.workspaces', priority: -1_000_000 },

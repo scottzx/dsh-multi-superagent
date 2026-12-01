@@ -1,5 +1,5 @@
 /** Ticket list, ticket detail, mandate basis formatting, and executor load views. */
-import { liveTicket, threadKey, ticketStage, type AcceptMode, type AdmissionCell, type MandateBasis, type Ticket,
+import { latestAssignment, liveTicket, threadKey, ticketStage, type AcceptMode, type AdmissionCell, type MandateBasis, type Ticket,
   type TicketStage } from '../../core/index.ts'
 import { workerSessionId } from '../../executor/dsh.ts'
 import type { Store } from '../store.ts'
@@ -47,11 +47,19 @@ export function ticketRow(view: Snapshot, ticket: Ticket) {
   const reply = line.stage === 'person' && channel ? channelLink(view, channel) : undefined
   return { ...line, ...reply ? { reply } : {} }
 }
-/** Executor slot utilization: `running` worker Sessions in an active turn (which occupy slots and are interrupted by a restart), and tickets `queued` for a slot. */
-export interface ExecutorLoad { running: number; queued: number }
+/**
+ * Executor slot utilization: `running` worker Sessions in an active turn (which occupy slots and are interrupted by a restart),
+ * tickets `queued` for a slot, and `a2aRunning` tickets whose latest assignment is an unfinished remote A2A delegation.
+ * The last one is optional in the type so older callers that only pass local load keep compiling; `executorLoad` always sets it.
+ */
+export interface ExecutorLoad { running: number; queued: number; a2aRunning?: number }
 export function executorLoad(store: Store, running: number): ExecutorLoad {
   const queued = (ticket: Ticket) => { const stage = ticketStage(ticket); return stage.stage === 'working' && stage.action === 'queued' }
-  return { running, queued: store.tickets.open().filter(queued).length }
+  const a2aRunning = (ticket: Ticket) => {
+    const assignment = latestAssignment(ticket)
+    return assignment?.executor === 'a2a' && !assignment.endedAt
+  }
+  return { running, queued: store.tickets.open().filter(queued).length, a2aRunning: store.tickets.open().filter(a2aRunning).length }
 }
 export function ticketDetail(host: ViewHost, id: string) {
   const { store } = host

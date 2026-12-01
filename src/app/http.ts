@@ -127,15 +127,19 @@ function setupView(runtime: HttpHost) {
     accounts: resolved?.github ? { repository: resolved.repository, agent: resolved.github.login, feishu: resolved.feishu ? { appId: resolved.feishu.appId, brand: resolved.feishu.brand, botId: resolved.feishu.botId, name: resolved.feishu.name } : null } : null,
   }
 }
+/** Base URL of the configured A2A gateway, used only to render read-only Workbench links in the panel. */
+const a2aWorkbenchBase = () => process.env.DSH_A2A_GATEWAY_URL?.trim().replace(/\/+$/, '') || undefined
 /** Build the `/orchestrator/api/state` response consumed by the management panel and `scripts/dsh-superagent status` (`docs/006-deployment.md`). */
 export function stateView(runtime: HttpHost) {
   const settings = runtime.store.settings()
+  const workbench = a2aWorkbenchBase()
   return { setup: setupView(runtime), load: { ...executorLoad(runtime.store, runtime.executor.activeCount()),
     maxWorkers: settings.executor.maxWorkers },
-    masterId: runtime.masterId, paused: settings.paused, health: runtime.health,
-    superagents: superagentList(runtime.store).superagents }
+    masterId: runtime.masterId, paused: settings.paused, health: runtime.health, a2aWorkbenchUrl: workbench,
+    superagents: superagentList(runtime.store, workbench).superagents }
 }
-const views = (runtime: HttpHost): ViewHost => ({ store: runtime.store, sources: runtime.sources, links: runtime.links() })
+const views = (runtime: HttpHost): ViewHost => ({ store: runtime.store, sources: runtime.sources, links: runtime.links(),
+  a2aWorkbenchUrl: a2aWorkbenchBase() })
 const setupState = (runtime: HttpHost): SetupState => ({ deployment: runtime.configured() ? runtime.deployment : undefined,
   problem: runtime.setupProblem, feishuProblem: runtime.feishuProblem })
 export type StateView = ReturnType<typeof stateView>
@@ -327,7 +331,7 @@ function routes(runtime: HttpHost): Routes {
         createdAt: '' })
       return { team_id: team.id }
     },
-    'GET superagents': () => superagentList(store),
+    'GET superagents': () => superagentList(store, a2aWorkbenchBase()),
     'GET superagents/:id/messages': async ({ params, query }) => {
       const superagent = store.team.superagents.get(params.id)
       if (!superagent) throw new RouteError(404, 'Superagent not found')

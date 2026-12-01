@@ -378,6 +378,21 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-diff-fold { color: var(--dsw-alias-label-caption); font-style: italic; }
 .dt-compare { margin-left: auto; }
 .dt-admission th { white-space: nowrap; }
+/* Wave 2: grouped prompt tree, structured action cards, and compact viewport breakpoint. */
+.dt-nav-group[data-group] { margin-top: 12px; padding: 4px 10px; border-radius: 6px; background: var(--dsw-alias-bg-module-platform, rgba(0, 0, 0, 0.04)); letter-spacing: 0.02em; }
+.dt-nav-group[data-group='builtin'] { background: color-mix(in srgb, var(--dsw-alias-brand-primary, #2f6feb) 8%, transparent); }
+.dt-nav-group[data-group='skills'] { background: var(--dsw-alias-bg-layer-1, rgba(0, 0, 0, 0.02)); }
+.dt-nav-leaves { display: flex; flex-direction: column; gap: 2px; padding-left: 12px; }
+.dt-overridden-badge { border-color: var(--dsw-alias-brand-primary, #2f6feb); color: var(--dsw-alias-brand-primary, #2f6feb); }
+.dt-ticket-action-card { border-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #2f6feb) 30%, transparent); }
+.dt-ticket-hint { flex-basis: 100%; font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-secondary); }
+.dt-ticket-raw { flex-basis: 100%; min-width: 0; font-size: 11px; line-height: 16px; }
+.dt-ticket-raw summary { cursor: pointer; color: var(--dsw-alias-label-tertiary); }
+.dt-ticket-raw code { display: block; max-height: 72px; overflow: auto; white-space: pre-wrap; word-break: break-word; font-size: 11px; color: var(--dsw-alias-label-secondary); }
+.dt-action-link { display: inline-flex; align-items: center; gap: 4px; color: var(--dsw-alias-brand-primary, #2f6feb); font-size: 12px; }
+@media (max-width: 1200px) {
+  .dt-member-grid { grid-template-columns: 1fr; }
+}
 .dt-admission thead tr:first-child th:not(:first-child) { color: var(--dsw-alias-label-secondary); font-weight: 500; }
 .dt-admission td { vertical-align: middle; }
 .dt-admission-scope { color: var(--dsw-alias-label-primary); font-size: 13px; }

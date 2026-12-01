@@ -3,14 +3,22 @@ import { latestAssignment, ticketStage, type Team, type TeamMessage, type TeamMe
 import { companionSessionId } from '../companion.ts'
 import { KV } from '../../kv.ts'
 import type { Store } from '../store.ts'
+import { a2aWorkbenchLink, latestA2AAssignment, ticketBrief } from './records.ts'
 
 /** One temporary worker a specialist delegated, as the sidebar tree shows it. */
 export interface RosterWorkerRow {
   ticketId: string
+  /** The full original title, kept for tooltips and detail. */
   title: string
+  /** The scannable one-line brief shown in the sidebar. */
+  summary: string
   sessionId?: string
   stage: string
   executor?: 'dsh' | 'a2a'
+  /** Remote A2A job id from the delegation mirror, when this worker was delegated remotely. */
+  jobId?: string
+  /** Workbench link for `jobId`, only when the host configured a base URL. */
+  workbenchUrl?: string
   archived: boolean
   updatedAt: string
 }
@@ -106,20 +114,24 @@ function workerStage(ticket: Ticket): string {
   return stage.stage === 'person' ? stage.action : stage.stage
 }
 /** Tickets this specialist delegated. `sessionId` prefers the delegation mirror, then the local worker Session. */
-function workersOf(store: Store, superagentId: string): RosterWorkerRow[] {
+function workersOf(store: Store, superagentId: string, a2aWorkbenchUrl?: string): RosterWorkerRow[] {
   const archived = new Set(store.get(KV.ui.archivedWorkers) ?? [])
   return store.tickets.list().flatMap(ticket => {
     if (ticket.mandate.basis.via !== 'team' || ticket.mandate.basis.delegator !== superagentId) return []
     const assignment = latestAssignment(ticket)
     const executor = assignment?.executor ?? (assignment?.delegation ? 'a2a' as const : 'dsh' as const)
     const sessionId = openableSessionId(assignment?.delegation?.session_id, ticket.id, executor)
-    return [{ ticketId: ticket.id, title: ticket.title, ...sessionId ? { sessionId } : {}, stage: workerStage(ticket), executor,
+    const mirror = latestA2AAssignment(ticket)?.delegation
+    const jobId = typeof mirror?.job_id === 'string' && mirror.job_id ? mirror.job_id : undefined
+    const workbenchUrl = a2aWorkbenchLink(a2aWorkbenchUrl, jobId)
+    return [{ ticketId: ticket.id, title: ticket.title, summary: ticketBrief(ticket.title), ...sessionId ? { sessionId } : {},
+      stage: workerStage(ticket), executor, ...jobId ? { jobId } : {}, ...workbenchUrl ? { workbenchUrl } : {},
       archived: archived.has(ticket.id), updatedAt: ticket.updatedAt }]
   }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 }
-function superagentRow(store: Store, id: string): SuperagentRow {
+function superagentRow(store: Store, id: string, a2aWorkbenchUrl?: string): SuperagentRow {
   const superagent = store.team.superagents.get(id)
-  const workers = workersOf(store, id)
+  const workers = workersOf(store, id, a2aWorkbenchUrl)
   return { id, name: name(store, id), role: superagent?.role ?? 'specialist', ...superagent?.builtin ? { builtin: true } : {},
     ...superagent?.directory ? { directory: superagent.directory } : {},
     ...superagent?.capabilities?.length ? { capabilities: superagent.capabilities } : {}, ...superagent?.persona ? { persona: superagent.persona } : {},
@@ -129,9 +141,9 @@ function superagentRow(store: Store, id: string): SuperagentRow {
     ...superagent?.companionRoleId ? { companionRoleId: superagent.companionRoleId, companionSessionId: companionSessionId(id) } : {},
     ...workers.length ? { workers } : {} }
 }
-/** Every superagent identity, oldest first. */
-export function superagentList(store: Store): { superagents: SuperagentRow[] } {
-  return { superagents: store.team.superagents.list().map(superagent => superagentRow(store, superagent.id)) }
+/** Every superagent identity, oldest first. `a2aWorkbenchUrl` is optional so existing callers compile unchanged. */
+export function superagentList(store: Store, a2aWorkbenchUrl?: string): { superagents: SuperagentRow[] } {
+  return { superagents: store.team.superagents.list().map(superagent => superagentRow(store, superagent.id, a2aWorkbenchUrl)) }
 }
 
 function summary(store: Store, team: Team): TeamSummary {

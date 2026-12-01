@@ -8,6 +8,7 @@ import { ProfileForm } from './chat.tsx'
 import { Button, Dot, Icon, Tag } from './controls.tsx'
 import { clearViewing, viewing } from './presence.ts'
 import { useAction, usePanel } from './provider.tsx'
+import { ConversationRightSidebar, sidebarStyles, type SidebarTask } from './right-sidebar.tsx'
 import { ChangeOwner, CloseTeam, TASK_MARKS } from './team.tsx'
 import { errorText, teamName } from './text.ts'
 import { MarkdownLite, When } from './widgets.tsx'
@@ -411,7 +412,7 @@ function InfoDrawer({ detail, statuses, onReload, onOpenProfile, onOpenManage }:
 
 /** Dedicated Group Chat page: mirrors DSH's direct-chat layout, completely separate from the settings/management tabs. */
 export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpenManage?: () => void }) {
-  const { t, call, notify } = usePanel()
+  const { t, call, navigate, openSession, notify } = usePanel()
   const list = usePoll<TeamListView>(() => call('GET teams'), [])
   const fallbackId = useMemo(() => {
     const groups = (list.data?.teams ?? []).filter(item => item.kind === 'group')
@@ -422,6 +423,7 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
     [activeId], 2500)
 
   const [drawerOpen, setDrawerOpen] = useState(false)
+  const [inspectorOpen, setInspectorOpen] = useState(() => typeof window === 'undefined' ? false : window.innerWidth >= 1200)
   const [replying, setReplying] = useState<MessageRow | undefined>()
   const [profile, setProfile] = useState<SuperagentRow | undefined>()
   const [pendingMention, setPendingMention] = useState<{ id: string; nonce: number } | undefined>()
@@ -484,6 +486,11 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
   const title = teamName(t, team)
   const standing = team.id === ALL_HANDS_ID
   const observer = !!team.observerOnly
+  const sidebarTasks: SidebarTask[] = data.tasks.map(task => ({ id: task.id, summary: task.text, title: task.text,
+    stage: task.state, updatedAt: task.updatedAt ?? task.createdAt }))
+  const sidebarOutcomes: SidebarTask[] = data.tasks.filter(task => task.state === 'done' || task.state === 'failed')
+    .map(task => ({ id: task.id, summary: task.report || task.reason || task.text, title: task.text,
+      stage: task.state, updatedAt: task.updatedAt ?? task.createdAt }))
 
   const jumpToBottom = () => {
     stick.current = true
@@ -495,8 +502,13 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
     <style>{groupChatStyles}</style>
     <header className="dt-gc-header">
       <div className="dt-gc-header-left">
-        <Avatar id={team.id} name={title} />
-        <div className="dt-gc-header-copy">
+        <div className="dt-gc-breadcrumb">
+          <button type="button" className="dt-textlink" onClick={onOpenManage}>‹ {t('groupBreadcrumbBack')}</button>
+          <span aria-hidden="true">/</span><span className="dt-gc-breadcrumb-current">{title}</span>
+        </div>
+        <div className="dt-gc-header-identity">
+          <Avatar id={team.id} name={title} />
+          <div className="dt-gc-header-copy">
           <div className="dt-gc-title-row">
             <h1 className="dt-gc-title">{title}</h1>
             {standing && <Tag tone="info">{t('teamStanding')}</Tag>}
@@ -507,9 +519,14 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
             {ownerName ? `${t('teamOwnerLabel', { name: ownerName })} · ` : ''}
             {t('groupMembersCount', { count: bots.length })}
           </span>
+          </div>
         </div>
       </div>
       <div className="dt-gc-header-right">
+        <button type="button" className="dt-gc-inspector-toggle" aria-label={t('sidebarToggle')} title={inspectorOpen ? t('sidebarHide') : t('sidebarToggle')}
+          aria-expanded={inspectorOpen} onClick={() => setInspectorOpen(open => !open)}>
+          <Icon name="sidebar" size={15} /><span>{t('sidebarToggle')}</span>
+        </button>
         {busy && busyName && <button type="button" className="dt-gc-busy-pill" onClick={() => setDrawerOpen(true)}>
           <span className="dt-gc-busy-dot" aria-hidden />
           <span>{t('groupBusySummary', { name: busyName, state: statusText(t, busy) })}</span>
@@ -568,6 +585,15 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
 
       {drawerOpen && <InfoDrawer detail={data} statuses={statuses} onReload={() => detail.reload()}
         onOpenProfile={setProfile} onOpenManage={onOpenManage} />}
+
+      {inspectorOpen && <div className="dt-gc-sidebar-slot">
+        <style>{sidebarStyles}</style>
+        <ConversationRightSidebar mode={{ kind: 'group', teamId: team.id, teamName: title, ownerId: team.leadId, ownerName,
+          members: team.members, statuses, tasks: sidebarTasks, outcomes: sidebarOutcomes, closed: !!team.closed, paused: !!team.paused }}
+          open={inspectorOpen} onToggle={setInspectorOpen} onClose={() => setInspectorOpen(false)} onOpenManage={onOpenManage}
+          onOpenTicket={id => navigate({ page: 'execution', id })}
+          onOpenDirect={member => { void openSession(`superagent-${member.id}`).catch(error => notify(errorText(error))) }} />
+      </div>}
     </div>
 
     {profile && <ProfileForm member={profile} onClose={() => setProfile(undefined)} />}

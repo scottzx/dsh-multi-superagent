@@ -87,19 +87,19 @@ function PromptSections({ config, view, changed, selected, onSelect, onEdit }: {
   const part = isPart(selected) ? view.parts.find(item => item.key === partKey(selected)) : undefined
   return <div className="dt-prompt">
     <nav className="dt-prompt-nav" aria-label={t('promptSections')}>
-      <div className="dt-nav-group">{t('promptTeamGroup')}</div>
-      {view.sections.map(section => item(section, <>
+      <div className="dt-nav-group" data-group="team">{t('promptTeamGroup')}</div>
+      <div className="dt-nav-leaves">{view.sections.map(section => item(section, <>
         <span>{sectionLabel(t, view, section)}{config[section] !== view.defaults[section] && <span
           className="dt-changed-tag">{t('promptChanged')}</span>}{unsaved(section)}</span><small>{t(`promptPartHint.${section}`)}</small>
-      </>))}
-      <div className="dt-nav-group">{t('promptBuiltInGroup')}</div>
-      {view.parts.map(entry => item(`part/${entry.key}`, <span>{sectionLabel(t, view, `part/${entry.key}`)}
-        {config.overrides?.[entry.key] && <span className="dt-changed-tag">{t('promptChanged')}</span>}
+      </>))}</div>
+      <div className="dt-nav-group" data-group="builtin">{t('promptBuiltInGroup')}</div>
+      <div className="dt-nav-leaves">{view.parts.map(entry => item(`part/${entry.key}`, <span>{sectionLabel(t, view, `part/${entry.key}`)}
+        {config.overrides?.[entry.key] && <span className="dt-changed-tag dt-overridden-badge">{t('promptChanged')}</span>}
         {updated(config, entry) && <span className="dt-changed-tag dt-updated-tag">{t('promptDefaultUpdated')}</span>}
-        {unsaved(`part/${entry.key}`)}</span>))}
-      <div className="dt-nav-group">{t('promptSkillsGroup')}</div>
-      {Object.keys(config.skills).map(skill => item(`skill/${skill}`, <span>{sectionLabel(t, view, `skill/${skill}`)}{unsaved(
-        `skill/${skill}`)}</span>))}
+        {unsaved(`part/${entry.key}`)}</span>))}</div>
+      <div className="dt-nav-group" data-group="skills">{t('promptSkillsGroup')}</div>
+      <div className="dt-nav-leaves">{Object.keys(config.skills).map(skill => item(`skill/${skill}`, <span>{sectionLabel(t, view, `skill/${skill}`)}{unsaved(
+        `skill/${skill}`)}</span>))}</div>
       <form className="dt-add-skill" onSubmit={add}>
         <Input value={name} placeholder={t('promptSkillName')} aria-label={t('promptAddSkill')} spellCheck={false}
           onChange={event => { setName(event.target.value); setInvalid(false) }} />

@@ -280,7 +280,8 @@ function TeamLine({ team, onOpen, onChat }: { team: TeamSummary; onOpen: (id: st
   const bots = team.members.filter(member => member.role !== 'human')
   const ownerName = team.leadId ? (team.members.find(member => member.id === team.leadId)?.name ?? team.leadId) : undefined
   const standing = team.id === ALL_HANDS_ID
-  const primary = onChat ?? onOpen
+  // The title always opens the Team detail; the explicit action opens the group chat.
+  const primary = onOpen
   return <li className="dt-row dt-link dt-ticket" data-state={team.closed ? 'idle' : 'ongoing'}>
     <div className="dt-ticket-stage">
       <StageMark state={team.closed ? 'idle' : 'ongoing'} icon={team.closed ? 'decision' : 'running'}
@@ -392,13 +393,20 @@ function TeamHome({ openGroup }: { openGroup?: (id: string) => void }) {
     .filter(member => member.role !== 'human')
     .sort((a, b) => Number(!!b.builtin) - Number(!!a.builtin) || Number(!!a.disabled) - Number(!!b.disabled))
   const activeGroups = list.filter(team => !team.closed).length
+  const groups = list.filter(team => team.kind === 'group')
+  const directs = list.filter(team => team.kind !== 'group')
   return <>
     <BobCard specialistCount={specialists.filter(member => !member.disabled).length} activeGroupCount={activeGroups} />
     <SpecialistsSection members={specialists} onReload={() => superagents.reload()} />
-    <Section title={t('teamsTitle')} count={list.length} action={<CreateTeam specialists={specialists} onCreated={() => teams.reload()} />}>
-      {list.length ? <ul className="dt-list dt-cards">{list.map(team => <TeamLine key={team.id} team={team}
-        onOpen={teamId => navigate({ page: 'team', id: teamId })} onChat={openGroup} />)}</ul> : <p className="dt-hint">{t('teamsNone')}</p>}
+    <Section title={t('rosterGroups')} count={groups.length} action={<CreateTeam specialists={specialists} onCreated={() => teams.reload()} />}>
+      {groups.length ? <ul className="dt-list dt-cards">{groups.map(team => <TeamLine key={team.id} team={team}
+        onOpen={teamId => navigate({ page: 'team', id: teamId })} onChat={openGroup} />)}</ul>
+        : <p className="dt-hint">{t('rosterGroupsEmpty')}</p>}
     </Section>
+    {directs.length > 0 && <Section title={t('teamsTitle')} count={directs.length}>
+      <ul className="dt-list dt-cards">{directs.map(team => <TeamLine key={team.id} team={team}
+        onOpen={teamId => navigate({ page: 'team', id: teamId })} />)}</ul>
+    </Section>}
   </>
 }
 

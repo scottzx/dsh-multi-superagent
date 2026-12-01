@@ -2,11 +2,11 @@
 import { useEffect, useState } from 'react'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { SuperagentRow, TeamListView } from '../app/views/teams.ts'
+import type { RosterWorkerRow, SuperagentRow, TeamListView } from '../app/views/teams.ts'
 import { ALL_HANDS_ID } from '../core/model.ts'
 import { SessionNavigationError } from '../navigation.ts'
 import { usePoll } from './api.ts'
-import { Button, Input, Modal } from './controls.tsx'
+import { Button, Icon, Input, Modal } from './controls.tsx'
 import { isViewing, usePresence, type Presence } from './presence.ts'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { requestGroupChat, requestTeam } from './route.ts'
@@ -69,11 +69,11 @@ function color(id: string): string {
   for (const char of id) hash = (hash * 33 + char.charCodeAt(0)) >>> 0
   return AVATAR_COLORS[hash % AVATAR_COLORS.length]!
 }
-function Avatar({ name, id, presence, label, bob }: { name: string; id: string; presence: Presence; label: string; bob?: boolean }) {
+function Avatar({ name, id, presence, label, bob, shape }: { name: string; id: string; presence: Presence; label: string; bob?: boolean; shape?: string }) {
   return <span className={bob ? 'dt-roster-avatar dt-roster-avatar-bob' : 'dt-roster-avatar'}
     style={{ background: bob ? BOB_COLOR : color(id) }} aria-hidden>
     {letter(name)}
-    <span className="dt-roster-presence" data-state={presence} title={label} />
+    <span className="dt-roster-presence" data-state={presence} data-shape={shape ?? lampShape(presence === 'request' ? 'request' : presence === 'working' ? 'working' : 'idle')} title={label} />
   </span>
 }
 
@@ -94,6 +94,16 @@ function lamp(stage: string): 'idle' | 'working' | 'done' | 'blocked' | 'failed'
   if (stage === 'failed') return 'failed'
   return 'request'
 }
+/** Second, non-color encoding of state: ring for working, filled for finished, cross for failure, square for a person. */
+function lampShape(state: ReturnType<typeof lamp>): 'ring' | 'dot' | 'cross' | 'square' {
+  if (state === 'working') return 'ring'
+  if (state === 'failed' || state === 'blocked') return 'cross'
+  if (state === 'request') return 'square'
+  return 'dot'
+}
+function matchesFilter(value: string | undefined, filter: string): boolean {
+  return !filter || (value ?? '').toLocaleLowerCase().includes(filter)
+}
 function workerStatus(t: ReturnType<typeof usePanel>['t'], stage: string, executor?: 'dsh' | 'a2a'): string {
   const key = stage === 'ended' ? 'ticket.ended' as const
     : stage === 'answer' ? 'stage.answer' as const
@@ -110,20 +120,26 @@ function workerStatus(t: ReturnType<typeof usePanel>['t'], stage: string, execut
   return where ? `${label} · ${where}` : label
 }
 
-function SpecialistBranch({ member, presence, active, disabled, label, onOpen, onOpenSession, onArchive }: {
+function SpecialistBranch({ member, presence, active, disabled, label, filter, onOpen, onOpenSession, onOpenA2A, onArchive }: {
   member: SuperagentRow
   presence: Presence
   active: boolean
   disabled: boolean
   label: string
+  filter: string
   onOpen: () => void
   onOpenSession: (sessionId: string) => void
+  onOpenA2A: (worker: RosterWorkerRow) => void
   onArchive: (ticketId: string, archived: boolean) => void
 }) {
   const { t } = usePanel()
   const workers = member.workers ?? []
-  const visible = workers.filter(worker => !worker.archived)
-  const archived = workers.filter(worker => worker.archived)
+  // A parent stays visible when its own name or status matches, and then keeps all of its tickets; otherwise only matching tickets remain.
+  const parentMatches = matchesFilter(member.name, filter) || matchesFilter(label, filter)
+  const matches = (worker: RosterWorkerRow) => parentMatches || matchesFilter(
+    `${worker.title} ${worker.summary ?? ''} ${workerStatus(t, worker.stage, worker.executor)}`, filter)
+  const visible = workers.filter(worker => !worker.archived && matches(worker))
+  const archived = workers.filter(worker => worker.archived && matches(worker))
   const children = !!member.companionSessionId || workers.length > 0
   const [open, setOpen] = useState(true)
   const [showArchived, setShowArchived] = useState(false)
@@ -154,16 +170,21 @@ function SpecialistBranch({ member, presence, active, disabled, label, onOpen, o
         </button>
       </li>}
       {visible.map(worker => {
+        const state = lamp(worker.stage)
         const status = workerStatus(t, worker.stage, worker.executor)
+        const remote = worker.executor === 'a2a'
+        // A remote `session-<uuid>` lives in the gateway, never in the local DSH catalog: open the Ticket or its Workbench instead.
+        const open = () => remote ? onOpenA2A(worker) : worker.sessionId ? onOpenSession(worker.sessionId) : undefined
         return <li key={worker.ticketId} className="dt-roster-worker">
-          <button type="button" className="dt-roster-row dt-roster-child" disabled={!worker.sessionId}
-            onClick={() => { if (worker.sessionId) onOpenSession(worker.sessionId) }}>
-            <span className="dt-roster-lamp" data-state={lamp(worker.stage)} title={status} />
+          <button type="button" className="dt-roster-row dt-roster-child" disabled={!remote && !worker.sessionId} onClick={open}>
+            <span className="dt-roster-lamp" data-state={state} data-shape={lampShape(state)} title={status} />
             <span className="dt-roster-copy">
-              <span className="dt-roster-name dt-roster-name-clamp" title={worker.title}>{worker.title}</span>
+              <span className="dt-roster-name dt-roster-name-clamp" title={worker.title}>{worker.summary ?? worker.title}</span>
               <span className="dt-roster-role" title={status}>{status}</span>
             </span>
           </button>
+          {remote && worker.workbenchUrl && <a className="dt-roster-workbench" href={worker.workbenchUrl} target="_blank"
+            rel="noopener noreferrer" aria-label={t('a2aOpenWorkbench')} title={t('a2aOpenWorkbench')}><Icon name="external" size={11} /></a>}
           <button type="button" className="dt-roster-archive" aria-label={t('rosterArchive')} title={t('rosterArchive')}
             onClick={() => onArchive(worker.ticketId, true)}>{t('rosterArchive')}</button>
         </li>
@@ -173,14 +194,17 @@ function SpecialistBranch({ member, presence, active, disabled, label, onOpen, o
           {t('rosterArchived', { count: archived.length })}
         </button>
         {showArchived && <ul className="dt-roster-children">
-          {archived.map(worker => <li key={worker.ticketId} className="dt-roster-worker">
-            <button type="button" className="dt-roster-row dt-roster-child" disabled={!worker.sessionId}
-              onClick={() => { if (worker.sessionId) onOpenSession(worker.sessionId) }}>
-              <span className="dt-roster-copy"><span className="dt-roster-name dt-roster-name-clamp" title={worker.title}>{worker.title}</span></span>
-            </button>
-            <button type="button" className="dt-roster-archive" aria-label={t('rosterUnarchive')} title={t('rosterUnarchive')}
-              onClick={() => onArchive(worker.ticketId, false)}>{t('rosterUnarchive')}</button>
-          </li>)}
+          {archived.map(worker => {
+            const remote = worker.executor === 'a2a'
+            const open = () => remote ? onOpenA2A(worker) : worker.sessionId ? onOpenSession(worker.sessionId) : undefined
+            return <li key={worker.ticketId} className="dt-roster-worker">
+              <button type="button" className="dt-roster-row dt-roster-child" disabled={!remote && !worker.sessionId} onClick={open}>
+                <span className="dt-roster-copy"><span className="dt-roster-name dt-roster-name-clamp" title={worker.title}>{worker.summary ?? worker.title}</span></span>
+              </button>
+              <button type="button" className="dt-roster-archive" aria-label={t('rosterUnarchive')} title={t('rosterUnarchive')}
+                onClick={() => onArchive(worker.ticketId, false)}>{t('rosterUnarchive')}</button>
+            </li>
+          })}
         </ul>}
       </li>}
     </ul>}
@@ -197,7 +221,9 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
   wide: boolean; sessions?: Pick<ISessions, 'list'>; status?: StatusSource; openTeam?: () => void
   openGroup?: (id: string) => void; activeGroupId?: string; inConversation?: boolean
 }) {
-  const { t, call, openSession, notify } = usePanel()
+  const { t, call, navigate, openSession, notify } = usePanel()
+  const [filter, setFilter] = useState('')
+  const normalized = filter.trim().toLocaleLowerCase()
   useTick(sessions?.list)
   useTick(status)
   const { state } = usePanelData()
@@ -208,9 +234,13 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
   const groups = ((teams.data as TeamListView | undefined)?.teams ?? [])
     .filter(team => team.kind === 'group')
     .sort((a, b) => Number(b.id === ALL_HANDS_ID) - Number(a.id === ALL_HANDS_ID) || Number(!!a.closed) - Number(!!b.closed))
+    .filter(team => !normalized || matchesFilter(`${team.name} ${team.members.map(member => member.name).join(' ')} ${team.closed ? 'closed' : ''}`,
+      normalized))
   const specialists = members
     .filter(member => member.role !== 'human')
     .sort((a, b) => Number(!!b.builtin) - Number(!!a.builtin) || Number(!!a.disabled) - Number(!!b.disabled))
+    .filter(member => !normalized || matchesFilter(`${member.name} ${member.role} ${member.disabled ? 'disabled' : ''} `
+      + (member.workers ?? []).flatMap(worker => [worker.title, worker.summary ?? '', worker.stage]).join(' '), normalized))
   const sessionId = (member: SuperagentRow) => `superagent-${member.id}`
   const bobRow = rowOf(sessions, masterId)
   const bobKey = masterId ?? 'bob'
@@ -235,17 +265,17 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       notify(error instanceof SessionNavigationError ? t('sessionNotListed') : errorText(error))
     })
   }
-  const openMember = (member: SuperagentRow) => {
-    const id = sessionId(member)
-    void openSession(id).catch((error: unknown) => {
+  const catalog = sessions?.list.getSnapshot()
+  const listed = (id: string) => catalog?.phase !== 'ready' || !!catalog.byId[id as SessionId]
+  const openMember = (member: SuperagentRow, target = sessionId(member)) => {
+    // A released/unloaded specialist Session is not an error to broadcast: say so quietly and never call the host with a dead id.
+    if (!listed(target)) { notify(t('rosterOpenFailed')); return }
+    void openSession(target).catch((error: unknown) => {
       notify(error instanceof SessionNavigationError ? t('rosterOpenFailed') : error instanceof Error ? error.message : t('rosterOpenFailed'))
     })
   }
-  const openAny = (id: string) => {
-    void openSession(id).catch((error: unknown) => {
-      notify(error instanceof SessionNavigationError ? t('rosterOpenFailed') : error instanceof Error ? error.message : t('rosterOpenFailed'))
-    })
-  }
+  const openAny = (id: string) => openMember({ id, name: id, role: 'specialist' }, id)
+  const openA2A = (worker: RosterWorkerRow) => navigate({ page: 'execution', id: worker.ticketId })
   const archive = async (ticketId: string, archived: boolean) => {
     try {
       await call('POST tickets/:id/archive', { id: ticketId, body: { archived } })
@@ -289,6 +319,11 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
   </div>
   return <div className="dt-roster">
     <div className="dt-roster-head"><span>{t('rosterOrchestrator')}</span></div>
+    <div className="dt-roster-filter">
+      <Icon name="search" size={12} />
+      <Input value={filter} onChange={event => setFilter(event.target.value)} placeholder={t('rosterFilterPlaceholder')}
+        aria-label={t('rosterFilterLabel')} spellCheck={false} />
+    </div>
     <button type="button" className="dt-roster-row dt-roster-bob" data-active={bobActive ? 'true' : undefined}
       disabled={!masterId} title={t('bobSessionHint')} onClick={openBob}>
       <Avatar name={t('bobName')} id="bob" presence={bobPresence} label={label(bobPresence)} bob />
@@ -312,8 +347,9 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       const value = presence[id] ?? 'idle'
       const active = inConversation && (rowOf(sessions, id)?.retainedBy?.mainView ?? 0) > 0
       return <SpecialistBranch key={member.id} member={member} presence={value} active={active} disabled={!!member.disabled}
-        label={label(value)} onOpen={() => openMember(member)} onOpenSession={openAny} onArchive={(ticketId, archived) => { void archive(ticketId, archived) }} />
-    })}</ul> : <p className="dt-roster-empty">{t('rosterEmpty')}</p>}
+        label={label(value)} filter={normalized} onOpen={() => openMember(member)} onOpenSession={openAny} onOpenA2A={openA2A}
+        onArchive={(ticketId, archived) => { void archive(ticketId, archived) }} />
+    })}</ul> : <p className="dt-roster-empty">{normalized ? t('rosterNoMatch') : t('rosterEmpty')}</p>}
     <div className="dt-roster-head dt-roster-head-gap">
       <span className="dt-roster-head-title">{t('rosterGroups')}<span className="dt-roster-count">{groups.length}</span></span>
     </div>
@@ -333,6 +369,6 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
           </span>
         </button>
       </li>
-    })}</ul> : <p className="dt-roster-empty">{t('rosterGroupsEmpty')}</p>}
+    })}</ul> : <p className="dt-roster-empty">{normalized && teams.data ? t('rosterNoMatch') : t('rosterGroupsEmpty')}</p>}
   </div>
 }

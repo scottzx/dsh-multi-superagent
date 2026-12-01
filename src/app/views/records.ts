@@ -1,7 +1,7 @@
 /** Shared view projections for triggers, tickets, threads, decisions, and channel links. */
 import { z } from 'zod'
-import { canRetry, followupOwners, latestReport, liveTicket, settled, threadKey, ticketStage, type ActorRef, type ChannelRef, type Decision,
-  type DecisionKind, type Thread, type ThreadFacts, type Ticket, type TicketStage, type Trigger } from '../../core/index.ts'
+import { canRetry, followupOwners, latestAssignment, latestReport, liveTicket, settled, threadKey, ticketStage, type ActorRef, type Assignment,
+  type ChannelRef, type Decision, type DecisionKind, type Thread, type ThreadFacts, type Ticket, type TicketStage, type Trigger } from '../../core/index.ts'
 import { allowedSender, listedBot } from '../../policy.ts'
 import type { ChannelLink, Localized } from '../../sources/kind.ts'
 import type { SourceRegistry } from '../../sources/registry.ts'
@@ -10,7 +10,11 @@ import type { Store } from '../store.ts'
 import { attribute, markdown, plain, preview, readable } from './text.ts'
 
 export type LinkTarget = (channel: ChannelRef) => ChannelLink
-export interface ViewHost { store: Store; sources: SourceRegistry; links: LinkTarget }
+/**
+ * Optional host setting for A2A rows. When present, ticket views render a Workbench link from a delegated job id.
+ * No network call is made here; this is a pure URL string projection.
+ */
+export interface ViewHost { store: Store; sources: SourceRegistry; links: LinkTarget; a2aWorkbenchUrl?: string }
 export const page = <T>(items: T[], offset: number, limit: number) => ({ items: items.slice(offset, offset + limit), total: items.length, next_offset: offset + limit < items.length ? offset + limit : null })
 const DAY = 86_400_000
 export const dayAgo = () => new Date(Date.now() - DAY).toISOString()
@@ -106,6 +110,80 @@ export function triggerView(view: Snapshot, trigger: Trigger, threadDecisions?: 
         : undefined } }
 }
 export type TriggerView = ReturnType<typeof triggerView>
+/**
+ * A scannable one-line brief of a Ticket's raw title, which is often the person's whole prompt. Markdown decoration
+ * (headings, quotes, lists, checkboxes and fenced blocks) and leading request words (任务 / Task / 请 / Help / Request, …)
+ * are stripped, and the first meaningful heading or line wins. The brief is cut at a sentence boundary near 100 code
+ * points (hard cap 120) and marked with `…` when shorter than the cleaned text. Pure string work: no IO, no locale
+ * dependency beyond the ASCII keywords.
+ */
+export function ticketBrief(title: string): string {
+  if (typeof title !== 'string') return ''
+  const lines = title.replace(/```[\s\S]*?```/g, ' ').split(/\r?\n/).map(line => {
+    const heading = /^\s*#{1,6}\s+(.*)$/.exec(line)
+    const text = (heading ? heading[1]! : line)
+      .replace(/^\s*>\s?/, '')
+      .replace(/^\s*(?:[-*+]|\d+[.)])\s+/, '')
+      .replace(/^\s*\[[ xX]\]\s+/, '')
+      .replace(/(\*\*|__|`)/g, '')
+      .trim()
+    return { text, heading: !!heading }
+  })
+  const meaningful = (line: { text: string }) => !!line.text && !/^[-*_=]{3,}$/.test(line.text)
+  const chosen = (lines.find(line => line.heading && meaningful(line)) ?? lines.find(meaningful))?.text
+  if (!chosen) return ''
+  const brief = chosen.replace(/^(?:(?:任务|请求|求助|请帮我|请)\s*[:：,，、]?\s*|(?:task|help|request|please)\b\s*[:：,，、.\-—]?\s*)+/i, '')
+    .replace(/\s+/g, ' ').trim()
+  const chars = Array.from(brief), TARGET = 100, CAP = 120
+  if (chars.length <= TARGET) return brief
+  let boundary = -1
+  const from = TARGET - 20, to = Math.min(CAP - 1, chars.length - 1)
+  for (let index = to; index >= from; index--) {
+    const char = chars[index]!, next = chars[index + 1] ?? ''
+    if ('。！？；;'.includes(char) || ('.!?'.includes(char) && (!next || /\s/.test(next)))) { boundary = index + 1; break }
+  }
+  if (boundary === chars.length) return brief
+  return `${chars.slice(0, boundary > 0 ? boundary : TARGET - 1).join('').trimEnd()}…`
+}
+
+/** Compact A2A delegation facts on ticket rows; mirror names stay snake_case in storage and map to camelCase here. */
+export interface TicketDelegationView {
+  targetId?: string
+  jobId?: string
+  status?: string
+  pendingApprovalId?: string
+  workbenchUrl?: string
+  sessionId?: string
+  executor?: 'dsh' | 'a2a'
+}
+/** The ticket's latest A2A assignment: named as such, or carrying a delegation mirror from an older record. */
+export const latestA2AAssignment = (ticket: Ticket): Assignment | undefined =>
+  ticket.assignments.findLast(item => item.executor === 'a2a' || !!item.delegation)
+/**
+ * Workbench URL shape: `<a2aWorkbenchUrl>/workbench?job=<encoded job id>`, with a trailing slash on the base trimmed.
+ * Kept as one helper so ticket views and roster rows render the same link.
+ */
+export function a2aWorkbenchLink(base: string | undefined, jobId: string | undefined): string | undefined {
+  if (!base || !jobId) return undefined
+  return `${base.replace(/\/$/, '')}/workbench?job=${encodeURIComponent(jobId)}`
+}
+/** Display facts of the ticket's latest A2A assignment, if any; never fetches or mutates the mirror. */
+export function ticketDelegation(ticket: Ticket, host?: Pick<ViewHost, 'a2aWorkbenchUrl'>): TicketDelegationView | undefined {
+  const assignment = latestA2AAssignment(ticket)
+  if (!assignment) return undefined
+  const { delegation } = assignment
+  const jobId = typeof delegation?.job_id === 'string' && delegation.job_id ? delegation.job_id : undefined
+  const sessionId = typeof delegation?.session_id === 'string' && delegation.session_id ? delegation.session_id : undefined
+  const workbenchUrl = a2aWorkbenchLink(host?.a2aWorkbenchUrl, jobId)
+  return { ...delegation?.target_id ? { targetId: delegation.target_id } : {},
+    ...jobId ? { jobId } : {},
+    ...delegation?.status ? { status: delegation.status } : {},
+    ...delegation?.pending_approval_id ? { pendingApprovalId: delegation.pending_approval_id } : {},
+    ...sessionId ? { sessionId } : {},
+    ...workbenchUrl ? { workbenchUrl } : {},
+    executor: assignment.executor === 'dsh' && !delegation ? 'dsh' as const : 'a2a' as const }
+}
+
 /** Single-line summary of why a ticket in the `person` stage is waiting on human action (omitted once answered and back with the Executor). */
 function ticketNote(ticket: Ticket, stage: TicketStage): { text: string; error: boolean } | undefined {
   if (stage.stage !== 'person') return undefined
@@ -119,15 +197,15 @@ export function ticketSummary(ticket: Ticket) {
   const stage = ticketStage(ticket)
   const note = ticketNote(ticket, stage)
   const state = liveTicket(ticket) ? 'open' as const : 'ended' as const
-  return { id: ticket.id, title: ticket.title, state, ...stage, ...note ? { note } : {},
+  return { id: ticket.id, title: ticket.title, summary: ticketBrief(ticket.title), state, ...stage, ...note ? { note } : {},
     actions: { retry: canRetry(ticket), stop: liveTicket(ticket) }, strength: ticket.mandate.strength, ended: ticket.ended,
     attention: ticket.attention && { ...ticket.attention, question: markdown(ticket.attention.question) },
       assignments: ticket.assignments.length, inputs: ticket.inputs.length, undelivered: ticket.undelivered.length,
     // Every started Assignment of a Ticket runs in its one shared worker Session.
     deliveryError: attribute(ticket.delivery?.error), sessionId: ticket.assignments.some(item => item.startedAt)
       ? workerSessionId(ticket.id) : '',
-    directory: attribute(ticket.execution?.directory), summary: latestReport(ticket)?.summary ?? '', createdAt: ticket.createdAt,
-    updatedAt: ticket.updatedAt }
+    directory: attribute(ticket.execution?.directory), reportSummary: latestReport(ticket)?.summary ?? '',
+    createdAt: ticket.createdAt, updatedAt: ticket.updatedAt }
 }
 export type TicketSummaryView = ReturnType<typeof ticketSummary>
 function threadUrl(store: Store, thread: Thread): string | undefined {
@@ -138,8 +216,11 @@ export function threadFacts(store: Store, thread: Thread) {
   return { key: thread.key, source: thread.ref.source, title: threadTitle(store, thread), ...url ? { url } : {}, facts: (thread.meta.facts ?? {}) as ThreadFacts }
 }
 export type ThreadFactsView = ReturnType<typeof threadFacts>
-export const ticketLine = (view: Snapshot, ticket: Ticket) => ({ ...ticketSummary(ticket),
-  threads: view.threadsOf(ticket.id).map(thread => threadFacts(view.store, thread)) })
+export const ticketLine = (view: Snapshot, ticket: Ticket) => {
+  const delegation = ticketDelegation(ticket, view)
+  return { ...ticketSummary(ticket), ...delegation ? { delegation } : {},
+    threads: view.threadsOf(ticket.id).map(thread => threadFacts(view.store, thread)) }
+}
 export function threadTitle(store: Pick<Store, 'read'>, thread: Thread): string {
   const label = attribute(thread.meta.label)
   if (label) return label

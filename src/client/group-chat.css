@@ -124,3 +124,14 @@
 @container (max-width: 560px) {
   .dt-gc-composer-hint, .dt-gc-busy-pill { display: none; }
 }
+/* Wave 2: return breadcrumb and the Muse-style conversation inspector dock. */
+.dt-gc-breadcrumb { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-tertiary); }
+.dt-gc-breadcrumb button { font-size: 11px; }
+.dt-gc-breadcrumb-current { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--dsw-alias-label-secondary); }
+.dt-gc-header-identity { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.dt-gc-inspector-toggle { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; border: 0.5px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.1)); border-radius: 9px; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 12px; line-height: 16px; cursor: pointer; }
+.dt-gc-inspector-toggle:hover, .dt-gc-inspector-toggle[aria-expanded='true'] { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
+.dt-gc-sidebar-slot { width: 320px; max-width: 340px; flex: none; min-width: 0; overflow: hidden; border-left: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08)); background: var(--dsw-alias-bg-base); }
+@media (max-width: 1200px) {
+  .dt-gc-sidebar-slot { position: absolute; top: 0; right: 0; bottom: 0; z-index: 9; box-shadow: var(--dsw-elevation-prominent, -6px 0 24px rgba(0, 0, 0, 0.12)); }
+}

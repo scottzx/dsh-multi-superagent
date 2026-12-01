@@ -15,8 +15,8 @@ function pm() {
     { id: 'me', name: 'You', role: 'human' },
     { id: 'pm', name: 'Mina', role: 'specialist', companionRoleId: 'norms', companionSessionId: 'superagent-companion-pm',
       workers: [
-        { ticketId: 't-live', title: 'Fix the sidebar', sessionId: 'worker-t-live', stage: 'working', executor: 'dsh', archived: false, updatedAt: '2026-09-23T00:00:00.000Z' },
-        { ticketId: 't-old', title: 'Old draft', sessionId: 'worker-t-old', stage: 'ended', executor: 'a2a', archived: true, updatedAt: '2026-09-22T00:00:00.000Z' },
+        { ticketId: 't-live', title: 'Fix the sidebar', summary: 'Fix the sidebar', sessionId: 'worker-t-live', stage: 'working', executor: 'dsh', archived: false, updatedAt: '2026-09-23T00:00:00.000Z' },
+        { ticketId: 't-old', title: 'Old draft', summary: 'Old draft', sessionId: 'worker-t-old', stage: 'ended', executor: 'a2a', archived: true, updatedAt: '2026-09-22T00:00:00.000Z' },
       ] },
   ] }
 }

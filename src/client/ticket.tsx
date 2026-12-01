@@ -116,8 +116,9 @@ export function TicketPage({ id }: { id: string }) {
   const actor = actorName(t, data.mandate.actor)
   const { legacy } = data.basis
   const undelivered = data.inputs.filter(input => !input.delivered)
-  const failedText = /^(?:\w+Error|Error)\b[:：]/.test(data.summary)
+  const failedText = /^(?:\w+Error|Error)\b[:：]/.test(data.reportSummary)
   const failed = data.stage === 'person' && data.action === 'failed'
+  const remote = data.delegation?.executor === 'a2a' || !!data.delegation?.jobId
   const opening = data.threads.find(thread => thread.url)
   const ended = data.ended && (() => {
     const outcome = valueLabel(t, 'outcome', data.ended.outcome), reason = reasonLabel(t, data.ended.reason), time = when(data.ended.at,
@@ -131,7 +132,9 @@ export function TicketPage({ id }: { id: string }) {
       {data.actions.retry && <ConfirmButton variant="outline" icon="refresh" label={t('retry')} title={t('retryTitle')}
         message={t('retryConfirm', { title: data.title })}
         onConfirm={() => after(call('POST tickets/:id/retry', { id }))} />}
-      {data.sessionId && <SessionButton variant="outline" sessionId={data.sessionId} />}
+      {data.sessionId && !remote && <SessionButton variant="outline" sessionId={data.sessionId} />}
+      {remote && data.delegation?.workbenchUrl && <ActionLink href={data.delegation.workbenchUrl}>{t('a2aOpenWorkbench')}</ActionLink>}
+      {remote && !data.delegation?.workbenchUrl && <span className="dt-hint">{t('a2aTaskLinkUnavailable')}</span>}
     </PageHead>
     {error && <LoadState error={error} loading={false} />}
     <div className="dt-row-meta dt-status-line">
@@ -147,8 +150,8 @@ export function TicketPage({ id }: { id: string }) {
         <ActionLink href={channel.url} icon="message">{t('answerIn', { source: valueLabel(t, 'source', channel.source) })}</ActionLink>
       </div>}</div>}
     {/* Ordinary progress stays in the Session/Channels; only a report that halted work (blocked/failed) is shown here. */}
-    {data.actions.retry && data.summary && <p className={`dt-banner${failed ? ' dt-danger' : ''}${failedText ? ' dt-mono' : ''}`}>
-      <span className="dt-banner-label">{t(failed ? 'failedPrefix' : 'blockedPrefix')}</span>{data.summary}
+    {data.actions.retry && data.reportSummary && <p className={`dt-banner${failed ? ' dt-danger' : ''}${failedText ? ' dt-mono' : ''}`}>
+      <span className="dt-banner-label">{t(failed ? 'failedPrefix' : 'blockedPrefix')}</span>{data.reportSummary}
     </p>}
     {data.deliveryError && <p className="dt-banner dt-danger dt-mono">
       <span className="dt-banner-label">{t('deliveryFailedPrefix')}</span>{data.deliveryError}

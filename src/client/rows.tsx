@@ -4,7 +4,7 @@ import type { DecisionRow, ThreadFacts, ThreadRow, TicketRow } from './api.ts'
 import { Icon, Tag } from './controls.tsx'
 import { decisionMark, threadMark, ticketMark } from './marks.ts'
 import { usePanel } from './provider.tsx'
-import { actorName, localized, readableMarkers, reasonLabel, valueLabel } from './text.ts'
+import { actorName, localized, readableMarkers, reasonDetail, reasonLabel, valueLabel } from './text.ts'
 import { ActionLink, ConfirmButton, LabelValue, SessionButton, StageMark, When } from './widgets.tsx'
 
 export function TicketLine({ ticket, question, onChanged, context }: {
@@ -13,32 +13,49 @@ export function TicketLine({ ticket, question, onChanged, context }: {
   const { t, call, navigate } = usePanel()
   const status = ticketMark(t, ticket)
   const after = async (request: Promise<unknown>) => { await request; await onChanged?.() }
-  const note = question && ticket.note && { ...ticket.note, text: readableMarkers(t, ticket.note.text) }
+  const note = question && ticket.note ? { ...ticket.note, text: readableMarkers(t, ticket.note.text) } : undefined
+  // Known host/gateway errors become a concise localized phrase plus an actionable hint; the raw text stays behind a disclosure.
+  const localizedError = note?.error ? reasonDetail(t, note.text) : undefined
   const answer = ticket.reply && ticket.stage === 'person' && ticket.action === 'answer' ? ticket.reply : undefined
-  return <li className="dt-row dt-link dt-ticket" data-state={question ? status.dot : undefined}>
+  const delegated = !!ticket.delegation?.jobId
+  return <li className={question ? 'dt-row dt-link dt-ticket dt-ticket-action-card' : 'dt-row dt-link dt-ticket'}
+    data-state={question ? status.dot : undefined}>
     <div className="dt-ticket-stage"><StageMark state={status.dot} icon={status.icon} label={status.label} /></div>
     <div className="dt-ticket-body">
-      <div className="dt-row-title"><button type="button" className="dt-open" onClick={() => navigate({ page: 'execution',
-        id: ticket.id })}>{ticket.title}</button></div>
+      <div className="dt-row-title"><button type="button" className="dt-open" title={ticket.title}
+        onClick={() => navigate({ page: 'execution', id: ticket.id })}>{ticket.summary || ticket.title}</button></div>
       <div className="dt-row-meta dt-ticket-meta">
+        {question && delegated && <Tag tone="info" title={ticket.delegation?.jobId}>{t('a2aDelegationLabel')}</Tag>}
+        {question && delegated && ticket.delegation?.targetId && <span className="dt-lv"><span className="dt-lv-label">
+          {t('sidebarTarget')} </span><span className="dt-lv-value">{ticket.delegation.targetId}</span></span>}
         {ticket.threads.map(thread => <ThreadChip key={thread.key} thread={thread} />)}
         {context && <ContextTag />}
         {ticket.undelivered > 0 && <LabelValue label={t('ticketUndeliveredLabel')} value={ticket.undelivered} />}
-        {note ? <span className={note.error ? 'dt-ticket-note dt-ticket-note-error' : 'dt-ticket-note'} title={note.text}>{note.text}</span>
-          : <When at={ticket.updatedAt} />}
+        {note ? <span className={note.error ? 'dt-ticket-note dt-ticket-note-error' : 'dt-ticket-note'} title={localizedError?.raw ?? note.text}>
+          {localizedError?.label ?? note.text}
+          {localizedError?.raw && <details className="dt-ticket-raw"><summary>{t('errorRawHint')}</summary><code>{localizedError.raw}</code></details>}
+        </span> : <When at={ticket.updatedAt} />}
       </div>
       {/* Always render the actions container so every Ticket row keeps a uniform three-line height. */}
-      <div className="dt-ticket-actions">{onChanged && <>
-        {answer && <ActionLink href={answer.url} icon="message">{t('answerIn', { source: valueLabel(t, 'source',
-          answer.source) })}</ActionLink>}
-        {ticket.actions.retry && <ConfirmButton variant="outline" icon="refresh" label={t('retry')} title={t('retryTitle')}
-          message={t('retryConfirm', { title: ticket.title })}
-          onConfirm={() => after(call('POST tickets/:id/retry', { id: ticket.id }))} />}
-        {ticket.actions.retry && ticket.sessionId && <SessionButton variant="outline" sessionId={ticket.sessionId} />}
-        {ticket.actions.stop && <ConfirmButton variant="outline" icon="stop" label={t('stop')} title={t('stopConfirmTitle')}
-          message={t('stopConfirm', { title: ticket.title })}
-          onConfirm={() => after(call('POST tickets/:id/stop', { id: ticket.id }))} />}
-      </>}</div>
+      <div className="dt-ticket-actions">
+        {question && localizedError?.hint && <span className="dt-ticket-hint">{localizedError.hint}</span>}
+        {onChanged && <>
+          {answer && <ActionLink href={answer.url} icon="message">{t('answerIn', { source: valueLabel(t, 'source',
+            answer.source) })}</ActionLink>}
+          {ticket.actions.retry && <ConfirmButton variant="outline" icon="refresh" label={t('retry')} title={t('retryTitle')}
+            message={t('retryConfirm', { title: ticket.title })}
+            onConfirm={() => after(call('POST tickets/:id/retry', { id: ticket.id }))} />}
+          {ticket.actions.retry && ticket.sessionId && <SessionButton variant="outline" sessionId={ticket.sessionId} />}
+          {ticket.actions.retry && !ticket.sessionId && delegated && ticket.delegation?.workbenchUrl
+            && <a className="dt-action-link" href={ticket.delegation.workbenchUrl} target="_blank" rel="noopener noreferrer"
+              title={t('a2aOpenWorkbench')}><Icon name="external" size={12} />{t('a2aOpenWorkbench')}</a>}
+          {ticket.actions.stop && <ConfirmButton variant="outline" icon="stop" label={t('stop')} title={t('stopConfirmTitle')}
+            message={t('stopConfirm', { title: ticket.title })}
+            onConfirm={() => after(call('POST tickets/:id/stop', { id: ticket.id }))} />}
+        </>}
+        <button type="button" className="dt-textlink" onClick={() => navigate({ page: 'execution', id: ticket.id })}>
+          <Icon name="chevron-right" size={12} />{t('details')}</button>
+      </div>
     </div>
   </li>
 }

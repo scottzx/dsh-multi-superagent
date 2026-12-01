@@ -1,0 +1,343 @@
+/** Compact Muse-inspired conversation inspector: delegated tasks, live status, and read-only memory. */
+import { useEffect, useId, useMemo, useState } from 'react'
+import type { MemberStatusRow, SuperagentRow } from '../app/views/teams.ts'
+import { usePoll } from './api.ts'
+import { Dot, Icon } from './controls.tsx'
+import type { Presence } from './presence.ts'
+import { usePanel } from './provider.tsx'
+import sidebarCss from './right-sidebar.css?raw'
+
+/** One delegated ticket summarized for either conversation surface. */
+export interface SidebarTask {
+  id: string
+  summary: string
+  title?: string
+  stage: string
+  executor?: 'dsh' | 'a2a'
+  targetId?: string
+  jobId?: string
+  status?: string
+  workbenchUrl?: string
+  /** Local ticket detail link, when the caller has one. */
+  href?: string
+  updatedAt?: string
+}
+
+/** What the inspector knows about the conversation it sits beside. */
+export type ConversationSidebarMode =
+  | { kind: 'group'; teamId: string; teamName: string; ownerId?: string; ownerName?: string;
+      members: SuperagentRow[]; statuses: MemberStatusRow[]; tasks?: SidebarTask[];
+      outcomes?: SidebarTask[]; closed?: boolean; paused?: boolean }
+  | { kind: 'specialist'; member: SuperagentRow; presence?: Presence; tasks?: SidebarTask[]; outcomes?: SidebarTask[] }
+
+export interface ConversationRightSidebarProps {
+  mode: ConversationSidebarMode
+  /** Defaults to true. When provided the caller can also drive the rail from outside. */
+  open?: boolean
+  onToggle?: (open: boolean) => void
+  onClose?: () => void
+  onOpenManage?: () => void
+  onOpenTicket?: (id: string) => void
+  onOpenDirect?: (member: SuperagentRow) => void
+  onOpenGroupChat?: (teamId: string) => void
+  className?: string
+}
+
+/** Read-only subset of `ProfileView` used by the memory tab. */
+interface ProfileBrief {
+  id: string
+  name: string
+  directory: string
+  agentsMd: { path: string; content: string; mtime: number } | null
+  skills: readonly unknown[]
+}
+
+type T = ReturnType<typeof usePanel>['t']
+type Lamp = 'idle' | 'done' | 'warning' | 'error' | 'ongoing'
+type TabKey = 'tasks' | 'status' | 'memory'
+
+/** Build the gateway workbench link for a remote job. Blank inputs have no usable link. */
+export function a2aWorkbenchUrl(gatewayUrl: string | undefined, jobId: string | undefined): string | undefined {
+  if (!gatewayUrl?.trim() || !jobId?.trim()) return undefined
+  return `${gatewayUrl.replace(/\/+$/, '')}/workbench?job=${encodeURIComponent(jobId)}`
+}
+
+/** Gateway base advertised by the host deployment, when one was configured. */
+function configuredGateway(): string | undefined {
+  const scope = globalThis as typeof globalThis & { DSH_A2A_GATEWAY_URL?: string; __DSH_A2A_GATEWAY_URL__?: string }
+  return scope.DSH_A2A_GATEWAY_URL || scope.__DSH_A2A_GATEWAY_URL__ || undefined
+}
+
+function stageLabel(t: T, stage: string): string {
+  switch (stage) {
+    case 'answer': return t('stage.answer')
+    case 'review': return t('stage.review')
+    case 'blocked': return t('stage.blocked')
+    case 'failed': return t('stage.failed')
+    case 'delivery': return t('stage.delivery')
+    case 'queued': return t('stage.queued')
+    case 'working': return t('stage.working')
+    case 'idle': return t('stage.idle')
+    case 'ended': case 'done': case 'merged': case 'closed': case 'dropped': return t('ticket.ended')
+    default: return stage || t('none')
+  }
+}
+
+function stageLamp(stage: string): Lamp {
+  if (stage === 'ended' || stage === 'done' || stage === 'merged' || stage === 'closed' || stage === 'dropped') return 'done'
+  if (stage === 'failed' || stage === 'blocked') return 'error'
+  if (stage === 'working') return 'ongoing'
+  if (stage === 'queued' || stage === 'review' || stage === 'answer' || stage === 'delivery') return 'warning'
+  return 'idle'
+}
+
+function memberStatus(t: T, row: MemberStatusRow | undefined): { lamp: Lamp; text: string } {
+  const state = row?.state ?? 'idle'
+  const stateText = state === 'working' ? t('chatStatus.working') : state === 'queued' ? t('chatStatus.queued') : t('chatStatus.idle')
+  const text = row?.queued ? `${stateText} · ${t('chatQueued', { count: row.queued })}` : stateText
+  return { lamp: state === 'working' ? 'ongoing' : state === 'queued' ? 'warning' : 'idle', text }
+}
+
+function presenceStatus(t: T, presence: Presence | undefined): { lamp: Lamp; text: string } {
+  switch (presence) {
+    case 'request': return { lamp: 'warning', text: t('rosterStatus.request') }
+    case 'working': return { lamp: 'ongoing', text: t('rosterStatus.working') }
+    case 'done': return { lamp: 'done', text: t('rosterStatus.done') }
+    default: return { lamp: 'idle', text: t('rosterStatus.idle') }
+  }
+}
+
+/** Compact ticket rows with a detail action and, for remote work, a workbench link. */
+function TaskRows({ tasks, onOpenTicket, compact }: { tasks: readonly SidebarTask[]; onOpenTicket?: (id: string) => void; compact?: boolean }) {
+  const { t } = usePanel()
+  return <ul className={compact ? 'dt-rsb-tasks dt-rsb-tasks-compact' : 'dt-rsb-tasks'}>
+    {tasks.map(task => {
+      const label = stageLabel(t, task.stage)
+      const workbench = task.workbenchUrl || a2aWorkbenchUrl(configuredGateway(), task.jobId)
+      return <li key={task.id} className="dt-rsb-task" data-stage={task.stage}>
+        <div className="dt-rsb-task-top">
+          <Dot state={stageLamp(task.stage)} label={label} />
+          <span className="dt-rsb-task-summary" title={task.title ?? task.summary}>{task.summary}</span>
+        </div>
+        <div className="dt-rsb-task-meta">
+          <span className="dt-rsb-stage">{label}</span>
+          {task.status ? <span className="dt-rsb-meta-item">{task.status}</span> : null}
+          {task.executor === 'a2a' ? <span className="dt-rsb-meta-item">{t('a2aDelegationLabel')}</span> : null}
+          {task.targetId ? <span className="dt-rsb-meta-item dt-rsb-ellipsis">
+            <span className="dt-rsb-meta-label">{t('sidebarTarget')}</span> {task.targetId}
+          </span> : null}
+          {task.jobId ? <span className="dt-rsb-meta-item dt-rsb-ellipsis">
+            <span className="dt-rsb-meta-label">{t('sidebarJob')}</span> {task.jobId}
+          </span> : null}
+        </div>
+        <div className="dt-rsb-task-actions">
+          {workbench ? <a className="dt-rsb-action" href={workbench} target="_blank" rel="noreferrer"
+            title={t('a2aOpenWorkbench')}>{t('a2aOpenWorkbench')}</a>
+            : task.executor === 'a2a' ? <span className="dt-rsb-unavailable">{t('a2aTaskLinkUnavailable')}</span> : null}
+          {onOpenTicket ? <button type="button" className="dt-rsb-action" onClick={() => onOpenTicket(task.id)}>
+            {t('sidebarOpenTicket')}
+          </button> : task.href ? <a className="dt-rsb-action" href={task.href}>{t('sidebarOpenTicket')}</a> : null}
+        </div>
+      </li>
+    })}
+  </ul>
+}
+
+function TasksPanel({ tasks, onOpenTicket }: { tasks?: SidebarTask[]; onOpenTicket?: (id: string) => void }) {
+  const { t } = usePanel()
+  if (!tasks?.length) return <div className="dt-rsb-empty-block">
+    <p className="dt-rsb-empty">{t('sidebarTasksEmpty')}</p>
+    <p className="dt-rsb-hint">{t('sidebarTasksHint')}</p>
+  </div>
+  return <TaskRows tasks={tasks} onOpenTicket={onOpenTicket} />
+}
+
+function GroupStatus({ mode, onOpenDirect, onOpenManage, onOpenGroupChat }: {
+  mode: Extract<ConversationSidebarMode, { kind: 'group' }>; onOpenDirect?: (member: SuperagentRow) => void
+  onOpenManage?: () => void; onOpenGroupChat?: (teamId: string) => void
+}) {
+  const { t } = usePanel()
+  const bots = mode.members.filter(member => member.role !== 'human')
+  return <div className="dt-rsb-status-block">
+    <div className="dt-rsb-kv">
+      <span className="dt-rsb-kv-label">{t('sidebarGroupOwner')}</span>
+      <span className="dt-rsb-kv-value">{mode.ownerName ?? mode.ownerId ?? t('none')}</span>
+    </div>
+    <section className="dt-rsb-section">
+      <h3 className="dt-rsb-section-title">{t('teamMembers')}</h3>
+      {bots.length ? <ul className="dt-rsb-members">
+        {bots.map(member => {
+          const status = memberStatus(t, mode.statuses.find(item => item.id === member.id))
+          return <li key={member.id} className="dt-rsb-member" data-state={status.lamp}>
+            <Dot state={status.lamp} label={status.text} />
+            <button type="button" className="dt-rsb-member-name" disabled={!onOpenDirect}
+              title={member.name} onClick={() => onOpenDirect?.(member)}>{member.name}</button>
+            <span className="dt-rsb-member-status">{status.text}</span>
+          </li>
+        })}
+      </ul> : <p className="dt-rsb-empty">{t('none')}</p>}
+    </section>
+    <section className="dt-rsb-section">
+      <h3 className="dt-rsb-section-title">{t('sidebarGroupControls')}</h3>
+      <div className="dt-rsb-actions">
+        <button type="button" className="dt-rsb-action" disabled={!onOpenManage} onClick={() => onOpenManage?.()}>
+          {t('sidebarOpenManage')}
+        </button>
+        <button type="button" className="dt-rsb-action" disabled={!onOpenGroupChat}
+          onClick={() => onOpenGroupChat?.(mode.teamId)}>{t('groupOpenChat')}</button>
+      </div>
+      {mode.paused || mode.closed ? <div className="dt-rsb-notes">
+        {mode.paused ? <span className="dt-rsb-note">{t('chatPaused')}</span> : null}
+        {mode.closed ? <span className="dt-rsb-note">{t('teamClosed')}</span> : null}
+      </div> : null}
+    </section>
+  </div>
+}
+
+function SpecialistStatus({ mode, onOpenDirect }: {
+  mode: Extract<ConversationSidebarMode, { kind: 'specialist' }>; onOpenDirect?: (member: SuperagentRow) => void
+}) {
+  const { t } = usePanel()
+  const { member } = mode
+  const presence = presenceStatus(t, mode.presence)
+  return <div className="dt-rsb-status-block">
+    <div className="dt-rsb-profile-head">
+      <strong className="dt-rsb-profile-name" title={member.name}>{member.name}</strong>
+      <span className="dt-rsb-profile-state" data-state={presence.lamp}>{presence.text}</span>
+    </div>
+    <div className="dt-rsb-kv">
+      <span className="dt-rsb-kv-label">{t('sidebarDirectory')}</span>
+      <span className="dt-rsb-kv-value dt-rsb-mono">{member.directory ?? t('none')}</span>
+    </div>
+    {member.acpRoleId ? <div className="dt-rsb-kv">
+      <span className="dt-rsb-kv-label">{t('sidebarAcpRole')}</span>
+      <span className="dt-rsb-kv-value dt-rsb-mono">{member.acpRoleId}</span>
+    </div> : null}
+    <div className="dt-rsb-kv">
+      <span className="dt-rsb-kv-label">{t('sidebarPresence')}</span>
+      <span className="dt-rsb-kv-value">{presence.text}</span>
+    </div>
+    <div className="dt-rsb-kv">
+      <span className="dt-rsb-kv-label">{t('sidebarActive')}</span>
+      <span className="dt-rsb-kv-value" data-disabled={member.disabled ? 'true' : undefined}>
+        {member.disabled ? t('superagentDisabled') : t('sidebarActive')}
+      </span>
+    </div>
+    <section className="dt-rsb-section">
+      <h3 className="dt-rsb-section-title">{t('sidebarCapabilities')}</h3>
+      {member.capabilities?.length ? <ul className="dt-rsb-caps">
+        {member.capabilities.map(cap => <li key={cap} className="dt-rsb-cap">{cap}</li>)}
+      </ul> : <p className="dt-rsb-empty">{t('none')}</p>}
+    </section>
+    {onOpenDirect ? <div className="dt-rsb-actions">
+      <button type="button" className="dt-rsb-action" onClick={() => onOpenDirect(member)}>{t('groupDirectChat')}</button>
+    </div> : null}
+  </div>
+}
+
+/** Read-only handbook and outcome digest; the profile fetch never writes to AGENTS.md. */
+function MemoryPanel({ mode, onOpenTicket }: { mode: ConversationSidebarMode; onOpenTicket?: (id: string) => void }) {
+  const { t, call } = usePanel()
+  const ids = useMemo(() => mode.kind === 'specialist' ? [mode.member.id]
+    : mode.members.filter(member => member.role !== 'human').slice(0, 6).map(member => member.id), [mode])
+  const key = ids.join(',')
+  const profiles = usePoll<ProfileBrief[]>(async () => key
+    ? Promise.all(ids.map(id => call('GET superagents/:id/profile', { id }) as Promise<ProfileBrief>)) : [], [key], 30_000)
+  const handbook = (profiles.data ?? []).filter(profile => !!profile.agentsMd?.content?.trim())
+  const outcomes = mode.outcomes ?? []
+  return <div className="dt-rsb-memory">
+    <section className="dt-rsb-section">
+      <h3 className="dt-rsb-section-title">{t('sidebarHandbook')}</h3>
+      {handbook.length ? handbook.map(profile => <article key={profile.id} className="dt-rsb-handbook">
+        <div className="dt-rsb-handbook-name" title={profile.name}>{profile.name}</div>
+        <pre className="dt-rsb-handbook-text">{profile.agentsMd!.content}</pre>
+      </article>) : <p className="dt-rsb-empty">{profiles.loading ? t('loading') : t('sidebarHandbookEmpty')}</p>}
+    </section>
+    <section className="dt-rsb-section">
+      <h3 className="dt-rsb-section-title">{t('sidebarMemoryDigest')}</h3>
+      {outcomes.length ? <TaskRows tasks={outcomes} onOpenTicket={onOpenTicket} compact />
+        : <p className="dt-rsb-empty">{t('sidebarMemoryEmpty')}</p>}
+    </section>
+  </div>
+}
+
+/**
+ * Mounted beside both the group and the specialist conversation. The `open` prop is a hint: local toggles respond immediately
+ * and still notify the caller, while a changed prop resynchronizes the rail for callers that own the state.
+ */
+export function ConversationRightSidebar({ mode, open, onToggle, onClose, onOpenManage, onOpenTicket, onOpenDirect,
+  onOpenGroupChat, className }: ConversationRightSidebarProps): JSX.Element {
+  const { t } = usePanel()
+  const [shown, setShown] = useState(open ?? true)
+  const [tab, setTab] = useState<TabKey>('tasks')
+  const uid = useId()
+  useEffect(() => { setShown(open ?? true) }, [open])
+
+  const changeOpen = (next: boolean) => {
+    setShown(next)
+    onToggle?.(next)
+    if (!next) onClose?.()
+  }
+
+  const tabs: readonly { key: TabKey; label: string }[] = [
+    { key: 'tasks', label: t('sidebarTab.tasks') },
+    { key: 'status', label: t('sidebarTab.status') },
+    { key: 'memory', label: t('sidebarTab.memory') },
+  ]
+  const onTabKeyDown = (event: { key: string; preventDefault: () => void }) => {
+    const index = tabs.findIndex(item => item.key === tab)
+    let next = index
+    if (event.key === 'ArrowRight') next = (index + 1) % tabs.length
+    else if (event.key === 'ArrowLeft') next = (index - 1 + tabs.length) % tabs.length
+    else if (event.key === 'Home') next = 0
+    else if (event.key === 'End') next = tabs.length - 1
+    else return
+    event.preventDefault()
+    const target = tabs[next]!.key
+    setTab(target)
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => document.getElementById(`${uid}-tab-${target}`)?.focus())
+    }
+  }
+
+  const tasks = mode.tasks
+  return <>
+    <style>{sidebarStyles}</style>
+    <aside className={shown ? `dt-rsb-root${className ? ` ${className}` : ''}` : `dt-rsb-root dt-rsb-root-closed${className ? ` ${className}` : ''}`}
+      aria-label={t('sidebarTitle')}>
+      {shown ? <>
+        <header className="dt-rsb-header">
+          <h2 className="dt-rsb-title">{t('sidebarTitle')}</h2>
+          <button type="button" className="dt-rsb-collapse" aria-label={t('sidebarHide')} title={t('sidebarHide')}
+            onClick={() => changeOpen(false)}>
+            <Icon name="chevron-right" size={14} />
+            <span className="dt-rsb-sr">{t('sidebarHide')}</span>
+          </button>
+        </header>
+        <div role="tablist" aria-label={t('sidebarTitle')} className="dt-rsb-tabs" onKeyDown={onTabKeyDown}>
+          {tabs.map(item => <button key={item.key} type="button" role="tab" id={`${uid}-tab-${item.key}`}
+            aria-controls={`${uid}-panel-${item.key}`} aria-selected={item.key === tab}
+            tabIndex={item.key === tab ? 0 : -1} className="dt-rsb-tab"
+            onClick={() => setTab(item.key)}>{item.label}</button>)}
+        </div>
+        <div role="tabpanel" id={`${uid}-panel-${tab}`} aria-labelledby={`${uid}-tab-${tab}`}
+          className="dt-rsb-panel" tabIndex={0}>
+          {tab === 'tasks' ? <TasksPanel tasks={tasks} onOpenTicket={onOpenTicket} />
+            : tab === 'status' ? mode.kind === 'group'
+              ? <GroupStatus mode={mode} onOpenDirect={onOpenDirect} onOpenManage={onOpenManage} onOpenGroupChat={onOpenGroupChat} />
+              : <SpecialistStatus mode={mode} onOpenDirect={onOpenDirect} />
+            : <MemoryPanel mode={mode} onOpenTicket={onOpenTicket} />}
+        </div>
+      </> : <div className="dt-rsb-rail">
+        <button type="button" className="dt-rsb-rail-toggle" aria-label={t('sidebarToggle')} title={t('sidebarHide')}
+          aria-expanded={false} onClick={() => changeOpen(true)}>
+          <Icon name="sidebar" size={16} />
+          <span className="dt-rsb-rail-text">{t('sidebarToggle')}</span>
+        </button>
+      </div>}
+    </aside>
+  </>
+}
+
+/** The literal CSS text injected by the component, exported for hosts that want to preload it. */
+export const sidebarStyles: string = sidebarCss

@@ -5,7 +5,7 @@ import { Button, Icon } from './controls.tsx'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { setupPage, settingsRoute, type Route } from './route.ts'
 import { TicketLine } from './rows.tsx'
-import { healthText, localized, reasonLabel, valueLabel, readableMarkers } from './text.ts'
+import { healthText, localized, reasonDetail, reasonLabel, valueLabel, readableMarkers } from './text.ts'
 import { CheckSetupButton, ConfirmButton, Hint, LoadState, Section, SetupMessage } from './widgets.tsx'
 
 function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () => Promise<void> }) {
@@ -21,7 +21,14 @@ function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () =
   </li>
   const go = (label: string, route: Route) => <Button variant="outline" size="sm" icon={<Icon name="settings"
     size={14} />} onClick={() => navigate(route)}>{label}</Button>
-  const raw = (text: string | undefined) => text && <p className="dt-error dt-clamp dt-mono">{text}</p>
+  const raw = (text: string | undefined) => {
+    if (!text) return undefined
+    const detail = reasonDetail(t, text)
+    return <p className="dt-error dt-clamp dt-mono" title={detail.raw ?? text}>{detail.label}
+      {detail.raw && <details className="dt-ticket-raw"><summary>{t('errorRawHint')}</summary><code>{detail.raw}</code></details>}
+      {detail.hint && <span className="dt-ticket-hint">{detail.hint}</span>}
+    </p>
+  }
   const worded = (text: string) => <p className="dt-error">{text}</p>
   switch (problem.kind) {
     // A failed Feishu bot check pauses only the Feishu Source; other setup problems halt the entire service.
@@ -95,6 +102,7 @@ export function OverviewPage() {
       {/* Pauses surface in `problems` above, so Executor counts render the same in both states; while setup waits, nothing runs. */}
       {setup?.problem ? <Hint>{t('executorWaitingSetup')}</Hint> : <div className="dt-stats">
         {stat(t('executingLabel'), data.executor.running)}
+        {stat(t('a2aRunningLabel'), data.executor.a2aRunning ?? 0)}
         {stat(t('maxWorkersLabel'), data.executor.maxWorkers)}
         {stat(t('queuedLabel'), data.executor.queued)}
         {stat(t('idleLabel'), data.executor.idle)}
