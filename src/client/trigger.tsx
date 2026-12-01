@@ -14,14 +14,14 @@ export function TriggerStatus({ filter }: { filter: ThreadFilter }) {
   const go = (next: ThreadFilter) => { setLimit(20); navigate({ page: 'trigger', query: next !== 'subscribed' ? { filter: next } : {} },
     true) }
   return <>
-    <StatusHead hint={t('triggerIntro')} />
+    <StatusHead title={t('statusTitle.trigger')} hint={t('triggerIntro')} />
     <div className="dt-filters">
       {THREAD_FILTERS.map(value => <Pill key={value} active={filter === value}
         onClick={() => go(value)}>{t(`threadFilter.${value}`)}</Pill>)}
     </div>
     <LoadState error={error} loading={!data} />
     {data && (data.items.length ? <ul className="dt-list">{data.items.map(thread => <ThreadLine key={thread.key} thread={thread} />)}</ul>
-      : <Hint>{t('threadsNone')}</Hint>)}
+      : <div className="dt-empty-guidance"><Hint>{t('threadsNone')}</Hint><Hint>{t('threadsNoneHint')}</Hint></div>)}
     {data?.next_offset != null && <LoadMore onMore={() => setLimit(limit + 20)} />}
   </>
 }

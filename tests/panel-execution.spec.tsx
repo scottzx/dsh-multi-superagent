@@ -13,7 +13,7 @@ it('lists Tickets under Execution by who they wait on, with the Executor state a
       value: { zh: '已开启', en: 'on' } } } }] })]
   await mount()
   await click(zh['tab.execution'])
-  expect(document.querySelector('.dt-status-title')?.textContent).toBe(zh.statusTitle)
+  expect(document.querySelector('.dt-status-title')?.textContent).toBe(zh['statusTitle.execution'])
   expect(server.requests.some(request => request.path === 'tickets?state=open&limit=20')).toBe(true)
   expect(text()).toContain(zh.executorRunning)
   expect(all('.dt-chip').map(chip => chip.textContent)).toContain('GitHub#7自动合并已开启')
@@ -23,7 +23,9 @@ it('lists Tickets under Execution by who they wait on, with the Executor state a
   await click(zh['ticket.ended'])
   expect(text()).toContain('旧工单')
   expect(text()).toContain(zh['outcome.stopped'])
-  expect(all('.dt-status-line .dt-lv').map(item => item.textContent)).toEqual(['执行中 2 / 3', '排队 0'])
+  expect(all('.dt-status-line .dt-lv').map(item => item.textContent)).toEqual(['执行中 2', '并发上限 3', '空闲 1', '排队 0'])
+  // The three counts are side by side, not a misleading running/cap ratio; each has a definition tooltip.
+  expect(document.querySelector('.dt-status-line .dt-info')?.getAttribute('aria-label')).toBe(zh.loadMetricsHint)
   // The pause is its own action: an Execution settings draft started before it still saves.
   await click(find(zh['tab.settings'], '.dt-status-head button'))
   expect(tab(zh['tab.settings']).getAttribute('aria-selected')).toBe('true')

@@ -131,10 +131,10 @@ function SpecialistBranch({ member, presence, active, disabled, label, onOpen, o
     <Avatar name={member.name} id={member.id} presence={presence} label={label} />
     <span className="dt-roster-copy">
       <span className="dt-roster-name">
-        <span>{member.name}</span>
-        {member.builtin && <span className="dt-roster-pill">{t('rosterBuiltin')}</span>}
+        <span title={member.name}>{member.name}</span>
+        {member.builtin && <span className="dt-roster-pill" title={t('rosterBuiltin')}>{t('rosterBuiltin')}</span>}
       </span>
-      <span className="dt-roster-role">{disabled ? t('superagentDisabled') : label}</span>
+      <span className="dt-roster-role" title={disabled ? t('superagentDisabled') : label}>{disabled ? t('superagentDisabled') : label}</span>
     </span>
   </button>
   if (!children) return <li>{row}</li>
@@ -148,22 +148,26 @@ function SpecialistBranch({ member, presence, active, disabled, label, onOpen, o
       {member.companionSessionId && <li>
         <button type="button" className="dt-roster-row dt-roster-child" onClick={() => onOpenSession(member.companionSessionId!)}>
           <span className="dt-roster-copy">
-            <span className="dt-roster-name">{t('rosterCompanion')}</span>
-            <span className="dt-roster-role">{member.name}</span>
+            <span className="dt-roster-name" title={t('rosterCompanion')}>{t('rosterCompanion')}</span>
+            <span className="dt-roster-role" title={member.name}>{member.name}</span>
           </span>
         </button>
       </li>}
-      {visible.map(worker => <li key={worker.ticketId} className="dt-roster-worker">
-        <button type="button" className="dt-roster-row dt-roster-child" disabled={!worker.sessionId}
-          onClick={() => { if (worker.sessionId) onOpenSession(worker.sessionId) }}>
-          <span className="dt-roster-lamp" data-state={lamp(worker.stage)} title={workerStatus(t, worker.stage, worker.executor)} />
-          <span className="dt-roster-copy">
-            <span className="dt-roster-name"><span>{worker.title}</span></span>
-            <span className="dt-roster-role">{workerStatus(t, worker.stage, worker.executor)}</span>
-          </span>
-        </button>
-        <button type="button" className="dt-roster-archive" aria-label={t('rosterArchive')} onClick={() => onArchive(worker.ticketId, true)}>{t('rosterArchive')}</button>
-      </li>)}
+      {visible.map(worker => {
+        const status = workerStatus(t, worker.stage, worker.executor)
+        return <li key={worker.ticketId} className="dt-roster-worker">
+          <button type="button" className="dt-roster-row dt-roster-child" disabled={!worker.sessionId}
+            onClick={() => { if (worker.sessionId) onOpenSession(worker.sessionId) }}>
+            <span className="dt-roster-lamp" data-state={lamp(worker.stage)} title={status} />
+            <span className="dt-roster-copy">
+              <span className="dt-roster-name dt-roster-name-clamp" title={worker.title}>{worker.title}</span>
+              <span className="dt-roster-role" title={status}>{status}</span>
+            </span>
+          </button>
+          <button type="button" className="dt-roster-archive" aria-label={t('rosterArchive')} title={t('rosterArchive')}
+            onClick={() => onArchive(worker.ticketId, true)}>{t('rosterArchive')}</button>
+        </li>
+      })}
       {archived.length > 0 && <li>
         <button type="button" className="dt-roster-archived" aria-expanded={showArchived} onClick={() => setShowArchived(value => !value)}>
           {t('rosterArchived', { count: archived.length })}
@@ -172,9 +176,10 @@ function SpecialistBranch({ member, presence, active, disabled, label, onOpen, o
           {archived.map(worker => <li key={worker.ticketId} className="dt-roster-worker">
             <button type="button" className="dt-roster-row dt-roster-child" disabled={!worker.sessionId}
               onClick={() => { if (worker.sessionId) onOpenSession(worker.sessionId) }}>
-              <span className="dt-roster-copy"><span className="dt-roster-name"><span>{worker.title}</span></span></span>
+              <span className="dt-roster-copy"><span className="dt-roster-name dt-roster-name-clamp" title={worker.title}>{worker.title}</span></span>
             </button>
-            <button type="button" className="dt-roster-archive" aria-label={t('rosterUnarchive')} onClick={() => onArchive(worker.ticketId, false)}>{t('rosterUnarchive')}</button>
+            <button type="button" className="dt-roster-archive" aria-label={t('rosterUnarchive')} title={t('rosterUnarchive')}
+              onClick={() => onArchive(worker.ticketId, false)}>{t('rosterUnarchive')}</button>
           </li>)}
         </ul>}
       </li>}
@@ -276,6 +281,12 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       </button>
     })}
   </div>
+  // Never show counts or empty copy before the first roster read settles; an empty array is a real empty state.
+  if (list.loading || teams.loading) return <div className="dt-roster" aria-busy="true" aria-label={t('superagentsTitle')}>
+    <div className="dt-roster-head"><span>{t('rosterOrchestrator')}</span></div>
+    <div className="dt-roster-skeleton" aria-hidden><span /><span /><span /></div>
+    <p className="dt-roster-loading">{t('rosterLoading')}</p>
+  </div>
   return <div className="dt-roster">
     <div className="dt-roster-head"><span>{t('rosterOrchestrator')}</span></div>
     <button type="button" className="dt-roster-row dt-roster-bob" data-active={bobActive ? 'true' : undefined}
@@ -283,10 +294,12 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       <Avatar name={t('bobName')} id="bob" presence={bobPresence} label={label(bobPresence)} bob />
       <span className="dt-roster-copy">
         <span className="dt-roster-name">
-          <span>{t('bobName')}</span>
-          <span className="dt-roster-badge">{t('bobBadge')}</span>
+          <span title={t('bobName')}>{t('bobName')}</span>
+          <span className="dt-roster-badge" title={t('bobBadge')}>{t('bobBadge')}</span>
         </span>
-        <span className="dt-roster-role">{bobPresence === 'idle' ? t('bobRole') : `${t('bobRole')} · ${label(bobPresence)}`}</span>
+        <span className="dt-roster-role" title={bobPresence === 'idle' ? t('bobRole') : `${t('bobRole')} · ${label(bobPresence)}`}>
+          {bobPresence === 'idle' ? t('bobRole') : `${t('bobRole')} · ${label(bobPresence)}`}
+        </span>
       </span>
     </button>
     <div className="dt-roster-sep" aria-hidden />
@@ -313,8 +326,10 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
           onClick={() => openGroupChat(team.id)}>
           <Avatar name={name} id={team.id} presence={value} label={label(value)} />
           <span className="dt-roster-copy">
-            <span className="dt-roster-name">{name}</span>
-            <span className="dt-roster-role">{bots.map(member => member.name).join(t('listSeparator'))}</span>
+            <span className="dt-roster-name" title={name}>{name}</span>
+            <span className="dt-roster-role" title={bots.map(member => member.name).join(t('listSeparator'))}>
+              {bots.map(member => member.name).join(t('listSeparator'))}
+            </span>
           </span>
         </button>
       </li>

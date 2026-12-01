@@ -65,7 +65,7 @@ const same = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.s
  * and drops stale responses when `deps` or `intervalMs` changes start a new subscription.
  */
 export function usePoll<T>(load: () => Promise<T>, deps: readonly unknown[], intervalMs = 5000) {
-  const [state, setState] = useState<{ data?: T; error?: Error }>({})
+  const [state, setState] = useState<{ data?: T; error?: Error; settled?: boolean }>({})
   const loader = useRef(load)
   loader.current = load
   const refresh = useRef<() => Promise<void>>(async () => {})
@@ -78,9 +78,11 @@ export function usePoll<T>(load: () => Promise<T>, deps: readonly unknown[], int
       clearTimeout(timer)
       try {
         const value = await loader.current()
-        if (active) setState(previous => same(previous.data, value) ? previous.error ? { data: previous.data as T } : previous : { data: value })
+        if (active) setState(previous => same(previous.data, value) ? previous.settled && !previous.error ? previous
+          : { data: previous.data as T, settled: true } : { data: value, settled: true })
       } catch (failure) {
-        if (active) setState(previous => ({ ...previous, error: failure instanceof Error ? failure : new Error(String(failure)) }))
+        if (active) setState(previous => ({ ...previous, error: failure instanceof Error ? failure : new Error(String(failure)),
+          settled: true }))
       } finally {
         if (active) timer = setTimeout(run, document.hidden ? intervalMs * HIDDEN_FACTOR : intervalMs)
       }
@@ -94,7 +96,9 @@ export function usePoll<T>(load: () => Promise<T>, deps: readonly unknown[], int
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [...deps, intervalMs])
   const reload = useCallback(() => refresh.current(), [])
-  return { data: state.data, error: state.error, reload }
+  // `loading` is true only for the initial, never-settled read: an empty array after a settled read is a real empty state,
+  // and a later poll keeps the last successful data instead of flashing the skeleton again.
+  return { data: state.data, error: state.error, settled: state.settled === true, loading: state.settled !== true, reload }
 }
 
 export const DECISION_FILTERS = ['work', 'stop', 'ignore', 'unavailable', 'all'] as const

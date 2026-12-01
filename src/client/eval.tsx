@@ -20,7 +20,7 @@ export function EvalStatus({ filter, window, paused }: { filter: DecisionFilter;
   const show = (key: DecisionFilter, last24h: boolean) => navigate({ page: 'eval', query: { ...key === 'work' ? {} : { filter: key },
     ...last24h ? { window: '24h' } : {} } }, true)
   return <>
-    <StatusHead hint={t('evalStatusIntro')} settings="eval" />
+    <StatusHead title={t('statusTitle.eval')} hint={t('evalStatusIntro')} settings="eval" />
     {paused && <p className="dt-banner">
       {t('evalRecordsPaused')} <button type="button" className="dt-textlink"
         onClick={() => navigate({ page: 'execution' })}>{t('resumeWhere')}</button>
@@ -33,7 +33,8 @@ export function EvalStatus({ filter, window, paused }: { filter: DecisionFilter;
     </div>
     <LoadState error={error} loading={!data} />
     {data && (data.items.length ? <ul className="dt-list">{data.items.map(decision => <DecisionLine key={decision.id}
-      decision={decision} />)}</ul> : <Hint>{t('none')}</Hint>)}
+      decision={decision} />)}</ul> : <div className="dt-empty-guidance"><Hint>{t('decisionsNone')}</Hint>
+      <Hint>{t('decisionsNoneHint')}</Hint></div>)}
     {data?.next_offset != null && <LoadMore onMore={() => setLimit(limit + 30)} />}
   </>
 }

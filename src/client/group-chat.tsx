@@ -253,6 +253,7 @@ function GroupComposer({ team, statuses, replying, pendingMention, onConsumeMent
   const busyStatus = statuses.find(item => item.state === 'working' || item.state === 'queued')
   const busyName = busyStatus ? nameOf(busyStatus.id) : undefined
   const observer = !!team.observerOnly
+  const canSend = !run.busy && (!!text.trim() || at.length > 0)
 
   if (team.closed) {
     return <div className="dt-gc-composer-wrap"><div className="dt-gc-closed-bar">{t('groupClosedNotice')}</div></div>
@@ -307,8 +308,8 @@ function GroupComposer({ team, statuses, replying, pendingMention, onConsumeMent
             {busyName && busyStatus ? t('groupBusySummary', { name: busyName, state: statusText(t, busyStatus) }) : t('groupComposerHint')}
           </span>
         </div>
-        <button type="button" className="dt-gc-send" aria-label={t('chatSend')} title={t('chatSend')}
-          disabled={run.busy || (!text.trim() && !at.length)} onClick={submit}>
+        <button type="button" className="dt-gc-send" data-active={canSend ? 'true' : undefined}
+          aria-label={t('chatSend')} title={t('chatSend')} disabled={!canSend} onClick={submit}>
           <Icon name="arrow-up" size={16} />
         </button>
       </div>

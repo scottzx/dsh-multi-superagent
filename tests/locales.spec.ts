@@ -70,3 +70,11 @@ it('aligns Chinese UI copy to the cross-repo glossary and forbids deprecated amb
   expect(zh['userError.companionMissing']).toContain('只读参谋')
   expect(zh['userError.companionMissing']).toContain('规则改进建议')
 })
+
+it('points the roster empty state at the create button on its right and keeps L1 terms intact', () => {
+  expect(zh.rosterEmpty).toContain('点击右侧「新建业务主理」')
+  expect(zh.rosterEmpty).not.toContain('在下方登记')
+  expect(zh['statusTitle.channel']).toContain('通讯渠道')
+  expect(zh.superagentAcpRole).toContain('执行角色')
+  expect(zh.rosterCompanion).toBe('只读参谋')
+})

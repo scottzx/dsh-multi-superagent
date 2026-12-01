@@ -89,9 +89,10 @@
 .dt-gc-tool-btn { display: inline-flex; align-items: center; gap: 4px; height: 28px; padding: 0 9px; border: 0.5px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.1)); border-radius: 999px; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 12px; line-height: 16px; cursor: pointer; transition: background 120ms ease, color 120ms ease; }
 .dt-gc-tool-btn:hover, .dt-gc-tool-btn[aria-expanded='true'] { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 .dt-gc-composer-hint { font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary)); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dt-gc-send { width: 32px; height: 32px; flex: none; border: 0; border-radius: 50%; display: grid; place-items: center; background: var(--dsw-alias-button-primary-fill, var(--dsw-alias-brand-primary, #2f6feb)); color: var(--dsw-alias-label-primary-foreground, #fff); cursor: pointer; transition: opacity 120ms ease, background 120ms ease; }
-.dt-gc-send:hover:not(:disabled) { background: var(--dsw-alias-button-primary-hover, var(--dsw-alias-brand-primary, #2558c9)); }
-.dt-gc-send:disabled { opacity: 0.35; cursor: default; }
+.dt-gc-send { width: 32px; height: 32px; flex: none; border: 0; border-radius: 50%; display: grid; place-items: center; background: var(--dsw-alias-bg-module-platform, rgba(0, 0, 0, 0.05)); color: var(--dsw-alias-label-tertiary); cursor: pointer; transition: opacity 120ms ease, background 120ms ease, color 120ms ease; }
+.dt-gc-send[data-active='true'] { background: var(--dsw-alias-button-primary-fill, var(--dsw-alias-brand-primary, #2f6feb)); color: var(--dsw-alias-label-primary-foreground, #fff); }
+.dt-gc-send[data-active='true']:hover { background: var(--dsw-alias-button-primary-hover, var(--dsw-alias-brand-primary, #2558c9)); }
+.dt-gc-send:disabled { opacity: 0.5; cursor: default; }
 
 /* Floating @ mention popover above the composer */
 .dt-gc-picker { position: absolute; left: 0; right: 0; bottom: calc(100% + 8px); z-index: 6; max-width: 320px; border: 0.5px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.12)); border-radius: 12px; padding: 6px; max-height: 240px; overflow-y: auto; background: var(--dsw-alias-bg-layer-2, #fff); box-shadow: var(--dsw-elevation-prominent, 0 8px 24px rgba(0, 0, 0, 0.12)); display: flex; flex-direction: column; gap: 2px; }

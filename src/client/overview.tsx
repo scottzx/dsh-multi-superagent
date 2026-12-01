@@ -91,10 +91,11 @@ export function OverviewPage() {
         {data.flow.dropped > 0 && stat(t('flowDroppedLabel'), data.flow.dropped, { page: 'source' })}
       </div>
     </Section>
-    <Section title={t('term.executor')} action={more({ page: 'execution' })}>
+    <Section title={t('term.executor')} hint={t('loadMetricsHint')} action={more({ page: 'execution' })}>
       {/* Pauses surface in `problems` above, so Executor counts render the same in both states; while setup waits, nothing runs. */}
       {setup?.problem ? <Hint>{t('executorWaitingSetup')}</Hint> : <div className="dt-stats">
-        {stat(t('executingLabel'), `${data.executor.running} / ${data.executor.maxWorkers}`)}
+        {stat(t('executingLabel'), data.executor.running)}
+        {stat(t('maxWorkersLabel'), data.executor.maxWorkers)}
         {stat(t('queuedLabel'), data.executor.queued)}
         {stat(t('idleLabel'), data.executor.idle)}
       </div>}

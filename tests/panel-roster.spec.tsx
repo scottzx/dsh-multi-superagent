@@ -126,3 +126,49 @@ it('keeps the narrow rail to marks and does not show the worker tree', async () 
   expect(view.host.querySelector('.dt-roster-mark')).not.toBeNull()
   view.dispose()
 })
+
+it('clamps every worker title to two lines and keeps the full text on hover', async () => {
+  pm()
+  const view = await render(true, [])
+  const worker = [...view.host.querySelectorAll('.dt-roster-worker')].find(item => item.textContent?.includes('Fix the sidebar'))!
+  const title = worker.querySelector<HTMLElement>('.dt-roster-name')!
+  expect(title.classList.contains('dt-roster-name-clamp')).toBe(true)
+  expect(title.getAttribute('title')).toBe('Fix the sidebar')
+  expect(worker.querySelector('.dt-roster-role')?.getAttribute('title'))
+    .toBe(`${zh['stage.working']} · ${zh['rosterExecutor.dsh']}`)
+  const member = [...view.host.querySelectorAll('.dt-roster-name')].find(item => item.textContent?.includes('Mina'))!
+  expect(member.querySelector('span')?.getAttribute('title')).toBe('Mina')
+  const group = [...view.host.querySelectorAll('.dt-roster-name')].find(item => item.textContent === '文案团队')!
+  expect(group.getAttribute('title')).toBe('文案团队')
+  view.dispose()
+})
+
+it('shows a loading skeleton until the roster reads settle, instead of zero counts and empty copy', async () => {
+  pm()
+  const original = globalThis.fetch.bind(globalThis)
+  let release!: () => void
+  const gate = new Promise<void>(resolve => { release = resolve })
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    await gate
+    return original(input, init)
+  }))
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => { root.render(<PanelProvider t={translator(zh)} openSession={async () => {}}>
+      <Roster wide sessions={{ list: { getSnapshot: () => ({ byId: {} }), subscribe: () => () => {} } }} />
+    </PanelProvider>) })
+    expect(host.querySelector('.dt-roster-skeleton')).not.toBeNull()
+    expect(host.textContent).toContain(zh.rosterLoading)
+    expect(host.textContent).not.toContain(`业务主理0`)
+    expect(host.textContent).not.toContain(zh.rosterEmpty)
+    release()
+    await settle()
+    expect(host.querySelector('.dt-roster-skeleton')).toBeNull()
+    expect(host.textContent).toContain('Fix the sidebar')
+  } finally {
+    act(() => { root.unmount() })
+    host.remove()
+  }
+})

@@ -9,7 +9,7 @@ import { Button, Icon, Input, Modal, Tag } from './controls.tsx'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { Field } from './settings-kit.tsx'
 import { errorText, teamName } from './text.ts'
-import { PageHead, Section, StageMark, When } from './widgets.tsx'
+import { ConfirmButton, PageHead, Section, StageMark, When } from './widgets.tsx'
 
 const AVATAR_COLORS = ['#3b6ea5', '#2f7d6d', '#8a5a2b', '#7a4e8a', '#3f6f4e', '#8a4a4a', '#3e5f8a', '#6e6a32']
 const BOB_COLOR = '#1f3a5f'
@@ -188,7 +188,7 @@ function SpecialistsSection({ members, onReload }: { members: SuperagentRow[]; o
             {member.companionRoleId && <Tag tone="quiet">{t('superagentCompanionTag', { role: member.companionRoleId })}</Tag>}
           </div>
         </div>
-        {member.persona && <p className="dt-member-persona">{member.persona}</p>}
+        {member.persona && <p className="dt-member-persona" title={member.persona}>{member.persona}</p>}
         {member.capabilities?.length ? <div className="dt-member-tags">
           {member.capabilities.map(cap => <Tag key={cap} tone="neutral">{cap}</Tag>)}
         </div> : null}
@@ -201,9 +201,13 @@ function SpecialistsSection({ members, onReload }: { members: SuperagentRow[]; o
             onClick={() => openMember(member)}>{t('superagentOpenChat')}</Button>
           <Button variant="ghost" size="sm" onClick={() => setProfile(member)}>{t('superagentProfile')}</Button>
           <Button variant="ghost" size="sm" onClick={() => setEditing(member)}>{t('superagentEdit')}</Button>
-          {!member.builtin && <Button variant="ghost" size="sm" disabled={toggle.busy} onClick={() => { void toggle.run(member) }}>
-            {member.disabled ? t('superagentEnable') : t('superagentDisable')}
-          </Button>}
+          {!member.builtin && (member.disabled
+            ? <Button variant="ghost" size="sm" disabled={toggle.busy} onClick={() => { void toggle.run(member) }}>
+                {t('superagentEnable')}
+              </Button>
+            : <span className="dt-member-danger"><ConfirmButton variant="outline" disabled={toggle.busy} label={t('superagentDisable')}
+                title={t('superagentDisableTitle', { name: member.name })} message={t('superagentDisableConfirm')}
+                onConfirm={() => toggle.run(member)} /></span>)}
         </div>
       </li>)}</ul> : <p className="dt-hint">{t('superagentsNone')}</p>}
     {profile && <ProfileForm member={profile} onClose={() => setProfile(undefined)} />}

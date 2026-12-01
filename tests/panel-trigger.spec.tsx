@@ -142,3 +142,11 @@ it('shows a link\'s target far back with every Trigger after it', async () => {
   expect(document.querySelector('.dt-highlight .dt-event-text')?.textContent).toBe('message m10')
   expect(all('button').some(button => button.textContent === zh.loadEarlier)).toBe(false)
 })
+
+it('names the Trigger tab and explains a genuinely empty Thread list', async () => {
+  server.threads = []
+  await mount()
+  await click(zh['tab.trigger'])
+  expect(document.querySelector('.dt-status-title')?.textContent).toContain(zh['statusTitle.trigger'])
+  expect(all('.dt-empty-guidance .dt-hint').map(node => node.textContent)).toEqual([zh.threadsNone, zh.threadsNoneHint])
+})

@@ -7,7 +7,7 @@ import { changedSections, isPart, isSkill, lineDiff, partKey, partText, partWith
   withOverrides, withSection, withoutSkill, type BuiltInPart, type DiffLine } from './prompt-config.ts'
 import { useAction, usePanel } from './provider.tsx'
 import { errorText, valueLabel, when, type T } from './text.ts'
-import { Hint, LoadState } from './widgets.tsx'
+import { ConfirmButton, Hint, LoadState } from './widgets.tsx'
 import { Button, Icon, Input, SegmentedControl } from './controls.tsx'
 
 type Tab = 'edit' | 'full' | 'history'
@@ -127,10 +127,9 @@ function TeamEditor({ config, view, selected, onSelect, onEdit }: {
       <span className="dt-actions">{isSkill(selected)
         ? <Button variant="outline" size="sm" icon={<Icon name="trash" />} onClick={() => { onEdit(withoutSkill(config, selected),
           { selection: 'communication' }); onSelect('communication') }}>{t('remove')}</Button>
-        : <Button variant="outline" size="sm" icon={<Icon name="refresh" />} disabled={fallback === text}
-          onClick={() => onEdit(withSection(config, selected, fallback ?? ''), { from: { reset: selected } })}>
-          {t('promptResetSection')}
-        </Button>}
+        : <ConfirmButton variant="outline" icon="refresh" label={t('promptResetSection')} title={t('promptResetSectionTitle')}
+          message={t('promptResetSectionConfirm')} disabled={fallback === text}
+          onConfirm={async () => onEdit(withSection(config, selected, fallback ?? ''), { from: { reset: selected } })} />}
     </span></div>
     <Hint>{t(isSkill(selected) ? 'promptReadBy.skill' : 'promptReadBy.both')}</Hint>
     <textarea className="dt-textarea dt-mono dt-editor" spellCheck={false} aria-label={t('promptBody')} value={text}
@@ -154,8 +153,9 @@ function BuiltInEditor({ config, view, part, onEdit }: {
     : `promptReadBy.${part.roles[0]!}` as const
   return <div className="dt-prompt-main">
     <div className="dt-subhead"><h3 className="dt-section-title">{sectionLabel(t, view, name)}</h3>
-      <span className="dt-actions"><Button variant="outline" size="sm" icon={<Icon name="refresh" />} disabled={!config.overrides?.[part.key]}
-        onClick={reset}>{t('promptResetSection')}</Button></span></div>
+      <span className="dt-actions"><ConfirmButton variant="outline" icon="refresh" label={t('promptResetSection')}
+        title={t('promptResetSectionTitle')} message={t('promptResetSectionConfirm')} disabled={!config.overrides?.[part.key]}
+        onConfirm={async () => reset()} /></span></div>
     <Hint>{t(readBy)}</Hint>
     {part.placeholders && <Hint>{t('promptTemplateHint', { placeholders: part.placeholders.join(t('listSeparator')) })}</Hint>}
     {updated(config, part) && <section className="dt-default-updated" aria-label={t('promptDefaultUpdated')}>

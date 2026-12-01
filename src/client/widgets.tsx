@@ -72,14 +72,16 @@ export function ClampText({ text }: { text: string }) {
   </>
 }
 
-export function ConfirmButton({ label, title, message, onConfirm, variant = 'ghost', icon }: {
+export function ConfirmButton({ label, title, message, onConfirm, variant = 'ghost', icon, disabled }: {
   label: string; title: string; message: string; onConfirm: () => Promise<unknown>; variant?: 'ghost' | 'outline'; icon?: IconName
+  disabled?: boolean
 }) {
   const { t } = usePanel()
   const [open, setOpen] = useState(false)
   const confirm = useAction(onConfirm)
   return <>
-    <Button variant={variant} size="sm" icon={icon && <Icon name={icon} size={14} />} onClick={() => setOpen(true)}>{label}</Button>
+    <Button variant={variant} size="sm" icon={icon && <Icon name={icon} size={14} />} disabled={disabled}
+      onClick={() => setOpen(true)}>{label}</Button>
     <Modal open={open} onClose={() => setOpen(false)} title={title} closeLabel={t('close')} description={message}
       footer={<>
         <Button variant="ghost" onClick={() => setOpen(false)}>{t('cancel')}</Button>
@@ -115,10 +117,11 @@ export function LoadMore({ onMore }: { onMore: () => void }) {
   return <Button variant="outline" size="sm" icon={<Icon name="chevron-down" size={14} />} onClick={onMore}>{t('loadMore')}</Button>
 }
 
-export function StatusHead({ hint, settings }: { hint: string; settings?: SettingsGroup }) {
+/** Page heading shared by the status tabs; `title` lets each tab name its own queue while defaulting to the generic status title. */
+export function StatusHead({ hint, settings, title }: { hint: string; settings?: SettingsGroup; title?: string }) {
   const { t, navigate } = usePanel()
   return <div className="dt-status-head">
-    <h2 className="dt-status-title">{t('statusTitle')}<InfoTip text={hint} /></h2>
+    <h2 className="dt-status-title">{title ?? t('statusTitle')}<InfoTip text={hint} /></h2>
     {settings && <Button variant="ghost" size="sm" icon={<Icon name="settings" />}
       onClick={() => navigate(settingsRoute(settings))}>{t('tab.settings')}</Button>}
   </div>

@@ -459,7 +459,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/companion.spec.ts` | Companion session ids, the norms prompt and its hot override, superagent persona attributes and the worker-only skill scope, and that the companion is not a superagent or an all-hands member |
 | `tests/memory-tools.spec.ts` | The cross-store memory search tools: Bob and a specialist may call them, a specialist's inherited allow-list is exactly those two, and a worker keeps neither |
 | `tests/missing-tool-recovery.spec.ts` | A missing-tool stop queues at most two corrections for master, superagent, and companion Sessions, and does not loop; the composed superagent prompt carries the warning once |
-| `tests/panel-roster.spec.tsx` | The sidebar tree: companion and worker rows, archive and unarchive |
+| `tests/panel-roster.spec.tsx` | The sidebar tree: companion and worker rows, archive and unarchive, title tooltips and the initial-load skeleton |
+| `tests/group-chat.spec.tsx` | The dedicated Group Chat workspace: localized composer hint and active send state |
+| `tests/wave1-ui.spec.ts` | Wave 1 CSS geometry, AA contrast tokens and localized headings, empty states and confirmation copy |
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to |
 | `tests/timeline.spec.ts` | A Thread's pages and a Trigger's neighbours by time and then id, with every received Trigger's time in one form |

@@ -312,3 +312,28 @@ it('keeps sidebar clean without duplicate direct-team section and renders specia
     host.remove()
   }
 })
+
+it('confirms before disabling a specialist and keeps the danger action visually separate from editing', async () => {
+  server.superagents = { superagents: [
+    { id: 'me', name: 'You', role: 'human' },
+    { id: 'writer', name: 'Writer', role: 'specialist', persona: 'A long persona that needs a tooltip when clamped' },
+  ] }
+  await mount()
+  await click(tab(zh['tab.team']))
+  const card = () => all('.dt-member-card').find(item => item.textContent?.includes('Writer'))!
+  expect(card().querySelector('.dt-member-persona')?.getAttribute('title'))
+    .toBe('A long persona that needs a tooltip when clamped')
+  const danger = card().querySelector('.dt-member-danger')!
+  expect(danger.textContent?.trim()).toBe(zh.superagentDisable)
+  await click(danger.querySelector('button')!)
+  expect(document.querySelector('[role="dialog"]')?.textContent).toContain(zh.superagentDisableConfirm)
+  expect(server.requests.some(request => request.path === 'superagents/writer')).toBe(false)
+  await click(zh.cancel)
+  expect(server.requests.some(request => request.path === 'superagents/writer')).toBe(false)
+  await click(card().querySelector('.dt-member-danger button')!)
+  await click(zh.confirm)
+  expect(server.requests.find(request => request.path === 'superagents/writer' && request.method === 'POST')?.body)
+    .toEqual({ disabled: true })
+  expect(card().textContent).toContain(zh.superagentEnable)
+  expect(card().querySelector('.dt-member-danger')).toBeNull()
+})

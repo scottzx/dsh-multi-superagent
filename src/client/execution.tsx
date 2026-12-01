@@ -17,7 +17,9 @@ export function ExecutionStatus({ filter: current, state, reload }: {
   const { t, call, navigate } = usePanel()
   const [limit, setLimit] = useState(20)
   const { data, error, reload: reloadTickets } = usePoll(() => call('GET tickets', { query: { state: current, limit } }), [current, limit])
-  const { paused, load: { maxWorkers } } = state
+  const { paused, load: { running, queued, maxWorkers } } = state
+  // `running` counts in-flight sessions and may exceed the worker cap; idle is the remaining slots, never negative.
+  const idle = Math.max(0, maxWorkers - running)
   // Pausing uses its own block revision so toggling pause does not invalidate an open Execution settings draft.
   const pause = async () => { await call('POST executor/pause', { body: { paused: !paused } }); await reload() }
   const status = state.setup.problem ? { tone: 'warning', label: t('executorWaitingSetup') } : paused ? { tone: 'warning',
@@ -25,12 +27,13 @@ export function ExecutionStatus({ filter: current, state, reload }: {
     : { tone: 'ongoing', label: t('executorRunning') }
   const action = paused ? 'resumeProcessing' : 'pauseProcessing'
   return <>
-    <StatusHead hint={t('executionStatusIntro')} settings="execution" />
+    <StatusHead title={t('statusTitle.execution')} hint={t('executionStatusIntro')} settings="execution" />
     <div className="dt-row-meta dt-status-line">
       <span className="dt-status-text" data-state={status.tone}>{status.label}</span>
       {!state.setup.problem && <>
-        <LabelValue label={t('executingLabel')}
-          value={`${state.load.running} / ${maxWorkers}`} /><LabelValue label={t('queuedLabel')} value={state.load.queued} />
+        <LabelValue label={t('executingLabel')} value={running} /><LabelValue label={t('maxWorkersLabel')} value={maxWorkers} />
+        <LabelValue label={t('idleWorkersLabel')} value={idle} /><LabelValue label={t('queuedLabel')} value={queued} />
+        <InfoTip text={t('loadMetricsHint')} />
       </>}
       <ConfirmButton variant="outline" icon={paused ? 'play' : 'pause'} label={t(action)} title={t(action)} message={t(paused
         ? 'resumeProcessingConfirm' : 'pauseProcessingConfirm')}
