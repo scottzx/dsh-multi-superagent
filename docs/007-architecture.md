@@ -307,9 +307,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/limits.ts` | The limits of the values a person sets, which the settings schemas check and the panel's fields offer |
 | `src/kv.ts` | `KV`: every family of `kv` records with its key, its value's type and its owner, and the `Key` and `Family` types the Store and `SourceContext.state` take |
 | `src/navigation.ts` | Opens a DeepSeek Harness Session from the panel once the host's catalog lists it |
-| `src/core/model.ts` | The domain types, among them the typed Ticket and `MandateBasis`, with `threadKey`, `ticketOutcome`, `reached`, `followupOwners`, `settled`, `waitsForPerson`, `liveTicket`, `runningAssignment`, `latestAssignment` and `latestReport` |
+| `src/core/model.ts` | The domain types, among them the typed Ticket with its append-only `DeliveryReview` records and `MandateBasis`, with `threadKey`, `ticketOutcome`, `reached`, `followupOwners`, `settled`, `waitsForPerson`, `liveTicket`, `runningAssignment`, `latestAssignment` and `latestReport` |
 | `src/core/ports.ts` | The ports: `Repositories`, `Policy`, `SourceScope`, `Assessor`, `Executor`, `Outbox`, and the domain events |
-| `src/core/engine.ts` | The Engine, the core's entry point, and the role interfaces `EngineForSources`, `EngineForMainSession`, `EngineForPeople`, `EngineForSettings` and `EngineForExecutor` |
+| `src/core/engine.ts` | The Engine, the core's entry point: Decisions, Tickets, Assignments and append-only Coach delivery reviews, and the role interfaces `EngineForSources`, `EngineForMainSession`, `EngineForPeople`, `EngineForSettings` and `EngineForExecutor` |
 | `src/core/part.ts` | `EnginePart`, the base of the Engine's parts, and `EngineOptions` |
 | `src/core/intake.ts` | `Intake`: Triggers from Sources, to their Tickets and, unless a person's message reached one, to Eval |
 | `src/core/evals.ts` | `Evals`: the Evals of Threads and their Decisions |
@@ -352,16 +352,16 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/cards.ts` | Compact cards of Triggers, Tickets, Threads and Decisions for models, the closed set of ticket card states `TICKET_STATES`, and `textPage` |
 | `src/app/resources.ts` | `RESOURCES` and `readResource`: what `orchestrator_read` reads, for each role |
 | `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
-| `src/app/tools/main.ts` | The main Session's tools |
+| `src/app/tools/main.ts` | The main Session's tools: read-only intake target validation before a Decision, a direct team and handoff written only for a new accept, and a routing target restricted to accepts |
 | `src/app/tools/executor.ts` | An Executor Session's tools |
 | `src/app/tools/superagent.ts` | The lead's and a specialist's team tools: propose, dispatch, close, read, report, talk and delegate, with prefixed `acpRoleId` routed to a gateway target |
-| `src/app/tools/coach.ts` | The four Coach tools, the queued companion note, read-only target discovery (`superagent_targets`), and exemplar capture/inspection (`superagent_exemplar_capture`, `superagent_exemplars`), with the loopback gateway port |
+| `src/app/tools/coach.ts` | The four Coach tools, structured delivery review records written on approve, send-back and stop, the queued companion note, read-only target discovery (`superagent_targets`), and exemplar capture/inspection (`superagent_exemplar_capture`, `superagent_exemplars`), with the loopback gateway port |
 | `src/app/tools/gateway-manifest.ts` | The L0 manifest contract: load `a2a-gateway`, check method parameters before `/invoke`, and check a typed return value after a success |
 | `src/app/http.ts` | The `/orchestrator/api` routes: the same-origin check, request limits and one status per kind of failure |
 | `src/app/api.ts` | `Api`, every route with its parameters, query, body and response, and the filters of the lists; it imports only types, so the panel bundles it |
 | `src/app/views/text.ts` | The two forms of a view's text: `preview`, plain text on one line, and `markdown` without HTML; `plain` and `readable` |
 | `src/app/views/records.ts` | The rows the views share: Triggers, Tickets, Threads, Decisions and Channel links, and `ownersOf`, the owners of follow-ups as one request reads them |
-| `src/app/views/reviews.ts` | The delivery reviews the Eval panel's delivery track lists: A2A delegation review outcomes and Ticket-level acceptance, rework and stop, newest first |
+| `src/app/views/reviews.ts` | The delivery reviews the Eval panel's delivery track lists: Coach review records, A2A delegation review outcomes (kept when the frozen result is unchanged) and Ticket-level acceptance, rework and stop, deduplicated and newest first |
 | `src/app/views/tickets.ts` | The Ticket lists by stage, a Ticket's page, the Mandate basis facts and the Executor's load |
 | `src/app/views/threads.ts` | The Thread lists, a Thread's timeline, the search and the Decision list |
 | `src/app/views/sources.ts` | The Source status: each Source instance's state, its last day's counts, and what it filtered and dropped in that day |
@@ -369,7 +369,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/views/overview.ts` | The overview: Tickets that need a person, problems, the last day's flow and the Executor's load |
 | `src/app/views/teams.ts` | The team list and a team's detail: its summary, tasks and messages |
 | `src/executor/dsh.ts` | The DshExecutor, `WorkerSlots`, `ticketExecution`, `inputMessage` and `mandateInstructions` |
-| `src/executor/a2a.ts` | The A2A executor: the loopback gateway client, the job boundary, the L2 to L1 report mapping, prefixed `acpRoleId` delegation resolution, launch, delivery, cancel and resume reconciliation |
+| `src/executor/a2a.ts` | The A2A executor: the loopback gateway client, the job boundary, the L2 to L1 report mapping, review verdicts preserved on unchanged results, prefixed `acpRoleId` delegation resolution, launch, delivery, cancel and resume reconciliation |
 | `src/executor/composite.ts` | Routes a ticket to DSH or A2A and freezes that choice on the assignment |
 | `src/executor/background.ts` | A worker's background work in DeepSeek Harness, the shell jobs its Session owns (`ctx.jobs`) and its subagents (`ctx.subagents`): `runningJobs`, `untilQuiet`, `killJobs`, `collectJobs`, `stopSubagents`, `stopBackground`, `until`, and `cancelled`, the workers whose turn a stop of their subagents cancelled |
 | `src/infra/commands.ts` | `Commands`, the CLI transport: `run`; `api` and `pages`, limited to the configured repository and validated; `lark` as the bot; `git`. `CliError` carries the code a command's output reports, such as a GitHub HTTP status, and a command that prints nothing fails with how it ended, never with its arguments; `validItems` skips and counts the malformed items of a list |
@@ -482,7 +482,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/client.spec.tsx`, `tests/navigation.spec.ts`, `tests/controls.spec.tsx` | The client plugin's registration and polling, Session navigation and route memory, the local controls, and the panel's imports, which have no cycle |
 | `tests/mcp.spec.ts` | The MCP server and its HTTP client against the management API |
 | `tests/panel-overview.spec.tsx`, `panel-source.spec.tsx`, `panel-trigger.spec.tsx`, `panel-eval.spec.tsx`, `panel-execution.spec.tsx`, `panel-team.spec.tsx` | Each page of the panel, against a fake management API answered by route |
-| `tests/dual-eval-reviews.spec.ts`, `tests/dual-eval-intake.spec.ts`, `tests/panel-dual-eval.spec.tsx` | The two evaluation tracks: the delivery review projection and `GET reviews`, intake routing to a Business Lead through Policy and the intake tools, and the dual-track panel with routing badges and the rule routing dropdown |
+| `tests/dual-eval-reviews.spec.ts`, `tests/dual-eval-intake.spec.ts`, `tests/panel-dual-eval.spec.tsx` | The two evaluation tracks: the delivery review projection and `GET reviews`, intake routing to a Business Lead through Policy and the intake tools (including replay and non-accept refusals), and the dual-track panel with routing badges and the rule routing dropdown, including stale bindings |
 | `tests/panel-settings.spec.tsx`, `panel-prompts.spec.tsx`, `panel-deployment.spec.tsx`, `panel-panel.spec.tsx` | The settings groups, drafts and history, the prompts, the Deployment page, and the panel's search, glossary and route memory |
 | `tests/draft.spec.ts`, `tests/prompt-config.spec.ts`, `tests/markdown.spec.ts`, `tests/marks.spec.ts` | Draft states, merges and the save bar's line; the prompt configuration by section and the line diff; the Markdown subset and its links; the mark of every state the views classify |
 | `tests/locales.spec.ts`, `tests/styles.spec.ts` | The copy in both languages, the stylesheet |

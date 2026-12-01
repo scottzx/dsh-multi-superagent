@@ -279,7 +279,8 @@ export class MasterAssessor implements Assessor {
     const { candidate } = this.evalFor(triggerId)
     signal?.throwIfAborted()
     let outcome: AssessmentOutcome = assessmentOutcome(result, this.host.settings(), candidate.strength)
-    if (routing) outcome = { ...outcome, audit: { ...outcome.audit, ...routing } }
+    // A resolved routing object is audit metadata only for an accept. A non-accept decision records no routing facts.
+    if (routing && outcome.kind === 'accept') outcome = { ...outcome, audit: { ...outcome.audit, ...routing } }
     if (outcome.kind === 'accept' && outcome.acknowledgement) outcome = { ...outcome, acknowledgement: checkedImText(outcome.acknowledgement) }
     const decision = this.host.engine.decide(triggerId, { ...outcome, evalId: candidate.evalId })
     return { state: decision.kind, ...(decision.ticketId ? { ticket_id: decision.ticketId } : {}), reason: reasonText(decision.reason) }

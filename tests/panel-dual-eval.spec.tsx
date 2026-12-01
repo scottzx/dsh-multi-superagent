@@ -203,6 +203,38 @@ it('offers only active specialists in the rule routing dropdown and persists the
     .toBe('writer')
 })
 
+it('shows an explicit unavailable option for a rule bound to a stale or disabled Business Lead', async () => {
+  server.superagents = { superagents: [
+    { id: 'me', name: 'You', role: 'human' },
+    { id: 'lead', name: 'Lead', role: 'specialist' },
+    { id: 'writer', name: 'Writer', role: 'specialist' },
+    { id: 'retired', name: 'Retired', role: 'specialist', disabled: { at: '2026-09-01T00:00:00Z', by: 'panel' } },
+  ] }
+  server.settings.policy.rules[0]!.targetSuperagentId = 'ghost'
+  server.settings.policy.rules.push({ id: 'extra', name: 'Extra', enabled: true, instruction: 'Fix the footer.', targetSuperagentId: 'retired' })
+  await mount()
+  await click(tab(zh['tab.settings']))
+  await click(find(zh['term.eval'], '.dt-settings-link'))
+  const rows = all('.dt-rule [data-disclosure-row]')
+  await click(rows[0]!)
+  const stale = field<HTMLSelectElement>(zh.ruleTargetSuperagent)
+  expect([...stale.options].map(option => [option.value, option.textContent])).toEqual([
+    ['', zh.ruleTargetSuperagentNone], ['lead', 'Lead'], ['writer', 'Writer'],
+    ['ghost', zh.ruleTargetSuperagentUnavailable.replace('{id}', 'ghost')],
+  ])
+  expect(stale.value).toBe('ghost')
+  await click(all('.dt-rule [data-disclosure-row]')[1]!)
+  const disabled = all('.dt-rule')[1]!.querySelector<HTMLSelectElement>('select.dt-select')!
+  expect([...disabled.options].map(option => [option.value, option.textContent])).toEqual([
+    ['', zh.ruleTargetSuperagentNone], ['lead', 'Lead'], ['writer', 'Writer'],
+    ['retired', zh.ruleTargetSuperagentUnavailable.replace('{id}', 'retired')],
+  ])
+  expect(disabled.value).toBe('retired')
+  await type(disabled, '')
+  await click(zh.save)
+  expect(server.settings.policy.rules[1]?.targetSuperagentId).toBeUndefined()
+})
+
 it('labels both tracks and all review filters in English', async () => {
   at({ page: 'eval', query: { track: 'delivery', window: '24h' } })
   await mount(en)

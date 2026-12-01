@@ -165,6 +165,9 @@ export const latestA2AAssignment = (ticket: Ticket): Assignment | undefined =>
  */
 export function a2aWorkbenchLink(base: string | undefined, jobId: string | undefined): string | undefined {
   if (!base || !jobId) return undefined
+  let url: URL
+  try { url = new URL(base) } catch { return undefined }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
   return `${base.replace(/\/$/, '')}/workbench?job=${encodeURIComponent(jobId)}`
 }
 /** Display facts of the ticket's latest A2A assignment, if any; never fetches or mutates the mirror. */

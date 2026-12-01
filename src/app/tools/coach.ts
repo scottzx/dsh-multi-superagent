@@ -5,7 +5,7 @@
 import { GOVERNANCE_PROPOSAL_KINDS, PROCESS_REQUEST_KINDS, type ReviewStatus } from '@1agents/dreammate-network'
 import { z } from 'zod'
 import { COACH_GATEWAY_METHODS, COACH_GATEWAY_SERVICE_ID, CoachContractError, GatewayContract, extractService, loadGatewayContract, type Manifest, type Service } from './gateway-manifest.ts'
-import { latestAssignment, liveTicket, openTeam, UserError, type Superagent, type Team, type Ticket, type WorkerReport } from '../../core/index.ts'
+import { latestAssignment, liveTicket, openTeam, UserError, type DeliveryReview, type DeliveryReviewVerdict, type Superagent, type Team, type Ticket, type WorkerReport } from '../../core/index.ts'
 import { key } from '../../core/ids.ts'
 import type { Tool } from './tool.ts'
 
@@ -140,6 +140,7 @@ export interface CoachStore {
 export interface CoachEngine {
   report(ticketId: string, report: WorkerReport): Ticket
   stopTicket(ticketId: string, reason?: string): Ticket
+  deliveryReview(ticketId: string, review: Omit<DeliveryReview, 'id' | 'at'>): Ticket
 }
 
 export interface CoachToolsHost {
@@ -832,6 +833,13 @@ const AbsolutePath = z.string().trim().min(1).max(1000).regex(/^\//, 'must be an
 /** The specialist's Coach tools, the queued companion note, target discovery, and exemplar capture/inspection. */
 export function coachTools(host: CoachToolsHost): Tool[] {
   const { engine, gateway } = host
+  /** Keep the review beside the Ticket, with its author and job, whatever the gateway mirror later reports. */
+  const recordReview = (ticket: Ticket, verdict: DeliveryReviewVerdict, note: string) => {
+    const delegation = latestAssignment(ticket)?.delegation
+    const jobId = jobIdOf(ticket)
+    engine.deliveryReview(ticket.id, { verdict, reviewer: host.superagent.id, note,
+      ...jobId ? { jobId } : {}, ...delegation?.target_id ? { targetId: delegation.target_id } : {} })
+  }
   return [
     tool({
       name: 'superagent_ticket_inspect',
@@ -883,6 +891,7 @@ export function coachTools(host: CoachToolsHost): Tool[] {
           { revision: args.result_revision, digest: args.result_digest })
         const summary = args.note ?? 'Accepted the worker result.'
         const updated = engine.report(ticket.id, { state: 'ready', summary })
+        recordReview(updated, 'accepted', summary)
         signalCompanion(host, 'accepted', updated.id, jobId, summary)
         return { ticket_id: updated.id, approved: 'final' as const, open: liveTicket(updated) }
       },
@@ -908,6 +917,7 @@ export function coachTools(host: CoachToolsHost): Tool[] {
           originSessionId: origin, decidedBy: coachActor(host, origin) }), 'changes_requested', { revision: resultRevision, digest: resultDigest })
         await gateway.executionContinue({ jobId, originSessionId: origin, prompt: summary, initiatedBy: coachActor(host, origin) })
         const updated = engine.report(ticket.id, { state: 'progress', summary })
+        recordReview(updated, 'changes_requested', summary)
         signalCompanion(host, 'reopen', updated.id, jobId, summary)
         return { ticket_id: updated.id, open: liveTicket(updated), state: latestAssignment(updated)?.report?.state }
       },
@@ -926,6 +936,7 @@ export function coachTools(host: CoachToolsHost): Tool[] {
           return { ticket_id: updated.id, action: 'escalate' as const, attention: updated.attention?.question ?? null }
         }
         const updated = engine.stopTicket(ticket.id, args.reason)
+        recordReview(ticket, 'stopped', args.reason)
         const origin = `superagent-${host.superagent.id}`
         const jobId = jobIdOf(ticket)
         if (args.approval_id) {

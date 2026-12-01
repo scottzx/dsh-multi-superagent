@@ -87,6 +87,8 @@ function RuleRow({ rule, leads, expanded, onToggle, onChange, onDuplicate, onRem
             onChange={event => onChange({ ...rule, targetSuperagentId: event.target.value || undefined })}>
             <option value="">{t('ruleTargetSuperagentNone')}</option>
             {leads.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+            {rule.targetSuperagentId && !leads.some(agent => agent.id === rule.targetSuperagentId)
+              && <option value={rule.targetSuperagentId}>{t('ruleTargetSuperagentUnavailable', { id: rule.targetSuperagentId })}</option>}
           </select>
         </Field>
         <div className="dt-actions">

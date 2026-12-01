@@ -1,7 +1,8 @@
 /** The domain Engine: the single entry point of the core, and the role interfaces its callers receive. */
 import { UserError } from './errors.ts'
+import { key } from './ids.ts'
 import { isoTime, liveTicket } from './model.ts'
-import type { A2ADelegationSpec, AssignmentExecutor, ChannelRef, Decision, DelegationMirror, InboxItem, PolicyEffect, Superagent, Team,
+import type { A2ADelegationSpec, AssignmentExecutor, ChannelRef, Decision, DelegationMirror, DeliveryReview, InboxItem, PolicyEffect, Superagent, Team,
   TeamMessage, TeamMessageKind, TeamTask, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
@@ -163,6 +164,22 @@ export class Engine {
    * @throws UserError when the ticket is unknown.
    */
   stopTicket(ticketId: string, reason?: string): Ticket { return this.repo.atomic(() => this.tickets.stop(ticketId, reason)) }
+  /**
+   * Append a Coach's delivery review to a Ticket without changing its state or report. The review keeps its verdict,
+   * author, note and job when the gateway mirror later reports only a status, so the Eval panel can show what was decided.
+   * @throws UserError when the ticket is unknown.
+   */
+  deliveryReview(ticketId: string, review: Omit<DeliveryReview, 'id' | 'at'>): Ticket {
+    return this.repo.atomic(() => {
+      const ticket = this.repo.tickets.get(ticketId)
+      if (!ticket) throw new UserError('unknownTicket')
+      const at = this.options.now?.() ?? new Date().toISOString()
+      const entry: DeliveryReview = { ...review, id: key('delivery-review', ticketId, review.verdict, at, String(ticket.reviews?.length ?? 0)), at }
+      const updated = { ...ticket, reviews: [...ticket.reviews ?? [], entry], updatedAt: at }
+      this.repo.tickets.save(updated)
+      return updated
+    })
+  }
   /**
    * A person retries a ticket whose worker reported failed or blocked (or whose input delivery failed): the stalled
    * Assignment ends and a new one starts under the same Mandate.

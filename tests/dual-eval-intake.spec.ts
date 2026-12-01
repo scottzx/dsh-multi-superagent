@@ -64,6 +64,10 @@ describe('Track 2 policy and assessment schemas', () => {
     const outcome = assessmentOutcome({ ...base, target_superagent_id: 'business-lead' }, settings, 'inferred')
     expect(outcome).toMatchObject({ kind: 'accept', audit: { targetSuperagentId: 'business-lead' } })
     expect(assessmentOutcome(base, settings, 'inferred').audit).not.toHaveProperty('targetSuperagentId')
+    // A non-accept assessment never carries routing audit, even when the model supplied a target.
+    const ignored = { ...base, decision: 'ignore' as const, reason: 'not needed' }
+    expect(assessmentOutcome({ ...ignored, target_superagent_id: 'business-lead' }, settings, 'inferred').audit)
+      .not.toHaveProperty('targetSuperagentId')
   })
 })
 
@@ -107,6 +111,21 @@ describe('MasterAssessor routing audit', () => {
     const recorded = decide.mock.results[0]!.value as Decision
     expect(recorded.audit).toMatchObject(routing)
     expect(repo.decisions.get(recorded.id)!.audit).toMatchObject(routing)
+  })
+
+  it('never attaches routing audit to a non-accept decision, even when routing is supplied', async () => {
+    const { engine, assessor, repo } = setup()
+    engine.receive(trigger); engine.evaluateDue()
+    const routing: IntakeRouting = { targetSuperagentId: 'business-lead', routedTeamId: 'lead-team' }
+    const ignore = AssessmentSchema.parse({ ...result, decision: 'ignore', reason: 'not needed',
+      rule_assessments: [{ rule_id: 'copy', matched: false, reason: 'no match' }] })
+    const decided = await assessor.decide(trigger.id, ignore, undefined, routing)
+    expect(decided.state).toBe('ignore')
+    const disposition = repo.triggers.disposition(trigger.id)!
+    const decision = repo.decisions.get(disposition.decisionId!)!
+    expect(decision.kind).toBe('ignore')
+    expect(decision.audit).not.toHaveProperty('targetSuperagentId')
+    expect(decision.audit).not.toHaveProperty('routedTeamId')
   })
 })
 
@@ -226,5 +245,87 @@ describe('Track 2 tool-level intake routing', () => {
       expect(details.kind).toBe('accept')
       for (const field of ['targetSuperagentId', 'targetSuperagentName', 'routedTeamId']) expect(details).not.toHaveProperty(field)
     }
+  })
+
+  it('replays an accepted route with a target from its stored audit without a second handoff, inbox item or team', async () => {
+    registerLead()
+    const addTeam = vi.spyOn(h.runtime.engine, 'addTeam')
+    const handOff = vi.spyOn(h.runtime.engine, 'handOffTeam')
+    const send = vi.spyOn(h.runtime.engine, 'sendTeamMessage')
+    const trigger = explicit('7')
+    await addCandidate(trigger)
+
+    const first = await routeAccept(trigger.id, leadId)
+    const ticketId = (first.ticket as { ticket_id: string }).ticket_id
+    const teamsBefore = h.runtime.engine.openTeams().length
+    const messagesBefore = h.runtime.engine.messages('lead-team').length
+    const inboxBefore = h.runtime.engine.inbox(leadId).length
+    const second = await routeAccept(trigger.id, leadId)
+
+    expect(second).toMatchObject({ decision: 'accept', reason: expect.stringContaining('Already accepted'),
+      target_superagent_id: leadId, routed_team_id: 'lead-team' })
+    expect(second).not.toHaveProperty('handoff_id')
+    expect((second.ticket as { ticket_id: string }).ticket_id).toBe(ticketId)
+    expect(handOff).toHaveBeenCalledTimes(1)
+    expect(send).not.toHaveBeenCalled()
+    expect(addTeam).not.toHaveBeenCalled()
+    expect(h.runtime.engine.openTeams()).toHaveLength(teamsBefore)
+    expect(h.runtime.engine.messages('lead-team')).toHaveLength(messagesBefore)
+    expect(h.runtime.engine.inbox(leadId)).toHaveLength(inboxBefore)
+    expect(decisionDetails(ticketId)).toMatchObject({ kind: 'accept', targetSuperagentId: leadId, routedTeamId: 'lead-team' })
+
+    // The same holds when the first accept had to create a direct team: the stored team id is reused, not recreated.
+    // A superagent saved without the Engine's all-hands hook has no open team, so the first accept makes a direct team.
+    h.runtime.store.team.superagents.save({ id: 'solo', name: 'Solo Lead', role: 'specialist', createdAt: '' })
+    const direct = explicit('8')
+    await addCandidate(direct)
+    const created = await routeAccept(direct.id, 'solo')
+    const createdTeams = h.runtime.engine.openTeams().length
+    const createdMessages = h.runtime.engine.messages(String(created.routed_team_id)).length
+    const replayed = await routeAccept(direct.id, 'solo')
+    expect(replayed).toMatchObject({ target_superagent_id: 'solo', routed_team_id: created.routed_team_id })
+    expect(replayed).not.toHaveProperty('handoff_id')
+    expect(addTeam).toHaveBeenCalledTimes(1)
+    expect(h.runtime.engine.openTeams()).toHaveLength(createdTeams)
+    expect(h.runtime.engine.messages(String(created.routed_team_id))).toHaveLength(createdMessages)
+  })
+
+  it('never creates a team or ticket when the accept with a target is refused by the gate', async () => {
+    registerLead()
+    const addTeam = vi.spyOn(h.runtime.engine, 'addTeam')
+    const trigger = proactive('11')
+    await addCandidate(trigger)
+    const beforeMessages = messageCount()
+    const refused = await routeAccept(trigger.id, leadId)
+    expect(refused).toMatchObject({ kind: 'accept', refused: expect.any(String) })
+    expect(addTeam).not.toHaveBeenCalled()
+    expect(h.runtime.store.tickets.list()).toEqual([])
+    expect(messageCount()).toBe(beforeMessages)
+  })
+
+  it('distinguishes a human routing target from an unknown superagent', async () => {
+    const trigger = explicit('12')
+    await addCandidate(trigger)
+    const refused = await routeAccept(trigger.id, 'me')
+    expect(refused).toMatchObject({ kind: 'accept', refused: new UserError('humanNotRoutable', { superagent: 'me' }).message })
+    expect(h.runtime.store.tickets.list()).toEqual([])
+  })
+
+  it('refuses a routing target on a non-accept assessment without a team, ticket or routing audit', async () => {
+    registerLead()
+    const addTeam = vi.spyOn(h.runtime.engine, 'addTeam')
+    const first = proactive('9'), second = proactive('10')
+    await addCandidate(first); await addCandidate(second)
+    const refused = { decision: 'ignore', title: 'No work', scope: 'short', reason: 'needs no ticket',
+      rule_assessments: [{ rule_id: 'copy', matched: false, reason: 'no copy change' }, { rule_id: 'visual', matched: false, reason: 'no visual change' }],
+      direction, target_superagent_id: leadId }
+    await expect(h.runTool(h.runtime.masterId, 'orchestrator_eval_decide', { trigger_id: first.id, ...refused }))
+      .rejects.toThrow(new UserError('targetOnNonAccept'))
+    await expect(h.runTool(h.runtime.masterId, 'orchestrator_eval_decide', { trigger_id: second.id, ...refused, decision: 'unavailable' }))
+      .rejects.toThrow(new UserError('targetOnNonAccept'))
+    expect(addTeam).not.toHaveBeenCalled()
+    expect(h.runtime.store.tickets.list()).toEqual([])
+    expect(h.runtime.store.triggers.disposition(first.id)?.decisionId).toBeUndefined()
+    expect(h.runtime.store.triggers.disposition(second.id)?.decisionId).toBeUndefined()
   })
 })

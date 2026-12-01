@@ -45,6 +45,8 @@ export const USER_ERRORS = {
   noLabels: ['refused', 'This Source has no names to refresh'],
   nothingToSync: ['refused', 'The {source} Source\'s part of the Policy has nothing to sync from, or the Source is off or waiting for setup'],
   unknownSuperagent: ['missing', 'Unknown superagent {superagent}'],
+  humanNotRoutable: ['refused', 'The person in the team chat ({superagent}) cannot be a routing target; name a Business Lead'],
+  targetOnNonAccept: ['refused', 'target_superagent_id routes an accepted candidate; omit it on ignore or unavailable'],
   unknownTeam: ['missing', 'Unknown team {team}'],
   unknownTask: ['missing', 'Unknown team task {task}'],
   superagentExists: ['refused', 'A superagent with that id already exists'],

@@ -2,8 +2,11 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, beforeEach, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
+import { Engine, type Assessor, type Executor, type OutboundMessage, type Policy } from '../src/core/index.ts'
+import { coachTools, type CoachGatewayPort } from '../src/app/tools/coach.ts'
+import { gatewayRun, mirrorFrom } from '../src/executor/a2a.ts'
 import { registerHttp, type HttpHost } from '../src/app/http.ts'
 import { SettingsSchema } from '../src/policy.ts'
 import { SourceRegistry } from '../src/sources/registry.ts'
@@ -12,7 +15,7 @@ import { githubKind } from '../src/sources/github.ts'
 import { feishuLink } from '../src/sources/feishu-channel.ts'
 import { githubLink } from '../src/sources/github-channel.ts'
 import { reviewList, type ReviewRow } from '../src/app/views/reviews.ts'
-import type { ViewHost } from '../src/app/views/records.ts'
+import { a2aWorkbenchLink, ticketBrief, type ViewHost } from '../src/app/views/records.ts'
 import type { ChannelRef, DelegationMirror, Mandate, Ticket } from '../src/core/index.ts'
 
 let directory: string
@@ -249,4 +252,144 @@ it('GET reviews parses verdict/window/offset/limit through the HTTP host and ret
     if (previousBase === undefined) delete process.env.DSH_A2A_GATEWAY_URL
     else process.env.DSH_A2A_GATEWAY_URL = previousBase
   }
+})
+
+/** Real writers: the Coach tools and the A2A executor both go through the Engine before `reviewList` reads the Store. */
+describe('real delivery review writers', () => {
+  function harness() {
+    const policy: Policy = { version: 'v', paused: false, evalTimeoutMs: 60_000,
+      gate: () => ({ admissible: false, reason: 'n/a' }), revalidate: () => true, admitsInferred: () => false }
+    const engine = new Engine({ repo: store, policy: () => policy,
+      scope: { scope: () => ({ listened: true, observed: false }) },
+      assessor: { request: () => {}, release: () => {} } as Assessor,
+      executor: { start: () => {}, deliver: () => {}, stop: () => {} } as Executor,
+      outbox: { send: (_message: OutboundMessage) => {}, status: () => undefined, withdraw: () => {} } })
+    store.team.superagents.save({ id: 'lead', name: 'Lead', role: 'specialist', createdAt: '' })
+    const [task] = engine.proposeTeam('dev', [{ assigneeId: 'owner-1', text: 'do it' }])
+    engine.dispatchTeam('dev')
+    const { ticketId } = engine.delegateTeamWork('dev', task!.id, 'build the sidebar', 'sidebar', [])
+    const ticket = store.tickets.get(ticketId)!
+    const assignment = ticket.assignments[0]!
+    assignment.executor = 'a2a'
+    assignment.delegation = { job_id: 'job-real', attempt_id: 'attempt-1', result_revision: 'rev-1', result_digest: 'dig-1',
+      target_id: 'legacy:dsh', updated_at: ticket.updatedAt }
+    store.tickets.save(ticket)
+    return { engine, ticketId, assignmentId: assignment.id }
+  }
+  function gateway(): CoachGatewayPort {
+    return {
+      executionGet: vi.fn(async () => ({})),
+      approvalsList: vi.fn(async () => []),
+      ticketGet: vi.fn(async () => ({})),
+      processAnswer: vi.fn(async () => ({})),
+      executionReview: vi.fn(async input => ({ review_status: input.reviewStatus, result_revision: input.resultRevision,
+        result_digest: input.resultDigest, attempt_id: input.attemptId })),
+      executionContinue: vi.fn(async () => ({})),
+      executionCancel: vi.fn(async () => ({})),
+      sessionMessageSend: vi.fn(async () => ({})),
+    }
+  }
+  function tools(world: ReturnType<typeof harness>) {
+    return coachTools({ superagent: world.engine.superagent('owner-1')!, store, engine: world.engine, gateway: gateway() })
+  }
+  const call = (all: ReturnType<typeof coachTools>, name: string, args: unknown) =>
+    all.find(tool => tool.name === name)!.execute(args, new AbortController().signal)
+
+  it('projects a real Coach final accept as an exact accepted review row', async () => {
+    const world = harness()
+    const result = await call(tools(world), 'superagent_ticket_approve',
+      { ticket_id: world.ticketId, result_revision: 'rev-2', result_digest: 'dig-2', note: 'Looks right.' }) as { approved: string }
+    expect(result.approved).toBe('final')
+    const stored = store.tickets.get(world.ticketId)!
+    const review = stored.reviews![0]!
+    expect(review).toMatchObject({ verdict: 'accepted', reviewer: 'owner-1', note: 'Looks right.', jobId: 'job-real', targetId: 'legacy:dsh' })
+    expect(reviewList(host('https://workbench.example')).items).toEqual([
+      { id: `coach:${world.ticketId}:${review.id}`, ticketId: world.ticketId, ticketSummary: ticketBrief(stored.title),
+        ticketTitle: stored.title, superagentId: 'owner-1', superagentName: 'Owner One', executor: 'a2a',
+        targetId: 'legacy:dsh', jobId: 'job-real', verdict: 'accepted', note: 'Looks right.', reviewer: 'owner-1', at: review.at,
+        workbenchUrl: 'https://workbench.example/workbench?job=job-real' },
+    ])
+  })
+
+  it('projects a real Coach send-back as an exact changes_requested review row', async () => {
+    const world = harness()
+    const result = await call(tools(world), 'superagent_ticket_reopen',
+      { ticket_id: world.ticketId, feedback: 'Needs another pass.' }) as { state: string }
+    expect(result.state).toBe('progress')
+    const stored = store.tickets.get(world.ticketId)!
+    const review = stored.reviews![0]!
+    expect(review).toMatchObject({ verdict: 'changes_requested', reviewer: 'owner-1', note: 'Needs another pass.', jobId: 'job-real' })
+    expect(reviewList(host()).items).toEqual([
+      { id: `coach:${world.ticketId}:${review.id}`, ticketId: world.ticketId, ticketSummary: ticketBrief(stored.title),
+        ticketTitle: stored.title, superagentId: 'owner-1', superagentName: 'Owner One', executor: 'a2a',
+        targetId: 'legacy:dsh', jobId: 'job-real', verdict: 'changes_requested', note: 'Needs another pass.',
+        reviewer: 'owner-1', at: review.at },
+    ])
+  })
+
+  it('projects a real Coach stop as an exact stopped review row, once', async () => {
+    const world = harness()
+    const result = await call(tools(world), 'superagent_ticket_stop_or_escalate',
+      { ticket_id: world.ticketId, action: 'stop', reason: 'Out of scope.' }) as { action: string }
+    expect(result.action).toBe('stop')
+    const stored = store.tickets.get(world.ticketId)!
+    const review = stored.reviews![0]!
+    expect(review).toMatchObject({ verdict: 'stopped', reviewer: 'owner-1', note: 'Out of scope.', jobId: 'job-real' })
+    const rows = reviewList(host()).items
+    expect(rows).toHaveLength(1)
+    expect(rows).toEqual([
+      { id: `coach:${world.ticketId}:${review.id}`, ticketId: world.ticketId, ticketSummary: ticketBrief(stored.title),
+        ticketTitle: stored.title, superagentId: 'owner-1', superagentName: 'Owner One', executor: 'a2a',
+        targetId: 'legacy:dsh', jobId: 'job-real', verdict: 'stopped', note: 'Out of scope.', reviewer: 'owner-1', at: review.at },
+    ])
+  })
+
+  it('preserves a gateway verdict through real mirrorFrom and assignmentDelegation when revision and digest do not move', () => {
+    const world = harness()
+    const previous = store.tickets.get(world.ticketId)!.assignments[0]!.delegation!
+    const run = gatewayRun({ jobId: 'job-real', executionStatus: 'completed', reviewStatus: 'accepted',
+      reviewNote: 'Gateway accepted', reviewer: 'Gateway Reviewer', reviewedAt: '2026-11-30T02:00:00.000Z',
+      delegationMirror: { job_id: 'job-real', attempt_id: 'attempt-1', target_id: 'legacy:dsh',
+        result_revision: 'rev-1', result_digest: 'dig-1', review_status: 'pending', updated_at: previous.updated_at } })
+    const mirrored = mirrorFrom('job-real', 'attempt-1', run, {}, '2026-11-30T03:00:00.000Z', previous)
+    expect(mirrored).toMatchObject({ result_revision: 'rev-1', result_digest: 'dig-1', review_status: 'accepted',
+      review_note: 'Gateway accepted', reviewer: 'Gateway Reviewer', reviewed_at: '2026-11-30T02:00:00.000Z' })
+    world.engine.assignmentDelegation(world.ticketId, world.assignmentId, mirrored)
+    const stored = store.tickets.get(world.ticketId)!
+    expect(reviewList(host()).items).toEqual([
+      { id: `review:${world.ticketId}:${world.assignmentId}:accepted:2026-11-30T02:00:00.000Z`,
+        ticketId: world.ticketId, ticketSummary: ticketBrief(stored.title), ticketTitle: stored.title,
+        superagentId: 'owner-1', superagentName: 'Owner One', executor: 'a2a', targetId: 'legacy:dsh', jobId: 'job-real',
+        verdict: 'accepted', note: 'Gateway accepted', reviewer: 'Gateway Reviewer', at: '2026-11-30T02:00:00.000Z' },
+    ])
+  })
+})
+
+it('sorts and filters non-Z timezone review timestamps by parsed time, not by their lexical form', () => {
+  const older = new Date(Date.now() - 2 * 3_600_000)
+  const newer = new Date(Date.now() - 3_600_000)
+  // The older +08:00 stamp reads lexically later than the newer Z stamp, though it is an hour earlier in UTC.
+  const olderOffset = new Date(older.getTime() + 8 * 3_600_000).toISOString().replace('Z', '+08:00')
+  const newerZ = newer.toISOString()
+  expect(olderOffset > newerZ).toBe(true)
+  for (const [id, reviewAt] of [['t-offset', olderOffset], ['t-z', newerZ]] as const) {
+    saveTicket({ id, title: id, assignments: [{ id: `a-${id}`, state: 'ended' as const, createdAt: at,
+      executor: 'a2a' as const, delegation: delegation({ job_id: `job-${id}`, review_status: 'accepted', reviewed_at: reviewAt }) }] })
+  }
+  const view = host()
+  expect(reviewList(view).items.map(row => row.ticketId)).toEqual(['t-z', 't-offset'])
+
+  // A stale review with a +14:00 offset looks newer than the 24h cutoff as text but is older as a time.
+  const staleOffset = new Date(Date.now() - 86_400_000 - 3_600_000 + 14 * 3_600_000).toISOString().replace('Z', '+14:00')
+  expect(staleOffset > new Date(Date.now() - 86_400_000).toISOString()).toBe(true)
+  saveTicket({ id: 't-stale-offset', title: 'Stale', assignments: [{ id: 'a-stale', state: 'ended' as const, createdAt: at,
+    executor: 'a2a' as const, delegation: delegation({ job_id: 'job-stale', review_status: 'accepted', reviewed_at: staleOffset }) }] })
+  expect(reviewList(view).items.map(row => row.ticketId)).toEqual(['t-z', 't-offset', 't-stale-offset'])
+  expect(reviewList(view, 'all', '24h').items.map(row => row.ticketId)).toEqual(['t-z', 't-offset'])
+})
+
+it('omits the workbench link for a non-HTTP base', () => {
+  expect(a2aWorkbenchLink('ftp://workbench.example', 'job-1')).toBeUndefined()
+  expect(a2aWorkbenchLink('not a url', 'job-1')).toBeUndefined()
+  expect(a2aWorkbenchLink('http://workbench.example', 'job-1')).toBe('http://workbench.example/workbench?job=job-1')
 })

@@ -47,29 +47,34 @@ function routed(host: MainToolsHost, result: { decision?: DecisionKind; reason: 
 }
 const fromDecision = (decision: Decision) => ({ decision: decision.kind, reason: reasonText(decision.reason), ticketId: decision.ticketId })
 
-/** A validated Business Lead and the open group through which the request wakes it. */
+/** A validated Business Lead and the group through which the request wakes it. */
 interface IntakeTarget {
   routing: IntakeRouting
-  /** Deliver the handoff; a group this lead owns gets Bob's notice, any other group gets a mention. */
+  /** Resolve the team and deliver the handoff; a group this lead owns gets Bob's notice, any other group gets a mention.
+   * Call only after `engine.decide` created a new accepted Decision: this is the only step that writes the team and message. */
   deliver(text: string, triggerId?: string): string
 }
-/** Validates an optional intake target, then selects the lead's own group, another open group, or a fresh direct conversation. */
+/** Validates a target, reads the team that would carry it and names a direct team, without writing any state. */
 function intakeTarget(host: MainToolsHost, id: string): IntakeTarget {
   const member = host.engine.superagent(id)
-  if (!member || member.role === 'human') throw new UserError('unknownSuperagent', { superagent: id })
+  if (!member) throw new UserError('unknownSuperagent', { superagent: id })
+  if (member.role === 'human') throw new UserError('humanNotRoutable', { superagent: id })
   if (!superagentActive(member)) throw new UserError('superagentDisabled', { superagent: id })
   const open = host.engine.openTeams().filter(team => openTeam(team) && team.memberIds.includes(id))
   // A standing all-hands group is a last resort, never the preferred route to one specific Business Lead.
   const owned = open.find(team => team.id !== ALL_HANDS_ID && team.kind === 'group' && team.leadId === id)
   const team = owned ?? open.find(item => item.id !== ALL_HANDS_ID && !item.observerOnly)
     ?? open.find(item => item.id === ALL_HANDS_ID)
-    ?? host.engine.addTeam({ id: key('lead-team', id, String(Date.now())), name: member.name, kind: 'direct',
-      memberIds: [id], createdAt: '' })
+  // Reading teams and naming a future direct team are side-effect-free. The team is created only by `deliver`,
+  // which the caller invokes after a new accepted Decision; a replay never reaches it.
+  const teamId = team?.id ?? key('lead-team', id, String(Date.now()))
   return {
-    routing: { targetSuperagentId: id, targetSuperagentName: member.name, routedTeamId: team.id },
+    routing: { targetSuperagentId: id, targetSuperagentName: member.name, routedTeamId: teamId },
     deliver: (text, triggerId) => {
-      const message = owned ? host.engine.handOffTeam(team.id, text)
-        : host.engine.sendTeamMessage(team.id, HUMAN_ID, text, 'task', { mentions: [id], ...triggerId ? { triggerId } : {} })
+      const resolved = team ?? host.engine.addTeam({ id: teamId, name: member.name, kind: 'direct',
+        memberIds: [id], createdAt: '' })
+      const message = owned ? host.engine.handOffTeam(resolved.id, text)
+        : host.engine.sendTeamMessage(resolved.id, HUMAN_ID, text, 'task', { mentions: [id], ...triggerId ? { triggerId } : {} })
       return message.id
     },
   }
@@ -142,13 +147,18 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
         ...target ? { audit: target.routing as Record<string, unknown> } : {} })
       // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with.
       if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
+      if (decision.id === before) {
+        // Idempotent replay: read the stored routing audit and send nothing, so a second accept cannot duplicate a handoff.
+        const audit = decision.audit && typeof decision.audit === 'object' ? decision.audit as Record<string, unknown> : undefined
+        const stored = (field: string) => typeof audit?.[field] === 'string' ? audit[field] as string : undefined
+        const replayed = target ? { targetSuperagentId: stored('targetSuperagentId') ?? target.routing.targetSuperagentId,
+          routedTeamId: stored('routedTeamId') ?? target.routing.routedTeamId } : {}
+        return { decision: 'accept', reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`,
+          ticketId: decision.ticketId, ...replayed }
+      }
       const handoffId = target?.deliver(handoffText(item.title!, item.trigger_id, decision.ticketId), item.trigger_id)
       const routedTo = target ? { targetSuperagentId: target.routing.targetSuperagentId, routedTeamId: target.routing.routedTeamId,
         ...handoffId ? { handoffId } : {} } : {}
-      if (decision.id === before) {
-        return { decision: 'accept', reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`,
-          ticketId: decision.ticketId, ...routedTo }
-      }
       return { ...fromDecision(decision), triggerIds: decision.triggerIds, ...routedTo }
     }
     case 'attach': {
@@ -267,9 +277,11 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       description: 'Record the decision of an assessment, as admission describes it, after orchestrator_eval with the same trigger_id.',
       schema: z.object({ trigger_id: z.string().min(1), ...AssessmentSchema.shape }).strict(),
       execute: async ({ trigger_id, ...result }, signal) => {
+        if (result.decision !== 'accept' && result.target_superagent_id) throw new UserError('targetOnNonAccept')
+        // Validation and team naming are read-only; the handoff below is the only write, after a new accept.
         const target = result.target_superagent_id ? intakeTarget(host, result.target_superagent_id) : undefined
         const decided = await host.assessor.decide(trigger_id, AssessmentSchema.parse(result), signal, target?.routing)
-        const handoffId = decided.state === 'accept' && target
+        const handoffId = decided.state === 'accept' && decided.ticket_id && target
           ? target.deliver(handoffText(result.title, trigger_id, decided.ticket_id), trigger_id) : undefined
         return { ...routed(host, { decision: decided.state as DecisionKind, reason: decided.reason, ticketId: decided.ticket_id }),
           ...target ? { target_superagent_id: target.routing.targetSuperagentId, routed_team_id: target.routing.routedTeamId,

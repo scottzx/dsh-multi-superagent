@@ -352,6 +352,23 @@ export interface PolicyEffect {
 export type TicketEndBy = 'executor' | 'human'
 /** How a ticket ended: with its result, with its pull request merged or closed unmerged, with nothing to do, or stopped by a person. */
 export type TicketOutcome = 'completed' | 'merged' | 'closed' | 'dropped' | 'stopped'
+/** The verdict a Coach or gateway reviewer records on a delegated result. */
+export type DeliveryReviewVerdict = 'accepted' | 'changes_requested' | 'stopped'
+/**
+ * One deliberate delivery review, written by the Coach when it approves, sends back or stops a delegated result.
+ * Stored on its Ticket as an append-only record, so the review survives a ticket's end and a gateway mirror that
+ * reports only the verdict. Tickets saved before reviews existed have none.
+ */
+export interface DeliveryReview {
+  id: string
+  verdict: DeliveryReviewVerdict
+  at: string
+  /** The superagent who decided, when a Coach wrote it. */
+  reviewer?: string
+  note?: string
+  jobId?: string
+  targetId?: string
+}
 /** A question for a person; `triggerId` is the human message that raised it, whose conversation it goes back to. */
 export interface Attention { id: string; question: string; triggerId?: string }
 /** Ticket aggregate: an authorized work item with its assignments, channels, thread bindings, and inputs. */
@@ -378,6 +395,8 @@ export interface Ticket {
   follows?: Follow[]
   /** People's questions the worker answered, whose answers the main Session may send. */
   answers?: string[]
+  /** Coach delivery reviews on this Ticket, oldest first. Absent on Tickets saved before they were recorded. */
+  reviews?: DeliveryReview[]
   createdAt: string
   updatedAt: string
   /** The Triggers it was accepted from: the one that started it, and the batch its Eval held. */

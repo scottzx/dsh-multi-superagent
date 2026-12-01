@@ -19,6 +19,10 @@ export { LIFECYCLE_MODES }
 export interface ExecutionSnapshot {
   status?: ExecutionStatus | null
   review_status?: ReviewStatus | null
+  /** Optional review metadata a gateway sends beside the verdict; older gateways send none. */
+  review_note?: string | null
+  reviewed_at?: string | null
+  reviewer?: string | null
   result_revision?: string | null
   result_digest?: string | null
   pending_approval_id?: string | null
@@ -322,7 +326,11 @@ export function gatewayRun(body: unknown, fallbackJobId?: string, now = new Date
   const rawStatus = record.executionStatus ?? record.status
   const jobId = pickString(record, 'jobId', 'job_id') ?? fallbackJobId
   if (!jobId) throw new Error('a2a-gateway returned no job id')
-  const mirror = isRecord(record.delegationMirror) ? sanitizeDelegationMirror(record.delegationMirror, now, jobId) : undefined
+  const rawMirror = isRecord(record.delegationMirror) ? record.delegationMirror : undefined
+  const mirror = isRecord(rawMirror) ? sanitizeDelegationMirror(rawMirror, now, jobId) : undefined
+  const reviewNote = pickString(acceptance, 'reviewNote', 'review_note') ?? pickString(record, 'review_note', 'reviewNote') ?? (rawMirror ? pickString(rawMirror, 'review_note') : undefined)
+  const reviewedAt = pickString(acceptance, 'reviewedAt', 'reviewed_at') ?? pickString(record, 'reviewed_at', 'reviewedAt') ?? (rawMirror ? pickString(rawMirror, 'reviewed_at') : undefined)
+  const reviewer = pickString(acceptance, 'reviewer') ?? pickString(record, 'reviewer') ?? (rawMirror ? pickString(rawMirror, 'reviewer') : undefined)
   const revision = pickString(result, 'resultRevision') ?? pickString(record, 'resultRevision', 'result_revision') ?? mirror?.result_revision
   const digest = pickString(result, 'resultDigest') ?? pickString(record, 'resultDigest', 'result_digest') ?? mirror?.result_digest
   const mirrorMatches = !!mirror?.review_status && (!revision || mirror.result_revision === revision) && (!digest || mirror.result_digest === digest)
@@ -339,6 +347,9 @@ export function gatewayRun(body: unknown, fallbackJobId?: string, now = new Date
     snapshot: {
       ...toL0ExecutionStatus(rawStatus) ? { status: toL0ExecutionStatus(rawStatus) } : {},
       ...review ? { review_status: review } : {},
+      ...reviewNote ? { review_note: reviewNote } : {},
+      ...reviewedAt ? { reviewed_at: reviewedAt } : {},
+      ...reviewer ? { reviewer } : {},
       ...revision ? { result_revision: revision } : {},
       ...digest ? { result_digest: digest } : {},
       ...pickString(record, 'pendingApprovalId', 'pending_approval_id') ? { pending_approval_id: pickString(record, 'pendingApprovalId', 'pending_approval_id') } : {},
@@ -473,9 +484,18 @@ function previousAssignment(ticket: Ticket, assignmentId: string): Assignment | 
 }
 /**
  * Build the snake_case mirror. A gateway `delegationMirror` wins; its `status` is still only an L0 value.
- * A snapshot result that the mirror lacks or lags is copied on, and a review of the older result is dropped
- * (or replaced by the snapshot's review) so the stored mirror stays the latest frozen version.
+ * A snapshot result that the mirror lacks or lags is copied on. A verdict is copied whenever the gateway reports one,
+ * even when the frozen result has not moved: a real `accepted` or `changes_requested` must not disappear from the
+ * stored mirror. Only a newer result with no verdict clears the older one. Review metadata travels with the verdict.
  */
+const REVIEW_META = ['review_note', 'reviewed_at', 'reviewer'] as const
+function carryReviewMeta(mirror: DelegationMirror, snapshot: ExecutionSnapshot): void {
+  const extras = mirror as DelegationMirror & Record<string, unknown>
+  for (const field of REVIEW_META) {
+    const value = snapshot[field]
+    if (value) extras[field] = value
+  }
+}
 export function mirrorFrom(jobId: string, attemptId: string | undefined, run: GatewayRun, spec: ResolvedDelegation, now: string, previous?: DelegationMirror): DelegationMirror {
   if (run.delegationMirror) {
     const mirrored = { ...run.delegationMirror }
@@ -488,16 +508,17 @@ export function mirrorFrom(jobId: string, attemptId: string | undefined, run: Ga
     const digestMoved = !!nextDigest && mirrored.result_digest !== nextDigest
     if (revisionMoved) mirrored.result_revision = nextRevision
     if (digestMoved) mirrored.result_digest = nextDigest
-    if (revisionMoved || digestMoved) {
-      const nextReview = run.snapshot.review_status || undefined
-      if (nextReview) mirrored.review_status = nextReview
-      else delete mirrored.review_status
-    }
+    const nextReview = normalizeReview(run.snapshot.review_status)
+    const currentReview = normalizeReview(mirrored.review_status)
+    // A terminal verdict stays until a new frozen result supersedes it; a pending heartbeat never overwrites it.
+    if (nextReview && (nextReview !== 'pending' || !currentReview || currentReview === 'pending')) mirrored.review_status = nextReview
+    else if (!nextReview && (revisionMoved || digestMoved)) delete mirrored.review_status
+    carryReviewMeta(mirrored, run.snapshot)
     return mirrored
   }
   const session = run.sessionId ?? (typeof previous?.session_id === 'string' ? previous.session_id : undefined)
   const review = run.snapshot.review_status ?? undefined
-  return {
+  const fallback: DelegationMirror = {
     job_id: jobId,
     ...attemptId ?? run.attemptId ? { attempt_id: attemptId ?? run.attemptId } : {},
     ...run.a2aTaskId ? { a2a_task_id: run.a2aTaskId } : previous?.a2a_task_id ? { a2a_task_id: previous.a2a_task_id } : {},
@@ -513,6 +534,8 @@ export function mirrorFrom(jobId: string, attemptId: string | undefined, run: Ga
     ...typeof run.snapshot.pending_proposal_count === 'number' ? { pending_proposal_count: run.snapshot.pending_proposal_count } : {},
     updated_at: now,
   }
+  carryReviewMeta(fallback, run.snapshot)
+  return fallback
 }
 /** Same mirror aside from `updated_at`, which a quiet poll refreshes on every read. */
 function mirrorUnchanged(previous: DelegationMirror | undefined, next: DelegationMirror): boolean {
