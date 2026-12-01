@@ -30,6 +30,8 @@ export const AssessmentSchema = z.object({
   intent_evidence: z.string().trim().min(1).max(700).nullish().describe('For acceptance: the quotes that establish the three facts.'),
   acknowledgement: AcknowledgementSchema.nullish().describe('For acceptance: one sentence in the source language, posted as a reply to the trigger; omit only when a matched rule asks for silence.'),
   reason: z.string().min(1).max(500),
+  /** Optional Business Lead the accepted candidate is handed to. The tool validates it against the live team. */
+  target_superagent_id: z.string().optional().describe('Lead id.'),
 }).strict().refine(value => value.decision !== 'accept' || !directionAllowed(value.direction) || !value.rule_assessments.some(rule => rule.matched)
   || !!value.worktree_name, { message: 'Accepted work requires a short English worktree_name', path: ['worktree_name'] })
 
@@ -62,6 +64,10 @@ export interface AssessorHost {
   deliver(requestId: string, text: string): Promise<void>
   candidateCard(candidate: Candidate): Promise<Record<string, unknown>>
 }
+
+/** Routing facts resolved by the calling tool and recorded beside an accepted intake assessment. */
+export type IntakeRouting = { targetSuperagentId: string; targetSuperagentName?: string; routedTeamId?: string; handoffId?: string }
+  & Record<string, unknown>
 
 /** Schema for bounded context or repository read requests during an active evaluation (`orchestrator_eval_read`). */
 export const EvalReadSchema = z.object({
@@ -269,10 +275,11 @@ export class MasterAssessor implements Assessor {
       return textPage(read.resource, body, read.offset, 4000)
   }
   /** Converts the assessment into an outcome under current settings and passes it to `Engine.decide` for policy verification. */
-  async decide(triggerId: string, result: z.infer<typeof AssessmentSchema>, signal?: AbortSignal): Promise<{ state: string; ticket_id?: string; reason: string }> {
+  async decide(triggerId: string, result: z.infer<typeof AssessmentSchema>, signal?: AbortSignal, routing?: IntakeRouting): Promise<{ state: string; ticket_id?: string; reason: string }> {
     const { candidate } = this.evalFor(triggerId)
     signal?.throwIfAborted()
     let outcome: AssessmentOutcome = assessmentOutcome(result, this.host.settings(), candidate.strength)
+    if (routing) outcome = { ...outcome, audit: { ...outcome.audit, ...routing } }
     if (outcome.kind === 'accept' && outcome.acknowledgement) outcome = { ...outcome, acknowledgement: checkedImText(outcome.acknowledgement) }
     const decision = this.host.engine.decide(triggerId, { ...outcome, evalId: candidate.evalId })
     return { state: decision.kind, ...(decision.ticketId ? { ticket_id: decision.ticketId } : {}), reason: reasonText(decision.reason) }

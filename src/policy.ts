@@ -30,6 +30,8 @@ export function directionAllowed(value: unknown): value is AdmissionDirection {
 export interface Assessment {
   decision: 'accept' | 'ignore' | 'unavailable'; rule_assessments: RuleAssessment[]; direction: unknown
   title: string; scope: string; reason: string; intent_evidence?: string | null; acknowledgement?: string | null; worktree_name?: string
+  /** Optional Business Lead the accepted candidate is handed to; validated by the tool against the live team. */
+  target_superagent_id?: string
 }
 /**
  * Validate an assessment against enabled rules and convert it into an engine `AssessmentOutcome`.
@@ -46,7 +48,8 @@ export function assessmentOutcome(assessment: Assessment, settings: Pick<Setting
   }
   const matches = judged.filter(item => item.matched).map(({ rule_id, reason }) => ({ rule_id, reason }))
   const evidence = assessment.intent_evidence ? { intent_evidence: assessment.intent_evidence } : {}
-  const audit = { matches, rule_assessments: judged, direction: assessment.direction, ...evidence }
+  const routing = assessment.target_superagent_id ? { targetSuperagentId: assessment.target_superagent_id } : {}
+  const audit = { matches, rule_assessments: judged, direction: assessment.direction, ...evidence, ...routing }
   if (assessment.decision !== 'accept') return { kind: assessment.decision, reason: assessment.reason, audit }
   if (!directionAllowed(assessment.direction)) return { kind: 'ignore', audit, reason: { code: 'directionUnsettled' } }
   if (!matches.length) return { kind: 'ignore', audit, reason: { code: 'noRuleMatched' } }
@@ -65,7 +68,10 @@ const DEFAULT_RULES = [
 ]
 /** An assessment rule; its instruction may also specify PR reviewers and whether to wait for their approval. */
 export const RuleSchema = z.object({ id: RuleIdSchema, name: z.string().trim().min(1).max(LIMITS.ruleName), enabled: z.boolean(),
-  instruction: z.string().trim().min(1).max(LIMITS.ruleInstruction) }).strict()
+  instruction: z.string().trim().min(1).max(LIMITS.ruleInstruction),
+  /** Optional Business Lead to hand accepted candidates to; rules saved before this field parse unchanged. */
+  targetSuperagentId: z.string().trim().min(1).max(200).optional(),
+}).strict()
 export type Rule = z.infer<typeof RuleSchema>
 export const RoleModelSchema = z.object({ provider: z.string().trim().min(1), model: z.string().trim().min(1), reasoningEffort: z.string().trim().min(1).optional() }).strict()
 export type RoleModel = z.infer<typeof RoleModelSchema>

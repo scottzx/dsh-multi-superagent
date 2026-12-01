@@ -156,7 +156,7 @@ function Pages({ route, openTab, deploymentForm, openGroupChat }: {
       case 'trigger': return route.id !== undefined ? <ThreadPage key={route.id} id={route.id} target={route.query?.trigger} />
         : <TriggerStatus filter={route.query?.filter ?? 'subscribed'} />
       case 'eval': return <EvalStatus filter={route.query?.filter ?? 'work'} window={route.query?.window}
-        paused={!!state?.paused} />
+        track={route.query?.track ?? 'intake'} verdict={route.query?.verdict ?? 'all'} paused={!!state?.paused} />
       case 'execution': return route.id !== undefined ? <TicketPage key={route.id} id={route.id} />
         : state ? <ExecutionStatus filter={route.query?.filter ?? 'open'} state={state} reload={reload} /> : waiting
       case 'team': return <TeamPage key={route.id ?? 'list'} id={route.id} openGroup={openGroupChat} />

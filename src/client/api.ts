@@ -105,6 +105,10 @@ export const DECISION_FILTERS = ['work', 'stop', 'ignore', 'unavailable', 'all']
 export type DecisionFilter = typeof DECISION_FILTERS[number]
 export const DECISION_KINDS: Readonly<Record<DecisionFilter, string>> = { work: 'accept,reopen', stop: 'stop', ignore: 'ignore',
   unavailable: 'unavailable', all: '' }
+export const EVAL_TRACKS = ['intake', 'delivery'] as const
+export type EvalTrack = typeof EVAL_TRACKS[number]
+export const REVIEW_FILTERS = ['all', 'accepted', 'changes_requested', 'stopped'] as const
+export type ReviewFilter = typeof REVIEW_FILTERS[number]
 
 export type Call = <K extends keyof Api>(route: K, ...request: {} extends ApiRequest<K> ? [request?: ApiRequest<K>] : [request: ApiRequest<K>])
   => Promise<ApiResponse<K>>
@@ -132,6 +136,7 @@ export type ThreadRow = ApiResponse<'GET threads'>['items'][number]
 export type ThreadPageView = ApiResponse<'GET threads/:key'>
 export type TriggerRow = ThreadPageView['timeline'][number]
 export type DecisionRow = ApiResponse<'GET decisions'>['items'][number]
+export type ReviewRow = ApiResponse<'GET reviews'>['items'][number]
 export type Problem = ApiResponse<'GET overview'>['problems'][number]
 export type DroppedReply = SourceStatusRow['dropped'][number]
 export type SearchView = ApiResponse<'GET search'>
@@ -142,3 +147,4 @@ export type PromptsView = ApiResponse<'GET prompts'>
 export type PromptConfig = PromptsView['defaults']
 export type ThreadFacts = TicketRow['threads'][number]
 export type Actor = TriggerRow['actor']
+export type SuperagentRow = ApiResponse<'GET superagents'>['superagents'][number]

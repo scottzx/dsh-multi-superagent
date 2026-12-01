@@ -2,10 +2,10 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
-import { UserError, followupOwners, key, reasonText, type Decision, type DecisionKind, type EngineForLead, type EngineForMainSession, type EngineForPeople, type Superagent }
+import { ALL_HANDS_ID, HUMAN_ID, UserError, followupOwners, key, openTeam, reasonText, superagentActive, type Decision, type DecisionKind, type EngineForLead, type EngineForMainSession, type EngineForPeople, type EngineForSpecialist, type Superagent }
   from '../../core/index.ts'
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
-import { AssessmentSchema, EvalReadSchema, WorktreeNameSchema, type MasterAssessor } from '../assessment.ts'
+import { AssessmentSchema, EvalReadSchema, WorktreeNameSchema, type IntakeRouting, type MasterAssessor } from '../assessment.ts'
 import { ticketCard } from '../cards.ts'
 import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
@@ -21,6 +21,7 @@ const RoutingNoteSchema = z.string().trim()
 export interface MainToolsHost {
   readonly context: Context
   readonly engine: Pick<EngineForMainSession, 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'> & EngineForPeople & EngineForLead
+    & Pick<EngineForSpecialist, 'sendTeamMessage'>
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'replyStatus' | 'settings' | 'team'>
   /** The superagent identity of the main Session, which is the team's lead. */
   readonly leadId: string
@@ -45,6 +46,39 @@ function routed(host: MainToolsHost, result: { decision?: DecisionKind; reason: 
     ...(ticket ? { ticket: ticketCard(ticket) } : {}) }
 }
 const fromDecision = (decision: Decision) => ({ decision: decision.kind, reason: reasonText(decision.reason), ticketId: decision.ticketId })
+
+/** A validated Business Lead and the open group through which the request wakes it. */
+interface IntakeTarget {
+  routing: IntakeRouting
+  /** Deliver the handoff; a group this lead owns gets Bob's notice, any other group gets a mention. */
+  deliver(text: string, triggerId?: string): string
+}
+/** Validates an optional intake target, then selects the lead's own group, another open group, or a fresh direct conversation. */
+function intakeTarget(host: MainToolsHost, id: string): IntakeTarget {
+  const member = host.engine.superagent(id)
+  if (!member || member.role === 'human') throw new UserError('unknownSuperagent', { superagent: id })
+  if (!superagentActive(member)) throw new UserError('superagentDisabled', { superagent: id })
+  const open = host.engine.openTeams().filter(team => openTeam(team) && team.memberIds.includes(id))
+  // A standing all-hands group is a last resort, never the preferred route to one specific Business Lead.
+  const owned = open.find(team => team.id !== ALL_HANDS_ID && team.kind === 'group' && team.leadId === id)
+  const team = owned ?? open.find(item => item.id !== ALL_HANDS_ID && !item.observerOnly)
+    ?? open.find(item => item.id === ALL_HANDS_ID)
+    ?? host.engine.addTeam({ id: key('lead-team', id, String(Date.now())), name: member.name, kind: 'direct',
+      memberIds: [id], createdAt: '' })
+  return {
+    routing: { targetSuperagentId: id, targetSuperagentName: member.name, routedTeamId: team.id },
+    deliver: (text, triggerId) => {
+      const message = owned ? host.engine.handOffTeam(team.id, text)
+        : host.engine.sendTeamMessage(team.id, HUMAN_ID, text, 'task', { mentions: [id], ...triggerId ? { triggerId } : {} })
+      return message.id
+    },
+  }
+}
+/** A short, model-independent handoff line that names the candidate and the Ticket it created, when there is one. */
+function handoffText(title: string, triggerId: string, ticketId?: string): string {
+  return [`Intake handoff: ${title}`, `trigger_id: ${triggerId}`, ...ticketId ? [`ticket_id: ${ticketId}`] : []].join('\n').slice(0, 4000)
+}
+
 /**
  * One routing decision of `orchestrator_route`. The schema holds only its shape: each kind's fields are checked as its item
  * runs (`FIELDS`), so an item that lacks one, or whose value breaks a limit, is refused alone.
@@ -58,6 +92,7 @@ const RouteItemSchema = z.object({
   acknowledgement: z.string().nullish().describe(`accept: one brief sentence of at most ${IM_WORDS} words naming the concrete change and intended result in the source language. It is posted as a reply to the original source on acceptance, so do not quote the source; quote an earlier proposal briefly only when the trigger merely confirms it and the sentence does not already state it. No generic I will handle it.`),
   note: z.string().nullish().describe(`accept and attach: ${RoutingNoteSchema.description ?? ''}`),
   reason: z.string().nullish().describe('ignore and stop: why, at most 500 characters; an ignore needs it.'),
+  target_superagent_id: z.string().optional().describe('Lead id.'),
 }).strict()
 type RouteItem = z.infer<typeof RouteItemSchema>
 type Kind = RouteItem['kind']
@@ -70,6 +105,7 @@ const FIELDS: Record<Field, { check: z.ZodType; reads: readonly Kind[]; needs: r
   acknowledgement: { check: AcknowledgementSchema, reads: ['accept'], needs: ['accept'] },
   note: { check: RoutingNoteSchema, reads: ['accept', 'attach'], needs: [] },
   reason: { check: z.string().max(500), reads: ['ignore', 'stop'], needs: ['ignore'] },
+  target_superagent_id: { check: z.string().trim().min(1).max(200), reads: ['accept'], needs: [] },
 }
 /** Why an item cannot run: a field its kind needs is missing, or one it reads breaks its limit. */
 function invalid(item: RouteItem): string | undefined {
@@ -85,7 +121,8 @@ function invalid(item: RouteItem): string | undefined {
   }
   return undefined
 }
-type Routed = { decision?: DecisionKind; reason: string; ticketId?: string | undefined; triggerIds?: readonly string[] }
+type Routed = { decision?: DecisionKind; reason: string; ticketId?: string | undefined; triggerIds?: readonly string[]
+  targetSuperagentId?: string; routedTeamId?: string; handoffId?: string }
 /**
  * Carry out one routing decision as its Engine command, in a transaction of its own. `decided` holds the Triggers that this
  * call's earlier items decided, with their batches.
@@ -99,14 +136,20 @@ function route(host: MainToolsHost, item: RouteItem, decided: ReadonlyMap<string
   switch (item.kind) {
     case 'accept': {
       const before = host.store.triggers.disposition(item.trigger_id)?.decisionId
+      const target = item.target_superagent_id ? intakeTarget(host, item.target_superagent_id) : undefined
       const decision = host.engine.decide(item.trigger_id, { kind: 'accept', title: item.title!, scope: item.title!, reason: { code: 'explicitRouted' },
-        acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note })
+        acknowledgement: item.acknowledgement!, name: item.worktree_name!, ...note,
+        ...target ? { audit: target.routing as Record<string, unknown> } : {} })
       // A Decision that created no ticket is the item's refusal; one that existed before keeps what it was accepted with.
       if (decision.kind !== 'accept' || !decision.ticketId) return { refused: `Ticket was not created: ${reasonText(decision.reason)}` }
+      const handoffId = target?.deliver(handoffText(item.title!, item.trigger_id, decision.ticketId), item.trigger_id)
+      const routedTo = target ? { targetSuperagentId: target.routing.targetSuperagentId, routedTeamId: target.routing.routedTeamId,
+        ...handoffId ? { handoffId } : {} } : {}
       if (decision.id === before) {
-        return { decision: 'accept', reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`, ticketId: decision.ticketId }
+        return { decision: 'accept', reason: `Already accepted as ${decision.ticketId}; title and acknowledgement unchanged`,
+          ticketId: decision.ticketId, ...routedTo }
       }
-      return { ...fromDecision(decision), triggerIds: decision.triggerIds }
+      return { ...fromDecision(decision), triggerIds: decision.triggerIds, ...routedTo }
     }
     case 'attach': {
       const ticket = host.quietly(() => host.engine.attach(item.ticket_id!, item.trigger_id, item.note ?? undefined))
@@ -144,7 +187,10 @@ function routeTool(host: MainToolsHost): Tool {
           for (const id of result.triggerIds ?? []) if (!decided.has(id)) decided.set(id, item.trigger_id)
           const ticket = result.ticketId ? host.store.tickets.get(result.ticketId) : undefined
           return { ...head, ...(result.decision ? { decision: result.decision } : {}), reason: result.reason,
-            ...(ticket ? { ticket: ticketCard(ticket) } : {}) }
+            ...(ticket ? { ticket: ticketCard(ticket) } : {}),
+            ...(result.targetSuperagentId ? { target_superagent_id: result.targetSuperagentId } : {}),
+            ...(result.routedTeamId ? { routed_team_id: result.routedTeamId } : {}),
+            ...(result.handoffId ? { handoff_id: result.handoffId } : {}) }
         } catch (error) {
           if (error instanceof UserError) return { ...head, refused: error.message }
           host.context.logger.warn('dsh-superagent could not route trigger %s: %s', item.trigger_id, String(error))
@@ -221,8 +267,13 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       description: 'Record the decision of an assessment, as admission describes it, after orchestrator_eval with the same trigger_id.',
       schema: z.object({ trigger_id: z.string().min(1), ...AssessmentSchema.shape }).strict(),
       execute: async ({ trigger_id, ...result }, signal) => {
-        const decided = await host.assessor.decide(trigger_id, AssessmentSchema.parse(result), signal)
-        return routed(host, { decision: decided.state as DecisionKind, reason: decided.reason, ticketId: decided.ticket_id })
+        const target = result.target_superagent_id ? intakeTarget(host, result.target_superagent_id) : undefined
+        const decided = await host.assessor.decide(trigger_id, AssessmentSchema.parse(result), signal, target?.routing)
+        const handoffId = decided.state === 'accept' && target
+          ? target.deliver(handoffText(result.title, trigger_id, decided.ticket_id), trigger_id) : undefined
+        return { ...routed(host, { decision: decided.state as DecisionKind, reason: decided.reason, ticketId: decided.ticket_id }),
+          ...target ? { target_superagent_id: target.routing.targetSuperagentId, routed_team_id: target.routing.routedTeamId,
+            ...handoffId ? { handoff_id: handoffId } : {} } : {} }
       },
     }),
     tool({

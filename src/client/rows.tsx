@@ -1,6 +1,6 @@
 /** Shared list rows for Tickets, Threads, and Decisions, plus Source fact chips and automated-message run folding. */
 import { useState } from 'react'
-import type { DecisionRow, ThreadFacts, ThreadRow, TicketRow } from './api.ts'
+import type { DecisionRow, ReviewRow, ThreadFacts, ThreadRow, TicketRow } from './api.ts'
 import { Icon, Tag } from './controls.tsx'
 import { decisionMark, threadMark, ticketMark } from './marks.ts'
 import { usePanel } from './provider.tsx'
@@ -112,7 +112,39 @@ export function DecisionLine({ decision }: { decision: DecisionRow }) {
       <div className="dt-row-meta dt-line">
         {reason && <span className="dt-line-text">{reason}</span>}
         {matched.length > 0 && <LabelValue label={t('ruleLabel')} value={matched.join(t('listSeparator'))} />}
+        {decision.targetSuperagentName && <Tag tone="info" title={decision.targetSuperagentId}>
+          {t('decisionRoutedTo', { name: decision.targetSuperagentName })}</Tag>}
+        {decision.routedTeamId && <button type="button" className="dt-textlink"
+          onClick={() => navigate({ page: 'team', id: decision.routedTeamId! })}>{t('decisionRoutedTeam')}</button>}
         <When at={decision.at} />
+      </div>
+    </div>
+  </li>
+}
+
+/** One delivery review: verdict, the Ticket it concerns, the answerable Business Lead, A2A ids, note and its destination. */
+export function ReviewLine({ review }: { review: ReviewRow }) {
+  const { t, navigate } = usePanel()
+  const tone = review.verdict === 'accepted' ? 'success' : review.verdict === 'stopped' ? 'danger' : 'warning'
+  const open = () => { if (review.ticketId) navigate({ page: 'execution', id: review.ticketId }) }
+  const noteLine = review.reviewer ? `${review.reviewer}: ${review.note ?? ''}` : review.note
+  return <li className="dt-row dt-link dt-ticket">
+    <div className="dt-ticket-stage"><Tag tone={tone}>{t(`reviewVerdict.${review.verdict}`)}</Tag></div>
+    <div className="dt-ticket-body">
+      <div className="dt-row-title"><button type="button" className="dt-open" title={review.ticketTitle} onClick={open}>
+        {review.ticketSummary || review.ticketTitle}</button></div>
+      {noteLine && <div className="dt-row-quote dt-line" title={review.note}>{noteLine.length > 160 ? `${noteLine.slice(0, 159)}…` : noteLine}</div>}
+      <div className="dt-row-meta dt-line">
+        {review.superagentName && <Tag tone="info" title={review.superagentId}>{t('reviewOwner', { name: review.superagentName })}</Tag>}
+        <LabelValue label={t('term.executor')} value={review.executor ?? t('empty')} />
+        {review.targetId && <LabelValue label={t('sidebarTarget')} value={review.targetId} />}
+        {review.jobId && <LabelValue label={t('sidebarJob')} value={review.jobId} />}
+        <When at={review.at} />
+      </div>
+      <div className="dt-ticket-actions">
+        {review.workbenchUrl ? <a className="dt-action-link" href={review.workbenchUrl} target="_blank" rel="noopener noreferrer"
+          title={t('a2aOpenWorkbench')}><Icon name="external" size={12} />{t('a2aOpenWorkbench')}</a>
+          : <button type="button" className="dt-textlink" onClick={open}><Icon name="chevron-right" size={12} />{t('details')}</button>}
       </div>
     </div>
   </li>

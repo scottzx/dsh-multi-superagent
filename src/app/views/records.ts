@@ -269,6 +269,10 @@ const AuditSchema = z.object({
   matches: z.array(z.object({ rule_id: z.string(), reason: z.string() })).optional().catch(undefined),
   direction: z.object({ implementation_requested: z.boolean(), target_basis: z.string(), requires_design_decision: z.boolean(),
     evidence: z.string() }).optional().catch(undefined),
+  /** Optional intake handoff to a Business Lead, in a group the panel can open. */
+  targetSuperagentId: z.string().optional().catch(undefined),
+  targetSuperagentName: z.string().optional().catch(undefined),
+  routedTeamId: z.string().optional().catch(undefined),
 }).catch({})
 /** Decision kind, or `wouldAccept` for an ignore decision that observe mode would have accepted. */
 export type DecisionOutcome = DecisionKind | 'wouldAccept'
@@ -285,6 +289,9 @@ export function decisionView(view: Snapshot, decision: Decision) {
     strength: decision.strength, ticketId: decision.ticketId, triggerIds: decision.triggerIds, thread: decision.threadKey,
     rules: judged.map(rule => ({ ...view.rule(rule.rule_id), matched: rule.matched, reason: rule.reason })),
     ...audit.direction ? { direction: audit.direction } : {},
+    ...audit.targetSuperagentId ? { targetSuperagentId: audit.targetSuperagentId } : {},
+    ...audit.targetSuperagentName ? { targetSuperagentName: audit.targetSuperagentName } : {},
+    ...audit.routedTeamId ? { routedTeamId: audit.routedTeamId } : {},
     ...thread ? { threadTitle: threadTitle(store, thread) } : {}, preview: texts.join(' / '),
     ticketTitle: decision.ticketId ? store.tickets.get(decision.ticketId)?.title : undefined }
 }

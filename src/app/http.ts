@@ -29,6 +29,7 @@ import { settingsView } from './views/settings.ts'
 import { sourcesStatus, type SetupState } from './views/sources.ts'
 import { decisionList, search, threadDetail, threadList } from './views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from './views/tickets.ts'
+import { reviewList } from './views/reviews.ts'
 import { AGENTS_MD_LIMIT } from './profiles.ts'
 import type { Profiles } from './profiles.ts'
 import { AgentsMdConflict } from './profiles.ts'
@@ -173,6 +174,8 @@ const ThreadsQuery = z.object({ filter: z.enum(THREAD_FILTERS).catch('subscribed
 const ThreadQuery = z.object({ limit: limit(50, 100), before: z.string().optional(), around: z.string().optional() })
 const DecisionsQuery = z.object({ kind: z.string().default(''), window: z.literal('24h').optional().catch(undefined), offset,
   limit: limit(30, 200) })
+const ReviewsQuery = z.object({ verdict: z.enum(['all', 'accepted', 'changes_requested', 'stopped']).catch('all'),
+  window: z.literal('24h').optional().catch(undefined), offset, limit: limit(30, 200) })
 const count = z.coerce.number().int().nonnegative()
 const PromptsQuery = z.object({ revision: count.optional(), offset: count.default(0) })
 const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-9-]*$/)])
@@ -216,6 +219,10 @@ function routes(runtime: HttpHost): Routes {
       return decisionList(views(runtime), kind.split(',').filter(Boolean), offset, limit, since)
     },
     'POST decisions/:id/dismiss': ({ params }) => { runtime.engine.dismiss(params.id); return { dismissed: true } },
+    'GET reviews': ({ query }) => {
+      const { verdict, window, offset, limit } = ReviewsQuery.parse(query)
+      return reviewList(views(runtime), verdict, window, offset, limit)
+    },
     'GET tickets': ({ query }) => {
       const { state, offset, limit } = TicketsQuery.parse(query)
       return ticketList(views(runtime), state, offset, limit)

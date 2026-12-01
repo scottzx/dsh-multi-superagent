@@ -103,7 +103,8 @@ export function environmentSection(config: PromptConfig, variables: Variable[] |
  */
 export function policySection(settings: Settings, config: PromptConfig = defaultPrompts()): { key: string; text: string } {
   const line = (text: string) => text.replace(/\s*\n\s*/g, ' ')
-  const rules = settings.policy.rules.filter(rule => rule.enabled).map(({ id, name, instruction }) => `- ${line(name)} (${id}): ${line(instruction)}`)
+  const rules = settings.policy.rules.filter(rule => rule.enabled).map(({ id, name, instruction, targetSuperagentId }) =>
+    `- ${line(name)} (${id}): ${line(instruction)}${targetSuperagentId ? ` (route -> ${line(targetSuperagentId)})` : ''}`)
   const part = rules.length ? 'runtime/policy' : 'runtime/policy/none'
   return { key: part, text: fill(builtIn(config, part), { version: policyVersion(settings), mode: settings.eval.mode, rules: rules.join('\n') }) }
 }

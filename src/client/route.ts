@@ -1,7 +1,7 @@
 /** Typed panel routes, route parser, and sessionStorage location history. */
 import { THREAD_FILTERS, TICKET_FILTERS, type ThreadFilter, type TicketFilter } from '../app/api.ts'
 import type { SetupPlace } from '../setup.ts'
-import { DECISION_FILTERS, type DecisionFilter } from './api.ts'
+import { DECISION_FILTERS, EVAL_TRACKS, REVIEW_FILTERS, type DecisionFilter, type EvalTrack, type ReviewFilter } from './api.ts'
 import type { T } from './text.ts'
 
 export const TABS = ['overview', 'source', 'trigger', 'eval', 'execution', 'team', 'settings'] as const
@@ -11,7 +11,7 @@ export type SettingsGroup = typeof SETTINGS_GROUPS[number]
 export type Route = { page: 'overview' | 'source'; id?: undefined; query?: undefined }
   | { page: 'trigger'; id?: undefined; query?: { filter?: ThreadFilter } }
   | { page: 'trigger'; id: string; query?: { trigger?: string } }
-  | { page: 'eval'; id?: undefined; query?: { filter?: DecisionFilter; window?: '24h' } }
+  | { page: 'eval'; id?: undefined; query?: { filter?: DecisionFilter; window?: '24h'; track?: EvalTrack; verdict?: ReviewFilter } }
   | { page: 'execution'; id?: undefined; query?: { filter?: TicketFilter } }
   | { page: 'execution'; id: string; query?: undefined }
   | { page: 'team'; id?: undefined; query?: undefined }
@@ -40,7 +40,8 @@ export function parseRoute(value: unknown): Route | undefined {
     case 'trigger': return record ? { page, id: record, query: compact({ trigger: text('trigger') }) }
       : { page, query: compact({ filter: pick(THREAD_FILTERS, query?.filter) }) }
     case 'eval': return { page, query: compact({ filter: pick(DECISION_FILTERS, query?.filter),
-      window: query?.window === '24h' ? '24h' as const : undefined }) }
+      window: query?.window === '24h' ? '24h' as const : undefined, track: pick(EVAL_TRACKS, query?.track),
+      verdict: pick(REVIEW_FILTERS, query?.verdict) }) }
     case 'execution': return record ? { page, id: record } : { page, query: compact({ filter: pick(TICKET_FILTERS, query?.filter) }) }
     case 'team': return record ? { page, id: record } : { page }
     case 'settings': return { page, query: { group: pick(SETTINGS_GROUPS, query?.group) ?? 'source',

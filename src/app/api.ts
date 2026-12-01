@@ -10,6 +10,7 @@ import type { DecisionListView, SearchView, ThreadDetailView, ThreadListView } f
 import type { ProfileView, AgentsMdWrite } from './profiles.ts'
 import type { DirectMessagesView, TeamDetailView, TeamListView, TeamMessagesView } from './views/teams.ts'
 import type { TicketListView } from './views/tickets.ts'
+import type { ReviewListView, ReviewVerdict } from './views/reviews.ts'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
@@ -31,6 +32,7 @@ export interface Api {
   'POST threads/:key/unsubscribe': { response: { removed: boolean; thread: string; context_delivery: Delivery } }
   'POST triggers/:id/requeue': { response: { queued: boolean } }
   'GET decisions': { query?: Paged & { kind?: string; window?: '24h' }; response: DecisionListView }
+  'GET reviews': { query?: Paged & { verdict?: 'all' | ReviewVerdict; window?: '24h' }; response: ReviewListView }
   'POST decisions/:id/dismiss': { response: { dismissed: true } }
   'GET tickets': { query?: Paged & { state?: TicketFilter }; response: TicketListView }
   'GET tickets/:id': { response: TicketPageView }

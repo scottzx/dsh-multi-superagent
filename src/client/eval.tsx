@@ -3,45 +3,70 @@ import { useState } from 'react'
 import { ADMISSION_DEFAULTS, ADMISSION_OPTIONS, type Admission, type AdmissionCell } from '../admission.ts'
 import type { AdmissionRowView } from '../sources/kind.ts'
 import { LIMITS } from '../limits.ts'
-import { DECISION_FILTERS, DECISION_KINDS, usePoll, type DecisionFilter, type Settings, type SourceView } from './api.ts'
+import { DECISION_FILTERS, DECISION_KINDS, EVAL_TRACKS, REVIEW_FILTERS, usePoll, type DecisionFilter, type EvalTrack,
+  type ReviewFilter, type Settings, type SourceView, type SuperagentRow } from './api.ts'
 import { Button, DisclosureRow, Icon, InfoTip, Input, Pill, SegmentedControl, Switch } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
 import { useAction, usePanel } from './provider.tsx'
-import { DecisionLine } from './rows.tsx'
+import { DecisionLine, ReviewLine } from './rows.tsx'
 import { ConfigHistory, Field, Fields, ModelField, SourceField, numberOf, useBlockDraft, useSettings } from './settings-kit.tsx'
 import { localized, valueLabel, when } from './text.ts'
 import { Hint, LabelValue, LoadMore, LoadState, Section, StatusHead } from './widgets.tsx'
 
-export function EvalStatus({ filter, window, paused }: { filter: DecisionFilter; window: '24h' | undefined; paused: boolean }) {
+export function EvalStatus({ filter, window, paused, track, verdict }: {
+  filter: DecisionFilter; window: '24h' | undefined; paused: boolean; track: EvalTrack; verdict: ReviewFilter
+}) {
   const { t, call, navigate } = usePanel()
   const [limit, setLimit] = useState(30)
-  const { data, error } = usePoll(() => call('GET decisions', { query: { limit, kind: DECISION_KINDS[filter],
-    ...window ? { window } : {} } }), [filter, limit, window])
-  const show = (key: DecisionFilter, last24h: boolean) => navigate({ page: 'eval', query: { ...key === 'work' ? {} : { filter: key },
-    ...last24h ? { window: '24h' } : {} } }, true)
+  const intake = track !== 'delivery'
+  const decisionPoll = usePoll(() => call('GET decisions', { query: { limit, kind: DECISION_KINDS[filter],
+    ...window ? { window } : {} } }), [filter, limit, window, intake])
+  const reviewPoll = usePoll(() => call('GET reviews', { query: { verdict, ...window ? { window } : {}, limit } }),
+    [verdict, window, limit, intake])
+  const showIntake = (key: DecisionFilter, last24h: boolean) => navigate({ page: 'eval', query: {
+    ...key === 'work' ? {} : { filter: key }, ...last24h ? { window: '24h' as const } : {},
+    ...intake ? {} : { track: 'intake' as const } } }, true)
+  const showDelivery = (key: ReviewFilter, last24h: boolean) => navigate({ page: 'eval', query: {
+    track: 'delivery' as const, ...key === 'all' ? {} : { verdict: key },
+    ...last24h ? { window: '24h' as const } : {} } }, true)
   return <>
     <StatusHead title={t('statusTitle.eval')} hint={t('evalStatusIntro')} settings="eval" />
     {paused && <p className="dt-banner">
       {t('evalRecordsPaused')} <button type="button" className="dt-textlink"
         onClick={() => navigate({ page: 'execution' })}>{t('resumeWhere')}</button>
     </p>}
+    <SegmentedControl className="dt-segmented" label={t('evalTrackLabel')} value={track}
+      onChange={next => next === 'intake' ? showIntake(filter, !!window) : showDelivery(verdict, !!window)}
+      options={EVAL_TRACKS.map(key => ({ value: key, label: t(`evalTrack.${key}`) }))} />
     <div className="dt-filters">
-      {DECISION_FILTERS.map(key => <Pill key={key} active={filter === key} onClick={() => { setLimit(30); show(key, !!window) }}>
+      {intake ? DECISION_FILTERS.map(key => <Pill key={key} active={filter === key} onClick={() => { setLimit(30); showIntake(key, !!window) }}>
         {t(`decisionFilter.${key}`)}
+      </Pill>) : REVIEW_FILTERS.map(key => <Pill key={key} active={verdict === key} onClick={() => { setLimit(30); showDelivery(key, !!window) }}>
+        {t(`reviewFilter.${key}`)}
       </Pill>)}
-      {window && <><span className="dt-filter-gap" /><Pill active onClick={() => show(filter, false)}>{t('lastDayOnly')}</Pill></>}
+      {window && <><span className="dt-filter-gap" /><Pill active
+        onClick={() => intake ? showIntake(filter, false) : showDelivery(verdict, false)}>
+        {intake ? t('lastDayOnly') : t('reviewLastDayOnly')}</Pill></>}
     </div>
-    <LoadState error={error} loading={!data} />
-    {data && (data.items.length ? <ul className="dt-list">{data.items.map(decision => <DecisionLine key={decision.id}
-      decision={decision} />)}</ul> : <div className="dt-empty-guidance"><Hint>{t('decisionsNone')}</Hint>
-      <Hint>{t('decisionsNoneHint')}</Hint></div>)}
-    {data?.next_offset != null && <LoadMore onMore={() => setLimit(limit + 30)} />}
+    {intake ? <>
+      <LoadState error={decisionPoll.error} loading={!decisionPoll.data} />
+      {decisionPoll.data && (decisionPoll.data.items.length ? <ul className="dt-list">{decisionPoll.data.items.map(decision => <DecisionLine key={decision.id}
+        decision={decision} />)}</ul> : <div className="dt-empty-guidance"><Hint>{t('decisionsNone')}</Hint>
+        <Hint>{t('decisionsNoneHint')}</Hint></div>)}
+      {decisionPoll.data?.next_offset != null && <LoadMore onMore={() => setLimit(limit + 30)} />}
+    </> : <>
+      <LoadState error={reviewPoll.error} loading={!reviewPoll.data} />
+      {reviewPoll.data && (reviewPoll.data.items.length ? <ul className="dt-list">{reviewPoll.data.items.map(review => <ReviewLine
+        key={review.id} review={review} />)}</ul> : <div className="dt-empty-guidance"><Hint>{t('reviewsNone')}</Hint>
+        <Hint>{t('reviewsNoneHint')}</Hint></div>)}
+      {reviewPoll.data?.next_offset != null && <LoadMore onMore={() => setLimit(limit + 30)} />}
+    </>}
   </>
 }
 
 type Rule = Settings['policy']['rules'][number]
-function RuleRow({ rule, expanded, onToggle, onChange, onDuplicate, onRemove }: {
-  rule: Rule; expanded: boolean; onToggle: () => void; onChange: (rule: Rule) => void; onDuplicate: () => void; onRemove: () => void
+function RuleRow({ rule, leads, expanded, onToggle, onChange, onDuplicate, onRemove }: {
+  rule: Rule; leads: SuperagentRow[]; expanded: boolean; onToggle: () => void; onChange: (rule: Rule) => void; onDuplicate: () => void; onRemove: () => void
 }) {
   const { t } = usePanel()
   const name = rule.name.trim() || t('newRule')
@@ -56,6 +81,13 @@ function RuleRow({ rule, expanded, onToggle, onChange, onDuplicate, onRemove }: 
           <textarea className="dt-textarea" rows={4} required maxLength={LIMITS.ruleInstruction} value={rule.instruction}
             placeholder={t('ruleInstructionPlaceholder')}
             onChange={event => onChange({ ...rule, instruction: event.target.value })} />
+        </Field>
+        <Field label={t('ruleTargetSuperagent')} hint={t('ruleTargetSuperagentHint')}>
+          <select className="dt-select" value={rule.targetSuperagentId ?? ''}
+            onChange={event => onChange({ ...rule, targetSuperagentId: event.target.value || undefined })}>
+            <option value="">{t('ruleTargetSuperagentNone')}</option>
+            {leads.map(agent => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+          </select>
         </Field>
         <div className="dt-actions">
           <Button variant="ghost" size="sm" icon={<Icon name="copy" />} onClick={onDuplicate}>{t('duplicate')}</Button>
@@ -135,8 +167,10 @@ function AdmissionTable({ rows, labels, table, explicit, onChange }: {
 }
 
 function PolicyBlock() {
-  const { t } = usePanel()
+  const { t, call } = usePanel()
   const { settings: { blocks, sources, policyVersion }, reload } = useSettings()
+  const { data: superagents } = usePoll(() => call('GET superagents'), [])
+  const leads = (superagents?.superagents ?? []).filter(agent => agent.role !== 'human' && !agent.disabled)
   const draft = useBlockDraft('policy', blocks.policy.value, blocks.policy.revision)
   const policy = draft.value
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
@@ -164,7 +198,7 @@ function PolicyBlock() {
       </p>
       <Section title={t('rules')} hint={t('rulesHint')} action={<Button variant="ghost" size="sm" icon={<Icon name="plus" />}
         onClick={add}>{t('addRule')}</Button>}>
-        {policy.rules.length ? <ul className="dt-rules">{policy.rules.map((rule, index) => <RuleRow key={rule.id} rule={rule}
+        {policy.rules.length ? <ul className="dt-rules">{policy.rules.map((rule, index) => <RuleRow key={rule.id} rule={rule} leads={leads}
           expanded={expanded.has(rule.id)}
           onToggle={() => toggle(rule.id)} onChange={next => edit({ rules: policy.rules.map((item, position) => position === index ? next
             : item) })}
