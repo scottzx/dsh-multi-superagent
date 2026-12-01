@@ -7,6 +7,7 @@ import { bindScopeParent } from '@deepseek-ai/dsh-scope'
 import { clashesWithCompanion, companionPrompt, companionSessionId, ensureCompanionSession, pmOfCompanionSession } from '../src/app/companion.ts'
 import { COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, EXEMPLAR_CAPTURE_TOOL, EXEMPLARS_TOOL, TARGETS_TOOL } from '../src/app/tools/coach.ts'
 import { Sessions, type SessionsHost } from '../src/app/sessions.ts'
+import { builtInParts, defaultPrompts } from '../src/app/prompts.ts'
 import { Store } from '../src/app/store.ts'
 import { superagentList } from '../src/app/views/teams.ts'
 import { ALL_HANDS_ID, Engine, MemoryRepositories, UserError, type Assessor, type Executor, type OutboundMessage, type Policy, type Ticket } from '../src/core/index.ts'
@@ -64,6 +65,7 @@ describe('companion session guard', () => {
     const allows = new Map<string, string[]>()
     const agents = new Map<string, { id: string; status: string; ctx: Context; session: { id: string; snapshotEvents: () => [] } }>()
     const known = ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'skill', 'bash', 'write', 'edit', 'pwsh']
+    const sections = new Map<string, (context: object) => string>()
     const ctx = new Context()
     const workingDirectory = workingDirectoryFake()
     const controller = {
@@ -79,7 +81,10 @@ describe('companion session guard', () => {
           guard: (check: (execution: { name: string }) => string | undefined) => { guards.set(sessionId, check); return () => {} },
           register: () => () => {},
         })
-        agentCtx.reflect.provide('systemPrompt', { section: () => () => {} })
+        agentCtx.reflect.provide('systemPrompt', { section: (spec: { name: string; text: (context: object) => string }) => {
+          sections.set(spec.name, spec.text)
+          return () => {}
+        } })
         const session = { id: sessionId, snapshotEvents: () => [] as [] }
         const agent = { id: sessionId, status: 'idle', ctx: agentCtx, session }
         bindScopeParent(agent, preset)
@@ -92,19 +97,25 @@ describe('companion session guard', () => {
     ctx.reflect.provide('workspaceRegistry', { create: async (cwd: string) => ({ id: cwd }) })
     ctx.reflect.provide('permissionPresets', { set: (session: { id: string }, preset: string) => { presets.push({ id: session.id, preset }) } })
     const pm = { id: 'pm', name: 'PM', role: 'specialist' as const, companionRoleId: 'norms', createdAt: '' }
+    let config = defaultPrompts()
     const host = {
       context: ctx,
       workingDirectory,
       store: { tickets: { get: () => undefined, list: () => [] }, settings: () => ({ eval: { model: null }, executor: { model: null } }),
         team: { superagents: { get: (id: string) => id === 'pm' ? pm : undefined }, teams: { list: () => [] }, tasks: { list: () => [] } },
         get: () => undefined, set: () => {}, keys: () => [] },
-      prompts: { current: () => { throw new Error('unused') }, version: () => { throw new Error('unused') }, compose: () => '', skills: () => [] },
+      prompts: { current: () => ({ revision: 1, config }), version: () => { throw new Error('unused') }, compose: () => '', skills: () => [] },
       effects: { enqueue: () => {}, handle: () => {}, idle: async () => {}, pending: () => false },
       health: { get: () => undefined, set: () => {}, release: () => {} },
       masterId: 'master', lifetime: new AbortController().signal, closing: () => false, environment: () => [], tools: () => [],
     } as unknown as SessionsHost
     const sessions = new Sessions(host)
     await sessions.ensure('superagent-companion-pm', '/state/superagents/pm', 'PM companion', 'companion')
+    const section = sections.get('dsh-superagent-companion')!
+    expect(section({})).toBe(companionPrompt(pm))
+    // The section is read at each model request: a saved `runtime/companion` override reaches the next turn.
+    config = { ...defaultPrompts(), overrides: { 'runtime/companion': { text: '{who} advises without editing.' } } }
+    expect(section({})).toBe('PM (pm) advises without editing.')
     expect(presets).toEqual([])
     expect(allows.get('superagent-companion-pm')).toEqual(['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'skill'])
     const guard = guards.get('superagent-companion-pm')!
@@ -124,6 +135,7 @@ describe('companion session guard', () => {
       'superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent', 'superagent_team_propose',
       'superagent_team_dispatch', ...COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, TARGETS_TOOL, EXEMPLAR_CAPTURE_TOOL, EXEMPLARS_TOOL]
     const known = [...orchestration, 'read', 'grep', 'glob', 'bash', 'write', 'edit', 'web_search', 'web_fetch']
+    let registrations = 0
     const ctx = new Context()
     const workingDirectory = workingDirectoryFake()
     const controller = {
@@ -140,7 +152,7 @@ describe('companion session guard', () => {
           register: () => () => {},
         })
         agentCtx.reflect.provide('systemPrompt', { section: (spec: { text: (context: object) => string }) => { identity = spec.text({}); return () => {} } })
-        agentCtx.reflect.provide('skills', { register: () => () => {} })
+        agentCtx.reflect.provide('skills', { register: () => { registrations++; return () => {} } })
         const session = { id: sessionId, header: {}, snapshotEvents: () => [] as [] }
         const agent = { id: sessionId, status: 'idle', ctx: agentCtx, session }
         bindScopeParent(agent, preset)
@@ -153,14 +165,17 @@ describe('companion session guard', () => {
     ctx.reflect.provide('workspaceRegistry', { create: async (cwd: string) => ({ id: cwd }) })
     ctx.reflect.provide('permissionPresets', { set: (session: { id: string }, preset: string) => { presets.push({ id: session.id, preset }) } })
     let identity = ''
-    const pm = { id: 'pm', name: 'PM', role: 'specialist' as const, skills: ['review'], createdAt: '' }
+    const pm = { id: 'pm', name: 'PM', role: 'specialist' as const, skills: ['review'], repository: 'acme/widgets',
+      feishuCli: 'lark-cli --bot', directory: '/srv/pm-project', acpRoleId: 'builder', createdAt: '' }
     const host = {
       context: ctx,
       workingDirectory,
-      store: { tickets: { get: () => undefined, list: () => [] }, settings: () => ({ eval: { model: null }, executor: { model: null } }),
+      store: { tickets: { get: (id: string) => id === 't1' ? { id, title: 'Build', mandate: { strength: 'explicit' } } : undefined, list: () => [] },
+        settings: () => ({ eval: { model: null }, executor: { model: null } }),
         team: { superagents: { get: (id: string) => id === 'pm' ? pm : undefined }, teams: { list: () => [] }, tasks: { list: () => [] } },
         get: () => undefined, set: () => {}, keys: () => [] },
-      prompts: { current: () => ({ revision: 1, config: { skills: {} } }), version: () => { throw new Error('unused') }, compose: () => '', skills: () => [] },
+      prompts: { current: () => ({ revision: 1, config: { skills: {} } }), version: () => { throw new Error('unused') },
+        compose: (_config: unknown, role: string) => role === 'superagent' ? builtInParts()['runtime/superagent'].text : '', skills: () => [['github', 'Skill body']] },
       effects: { enqueue: () => {}, handle: () => {}, idle: async () => {}, pending: () => false },
       health: { get: () => undefined, set: () => {}, release: () => {} },
       masterId: 'master', lifetime: new AbortController().signal, closing: () => false, environment: () => [], tools: () => [],
@@ -174,10 +189,19 @@ describe('companion session guard', () => {
     for (const name of ['read', 'grep', 'glob', 'bash', 'write', 'edit', 'web_search', 'web_fetch']) expect(guard({ name }), name).toMatch(/superagent_delegate/)
     for (const name of orchestration) expect(guard({ name }), name).toBeUndefined()
     expect(identity).toContain('Skills in your scope (assign to delegated workers as needed): review')
-    expect(identity).toContain('Do not probe or call bash, read, grep, glob, write, edit, web_search, web_fetch, or skill')
-    expect(identity).toContain('calling any local tool aborts the turn')
+    expect(identity).toContain('GitHub repository you watch: acme/widgets')
+    expect(identity).toContain('Your Feishu bot CLI: lark-cli --bot')
+    expect(identity).toContain('Project directory you are responsible for: /srv/pm-project')
+    expect(identity).toContain('Default ACP execution target/role: builder')
+    const warning = 'calling any local tool aborts the turn.'
+    // prompts/superagent.md carries the warning once; personaOf no longer repeats it as a local paragraph.
+    expect(identity.split(warning)).toHaveLength(2)
+    expect(identity).not.toContain('You are a pure-orchestration project manager. You have no local file, shell, or research tools.')
     expect(identity).not.toContain('read with the skill tool')
+    // A pure orchestrator has no skill tool to load skills with, so no skill scope is created or bound for it.
+    expect(registrations).toBe(0)
     await sessions.ensure('worker-t1', '/srv/work', 'Worker', 'worker')
+    expect(registrations).toBe(1)
     expect(presets).toEqual([{ id: 'worker-t1', preset: 'danger-full-access' }])
     sessions.dispose()
   })

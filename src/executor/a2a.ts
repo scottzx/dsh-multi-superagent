@@ -442,16 +442,24 @@ function pendingText(ticket: Ticket): string {
   })
   return parts.length ? parts.join('\n\n') : workText(ticket)
 }
-/** The delegation spec on a team mandate, with the delegator's ACP role when the spec names none. */
+/** A trimmed `acpRoleId` that names a gateway target instead of a plain ACP role: any value containing `:`. */
+export const isGatewayTargetId = (value: string | undefined): boolean => !!value?.trim().includes(':')
+/**
+ * The delegation spec on a team mandate, with the delegator's ACP role when the spec names none. A prefixed
+ * `acpRoleId` names a gateway target: it becomes `targetId` unless a spec target wins, and never leaks into `roleId`.
+ */
 export function delegationOf(ticket: Ticket, superagent: (id: string) => Pick<Superagent, 'acpRoleId'> | undefined): ResolvedDelegation {
   const basis = ticket.mandate.basis
   const spec = basis.via === 'team' ? basis.a2a : undefined
   const delegator = basis.via === 'team' ? basis.delegator : undefined
-  const roleId = spec?.roleId ?? (delegator ? superagent(delegator)?.acpRoleId : undefined)
+  const inherited = delegator ? superagent(delegator)?.acpRoleId : undefined
+  const inheritedTarget = inherited && isGatewayTargetId(inherited) ? inherited.trim() : undefined
+  const roleId = spec?.roleId ?? (inheritedTarget ? undefined : inherited)
+  const targetId = spec?.targetId ?? inheritedTarget
   return {
     ...spec?.mode ? { mode: spec.mode } : {},
     ...roleId ? { roleId } : {},
-    ...spec?.targetId ? { targetId: spec.targetId } : {},
+    ...targetId ? { targetId } : {},
     ...spec?.checks?.length ? { checks: [...spec.checks] } : {},
     ...spec?.outputs?.length ? { outputs: [...spec.outputs] } : {},
     ...spec?.peerJobId ? { peerJobId: spec.peerJobId } : {},

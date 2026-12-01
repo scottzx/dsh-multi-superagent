@@ -206,6 +206,10 @@ Transient provider and network failures get three retries. Launches use effect b
 
 `install` subscribes to Session events; `dispose` unsubscribes. A turn end normally reports waiting, except after readiness or while human action is required. Errors report failed. At startup, `resume` reports interrupted Assignments through `assignmentInterrupted` and requeues pending launches that do not wait for a person, oldest Ticket first.
 
+### A2AExecutor
+
+`A2AExecutor` (`src/executor/a2a.ts`) runs team delegations on the loopback gateway. `delegationOf` resolves the mandate's delegation spec with the delegator's `acpRoleId`: a plain role id is the default `roleId`, while any trimmed value containing `:` names a gateway `targetId`, so it becomes the target and never leaks into `roleId`. An explicit `target_id` or `role_id` on the delegation wins. `superagent_delegate` applies the same rule when it creates the mandate, so tool output and executor resolution agree.
+
 ### MasterAssessor
 
 `MasterAssessor` (`src/app/assessment.ts`) lets the main Session assess proactive candidates. `request` queues an assessment effect; `release` drops cached state when its Eval ends.
@@ -230,13 +234,15 @@ A Policy-version change calculates `policyEffects`, records which Tickets were n
 
 Validation inherits an omitted base from the saved override, drops removed parts already present in saved data, and rejects blank text or other unknown keys. This allows the save tool to round-trip a configuration it read. `environmentSection` and `policySection` substitute template values once, using own keys only. Configurations without overrides use defaults.
 
+A resident superagent reads no local `work`, subscription or reply instructions: `promptParts` gives it only the shared and role text, the team sections, its handoff rules and the generated environment. `runtime/companion` is the `{who}` template for the read-only companion Session, not one of those role prompts; `companionSection` fills it from the current configuration. The removed-tool warning lives once, in `prompts/superagent.md`.
+
 ### Sessions
 
 `Sessions` (`src/app/sessions.ts`) manages DeepSeek Harness Sessions for both roles. `ensure` creates a Session with its role's model. `install` follows agent events and registers prompts, skills and tools for managed Sessions.
 
 `prompt` delivers once per request id. `relay` and `notify` enqueue main-Session messages handled by the `relay` and `notice` effects. `src/app/notices.ts` defines their content; `delivery` checks whether a message arrived.
 
-Each model request binds the Session to the current prompt revision. The revisions it used are stored durably: `promptVersion` identifies the active one and `mayRead` restricts which versions a worker can inspect. Registrations are tracked in one map per agent.
+Each model request binds the Session to the current prompt revision. The revisions it used are stored durably: `promptVersion` identifies the active one and `mayRead` restricts which versions a worker can inspect. Registrations are tracked in one map per agent. A companion Session reads `runtime/companion` from that same current version at each request, so an override applies on the next turn. Only workers get a runtime skill scope: a resident superagent has no `skill` tool, and Bob has no execution tools. `personaOf` adds the superagent's name, role, capabilities, skills, repository, Feishu CLI, project directory and default ACP execution target/role to its composed prompt; it does not repeat the removed-tool warning from `prompts/superagent.md`.
 
 `status` and `promptVersion` serve prompt pages. Saves go through `Prompts.save` and notify the main Session. `modelRetry` exposes model-budget retry state.
 
@@ -330,12 +336,12 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/cache.ts` | `TextCache`: texts kept in memory within a size, the least recently used dropped first |
 | `src/app/settings.ts` | Settings |
 | `src/app/settings-history.ts` | `policyHistory`: each saved settings revision with what it changed from the one before |
-| `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, and `promptParts`, the order of a role's prompt sections |
+| `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, `promptParts`, the order of a role's prompt sections, and `companionSection`, the current `{who}` companion template |
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
-| `src/app/sessions.ts` | Sessions |
+| `src/app/sessions.ts` | Sessions: role prompts, persona attributes, tool guards and the worker-only skill scope |
 | `src/app/missing-tool-recovery.ts` | `MissingToolRecovery`: bounded corrections (at most two consecutive) when a gateway replaces a missing tool call with its plain-text stop |
-| `src/app/companion.ts` | Companion session ids and the standing norms Session for a specialist that set `companionRoleId`; it is not a superagent and it is not in all-hands |
+| `src/app/companion.ts` | Companion session ids, the built-in `{who}` companion prompt template, and the standing norms Session for a specialist that set `companionRoleId`; it is not a superagent and it is not in all-hands |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |
@@ -348,7 +354,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
 | `src/app/tools/main.ts` | The main Session's tools |
 | `src/app/tools/executor.ts` | An Executor Session's tools |
-| `src/app/tools/superagent.ts` | The lead's and a specialist's team tools: propose, dispatch, close, read, report, talk and delegate |
+| `src/app/tools/superagent.ts` | The lead's and a specialist's team tools: propose, dispatch, close, read, report, talk and delegate, with prefixed `acpRoleId` routed to a gateway target |
 | `src/app/tools/coach.ts` | The four Coach tools, the queued companion note, read-only target discovery (`superagent_targets`), and exemplar capture/inspection (`superagent_exemplar_capture`, `superagent_exemplars`), with the loopback gateway port |
 | `src/app/tools/gateway-manifest.ts` | The L0 manifest contract: load `a2a-gateway`, check method parameters before `/invoke`, and check a typed return value after a success |
 | `src/app/http.ts` | The `/orchestrator/api` routes: the same-origin check, request limits and one status per kind of failure |
@@ -362,7 +368,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/views/overview.ts` | The overview: Tickets that need a person, problems, the last day's flow and the Executor's load |
 | `src/app/views/teams.ts` | The team list and a team's detail: its summary, tasks and messages |
 | `src/executor/dsh.ts` | The DshExecutor, `WorkerSlots`, `ticketExecution`, `inputMessage` and `mandateInstructions` |
-| `src/executor/a2a.ts` | The A2A executor: the loopback gateway client, the job boundary, the L2 to L1 report mapping, launch, delivery, cancel and resume reconciliation |
+| `src/executor/a2a.ts` | The A2A executor: the loopback gateway client, the job boundary, the L2 to L1 report mapping, prefixed `acpRoleId` delegation resolution, launch, delivery, cancel and resume reconciliation |
 | `src/executor/composite.ts` | Routes a ticket to DSH or A2A and freezes that choice on the assignment |
 | `src/executor/background.ts` | A worker's background work in DeepSeek Harness, the shell jobs its Session owns (`ctx.jobs`) and its subagents (`ctx.subagents`): `runningJobs`, `untilQuiet`, `killJobs`, `collectJobs`, `stopSubagents`, `stopBackground`, `until`, and `cancelled`, the workers whose turn a stop of their subagents cancelled |
 | `src/infra/commands.ts` | `Commands`, the CLI transport: `run`; `api` and `pages`, limited to the configured repository and validated; `lark` as the bot; `git`. `CliError` carries the code a command's output reports, such as a GitHub HTTP status, and a command that prints nothing fails with how it ended, never with its arguments; `validItems` skips and counts the malformed items of a list |
@@ -423,7 +429,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | --- | --- |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
 | `tests/team.spec.ts` | The team of superagents: registering identities and teams, the dispatch state machine, dependency ordering and cycles, routing messages to running turns, closing a round, and delegating to a worker |
-| `tests/a2a-executor.spec.ts` | A2A job boundaries, the L2 to L1 mapping, session write-back, resume reconciliation, composite routing and team-report idempotency |
+| `tests/a2a-executor.spec.ts` | A2A job boundaries, the L2 to L1 mapping, session write-back, resume reconciliation, composite routing, prefixed `acpRoleId` resolution and team-report idempotency |
 | `tests/mcp.spec.ts` | The MCP bridge: the management API client and the stdio JSON-RPC server |
 | `tests/stage.spec.ts` | The Ticket stages, row by row |
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
@@ -448,11 +454,11 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
 | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |
 | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |
-| `tests/coach.spec.ts` | Coach tools: dual-key refusal, L2-before-L1 review, sending a ticket back, stop, escalate, and the delegated-ticket tool guard |
+| `tests/coach.spec.ts` | Coach tools: dual-key refusal, L2-before-L1 review, sending a ticket back, stop, escalate, the delegated-ticket tool guard, and direct delegation with prefixed `acpRoleId` |
 | `tests/gateway-manifest.spec.ts` | Coach gateway manifest: the eight live methods, a renamed method or parameter refused before `/invoke`, manifest fallback, and typed return values |
-| `tests/companion.spec.ts` | Companion session ids, the norms prompt, and that the companion is not a superagent or an all-hands member |
+| `tests/companion.spec.ts` | Companion session ids, the norms prompt and its hot override, superagent persona attributes and the worker-only skill scope, and that the companion is not a superagent or an all-hands member |
 | `tests/memory-tools.spec.ts` | The cross-store memory search tools: Bob and a specialist may call them, a specialist's inherited allow-list is exactly those two, and a worker keeps neither |
-| `tests/missing-tool-recovery.spec.ts` | A missing-tool stop queues at most two corrections for master, superagent, and companion Sessions, and does not loop |
+| `tests/missing-tool-recovery.spec.ts` | A missing-tool stop queues at most two corrections for master, superagent, and companion Sessions, and does not loop; the composed superagent prompt carries the warning once |
 | `tests/panel-roster.spec.tsx` | The sidebar tree: companion and worker rows, archive and unarchive |
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to |
@@ -460,7 +466,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/migration.spec.ts` | The schema 11 record migration: every stored record in its current shape, and the refusal of older schemas |
 | `tests/store.spec.ts` | Repositories and their working sets, in SQLite as in memory, the kv area, with every key of `KV` spelled only in `src/kv.ts` and the migration, settings history and queries |
 | `tests/profiles.spec.ts` | A superagent's per-member directory, its `AGENTS.md` round trip and conflict guard, the size limit, and the skills it can read from each source |
-| `tests/prompts.spec.ts` | Prompt validation, assembly and versions |
+| `tests/prompts.spec.ts` | Prompt validation, assembly, role slimming, the companion template and versions |
 | `tests/cards.spec.ts` | The rules the built-in text must state, file by file |
 | `tests/model-surface.spec.ts` | Everything models read: tools, prompts, skills and inputs, checked against the tool schemas, the execution environment and the glossary, within a size budget per role |
 | `tests/deployment.spec.ts`, `tests/environment.spec.ts`, `tests/index.spec.ts` | The plugin configuration and setup, the agent's process environment, the plugin entry |

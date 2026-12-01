@@ -3,8 +3,8 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { EXECUTION_STATUSES, GOVERNANCE_PROPOSAL_KINDS, LIFECYCLE_MODES as PROTOCOL_LIFECYCLE_MODES, PROTOCOL_VERSION, type ActorRef as GovernanceActorRef } from '@1agents/dreammate-network'
 import { Engine, MemoryRepositories, type A2ADelegationSpec, type Assignment, type Executor, type GovernanceActorRef as ExportedGovernanceActorRef, type Policy, type Ticket } from '../src/core/index.ts'
-import { A2AExecutor, A2A_GATEWAY_URL, HIGH_RISK, LIFECYCLE_MODES, continueClientRequestId, createLoopbackGateway, delegationOf, delegationPrompt, gatewayRun, isFixedRoleTarget, jobBoundary, mapExecutionToReport, mirrorFrom, submitClientRequestId, toL0ExecutionStatus,
-  type A2AExecutorHost, type A2AGatewayClient, type ExecutionSnapshot, type GatewayRun } from '../src/executor/a2a.ts'
+import { A2AExecutor, A2A_GATEWAY_URL, HIGH_RISK, LIFECYCLE_MODES, continueClientRequestId, createLoopbackGateway, delegationOf, delegationPrompt, gatewayRun, isFixedRoleTarget, isGatewayTargetId, jobBoundary, mapExecutionToReport, mirrorFrom, submitClientRequestId, toL0ExecutionStatus,
+  type A2AExecutorHost, type A2AGatewayClient, type ExecutionSnapshot, type ExecutionSubmitRequest, type GatewayRun } from '../src/executor/a2a.ts'
 import { CompositeExecutor, selectExecutor, type ManagedExecutor } from '../src/executor/composite.ts'
 
 const policy = (): Policy => ({ version: 'v1', paused: false, evalTimeoutMs: 60_000, gate: () => ({ admissible: false, reason: 'n/a' }),
@@ -701,6 +701,43 @@ describe('superagent roles', () => {
     engine.updateSuperagent('qa', { acpRoleId: null, companionRoleId: null })
     expect(engine.superagent('qa')?.acpRoleId).toBeUndefined()
     expect(engine.superagent('qa')?.companionRoleId).toBeUndefined()
+  })
+})
+
+describe('prefixed acpRoleId routing', () => {
+  it('treats any trimmed colon value as a gateway target, not a plain role', () => {
+    expect(isGatewayTargetId(' role:mac-storage-slim ')).toBe(true)
+    expect(isGatewayTargetId('legacy:scott-mac-dsh')).toBe(true)
+    expect(isGatewayTargetId('builder')).toBe(false)
+    expect(isGatewayTargetId(undefined)).toBe(false)
+  })
+
+  it('resolves a prefixed acpRoleId to targetId, an explicit target over it, and a plain role to roleId', () => {
+    expect(delegationOf(ticket({ mandate: teamMandate({}) }), () => ({ acpRoleId: 'role:mac-storage-slim' })))
+      .toEqual({ targetId: 'role:mac-storage-slim' })
+    expect(delegationOf(ticket({ mandate: teamMandate({ targetId: 'bound:file' }) }), () => ({ acpRoleId: 'legacy:scott-mac-dsh' })))
+      .toEqual({ targetId: 'bound:file' })
+    expect(delegationOf(ticket({ mandate: teamMandate({ targetId: 'bound:file', roleId: 'reviewer' }) }),
+      () => ({ acpRoleId: 'legacy:scott-mac-dsh' }))).toEqual({ targetId: 'bound:file', roleId: 'reviewer' })
+    expect(delegationOf(ticket({ mandate: teamMandate({ cwd: '/srv/pm' }) }), () => ({ acpRoleId: 'builder' })))
+      .toEqual({ roleId: 'builder', cwd: '/srv/pm' })
+  })
+
+  it('submits the resolved target and role consistently on the A2A path', async () => {
+    const gateway: A2AGatewayClient = { execution_submit: vi.fn(async () => run()), execution_continue: vi.fn(), execution_get: vi.fn(), execution_cancel: vi.fn(async () => {}) }
+    const sent = () => (gateway.execution_submit as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as ExecutionSubmitRequest
+    const prefixed = harness(gateway, { alice: 'legacy:scott-mac-dsh' }, 'default:host')
+    await launch(prefixed, ticket({ mandate: teamMandate({}) }))
+    expect(sent().targetId).toBe('legacy:scott-mac-dsh')
+    expect(sent().input).not.toHaveProperty('roleId')
+    expect(sent().input.prompt).not.toContain('A2A role:')
+    await launch(prefixed, ticket({ id: 't-explicit', mandate: teamMandate({ targetId: 'bound:file' }) }))
+    expect(sent().targetId).toBe('bound:file')
+    expect(sent().input).not.toHaveProperty('roleId')
+    const plain = harness(gateway, { alice: 'builder' }, 'default:host')
+    await launch(plain, ticket({ mandate: teamMandate({}) }))
+    expect(sent().targetId).toBe('default:host')
+    expect(sent().input.roleId).toBe('builder')
   })
 })
 

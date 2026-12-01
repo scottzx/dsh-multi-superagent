@@ -62,7 +62,8 @@ function harness() {
       settings: () => ({ eval: { model: null }, executor: { model: null } }),
       team: { superagents: { get: (id: string) => id === 'pm' ? pm : undefined }, teams: { list: () => [] }, tasks: { list: () => [] } },
       get: () => undefined, set: () => {}, keys: () => [] },
-    prompts: { current: () => ({ revision: 1, config: { skills: {} } }), version: () => { throw new Error('unused') }, compose: () => '', skills: () => [] },
+    prompts: { current: () => ({ revision: 1, config: { skills: {} } }), version: () => { throw new Error('unused') },
+      compose: (_config: unknown, role: string) => role === 'superagent' ? superagentPrompt : '', skills: () => [] },
     effects: { enqueue: () => {}, handle: () => {}, idle: async () => {}, pending: () => false },
     health: { get: () => undefined, set: () => {}, release: () => {} },
     masterId: 'master', lifetime: new AbortController().signal, closing: () => closing, environment: () => [], tools: () => [],
@@ -115,7 +116,10 @@ describe('missing-tool recovery', () => {
     expect(superagentPrompt).toContain('Do not probe or call bash, read, grep, glob, write, edit, web_search, web_fetch, or skill.')
     expect(superagentPrompt).toContain('calling any local tool aborts the turn.')
     expect(superagentPrompt).toContain('superagent_delegate')
-    expect(h.identity()).toContain('calling any local tool aborts the turn.')
+    const warning = 'calling any local tool aborts the turn.'
+    // The composed prompt carries the warning from prompts/superagent.md once, not again from persona text.
+    expect(h.identity().split(warning)).toHaveLength(2)
+    expect(h.identity()).not.toContain('You are a pure-orchestration project manager. You have no local file, shell, or research tools.')
   })
 
   it.each([

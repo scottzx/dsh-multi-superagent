@@ -1165,3 +1165,41 @@ describe('direct delegation without a task', () => {
     expect(() => engine.delegateTeamWork('g', undefined, 'again', 'again')).toThrow(UserError)
   })
 })
+
+describe('superagent_delegate ACP target routing', () => {
+  function world(acpRoleId?: string) {
+    const { repo, engine } = harness()
+    engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '', ...acpRoleId ? { acpRoleId } : {} })
+    engine.addTeam({ id: 'g', name: 'g', kind: 'group', memberIds: ['pm'], leadId: 'pm', createdAt: '' })
+    const tool = superagentTools({ engine, store: repo, superagent: engine.superagent('pm')! })
+      .find(item => item.name === 'superagent_delegate')!
+    return { repo, tool }
+  }
+  const delegate = async (tool: ReturnType<typeof world>['tool'], args: Record<string, unknown> = {}) =>
+    await tool.execute({ team_id: 'g', text: 'Build it', name: 'build-it', ...args }, new AbortController().signal) as {
+      ticket_id: string; a2a: Record<string, unknown>
+    }
+
+  it('defaults a prefixed acpRoleId to targetId in the tool output and the saved mandate', async () => {
+    const { repo, tool } = world(' role:mac-storage-slim ')
+    const result = await delegate(tool)
+    expect(result.a2a).toEqual({ targetId: 'role:mac-storage-slim' })
+    const basis = repo.tickets.get(result.ticket_id)!.mandate.basis
+    expect(basis.via === 'team' ? basis.a2a : undefined).toEqual({ targetId: 'role:mac-storage-slim' })
+  })
+
+  it('lets an explicit target or role win without leaking a prefixed acpRoleId into roleId', async () => {
+    const { repo, tool } = world('legacy:scott-mac-dsh')
+    const explicit = await delegate(tool, { target_id: 'bound:file' })
+    expect(explicit.a2a).toEqual({ targetId: 'bound:file' })
+    const explicitTicket = repo.tickets.get(explicit.ticket_id)!.mandate.basis
+    expect(explicitTicket.via === 'team' ? explicitTicket.a2a : undefined).toEqual({ targetId: 'bound:file' })
+    const role = await delegate(tool, { role_id: 'architect' })
+    expect(role.a2a).toEqual({ targetId: 'legacy:scott-mac-dsh', roleId: 'architect' })
+  })
+
+  it('keeps a plain acpRoleId out of the tool output and in the executor default', async () => {
+    const { tool } = world('builder')
+    expect((await delegate(tool, { cwd: '/srv/pm' })).a2a).toEqual({ cwd: '/srv/pm' })
+  })
+})

@@ -3,7 +3,8 @@ import { tmpdir } from 'node:os'
 import { join, relative } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { Store } from '../src/app/store.ts'
-import { Prompts, builtInBase, composePrompt, defaultPrompts, policySection, promptParts, type PromptConfig } from '../src/app/prompts.ts'
+import { Prompts, builtInBase, builtInPart, companionSection, composePrompt, defaultPrompts, policySection, promptParts, type PromptConfig } from '../src/app/prompts.ts'
+import { COMPANION_PROMPT } from '../src/app/companion.ts'
 import { USER_ERRORS, UserError } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema, policyVersion } from '../src/policy.ts'
@@ -55,6 +56,21 @@ it('assembles every role from fixed sections around the team sections, whatever 
   }
   expect(composePrompt(config, 'orchestrator')).toContain(mainAdmissionPolicy)
   expect(composePrompt(config, 'worker')).not.toContain(mainAdmissionPolicy)
+})
+
+it('keeps a pure-orchestrator superagent to role and team sections, without the worker or Channel parts', () => {
+  const config = { communication: 'Say little.', scope: 'Finish the task.', delivery: 'Report back.', skills: {} }
+  expect(promptParts(config, 'superagent', 'env').map(part => part.name)).toEqual([
+    'runtime/shared', 'runtime/superagent', 'communication', 'scope', 'delivery', 'runtime/handoff', 'runtime/environment',
+  ])
+  const prompt = composePrompt(config, 'superagent')
+  for (const absent of [guides.subscriptions, guides.replies, guides.work]) expect(prompt).not.toContain(absent)
+  expect(prompt).toContain('You are a pure-orchestration project manager')
+  expect(builtInPart('runtime/subscriptions')?.roles).toEqual(['orchestrator', 'worker'])
+  expect(builtInPart('runtime/replies')?.roles).toEqual(['orchestrator', 'worker'])
+  expect(builtInPart('runtime/work')?.roles).toEqual(['worker'])
+  expect(builtInPart('runtime/companion')?.roles).toEqual(['companion'])
+  expect(builtInPart('runtime/companion')?.placeholders).toEqual(['{who}'])
 })
 
 it('reads a prompt file whatever its line ends and blank lines, and names a missing or empty one', () => {
@@ -235,6 +251,21 @@ describe('overrides of built-in parts', () => {
       expect(() => prompts.validate(config({ 'runtime/shared': { text: ' \n ' } }))).toThrow(new UserError('promptPartEmpty', { part: 'runtime/shared' }))
       const edited = prompts.validate(config({ 'runtime/environment': { text: '{constructor} {toString}\n{variables}' } }))
       expect(prompts.compose(edited, 'worker').endsWith(`{constructor} {toString}\n${ENVIRONMENT_LINE}`)).toBe(true)
+    })
+  })
+  it('fills the companion template with the specialist, and keeps {who} when a team overrides it', () => {
+    withStore(store => {
+      const prompts = promptsOf(store)
+      const pm = { id: 'pm', name: 'PM', role: 'specialist' as const, createdAt: '' }
+      expect(companionSection(defaultPrompts(), pm)).toBe(COMPANION_PROMPT.replace('{who}', 'PM (pm)'))
+      expect(companionSection(defaultPrompts(), undefined)).toBe(COMPANION_PROMPT.replace('{who}', 'this specialist'))
+      expect(() => prompts.validate(config({ 'runtime/companion': { text: 'A quiet advisor.' } })))
+        .toThrow(new UserError('promptPlaceholders', { part: 'runtime/companion', placeholders: '{who}' }))
+      const edited = prompts.validate(config({ 'runtime/companion': { text: '{who} reads only; {who} never edits.' } }))
+      expect(companionSection(edited, pm)).toBe('PM (pm) reads only; PM (pm) never edits.')
+      const literal = prompts.validate(config({ 'runtime/companion': { text: '{who} keeps $& as written.' } }))
+      expect(companionSection(literal, pm)).toBe('PM (pm) keeps $& as written.')
+      expect(prompts.compose(edited, 'superagent')).not.toContain('PM (pm) reads only')
     })
   })
   it('keeps the environment heading as it was, naming the prepare command', () => {

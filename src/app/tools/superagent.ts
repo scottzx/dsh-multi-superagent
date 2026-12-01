@@ -1,6 +1,7 @@
 /** Team tools: the lead proposes, dispatches and closes a division; a specialist reports, talks and delegates. */
 import { z } from 'zod'
 import { ALICE_ID, ALL_HANDS_ID, UserError, superagentActive, type EngineForLead, type EngineForSpecialist, type Superagent } from '../../core/index.ts'
+import { isGatewayTargetId } from '../../executor/a2a.ts'
 import type { Store } from '../store.ts'
 import { tool, type Tool } from './tool.ts'
 
@@ -210,9 +211,13 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
           .describe('Absolute working directory override for an A2A delegation. It does not by itself route the Ticket to A2A. Omit it to inherit the project directory you are responsible for.'),
       }).strict(),
       execute: async args => {
-        const a2a = args.target_id || args.role_id || args.checks?.length || args.peer_job_id || args.replaces_job_id || args.case_id || superagent.acpRoleId
+        // A prefixed acpRoleId names a gateway target, not an ACP role. An explicit target_id always wins; the executor's
+        // `delegationOf` applies the same rule when it resolves the saved mandate for the launch.
+        const acpRoleId = superagent.acpRoleId?.trim()
+        const targetId = args.target_id ?? (acpRoleId && isGatewayTargetId(acpRoleId) ? acpRoleId : undefined)
+        const a2a = args.target_id || args.role_id || args.checks?.length || args.peer_job_id || args.replaces_job_id || args.case_id || acpRoleId
           ? {
-              ...args.target_id ? { targetId: args.target_id } : {},
+              ...targetId ? { targetId } : {},
               ...args.role_id ? { roleId: args.role_id } : {},
               ...args.checks?.length ? { checks: args.checks } : {},
               ...args.peer_job_id ? { peerJobId: args.peer_job_id } : {},

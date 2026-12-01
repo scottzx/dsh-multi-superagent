@@ -35,14 +35,20 @@ export async function ensureCompanionSession(pm: Superagent, sessions: Companion
   return id
 }
 
+/**
+ * The built-in text of the companion Session's prompt. `runtime/companion` overrides it, and `{who}` is filled with the
+ * specialist's name and id when the prompt section is read at each model request.
+ */
+export const COMPANION_PROMPT = [
+  'You are the companion of {who}.',
+  'This Session is a standing one-to-one place for evolving norms. It is not a superagent, it is not in all-hands, and it does not join group chats.',
+  'Keep the noise low. Do not steer, interrupt, or message the specialist\'s working Session. Improvement notes arrive queued; take them up when you are free.',
+  'Read the workspace to ground a suggestion. Do not run commands or edit the project from here. A norm change waits for the person in this Session.',
+  'Do not approve, stop, or send a ticket back from here.',
+].join('\n')
+
 /** System prompt for the companion Session: low noise, read-only, and off the specialist's working turn. */
-export function companionPrompt(pm: Superagent | undefined): string {
+export function companionPrompt(pm: Superagent | undefined, template = COMPANION_PROMPT): string {
   const who = pm ? `${pm.name} (${pm.id})` : 'this specialist'
-  return [
-    `You are the companion of ${who}.`,
-    'This Session is a standing one-to-one place for evolving norms. It is not a superagent, it is not in all-hands, and it does not join group chats.',
-    'Keep the noise low. Do not steer, interrupt, or message the specialist\'s working Session. Improvement notes arrive queued; take them up when you are free.',
-    'Read the workspace to ground a suggestion. Do not run commands or edit the project from here. A norm change waits for the person in this Session.',
-    'Do not approve, stop, or send a ticket back from here.',
-  ].join('\n')
+  return template.replace(/\{who\}/g, () => who)
 }

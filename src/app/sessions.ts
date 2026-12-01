@@ -8,7 +8,7 @@ import { existsSync, mkdirSync, realpathSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, superagentActive, type Superagent, type Ticket } from '../core/index.ts'
-import { companionPrompt, pmOfCompanionSession } from './companion.ts'
+import { pmOfCompanionSession } from './companion.ts'
 import { COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, EXEMPLAR_CAPTURE_TOOL, EXEMPLARS_TOOL, TARGETS_TOOL } from './tools/coach.ts'
 import { mandateInstructions, superagentOfSession, ticketOfSession } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
@@ -19,7 +19,7 @@ import { MissingToolRecovery, type RecoveryRole } from './missing-tool-recovery.
 import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
 import { bundledSkills } from './skill-files.ts'
-import { SKILL_PREFIX, type PromptVersion, type Prompts } from './prompts.ts'
+import { SKILL_PREFIX, companionSection, type PromptVersion, type Prompts } from './prompts.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
@@ -394,9 +394,10 @@ export class Sessions {
       const who = superagent ? this.personaOf(superagent.id) : ''
       return `[dsh-superagent prompt revision ${version.revision}]\n${composed}${who}\n${current ? mandateInstructions(current.mandate) : ''}`
     }, ...(master ? { complete: true } : {}) }))
-    if (!master) {
+    if (!master && !superagent) {
       // A recreated skill scope (e.g. after the skills service restarts) starts empty, so reset `binding.skills` before rebinding.
-      // Bob (master) has no execution or skill tools, so runtime CLI skills are bound only to workers and business superagents.
+      // Bob (master) has no execution or skill tools, and a resident superagent has `skill` removed by `superagentOnly`:
+      // runtime CLI skills are bound only to workers, which are the Sessions that can load them.
       const skillScope = agent.ctx.inject(['skills'], scope => {
         binding.scope = scope
         binding.skills = undefined
@@ -438,8 +439,10 @@ export class Sessions {
     const skills = superagent.skills?.length ? `\nSkills in your scope (assign to delegated workers as needed): ${superagent.skills.join(', ')}` : ''
     const repository = superagent.repository ? `\nGitHub repository you watch: ${superagent.repository}` : ''
     const feishu = superagent.feishuCli ? `\nYour Feishu bot CLI: ${superagent.feishuCli}` : ''
-    const orchestration = '\nYou are a pure-orchestration project manager. You have no local file, shell, or research tools. Delegate every implementation and research task with superagent_delegate to a temporary worker. You do not need a team task first, and you may omit task_id. Do not probe or call bash, read, grep, glob, write, edit, web_search, web_fetch, or skill. Those tools have been removed from this session, and calling any local tool aborts the turn. All code checks, research, and implementation go to a temporary worker through superagent_delegate.'
-    return `\n\nYou are ${superagent.name} (${superagent.role}).${capabilities}${skills}${repository}${feishu}${orchestration}`
+    const directory = superagent.directory ? `\nProject directory you are responsible for: ${superagent.directory}` : ''
+    // The removed-tool warning is not repeated here: `runtime/superagent` (prompts/superagent.md) states it verbatim.
+    const acpRole = superagent.acpRoleId ? `\nDefault ACP execution target/role: ${superagent.acpRoleId}` : ''
+    return `\n\nYou are ${superagent.name} (${superagent.role}).${capabilities}${skills}${repository}${feishu}${directory}${acpRole}`
   }
   /** The superagent identity of `agent`'s Session, or undefined when it is not a superagent Session. */
   private superagentOf(agent: Agent): Superagent | undefined {
@@ -494,7 +497,8 @@ export class Sessions {
     if (agent.status === 'idle') this.retryHealth.clear(agent.id)
     this.updateModelHealth()
     binding.disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-superagent-companion', order: 9999, interpolate: false,
-      text: () => companionPrompt(this.host.store.team.superagents.get(pmId)) }))
+      // Read the saved prompt version at every model request; a `runtime/companion` override applies to the next turn.
+      text: () => companionSection(this.host.prompts.current().config, this.host.store.team.superagents.get(pmId)) }))
     const parent = scopeParentOf(agent)
     const allow = COMPANION_TOOLS.filter(name => agent.ctx.tools.get(name) !== undefined || agent.ctx.tools.get(name, parent) !== undefined)
     binding.disposers.push(agent.ctx.tools.restrict({ allow }),

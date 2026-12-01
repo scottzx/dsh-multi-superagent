@@ -41,6 +41,15 @@ it('has words for every reason code the core records', () => {
   expect(Object.keys(REASONS).filter(code => code !== 'said' && !(`reason.${code}` in zh))).toEqual([])
 })
 
+it('words the companion prompt part with the glossary and keeps its placeholder in both languages', () => {
+  expect(zh['promptPart.runtime/companion']).toContain('只读参谋')
+  expect(zh['promptPart.runtime/companion']).toContain('业务主理')
+  expect(zh['promptPartHint.runtime/companion']).toContain('业务主理')
+  expect(zh['promptReadBy.companion']).toContain('只读参谋')
+  expect(en['promptPart.runtime/companion']).toContain('Companion')
+  expect(Object.keys(zh).filter(key => key.includes('companion') && Object.keys(en).includes(key) === false)).toEqual([])
+})
+
 it('words the reasons agents read in the glossary\'s words: a sender on the list, a Thread', () => {
   expect(Object.values(REASONS).filter(text => /\b(member|members|topic)\b/i.test(text))).toEqual([])
 })
