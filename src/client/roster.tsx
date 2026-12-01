@@ -95,17 +95,17 @@ function lamp(stage: string): 'idle' | 'working' | 'done' | 'blocked' | 'failed'
   if (stage === 'failed') return 'failed'
   return 'request'
 }
-/** Second, non-color encoding of state: ring for working, filled for finished, cross for failure, square for a person. */
+/** Second, non-color encoding of state: ring for working, solid for finished, cross for failure, square for a person or a block. */
 function lampShape(state: ReturnType<typeof lamp>): 'ring' | 'solid' | 'cross' | 'square' | 'dot' {
   if (state === 'working') return 'ring'
-  if (state === 'failed' || state === 'blocked') return 'cross'
-  if (state === 'request') return 'square'
+  if (state === 'failed') return 'cross'
+  if (state === 'blocked' || state === 'request') return 'square'
   if (state === 'done') return 'solid'
   return 'dot'
 }
 /** Shape-to-class map keeps the roster lamps and the Glossary legend on the same dual-encoding vocabulary. */
 function lampClass(shape: ReturnType<typeof lampShape>): string {
-  return shape === 'dot' ? 'dt-roster-lamp' : `dt-roster-lamp dt-dot-${shape}`
+  return `dt-roster-lamp dt-roster-lamp-${shape}${shape === 'dot' ? '' : ` dt-dot-${shape}`}`
 }
 function matchesFilter(value: string | undefined, filter: string): boolean {
   return !filter || (value ?? '').toLocaleLowerCase().includes(filter)
@@ -297,6 +297,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
   const bobActive = inConversation && (bobRow?.retainedBy?.mainView ?? 0) > 0
   if (!wide) return <div className="dt-roster dt-roster-rail" aria-label={t('superagentsTitle')}>
     <button type="button" className="dt-roster-mark dt-roster-mark-bob" title={`${t('bobName')} · ${t('bobRole')}`}
+      aria-label={`${t('bobName')} · ${label(bobPresence)}`}
       data-active={bobActive ? 'true' : undefined} disabled={!masterId} onClick={openBob}>
       <Avatar name={t('bobName')} id="bob" presence={bobPresence} label={label(bobPresence)} bob />
     </button>
@@ -305,6 +306,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       const id = sessionId(member)
       const active = inConversation && (rowOf(sessions, id)?.retainedBy?.mainView ?? 0) > 0
       return <button key={member.id} type="button" className="dt-roster-mark" title={member.name}
+        aria-label={`${member.name} · ${label(presence[id] ?? 'idle')}`}
         data-active={active ? 'true' : undefined} disabled={!!member.disabled} onClick={() => openMember(member)}>
         <Avatar name={member.name} id={member.id} presence={presence[id] ?? 'idle'} label={label(presence[id] ?? 'idle')} />
       </button>
@@ -314,6 +316,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       const name = teamName(t, team)
       const value = presence[`team:${team.id}`] ?? 'idle'
       return <button key={team.id} type="button" className="dt-roster-mark" title={name}
+        aria-label={`${name} · ${label(value)}`}
         data-active={activeGroupId === team.id ? 'true' : undefined} onClick={() => openGroupChat(team.id)}>
         <Avatar name={name} id={team.id} presence={value} label={label(value)} />
       </button>

@@ -1,5 +1,5 @@
 /** Root panel shell: header with global search and glossary, top-level navigation tabs, and active route view. */
-import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent, type KeyboardEvent as ReactKeyboardEvent, type ReactNode } from 'react'
 import type { SearchView } from './api.ts'
 import { Button, Dot, Icon, Input, Modal, SegmentedTabs } from './controls.tsx'
 import type { DeploymentForm } from './deployment.tsx'
@@ -20,6 +20,13 @@ import { ThreadPage } from './thread.tsx'
 import { TicketPage } from './ticket.tsx'
 import { TriggerStatus } from './trigger.tsx'
 import { When } from './widgets.tsx'
+
+const LISTBOX_ID = 'dt-search-listbox'
+const searchOptionId = (index: number) => `dt-search-option-${index}`
+/** Tickets, Threads and unfiltered Triggers all have an open action, so those are the arrow-key targets. */
+function navigableResults(result: SearchView | undefined): number {
+  return result ? result.tickets.length + result.threads.length + result.items.filter(item => item.filtered === undefined).length : 0
+}
 
 export interface AppProps {
   t: T; openSession: (sessionId: string) => Promise<void>
@@ -50,9 +57,9 @@ export function Glossary({ open, onClose }: { open: boolean; onClose: () => void
     <div className="dt-glossary-body">
       <p className="dt-legend-title">{t('legendTitle')}</p>
       <ul className="dt-legend dt-legend-bar">{(['done', 'ongoing', 'warning', 'error', 'idle'] as const).map(state => <li key={state}>
-        <Dot state={state} label={t(`legend.${state}`)} /><span>{t(`legend.${state}`)}</span>
+        <Dot state={state} label={t(`legend.${state}`)} decorative /><span>{t(`legend.${state}`)}</span>
       </li>)}</ul>
-      <div className="dt-glossary-grid">{columns.map((entries, index) => <Fragment key={index}>{table(entries, index === 0)}</Fragment>)}</div>
+      <div className="dt-glossary-grid">{columns.map((entries, index) => <Fragment key={index}>{table(entries, true)}</Fragment>)}</div>
       <dl className="dt-values">{Object.entries(GLOSSARY_VALUES).map(([group, values]) => <div key={group} style={{ display: 'contents' }}>
         <dt>{own[`term.${group}` as DshSuperagentKey]}</dt>
         <dd>{values.map(key => `${own[key]} ${other[key]}`).join(' · ')}</dd>
@@ -66,24 +73,25 @@ function Highlight({ text, query }: { text: string; query: string }) {
   if (index < 0) return <>{text}</>
   return <>{text.slice(0, index)}<mark className="dt-mark">{text.slice(index, index + query.length)}</mark>{text.slice(index + query.length)}</>
 }
-function Result({ name, open, selected, navIndex, children }: {
-  name: ReactNode; open: (() => void) | undefined; selected: boolean; navIndex: number; children: ReactNode
+function Result({ id, name, open, selected, children }: {
+  id: string | undefined; name: ReactNode; open: (() => void) | undefined; selected: boolean; children: ReactNode
 }) {
-  return <li className="dt-row dt-link" role="option" id={open ? `dt-search-option-${navIndex}` : undefined} aria-selected={selected}>
+  return <li className="dt-row dt-link" role="option" id={id} aria-selected={selected}>
     <div className="dt-row-main">
       <div className="dt-row-title">{open ? <button type="button" className="dt-open" onClick={open}>{name}</button> : name}</div>
       <div className="dt-row-meta">{children}</div>
     </div>
   </li>
 }
-/** Keyboard-navigable result list: arrows move a virtual selection, Enter opens it, Escape closes the overlay. */
-export function SearchResults({ result, query, onClose }: { result: SearchView; query: string; onClose: () => void }) {
+/** Result list only renders options. The search input keeps focus and owns the combobox ARIA contract and keyboard handling. */
+export function SearchResults({ result, query, onClose, active, listboxId, optionId, targets }: {
+  result: SearchView; query: string; onClose: () => void; active: number; listboxId: string
+  optionId: (index: number) => string; targets: { current: (() => void)[] }
+}) {
   const { t, navigate } = usePanel()
   const { setup } = usePanelData()
   const empty = !result.items.length && !result.threads.length && !result.tickets.length
   const counts = { tickets: result.tickets.length, threads: result.threads.length, items: result.items.length }
-  const [active, setActive] = useState(-1)
-  const container = useRef<HTMLDivElement>(null)
   const go = (route: Route) => () => { onClose(); navigate(route) }
   type Option = { key: string; name: ReactNode; meta: ReactNode; open?: () => void; navIndex?: number }
   const options: Option[] = []
@@ -103,49 +111,41 @@ export function SearchResults({ result, query, onClose }: { result: SearchView; 
       {item.filtered !== undefined && <span>{t('searchFiltered', { reason: reasonLabel(t, item.filtered) })}</span>}</> })
   let nav = -1
   for (const option of options) if (option.open) option.navIndex = ++nav
-  const targets = useRef<(() => void)[]>([])
   targets.current = options.filter(option => option.open).map(option => option.open!)
-  useEffect(() => setActive(-1), [result])
-  useEffect(() => {
-    const form = container.current?.closest('form')
-    if (!form) return
-    const onKey = (event: KeyboardEvent) => {
-      const count = targets.current.length
-      if (event.key === 'Escape') { setActive(-1); onClose(); return }
-      if (!count) return
-      if (event.key === 'ArrowDown') { event.preventDefault(); setActive(index => (index + 1) % count) }
-      else if (event.key === 'ArrowUp') { event.preventDefault(); setActive(index => index <= 0 ? count - 1 : index - 1) }
-      else if (event.key === 'Enter' && active >= 0) { event.preventDefault(); targets.current[active]?.() }
-    }
-    form.addEventListener('keydown', onKey)
-    return () => { form.removeEventListener('keydown', onKey) }
-  }, [active, onClose, result])
-  return <div ref={container} className="dt-search-results" role="region" aria-label={t('searchLabel')}>
+  return <div className="dt-search-results">
     <div className="dt-search-head">
       <span className="dt-hint">{empty ? t(setup?.accounts?.feishu ? 'searchNone' : 'searchNoneGithub')
         : t(result.items.length >= 20 ? 'searchFoundCapped' : 'searchFound', counts)}</span>
       <Button variant="ghost" size="sm" icon={<Icon name="close" size={14} />} aria-label={t('close')} onClick={onClose} />
     </div>
-    {!empty && <ul className="dt-list" role="listbox" aria-label={t('searchLabel')} tabIndex={-1}
-      aria-activedescendant={active >= 0 ? `dt-search-option-${active}` : undefined}>
+    {!empty && <ul className="dt-list" id={listboxId} role="listbox" aria-label={t('searchLabel')}>
       {options.map(option => <Result key={option.key} name={option.name} open={option.open}
-        selected={option.navIndex === active} navIndex={option.navIndex ?? -1}>{option.meta}</Result>)}
+        selected={option.navIndex === active} id={option.open ? optionId(option.navIndex!) : undefined}>{option.meta}</Result>)}
     </ul>}
   </div>
 }
 
-function Header({ masterId }: { masterId: string | undefined }) {
-  const { t, call, openSession, notify } = usePanel()
-  const [glossary, setGlossary] = useState(false)
+/** Search form: focus stays on the input, so it owns the combobox contract and the single keyboard handler. */
+export function SearchBox() {
+  const { t, call, notify } = usePanel()
   const [query, setQuery] = useState('')
   const [result, setResult] = useState<{ query: string; value: SearchView }>()
+  const [active, setActive] = useState(-1)
   // Ignore responses from superseded or cleared search requests.
   const latest = useRef(0)
-  const show = (value?: { query: string; value: SearchView }) => { latest.current++; setResult(value) }
-  const search = useRef<HTMLFormElement>(null)
+  const form = useRef<HTMLFormElement>(null)
+  const targets = useRef<(() => void)[]>([])
+  const count = navigableResults(result?.value)
+  // Clamp while rendering: a shrinking result set can never leave aria-activedescendant naming a removed option.
+  const safeActive = count > 0 ? Math.min(active, count - 1) : -1
+  const show = (value?: { query: string; value: SearchView }) => {
+    latest.current++
+    setActive(-1)
+    setResult(value)
+  }
   useEffect(() => {
     if (!result) return
-    const close = (event: PointerEvent) => { if (!search.current?.contains(event.target as Node)) show() }
+    const close = (event: PointerEvent) => { if (!form.current?.contains(event.target as Node)) show() }
     document.addEventListener('pointerdown', close)
     return () => { document.removeEventListener('pointerdown', close) }
   }, [result])
@@ -157,14 +157,31 @@ function Header({ masterId }: { masterId: string | undefined }) {
     call('GET search', { query: { q: text } }).then(value => { if (request === latest.current) setResult({ query: text, value }) },
       failure => { if (request === latest.current) notify(errorText(failure)) })
   }
+  const onKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
+    if (event.key === 'Escape') { event.preventDefault(); show(); return }
+    if (!count) return
+    const index = Math.min(active, count - 1)
+    if (event.key === 'ArrowDown') { event.preventDefault(); setActive((index + 1) % count) }
+    else if (event.key === 'ArrowUp') { event.preventDefault(); setActive(index <= 0 ? count - 1 : index - 1) }
+    else if (event.key === 'Enter' && index >= 0) { event.preventDefault(); targets.current[index]?.() }
+  }
+  return <form ref={form} className={result ? 'dt-search dt-search-open' : 'dt-search'} role="search" onSubmit={submit}>
+    <Input type="search" icon={<Icon name="search" />} value={query} placeholder={t('searchPlaceholder')} aria-label={t('searchLabel')}
+      role="combobox" aria-autocomplete="list" aria-expanded={result !== undefined}
+      aria-controls={result ? LISTBOX_ID : undefined} aria-activedescendant={safeActive >= 0 ? searchOptionId(safeActive) : undefined}
+      onChange={event => { setQuery(event.target.value); if (!event.target.value) show() }} onKeyDown={onKeyDown} />
+    {result && <SearchResults result={result.value} query={result.query} onClose={show} active={safeActive}
+      listboxId={LISTBOX_ID} optionId={searchOptionId} targets={targets} />}
+  </form>
+}
+
+function Header({ masterId }: { masterId: string | undefined }) {
+  const { t, openSession, notify } = usePanel()
+  const [glossary, setGlossary] = useState(false)
   return <header className="dt-head">
     <div className="dt-head-title"><h1 className="dt-title">{t('title')}</h1></div>
     <div className="dt-toolbar">
-      <form ref={search} className={result ? 'dt-search dt-search-open' : 'dt-search'} role="search" onSubmit={submit} onKeyDown={event => { if (event.key === 'Escape') show() }}>
-        <Input type="search" icon={<Icon name="search" />} value={query} placeholder={t('searchPlaceholder')} aria-label={t('searchLabel')}
-          onChange={event => { setQuery(event.target.value); if (!event.target.value) show() }} />
-        {result && <SearchResults result={result.value} query={result.query} onClose={() => { show() }} />}
-      </form>
+      <SearchBox />
       <Button variant="ghost" size="sm" icon={<Icon name="question" />} aria-label={t('glossary')} title={t('glossary')} aria-haspopup="dialog"
         onClick={() => setGlossary(true)} />
       <Button variant="outline" size="sm" icon={<Icon name="session" size={14} />} disabled={!masterId} title={t('bobSessionHint')}

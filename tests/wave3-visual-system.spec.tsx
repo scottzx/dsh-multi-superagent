@@ -5,13 +5,14 @@ import { join } from 'node:path'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
-import { Glossary, SearchResults } from '../src/client/app.tsx'
+import { Glossary, SearchBox } from '../src/client/app.tsx'
 import { DOT_SHAPES, Dot, type DotState } from '../src/client/controls.tsx'
 import { en, zh } from '../src/client/locales.ts'
 import { PRESENCE_SHAPES, presenceShape } from '../src/client/presence.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
-import { settle, translator, usePanel } from './fixtures/panel.tsx'
-import { found } from './fixtures/panel-server.ts'
+import { Roster } from '../src/client/roster.tsx'
+import { settle, translator, type, usePanel } from './fixtures/panel.tsx'
+import { found, server } from './fixtures/panel-server.ts'
 
 usePanel()
 afterEach(() => { vi.unstubAllGlobals() })
@@ -20,6 +21,9 @@ const read = (name: string) => readFileSync(join(process.cwd(), 'src/client', na
 const rule = (source: string, selector: string) => source.split('\n').map(line => line.trim())
   .find(line => line.startsWith(`${selector} {`) || line.startsWith(`${selector}{`))
 const lineStarting = (source: string, prefix: string) => source.split('\n').find(line => line.trimStart().startsWith(prefix)) ?? ''
+const key = (target: HTMLElement, name: string) => act(async () => {
+  target.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true }))
+})
 
 it('defines one --dt-* token layer for light and dark, with fallbacks in standalone component CSS', () => {
   const client = read('client.css')
@@ -42,8 +46,18 @@ it('defines one --dt-* token layer for light and dark, with fallbacks in standal
   expect(rule(client, 'body:not([data-ds-dark-theme]) .dt-page, body:not([data-ds-dark-theme]) .dt-embedded, body:not([data-ds-dark-theme]) .dt-roster, body:not([data-ds-dark-theme]) .dt-gc-shell'))
     .toContain('--dsw-alias-label-secondary: #5F6368')
   expect(client.split('\n').filter(text => text.includes('--dsw-alias-label-secondary: #5F6368'))).toHaveLength(1)
+  // --dt-accent-soft resolves its var() at the declaring element, so both body scopes must declare it explicitly.
+  expect(light).toContain('--dt-accent-soft:')
+  expect(dark).toContain('--dt-accent-soft:')
+  expect(dark).toMatch(/--dt-accent-soft: color-mix\(in srgb, var\(--dt-accent\) 1[4-8]%/)
+  // Unused tokens are gone.
+  expect(root).not.toContain('--dt-warning')
+  expect(root).not.toContain('--dt-content-max')
   for (const name of ['roster.css', 'group-chat.css', 'right-sidebar.css', 'chat.css']) {
-    expect(read(name)).toContain('var(--dt-')
+    const css = read(name)
+    expect(css).toContain('var(--dt-')
+    // Every standalone var(--dt-*) call carries an explicit literal fallback.
+    expect([...css.matchAll(/var\(--dt-[a-zA-Z0-9-]+\)/g)].map(match => match[0])).toEqual([])
   }
   expect(read('roster.css')).toContain('var(--dt-accent, var(--dsw-alias-brand-primary')
   expect(read('group-chat.css')).toContain('var(--dt-shadow-card')
@@ -79,11 +93,15 @@ it('double-encodes every Dot state with a distinct shape class and data-shape at
     expect(dots[index]!.classList.contains(expectedClass[state])).toBe(true)
   }
   expect(host.querySelectorAll('[role="img"][aria-label]')).toHaveLength(states.length)
+  // A decorative dot (Glossary legend) leaves the label to its adjacent span.
+  await act(async () => { root.render(<Dot state="done" label="Decorative" decorative />) })
+  expect(host.querySelector('[role="img"]')).toBeNull()
+  expect(host.querySelector('[data-shape="solid"]')?.getAttribute('aria-hidden')).toBe('true')
   await act(async () => { root.unmount() })
   host.remove()
 })
 
-it('renders the Glossary legend before a two-column term grid inside a non-occluding header', async () => {
+it('renders the Glossary legend before a two-column term grid with headers on both tables', async () => {
   const host = document.createElement('div')
   document.body.append(host)
   const root = createRoot(host)
@@ -104,6 +122,11 @@ it('renders the Glossary legend before a two-column term grid inside a non-occlu
   expect(legend.textContent).toContain('空心环')
   expect(legend.textContent).toContain('方形')
   expect(legend.textContent).toContain('叉号')
+  // Legend dots are decorative: the adjacent span is the only accessible name, not a second role=img duplicate.
+  expect(legend.querySelectorAll('[role="img"]')).toHaveLength(0)
+  expect([...legend.querySelectorAll('[data-shape]')].every(dot => dot.getAttribute('aria-hidden') === 'true')).toBe(true)
+  expect(dialog.querySelectorAll('table.dt-glossary')).toHaveLength(2)
+  expect(dialog.querySelectorAll('table.dt-glossary thead')).toHaveLength(2)
   expect([...dialog.querySelectorAll('th.dt-glossary-group')].map(cell => cell.textContent))
     .toEqual(['角色', '团队', '来源', '触发', '评估', '执行'])
   const header = dialog.querySelector<HTMLElement>('.dt-modal-header')!
@@ -117,42 +140,143 @@ it('renders the Glossary legend before a two-column term grid inside a non-occlu
   host.remove()
 })
 
-it('keeps search results in the header flow and supports arrow, Enter and Escape navigation', async () => {
+it('binds the combobox ARIA contract to the focused search input inside the header flow', async () => {
   const client = read('client.css')
   expect(rule(client, '.dt-search-results')).toContain('position: static')
   expect(rule(client, '.dt-search-results')).toContain('max-height:')
   expect(rule(client, '.dt-search-results')).toContain('overflow-y: auto')
-  expect(rule(client, '.dt-search-results [role=\'option\'][aria-selected=\'true\']')).toContain('var(--dt-accent')
-  expect(read('app.tsx')).toContain("className={result ? 'dt-search dt-search-open' : 'dt-search'}")
+  expect(rule(client, '.dt-search-results')).toContain('border: 1px solid var(--dt-hairline, rgba(0, 0, 0, 0.08))')
+  expect(rule(client, ".dt-search-results [role='option'][aria-selected='true']")).toContain('var(--dt-accent')
+  const app = read('app.tsx')
+  expect(app).toContain("className={result ? 'dt-search dt-search-open' : 'dt-search'}")
+  // Escape is handled once, on the input; no second form/document listener duplicates it.
+  expect(app.match(/key === 'Escape'/g)).toHaveLength(1)
+  expect(app).not.toContain("form.addEventListener('keydown'")
+  expect(app).not.toContain('role="region" aria-label={t(\'searchLabel\')}')
+
   const navigate = vi.fn()
-  const onClose = vi.fn()
-  const result = { tickets: [], threads: [], items: [found('e1', '2026-12-01T00:00:00Z'), found('e2', '2026-12-01T00:00:00Z')] }
+  server.search.items = [found('e1', '2026-12-01T00:00:00Z'), found('e2', '2026-12-01T00:00:00Z')]
   const host = document.createElement('div')
   document.body.append(host)
   const root = createRoot(host)
-  await act(async () => { root.render(<PanelProvider t={translator(zh)} navigate={navigate}>
-    <form><SearchResults result={result} query="x" onClose={onClose} /></form>
-  </PanelProvider>) })
+  await act(async () => { root.render(<PanelProvider t={translator(zh)} navigate={navigate}><SearchBox /></PanelProvider>) })
   await settle()
-  const form = host.querySelector('form')!
+  const input = host.querySelector<HTMLInputElement>('input[role="combobox"]')!
+  expect(input.getAttribute('aria-autocomplete')).toBe('list')
+  expect(input.getAttribute('aria-expanded')).toBe('false')
+  expect(input.getAttribute('aria-controls')).toBeNull()
+  expect(input.getAttribute('aria-activedescendant')).toBeNull()
+
+  await type(input, 'e')
+  await act(async () => { host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
+  await settle()
+  expect(input.getAttribute('aria-expanded')).toBe('true')
   const listbox = host.querySelector<HTMLElement>('[role="listbox"]')!
+  expect(listbox.id).toBe(input.getAttribute('aria-controls'))
+  // The overlay no longer duplicates the listbox's accessible name with a role=region.
+  expect(host.querySelector('.dt-search-results')?.getAttribute('role')).toBeNull()
   const options = [...listbox.querySelectorAll<HTMLElement>('[role="option"]')]
   expect(options).toHaveLength(2)
-  const key = (name: string) => act(async () => { form.dispatchEvent(new KeyboardEvent('keydown', { key: name, bubbles: true, cancelable: true })) })
-  await key('ArrowDown')
-  expect(listbox.getAttribute('aria-activedescendant')).toBe('dt-search-option-0')
+  await key(input, 'ArrowDown')
+  expect(input.getAttribute('aria-activedescendant')).toBe(options[0]!.id)
   expect(options[0]!.getAttribute('aria-selected')).toBe('true')
-  await key('ArrowDown')
-  expect(listbox.getAttribute('aria-activedescendant')).toBe('dt-search-option-1')
-  await key('ArrowUp')
-  expect(listbox.getAttribute('aria-activedescendant')).toBe('dt-search-option-0')
-  await key('Enter')
+  await key(input, 'ArrowDown')
+  expect(input.getAttribute('aria-activedescendant')).toBe(options[1]!.id)
+  await key(input, 'ArrowUp')
+  expect(input.getAttribute('aria-activedescendant')).toBe(options[0]!.id)
+  await key(input, 'Enter')
   expect(navigate).toHaveBeenCalledTimes(1)
-  expect(onClose).toHaveBeenCalled()
-  await key('Escape')
-  expect(listbox.getAttribute('aria-activedescendant')).toBeNull()
+  expect(input.getAttribute('aria-expanded')).toBe('false')
   await act(async () => { root.unmount() })
   host.remove()
+})
+
+it('clamps aria-activedescendant to the current options and closes once on Escape', async () => {
+  server.search.items = [found('e1', '2026-12-01T00:00:00Z'), found('e2', '2026-12-01T00:00:00Z')]
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  await act(async () => { root.render(<PanelProvider t={translator(zh)}><SearchBox /></PanelProvider>) })
+  await settle()
+  const input = host.querySelector<HTMLInputElement>('input[role="combobox"]')!
+  await type(input, 'e')
+  await act(async () => { host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
+  await settle()
+  await key(input, 'ArrowDown')
+  await key(input, 'ArrowDown')
+  expect(input.getAttribute('aria-activedescendant')).toBe('dt-search-option-1')
+
+  // A fresh, shorter response must immediately re-point aria-activedescendant at a real option.
+  server.search.items = [found('e1', '2026-12-01T00:00:00Z')]
+  const form = host.querySelector('form')!
+  await act(async () => { form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
+  await settle()
+  expect(host.querySelectorAll('[role="option"]')).toHaveLength(1)
+  expect(input.getAttribute('aria-activedescendant')).toBe('dt-search-option-0')
+  expect(host.querySelector('#dt-search-option-1')).toBeNull()
+
+  await key(input, 'Escape')
+  await settle()
+  expect(input.getAttribute('aria-expanded')).toBe('false')
+  expect(input.getAttribute('aria-activedescendant')).toBeNull()
+  expect(host.querySelector('[role="listbox"]')).toBeNull()
+  // A repeated Escape stays closed instead of toggling or double-firing.
+  await key(input, 'Escape')
+  expect(input.getAttribute('aria-expanded')).toBe('false')
+  await act(async () => { root.unmount() })
+  host.remove()
+})
+
+it('gives narrow-rail icon buttons accessible names containing the member, group and orchestrator names', async () => {
+  server.superagents = { superagents: [
+    { id: 'me', name: 'You', role: 'human' },
+    { id: 'pm', name: 'Mina', role: 'specialist' },
+  ] }
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  await act(async () => { root.render(<PanelProvider t={translator(zh)}><Roster wide={false} /></PanelProvider>) })
+  await settle()
+  const marks = [...host.querySelectorAll<HTMLButtonElement>('.dt-roster-mark')]
+  const mina = marks.find(mark => mark.title === 'Mina')!
+  expect(mina.getAttribute('aria-label')).toContain('Mina')
+  expect(mina.getAttribute('aria-label')).not.toBe(zh['rosterStatus.idle'])
+  const group = marks.find(mark => mark.title === '文案团队')!
+  expect(group.getAttribute('aria-label')).toContain('文案团队')
+  expect(group.getAttribute('aria-label')).not.toBe(zh['rosterStatus.idle'])
+  const bob = host.querySelector<HTMLButtonElement>('.dt-roster-mark-bob')!
+  expect(bob.getAttribute('aria-label')).toContain(zh.bobName)
+  expect(bob.title).toContain(zh.bobName)
+  await act(async () => { root.unmount() })
+  host.remove()
+})
+
+it('maps blocked to the waiting square and keeps the failure cross glyph high contrast', () => {
+  const roster = read('roster.tsx')
+  expect(roster).toContain("if (state === 'failed') return 'cross'")
+  expect(roster).toContain("if (state === 'blocked' || state === 'request') return 'square'")
+  expect(zh['legend.warning']).toContain('方形')
+  expect(zh['legend.warning']).toContain('受阻')
+  expect(en['legend.warning']).toContain('Square')
+  expect(en['legend.warning']).toContain('blocked')
+  expect(zh['legend.error']).toContain('叉号')
+  const css = read('roster.css')
+  expect(css).not.toContain("[data-state='blocked'][data-shape='cross']")
+  const lamp = rule(css, ".dt-roster-lamp[data-shape='cross'], .dt-roster-lamp-cross, .dt-dot-cross.dt-roster-lamp")
+  expect(lamp).toContain('color: #fff')
+  const glyph = rule(css, ".dt-roster-lamp[data-shape='cross']::after, .dt-roster-lamp-cross::after, .dt-dot-cross.dt-roster-lamp::after")
+  expect(glyph).toContain("content: '×'")
+  expect(glyph).toContain('color: #fff')
+  expect(glyph).not.toContain('var(--dt-ink-muted')
+})
+
+it('lets explicit Section bands win over automatic even-row striping', () => {
+  const client = read('client.css')
+  expect(rule(client, ".dt-section[data-band='auto']:nth-of-type(even)")).toContain('--dt-surface-band')
+  expect(rule(client, ".dt-section[data-band='band']")).toContain('--dt-surface-band')
+  expect(rule(client, ".dt-section[data-band='subtle']")).toContain('--dt-surface-subtle')
+  expect(client).not.toContain('.dt-section:nth-of-type(even)')
+  expect(read('widgets.tsx')).toContain("data-band={band ?? 'auto'}")
 })
 
 it('reserves width and tabular numerals on live counters and rotating status text', () => {

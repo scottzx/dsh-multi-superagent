@@ -25,7 +25,7 @@ export function Section({ title, count, children, action, hint, badge, icon, ban
   title: string; count?: number | string; children: ReactNode; action?: ReactNode; hint?: string; badge?: ReactNode; icon?: IconName
   band?: 'subtle' | 'band'
 }) {
-  return <section className="dt-section" data-band={band ?? 'subtle'}>
+  return <section className="dt-section" data-band={band ?? 'auto'}>
     <h2 className="dt-section-title">
       {icon && <span className="dt-section-icon"><Icon name={icon} size={14} /></span>}<span className="dt-section-name">{title}</span>
       {count !== undefined && <span className="dt-count">{count}</span>}{hint && <InfoTip text={hint} />}{badge}

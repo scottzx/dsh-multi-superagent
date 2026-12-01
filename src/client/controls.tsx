@@ -158,9 +158,10 @@ export function StateDot({ state, className, shape }: { state: DotState; classNa
     : resolved === 'square' ? 'dt-dot-square' : undefined
   return <span className={cx('dt-state-dot', shapeClass, className)} data-state={state} data-shape={resolved} aria-hidden="true" />
 }
-export function Dot({ state, label }: { state: DotState; label?: string }) {
+export function Dot({ state, label, decorative }: { state: DotState; label?: string; decorative?: boolean }) {
   const dot = <StateDot className="dt-dot" state={state} />
-  return label ? <span className="dt-dot-wrap" title={label} role="img" aria-label={label}>{dot}</span> : dot
+  // A decorative dot stays aria-hidden in StateDot; the adjacent text (e.g. the Glossary legend) names the state once.
+  return !decorative && label ? <span className="dt-dot-wrap" title={label} role="img" aria-label={label}>{dot}</span> : dot
 }
 
 export function DisclosureRow({ icon, title, open, onToggle, collapsedContent, children }: {
