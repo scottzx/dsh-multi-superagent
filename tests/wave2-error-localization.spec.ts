@@ -10,9 +10,9 @@ const zhT = translator(zh)
 const enT = translator(en)
 const dictionaries = [{ t: zhT, dict: zh }, { t: enT, dict: en }] as const
 
-type Kind = 'executionTargetUnavailable' | 'replacesJobRef' | 'timeout' | 'invalidParams' | 'lifecycleMode' | 'escalationDeclined' | 'sessionNotListed'
+type Kind = 'executionTargetProbeFailed' | 'executionTargetUnavailable' | 'replacesJobRef' | 'timeout' | 'invalidParams' | 'lifecycleMode' | 'escalationDeclined' | 'sessionNotListed'
 const known: readonly (readonly [string, Kind])[] = [
-  ['Execution target unavailable: read_only_probe_failed', 'executionTargetUnavailable'],
+  ['Execution target unavailable: read_only_probe_failed', 'executionTargetProbeFailed'],
   ['execution target unavailable', 'executionTargetUnavailable'],
   ['replacesJobRef must use the same ledger source', 'replacesJobRef'],
   ['The operation was aborted due to timeout', 'timeout'],
@@ -38,6 +38,28 @@ it('folds every known raw English error into a localized label, next step and tu
       expect(isLocalizedRawError(raw)).toBe(true)
     }
   }
+})
+
+it('keeps the read-only probe failure distinct from other unavailable-target reasons in both languages', () => {
+  const probe = 'Execution target unavailable: read_only_probe_failed'
+  const refused = 'Execution target unavailable: connection_refused'
+  for (const { t, dict } of dictionaries) {
+    const probeDetail = reasonDetail(t, probe)
+    const refusedDetail = reasonDetail(t, refused)
+    expect(probeDetail.code).toBe('executionTargetProbeFailed')
+    expect(refusedDetail.code).toBe('executionTargetUnavailable')
+    expect(probeDetail.label).toBe(dict['errorLocal.executionTargetProbeFailed'])
+    expect(refusedDetail.label).toBe(dict['errorLocal.executionTargetUnavailable'])
+    expect(probeDetail.hint).toBe(dict['errorLocalHint.executionTargetProbeFailed'])
+    expect(refusedDetail.hint).toBe(dict['errorLocalHint.executionTargetUnavailable'])
+    expect(probeDetail.label).not.toBe(refusedDetail.label)
+    expect(probeDetail.hint).not.toBe(refusedDetail.hint)
+    expect(refusedDetail.label).not.toContain('read-only probe')
+    expect(refusedDetail.label).not.toContain('只读探活')
+    expect(refusedDetail.raw).toBe(refused)
+  }
+  expect(zh['errorLocal.executionTargetProbeFailed']).toContain('只读探活失败')
+  expect(en['errorLocal.executionTargetProbeFailed']).toContain('read-only probe failed')
 })
 
 it('leaves unknown raw text verbatim, with no hint, raw disclosure or code', () => {

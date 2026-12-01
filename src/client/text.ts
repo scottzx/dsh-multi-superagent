@@ -22,9 +22,10 @@ export function valueLabel(t: T, group: string, key: string | undefined): string
 /** Detail of a reason: a concise localized label, plus a tucked-away raw error and next step when the host sent a known English error. */
 export interface ReasonDetail { label: string; raw?: string; hint?: string; code?: string }
 /** Kinds of raw English backend/gateway errors that the panel folds into a localized label. */
-type RawErrorKind = 'executionTargetUnavailable' | 'replacesJobRef' | 'timeout' | 'invalidParams' | 'lifecycleMode' | 'escalationDeclined' | 'sessionNotListed'
+type RawErrorKind = 'executionTargetProbeFailed' | 'executionTargetUnavailable' | 'replacesJobRef' | 'timeout' | 'invalidParams' | 'lifecycleMode' | 'escalationDeclined' | 'sessionNotListed'
 /** Patterns run against a normalized (lowercase, punctuation-folded) copy of a raw error string; first match wins. */
 const RAW_ERROR_PATTERNS: readonly (readonly [RawErrorKind, RegExp])[] = [
+  ['executionTargetProbeFailed', /^execution target unavailable read only probe failed\b/],
   ['executionTargetUnavailable', /^execution target unavailable\b/],
   ['replacesJobRef', /replacesjobref/],
   ['invalidParams', /invalid method parameters/],

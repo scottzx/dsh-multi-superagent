@@ -83,6 +83,8 @@ function Result({ id, name, open, selected, children }: {
     </div>
   </li>
 }
+/** A listbox mounts for every non-empty result, including results with only non-navigable filtered triggers. */
+const searchIsEmpty = (value: SearchView) => !value.items.length && !value.threads.length && !value.tickets.length
 /** Result list only renders options. The search input keeps focus and owns the combobox ARIA contract and keyboard handling. */
 export function SearchResults({ result, query, onClose, active, listboxId, optionId, targets }: {
   result: SearchView; query: string; onClose: () => void; active: number; listboxId: string
@@ -90,7 +92,7 @@ export function SearchResults({ result, query, onClose, active, listboxId, optio
 }) {
   const { t, navigate } = usePanel()
   const { setup } = usePanelData()
-  const empty = !result.items.length && !result.threads.length && !result.tickets.length
+  const empty = searchIsEmpty(result)
   const counts = { tickets: result.tickets.length, threads: result.threads.length, items: result.items.length }
   const go = (route: Route) => () => { onClose(); navigate(route) }
   type Option = { key: string; name: ReactNode; meta: ReactNode; open?: () => void; navIndex?: number }
@@ -168,7 +170,7 @@ export function SearchBox() {
   return <form ref={form} className={result ? 'dt-search dt-search-open' : 'dt-search'} role="search" onSubmit={submit}>
     <Input type="search" icon={<Icon name="search" />} value={query} placeholder={t('searchPlaceholder')} aria-label={t('searchLabel')}
       role="combobox" aria-autocomplete="list" aria-expanded={result !== undefined}
-      aria-controls={result && count > 0 ? LISTBOX_ID : undefined} aria-activedescendant={safeActive >= 0 ? searchOptionId(safeActive) : undefined}
+      aria-controls={result && !searchIsEmpty(result.value) ? LISTBOX_ID : undefined} aria-activedescendant={safeActive >= 0 ? searchOptionId(safeActive) : undefined}
       onChange={event => { setQuery(event.target.value); if (!event.target.value) show() }} onKeyDown={onKeyDown} />
     {result && <SearchResults result={result.value} query={result.query} onClose={show} active={safeActive}
       listboxId={LISTBOX_ID} optionId={searchOptionId} targets={targets} />}

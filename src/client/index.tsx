@@ -111,36 +111,53 @@ export function SuperagentSessionInspector({ t, sessionId }: { t: T; sessionId?:
 type GuideTabActions = { openTab?: (kind: string, options?: { replaceTab?: boolean; params?: unknown }) => void }
 interface GuideTabInfo { tab?: { actions?: GuideTabActions } }
 type UseGuideTabInfo = () => GuideTabInfo
+/** One guide card from DSH's `sidebarRightTabs.guide()`; `kind` is the tab to open and `title()` its native label. */
+type NativeGuideEntry = { kind: string; id?: string; title?: () => string }
+/** DSH's `sidebarRightTabs` service face; `guide()` lists every guide card shipped by registered tab types. */
+type GuideTabs = { guide?: () => readonly NativeGuideEntry[] | undefined }
+/** Lazy access: the registry can be provided after this plugin's `apply`, so read it at render time. */
+type GetGuideEntries = () => readonly NativeGuideEntry[] | undefined
 export interface GuideInspectorProps {
   t?: T
   sessionId?: string
   useTabInfo?: UseGuideTabInfo
   tabInfo?: GuideTabInfo
+  getGuideEntries?: GetGuideEntries
 }
 const fallbackT = ((key: keyof typeof zh) => zh[key]) as T
-/** One-click bridges to DSH's native tabs; `files` and `terminal` are the shipped tab kinds. */
-function GuideQuickButtons({ openTab, t, compact }: { openTab?: GuideTabActions['openTab']; t: T; compact?: boolean }) {
+const FALLBACK_GUIDE_KINDS = [['files', 'sidebarQuickFiles'], ['terminal', 'sidebarQuickTerminal']] as const
+/** Registered guide cards first; fall back to files/terminal when the service is absent in tests or minimal hosts. */
+function guideQuickEntries(t: T, getGuideEntries?: GetGuideEntries): readonly (readonly [string, string])[] {
+  const registered = (getGuideEntries?.() ?? []).flatMap(entry => {
+    if (!entry || typeof entry.kind !== 'string') return []
+    const label = typeof entry.title === 'function' ? entry.title() : ''
+    return typeof label === 'string' && label ? [[entry.kind, label] as const] : []
+  })
+  return registered.length ? registered : FALLBACK_GUIDE_KINDS.map(([kind, key]) => [kind, t(key)] as const)
+}
+/** One-click bridges to every native guide card currently registered (Workspace Files, New Terminal, Browser, ...). */
+function GuideQuickButtons({ openTab, t, compact, getGuideEntries }: { openTab?: GuideTabActions['openTab']; t: T; compact?: boolean; getGuideEntries?: GetGuideEntries }) {
   return <>
-    {([['files', t('sidebarQuickFiles')], ['terminal', t('sidebarQuickTerminal')]] as const).map(([kind, label]) =>
-      <button key={kind} type="button" className={compact ? 'dt-rsb-action' : 'dt-si-launch-action'} disabled={!openTab}
+    {guideQuickEntries(t, getGuideEntries).map(([kind, label], index) =>
+      <button key={`${kind}:${index}`} type="button" className={compact ? 'dt-rsb-action' : 'dt-si-launch-action'} disabled={!openTab}
         onClick={() => openTab?.(kind, { replaceTab: true })}>{label}</button>)}
   </>
 }
 /** Guide body without a hook: called with either the slot-injected `tabInfo` or the framework-bound hook's result. */
-function GuideInspectorBody({ t, sessionId, tabInfo }: Omit<GuideInspectorProps, 'useTabInfo'> & { tabInfo?: GuideTabInfo }) {
+function GuideInspectorBody({ t, sessionId, tabInfo, getGuideEntries }: Omit<GuideInspectorProps, 'useTabInfo'> & { tabInfo?: GuideTabInfo }) {
   const text = t ?? fallbackT
   const openTab = tabInfo?.tab?.actions?.openTab
   if (isSuperagentSessionId(sessionId)) return <div className="dt-si-root">
     <div className="dt-si-body"><SuperagentSessionInspector t={text} sessionId={sessionId} /></div>
     {openTab ? <div className="dt-si-quickbar">
       <span className="dt-si-quickbar-label">{text('sidebarQuickTitle')}</span>
-      <GuideQuickButtons openTab={openTab} t={text} compact />
+      <GuideQuickButtons openTab={openTab} t={text} compact getGuideEntries={getGuideEntries} />
     </div> : null}
   </div>
   return <div className="dt-si-launch">
     <h2 className="dt-si-launch-title">{text('sidebarQuickTitle')}</h2>
     <p className="dt-si-launch-hint">{openTab ? text('sidebarQuickHint') : text('sidebarQuickUnavailable')}</p>
-    <div className="dt-si-launch-actions"><GuideQuickButtons openTab={openTab} t={text} /></div>
+    <div className="dt-si-launch-actions"><GuideQuickButtons openTab={openTab} t={text} getGuideEntries={getGuideEntries} /></div>
   </div>
 }
 /** Split out so the injected hook is called unconditionally in exactly one component (React Rules of Hooks). */
@@ -152,7 +169,7 @@ function GuideInspectorWithTab({ useTabInfo, ...rest }: GuideInspectorProps & { 
 export function GuideInspector(props: GuideInspectorProps): ReactNode {
   return typeof props.useTabInfo === 'function'
     ? <GuideInspectorWithTab {...props} useTabInfo={props.useTabInfo} />
-    : <GuideInspectorBody t={props.t} sessionId={props.sessionId} tabInfo={props.tabInfo} />
+    : <GuideInspectorBody t={props.t} sessionId={props.sessionId} tabInfo={props.tabInfo} getGuideEntries={props.getGuideEntries} />
 }
 type GuideComponentProps = GuideInspectorProps & { [key: string]: unknown }
 type SlotAccess = {
@@ -164,17 +181,20 @@ type SlotAccess = {
  * a second entry at an occupied cell's exact priority throws (`ui-slots` `SlotCore.register`). DSH's shipped sidebar
  * owns `rightbar.session` at the default priority 0, so this registers as a fallback at a high priority: it never
  * shadows the shipped sidebar, never races it, and still fills the seat when DSH leaves it unowned. When the shipped
- * sidebar is present, its guide tab is a `chain` slot: our selector elects it and keeps all native tools reachable.
+ * sidebar is present, its guide tab is a `chain` slot: our selector elects it, so the replacement renders quick-open
+ * buttons for every guide card currently registered on `sidebarRightTabs.guide()` (files, terminal, browser, ...),
+ * falling back to files/terminal where that service is absent.
  */
 export function registerSessionSidebar(ctx: ClientContext, t: T): () => void {
   const slots = ctx.slots as unknown as SlotAccess | undefined
   if (!slots?.inject || !slots.register) return () => {}
+  const getGuideEntries: GetGuideEntries = () => (ctx.get?.('sidebarRightTabs') as GuideTabs | undefined)?.guide?.()
   const disposeRightbar = slots.inject('rightbar.session', () => slots.register!({ name: 'rightbar.session', priority: 1_000_000, locale: NS },
     (props: GuideComponentProps) => <SuperagentSessionInspector t={t} sessionId={props.sessionId} />))
   const disposeGuide = slots.inject('sidebar.right.tab.guide', () => slots.register!({
     name: 'sidebar.right.tab.guide', locale: NS, select: () => true,
   }, (props: GuideComponentProps) => <GuideInspector t={t} sessionId={props.sessionId}
-    useTabInfo={props.useTabInfo} tabInfo={props.tabInfo} />))
+    useTabInfo={props.useTabInfo} tabInfo={props.tabInfo} getGuideEntries={getGuideEntries} />))
   return () => { disposeRightbar(); disposeGuide() }
 }
 

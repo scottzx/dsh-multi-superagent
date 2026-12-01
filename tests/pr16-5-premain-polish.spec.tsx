@@ -6,18 +6,24 @@ import { act, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { SearchBox } from '../src/client/app.tsx'
+import { Modal } from '../src/client/controls.tsx'
 import { GuideInspector, registerSessionSidebar, type GuideInspectorProps } from '../src/client/index.tsx'
 import { en, zh } from '../src/client/locales.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
 import { GroupChatPage } from '../src/client/group-chat.tsx'
 import { isLocalizedRawError, reasonDetail, type T } from '../src/client/text.ts'
 import { settle, translator, type, usePanel } from './fixtures/panel.tsx'
-import { server } from './fixtures/panel-server.ts'
+import { found, server } from './fixtures/panel-server.ts'
 
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 usePanel()
-afterEach(() => { vi.unstubAllGlobals() })
+const nativeInnerWidth = Object.getOwnPropertyDescriptor(window, 'innerWidth')
+afterEach(() => {
+  vi.unstubAllGlobals()
+  if (nativeInnerWidth) Object.defineProperty(window, 'innerWidth', nativeInnerWidth)
+  else delete (window as { innerWidth?: number }).innerWidth
+})
 
 const read = (name: string) => readFileSync(join(process.cwd(), 'src/client', name), 'utf8')
 const rule = (source: string, selector: string) => source.split('\n').map(line => line.trim())
@@ -44,7 +50,7 @@ it('keeps the inspector label fixed and the value shrinkable so a 300px sidebar 
   expect(value).toContain('min-width: 0')
   expect(value).toContain('overflow: hidden')
   expect(value).toContain('text-overflow: ellipsis')
-  expect(rule(css, '.dt-rsb-ellipsis')).toContain('min-width: 0')
+  expect(rule(css, '.dt-rsb-ellipsis')).toBe('')
   const source = read('right-sidebar.tsx')
   expect(source).toContain('<span className="dt-rsb-meta-value" title={task.targetId}>{task.targetId}</span>')
   expect(source).toContain('<span className="dt-rsb-meta-value" title={task.jobId}>{task.jobId}</span>')
@@ -58,6 +64,8 @@ it('wraps long team-card paths inside the card at both widths', () => {
   expect(row).not.toContain('white-space: nowrap')
   expect(row).toContain('flex-wrap: wrap')
   expect(row).toContain('align-items: baseline')
+  // Flex formatting drops whitespace-only text nodes between label and value; an explicit gap keeps them apart.
+  expect(row).toMatch(/gap:\s*[1-9]\d*(px|rem|em)/)
   expect(rule(css, '.dt-lv-label')).toContain('flex: none')
   expect(rule(css, '.dt-lv-label')).toContain('white-space: nowrap')
   expect(value).toContain('min-width: 0')
@@ -77,7 +85,7 @@ it('pins the AA-safe light and dark palette, including glossary headers and succ
   const dark = lineStarting(css, 'body[data-ds-dark-theme] {')
   expect(light).toContain('--dt-success: #15803d')
   expect(lineStarting(css, ':root {')).toContain('--dt-success: #15803d')
-  expect(dark).toContain('--dt-ink-muted: #9399a3')
+  expect(dark).toContain('--dt-ink-muted: #9ca3af')
   expect(dark).toContain('--dt-success: #4ade80')
   expect(rule(css, '.dt-glossary th')).toContain('var(--dt-ink-secondary')
   const roster = read('roster.css')
@@ -158,6 +166,57 @@ it('renders a harmless, non-blank fallback when no tab info is injected', async 
   } finally { view.dispose() }
 })
 
+it('lists every registered native guide card, including browser, and falls back to files/terminal', async () => {
+  const openTab = vi.fn()
+  const registered = [
+    { kind: 'files', id: 'workspace', title: () => 'Workspace Files' },
+    { kind: 'terminal', id: 'new', title: () => 'New Terminal' },
+    { kind: 'browser', id: 'new', title: () => 'Browser' },
+  ]
+  const view = await render(<GuideInspector t={t} sessionId="ordinary-session"
+    tabInfo={{ tab: { actions: { openTab } } }} getGuideEntries={() => registered} />)
+  try {
+    const buttons = [...view.host.querySelectorAll<HTMLButtonElement>('.dt-si-launch-action')]
+    expect(buttons.map(button => button.textContent)).toEqual(['Workspace Files', 'New Terminal', 'Browser'])
+    for (const [index, kind] of ['files', 'terminal', 'browser'].entries()) {
+      await act(async () => { buttons[index]!.click() })
+      expect(openTab).toHaveBeenNthCalledWith(index + 1, kind, { replaceTab: true })
+    }
+  } finally { view.dispose() }
+  for (const absent of [() => undefined, () => []]) {
+    const fallback = await render(<GuideInspector t={t} sessionId="ordinary-session"
+      tabInfo={{ tab: { actions: { openTab } } }} getGuideEntries={absent} />)
+    try {
+      expect([...fallback.host.querySelectorAll<HTMLButtonElement>('.dt-si-launch-action')].map(button => button.textContent))
+        .toEqual([zh.sidebarQuickFiles, zh.sidebarQuickTerminal])
+    } finally { fallback.dispose() }
+  }
+})
+
+it('keeps the narrow drawer open when Escape dismisses an open modal', async () => {
+  Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1024 })
+  const onClose = vi.fn()
+  // Modal is a sibling rendered after GroupChatPage: its document handler registers last, so a modal DOM guard is needed too.
+  const view = await render(<>
+    <GroupChatPage teamId="team1" />
+    <Modal open onClose={onClose} title="Profile" closeLabel="Close" />
+  </>)
+  try {
+    const toggle = () => view.host.querySelector<HTMLButtonElement>('.dt-gc-inspector-toggle')!
+    await act(async () => { toggle().click() })
+    expect(view.host.querySelector('.dt-gc-sidebar-backdrop')).not.toBeNull()
+    let event!: KeyboardEvent
+    await act(async () => {
+      event = new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true })
+      document.dispatchEvent(event)
+    })
+    expect(event.defaultPrevented).toBe(true)
+    expect(onClose).toHaveBeenCalledTimes(1)
+    expect(view.host.querySelector('.dt-gc-sidebar-backdrop')).not.toBeNull()
+    expect(toggle().getAttribute('aria-expanded')).toBe('true')
+  } finally { view.dispose() }
+})
+
 it('adds a click-to-close backdrop and Escape dismissal to the narrow group-chat drawer', async () => {
   const css = read('group-chat.css')
   expect(rule(css, '.dt-gc-sidebar-backdrop')).toContain('display: none')
@@ -182,21 +241,32 @@ it('adds a click-to-close backdrop and Escape dismissal to the narrow group-chat
   } finally { view.dispose() }
 })
 
-it('localizes the read-only probe failure in both languages while preserving the raw text', () => {
+it('localizes the read-only probe failure distinctly from a general unavailable target', () => {
   const raw = 'Execution target unavailable: read_only_probe_failed'
+  const general = 'Execution target unavailable: connection_refused'
   expect(isLocalizedRawError(raw)).toBe(true)
+  expect(isLocalizedRawError(general)).toBe(true)
   for (const dict of [zh, en]) {
     const translatorFor = ((key: string) => dict[key as keyof typeof dict] ?? key) as T
     const detail = reasonDetail(translatorFor, raw)
-    expect(detail.label).toBe(dict['errorLocal.executionTargetUnavailable'])
-    expect(detail.hint).toBe(dict['errorLocalHint.executionTargetUnavailable'])
+    expect(detail.label).toBe(dict['errorLocal.executionTargetProbeFailed'])
+    expect(detail.hint).toBe(dict['errorLocalHint.executionTargetProbeFailed'])
     expect(detail.raw).toBe(raw)
-    expect(detail.code).toBe('executionTargetUnavailable')
+    expect(detail.code).toBe('executionTargetProbeFailed')
     expect(detail.label.length).toBeLessThanOrEqual(60)
     expect(detail.label).not.toContain('read_only_probe_failed')
-    expect(dict['errorLocalHint.executionTargetUnavailable'].length).toBeGreaterThan(10)
+    expect(dict['errorLocalHint.executionTargetProbeFailed'].length).toBeGreaterThan(10)
+    const generalDetail = reasonDetail(translatorFor, general)
+    expect(generalDetail.code).toBe('executionTargetUnavailable')
+    expect(generalDetail.label).toBe(dict['errorLocal.executionTargetUnavailable'])
+    expect(generalDetail.hint).toBe(dict['errorLocalHint.executionTargetUnavailable'])
+    expect(generalDetail.label).not.toBe(detail.label)
+    expect(generalDetail.hint).not.toBe(detail.hint)
+    expect(generalDetail.label).not.toContain('read-only probe')
+    expect(generalDetail.label).not.toContain('只读探活')
   }
-  expect(zh['errorLocal.executionTargetUnavailable']).toContain('执行目标暂不可用')
+  expect(zh['errorLocal.executionTargetProbeFailed']).toContain('只读探活失败')
+  expect(zh['errorLocal.executionTargetUnavailable']).not.toContain('只读探活失败')
   expect(en['errorLocalHint.executionTargetUnavailable']).toContain('A2A gateway is online')
 })
 
@@ -213,6 +283,24 @@ it('does not point aria-controls at an unmounted listbox for a zero-result searc
     expect(view.host.querySelector('.dt-search-results')).not.toBeNull()
     expect(view.host.querySelector('[role="listbox"]')).toBeNull()
     expect(input.getAttribute('aria-controls')).toBeNull()
+    expect(input.getAttribute('aria-activedescendant')).toBeNull()
+  } finally { view.dispose() }
+})
+
+it('keeps aria-controls on a visible listbox that only has filtered triggers (count === 0)', async () => {
+  server.search.items = [found('filtered-only', '2026-12-01T00:00:00Z', { filtered: '' })]
+  server.search.threads = []
+  const view = await render(<SearchBox />)
+  try {
+    const input = view.host.querySelector<HTMLInputElement>('input[role="combobox"]')!
+    await type(input, 'filtered-only')
+    await act(async () => { view.host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
+    await settle()
+    const listbox = view.host.querySelector<HTMLElement>('[role="listbox"]')!
+    expect(listbox).not.toBeNull()
+    expect(listbox.querySelectorAll('[role="option"]')).toHaveLength(1)
+    expect(listbox.querySelector('[role="option"]')!.id).toBe('')
+    expect(input.getAttribute('aria-controls')).toBe(listbox.id)
     expect(input.getAttribute('aria-activedescendant')).toBeNull()
   } finally { view.dispose() }
 })

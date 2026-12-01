@@ -814,7 +814,8 @@ const TEXT = {
   // Reason codes; legacy English sentence reasons map to these in text.ts
   // Raw English errors returned by the host/gateway, folded into a localized label plus an actionable next step.
   'errorLocal.replacesJobRef': ['A2A 账本来源不一致', 'A2A ledger source mismatch'],
-  'errorLocal.executionTargetUnavailable': ['执行目标暂不可用（只读探活失败）', 'Execution target unavailable (read-only probe failed)'],
+  'errorLocal.executionTargetProbeFailed': ['执行目标暂不可用（只读探活失败）', 'Execution target unavailable (read-only probe failed)'],
+  'errorLocal.executionTargetUnavailable': ['执行目标暂不可用', 'Execution target unavailable'],
   'errorLocal.timeout': ['执行器超时，工单已中止', 'Executor timed out'],
   'errorLocal.invalidParams': ['请求参数不合法', 'Invalid method parameters'],
   'errorLocal.lifecycleMode': ['正式版生命周期缺少已发布的目标', 'Formal lifecycle needs a published target'],
@@ -823,6 +824,7 @@ const TEXT = {
   'errorLocal.unknown': ['执行器返回了未本地化的错误', 'The executor returned an unlocalized error'],
   errorRawHint: ['展开查看执行器原文', 'Expand to see the raw executor text'],
   'errorLocalHint.replacesJobRef': ['检查 DSH_A2A_GATEWAY_URL 与委派账本来源是否一致，再重试工单。', 'Check DSH_A2A_GATEWAY_URL against the delegation ledger source, then retry the Ticket.'],
+  'errorLocalHint.executionTargetProbeFailed': ['请确认目标设备或 A2A 网关在线且允许只读探活，然后重试工单。', 'Check that the target host or A2A gateway is online and allows a read-only probe, then retry the Ticket.'],
   'errorLocalHint.executionTargetUnavailable': ['请确认目标设备或 A2A 网关在线后重试工单。', 'Check that the target host or A2A gateway is online, then retry the Ticket.'],
   'errorLocalHint.timeout': ['确认远端任务仍在运行，再重试工单。', 'Check that the remote job is still running, then retry the Ticket.'],
   'errorLocalHint.invalidParams': ['更新到支持该字段的版本，或改回受支持的参数后重试。', 'Upgrade to a version supporting the field, or use supported parameters and retry.'],

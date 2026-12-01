@@ -28,7 +28,6 @@ body:not([data-ds-dark-theme]) .dt-rsb-root { --dsw-alias-label-secondary: #5F63
 .dt-rsb-meta-item { display: inline-flex; align-items: baseline; min-width: 0; max-width: 100%; gap: 3px; }
 .dt-rsb-meta-label { flex: none; white-space: nowrap; color: var(--dsw-alias-label-caption, #6B7075); }
 .dt-rsb-meta-value { flex: 1 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dt-rsb-ellipsis { max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dt-rsb-task-actions, .dt-rsb-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 .dt-rsb-action { display: inline-flex; align-items: center; gap: 4px; padding: 2px 8px; border: 0.5px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.1)); border-radius: 6px; background: var(--dsw-alias-bg-layer-2, var(--dsw-alias-bg-base, #fff)); color: var(--dsw-alias-link, var(--dsw-alias-brand-primary, #2f6feb)); font: inherit; font-size: 11px; line-height: 16px; text-decoration: none; cursor: pointer; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dt-rsb-action:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, 0.05)); }
@@ -52,7 +51,7 @@ body:not([data-ds-dark-theme]) .dt-rsb-root { --dsw-alias-label-secondary: #5F63
 .dt-rsb-profile-name { min-width: 0; font-size: 14px; line-height: 20px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dt-rsb-profile-state { flex: none; font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-tertiary, #5F6368); }
 .dt-rsb-profile-state[data-state='ongoing'] { color: var(--dsw-alias-brand-primary, #2f6feb); }
-.dt-rsb-profile-state[data-state='done'] { color: var(--dsw-alias-state-success-primary, #1f8a4c); }
+.dt-rsb-profile-state[data-state='done'] { color: var(--dsw-alias-state-success-primary, #15803d); }
 .dt-rsb-cap { padding: 2px 8px; border-radius: 999px; background: var(--dsw-alias-bg-module-platform, rgba(0, 0, 0, 0.05)); color: var(--dsw-alias-label-secondary, #5F6368); font-size: 11px; line-height: 16px; overflow-wrap: anywhere; }
 .dt-rsb-handbook { margin-bottom: 10px; padding: 8px 10px; border: 0; border-radius: var(--dt-radius-card, 18px); background: var(--dt-surface-raised, var(--dsw-alias-bg-base, #fff)); box-shadow: var(--dt-shadow-card, var(--dsw-elevation-soft)); }
 .dt-rsb-handbook-name { margin-bottom: 4px; font-size: 11px; font-weight: 600; line-height: 16px; color: var(--dsw-alias-label-secondary, #5F6368); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

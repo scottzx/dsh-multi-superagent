@@ -33,7 +33,7 @@ function color(id: string): string {
 function narrowInspector(): boolean {
   if (typeof window === 'undefined') return false
   const matched = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 1200px)').matches : undefined
-  return matched ?? window.innerWidth < 1200
+  return matched ?? window.innerWidth <= 1200
 }
 
 function Avatar({ id, name, human, className = 'dt-gc-avatar' }: { id: string; name: string; human?: boolean; className?: string }) {
@@ -451,10 +451,12 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
   }, [activeId])
 
   // Escape dismisses the narrow overlay drawer. A composer that already handled Escape keeps its own state.
+  // An open modal owns Escape too: its document listener may register after this one, so check the DOM as well.
   useEffect(() => {
     if (!inspectorOpen) return undefined
     const onEscape = (event: globalThis.KeyboardEvent) => {
       if (event.key !== 'Escape' || event.defaultPrevented || !narrowInspector()) return
+      if (document.querySelector('[role="dialog"][aria-modal="true"]')) return
       setInspectorOpen(false)
     }
     document.addEventListener('keydown', onEscape)

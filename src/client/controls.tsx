@@ -206,7 +206,7 @@ export function Modal({ open, onClose, title, closeLabel, description, footer, c
     const opener = document.activeElement instanceof HTMLElement ? document.activeElement : undefined
     dialog.current?.focus()
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
-      if (event.key === 'Escape') close.current()
+      if (event.key === 'Escape') { event.preventDefault(); close.current() }
       else if (event.key === 'Tab' && dialog.current) trapTab(event, dialog.current)
     }
     document.addEventListener('keydown', onKeyDown)
