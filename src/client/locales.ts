@@ -105,6 +105,11 @@ const TEXT = {
   sidebarTasksHint: ['这里汇总当前群或这位业务主理近期的委派工单。', 'Recent delegated tickets for this group or specialist.'],
   sidebarTarget: ['目标', 'Target'],
   sidebarJob: ['任务号', 'Job'],
+  sidebarQuickTitle: ['原生工具', 'Native tools'],
+  sidebarQuickFiles: ['工作区文件', 'Workspace files'],
+  sidebarQuickTerminal: ['新建终端', 'New terminal'],
+  sidebarQuickHint: ['继续用 DSH 自带的页面查看文件或运行命令。', 'Keep DSH\'s own pages for files and commands.'],
+  sidebarQuickUnavailable: ['这个会话没有可用的原生标签操作。', 'Native tab actions are unavailable in this session.'],
   sidebarGroupOwner: ['群主', 'Owner'],
   sidebarPresence: ['在线状态', 'Presence'],
   sidebarCapabilities: ['能力', 'Capabilities'],
@@ -809,6 +814,7 @@ const TEXT = {
   // Reason codes; legacy English sentence reasons map to these in text.ts
   // Raw English errors returned by the host/gateway, folded into a localized label plus an actionable next step.
   'errorLocal.replacesJobRef': ['A2A 账本来源不一致', 'A2A ledger source mismatch'],
+  'errorLocal.executionTargetUnavailable': ['执行目标暂不可用（只读探活失败）', 'Execution target unavailable (read-only probe failed)'],
   'errorLocal.timeout': ['执行器超时，工单已中止', 'Executor timed out'],
   'errorLocal.invalidParams': ['请求参数不合法', 'Invalid method parameters'],
   'errorLocal.lifecycleMode': ['正式版生命周期缺少已发布的目标', 'Formal lifecycle needs a published target'],
@@ -817,6 +823,7 @@ const TEXT = {
   'errorLocal.unknown': ['执行器返回了未本地化的错误', 'The executor returned an unlocalized error'],
   errorRawHint: ['展开查看执行器原文', 'Expand to see the raw executor text'],
   'errorLocalHint.replacesJobRef': ['检查 DSH_A2A_GATEWAY_URL 与委派账本来源是否一致，再重试工单。', 'Check DSH_A2A_GATEWAY_URL against the delegation ledger source, then retry the Ticket.'],
+  'errorLocalHint.executionTargetUnavailable': ['请确认目标设备或 A2A 网关在线后重试工单。', 'Check that the target host or A2A gateway is online, then retry the Ticket.'],
   'errorLocalHint.timeout': ['确认远端任务仍在运行，再重试工单。', 'Check that the remote job is still running, then retry the Ticket.'],
   'errorLocalHint.invalidParams': ['更新到支持该字段的版本，或改回受支持的参数后重试。', 'Upgrade to a version supporting the field, or use supported parameters and retry.'],
   'errorLocalHint.lifecycleMode': ['先发布正式目标或核验正式角色快照，再以正式模式派工。', 'Publish a formal target or verify the formal role snapshot before dispatching in formal mode.'],

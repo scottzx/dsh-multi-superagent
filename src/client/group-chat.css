@@ -132,6 +132,9 @@
 .dt-gc-inspector-toggle { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 10px; border: 0.5px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.1)); border-radius: 9px; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 12px; line-height: 16px; cursor: pointer; }
 .dt-gc-inspector-toggle:hover, .dt-gc-inspector-toggle[aria-expanded='true'] { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); }
 .dt-gc-sidebar-slot { width: 320px; max-width: 340px; flex: none; min-width: 0; overflow: hidden; border-left: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08)); background: var(--dsw-alias-bg-base); }
+/* The backdrop only exists on narrow viewports, where the inspector becomes an overlay drawer. */
+.dt-gc-sidebar-backdrop { display: none; }
 @media (max-width: 1200px) {
   .dt-gc-sidebar-slot { position: absolute; top: 0; right: 0; bottom: 0; z-index: 9; box-shadow: var(--dsw-elevation-prominent, -6px 0 24px rgba(0, 0, 0, 0.12)); }
+  .dt-gc-sidebar-backdrop { display: block; position: absolute; inset: 0; z-index: 8; width: 100%; height: 100%; padding: 0; border: 0; background: rgba(15, 17, 21, 0.28); cursor: default; }
 }

@@ -141,11 +141,11 @@ function TaskRows({ tasks, onOpenTicket, compact, gatewayUrl }: { tasks: readonl
           <span className="dt-rsb-stage">{label}</span>
           {task.status ? <span className="dt-rsb-meta-item">{task.status}</span> : null}
           {task.executor === 'a2a' ? <span className="dt-rsb-meta-item">{t('a2aDelegationLabel')}</span> : null}
-          {task.targetId ? <span className="dt-rsb-meta-item dt-rsb-ellipsis">
-            <span className="dt-rsb-meta-label">{t('sidebarTarget')}</span> {task.targetId}
+          {task.targetId ? <span className="dt-rsb-meta-item">
+            <span className="dt-rsb-meta-label">{t('sidebarTarget')}</span><span className="dt-rsb-meta-value" title={task.targetId}>{task.targetId}</span>
           </span> : null}
-          {task.jobId ? <span className="dt-rsb-meta-item dt-rsb-ellipsis">
-            <span className="dt-rsb-meta-label">{t('sidebarJob')}</span> {task.jobId}
+          {task.jobId ? <span className="dt-rsb-meta-item">
+            <span className="dt-rsb-meta-label">{t('sidebarJob')}</span><span className="dt-rsb-meta-value" title={task.jobId}>{task.jobId}</span>
           </span> : null}
         </div>
         <div className="dt-rsb-task-actions">

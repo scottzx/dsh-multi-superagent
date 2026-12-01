@@ -41,7 +41,7 @@
 .dt-roster-presence { position: absolute; right: -2px; bottom: -2px; width: 8px; height: 8px; border-radius: 50%; border: 1.5px solid var(--dt-surface-base, var(--dsw-alias-bg-base, #fff)); background: var(--dt-ink-muted, var(--dsw-alias-label-quaternary, #c5c5c5)); }
 .dt-roster-presence[data-state='request'] { background: var(--dt-ink-muted, var(--dsw-alias-state-warn-primary, #c47b12)); }
 .dt-roster-presence[data-state='working'] { background: var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)); }
-.dt-roster-presence[data-state='done'] { background: var(--dt-success, var(--dsw-alias-state-success-primary, #1f8a4c)); }
+.dt-roster-presence[data-state='done'] { background: var(--dt-success, var(--dsw-alias-state-success-primary, #15803d)); }
 .dt-roster-line { display: flex; align-items: stretch; gap: 2px; }
 .dt-roster-line > .dt-roster-row { width: auto; flex: 1; min-width: 0; }
 .dt-roster-twist { flex: none; width: 22px; border: 0; border-radius: 6px; background: none; padding: 0; color: var(--dsw-alias-label-tertiary); cursor: pointer; }
@@ -52,7 +52,7 @@
 .dt-roster-lamp { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--dt-ink-muted, var(--dsw-alias-label-quaternary, #c5c5c5)); }
 .dt-roster-lamp[data-state='request'] { background: var(--dt-ink-muted, var(--dsw-alias-state-warn-primary, #c47b12)); }
 .dt-roster-lamp[data-state='working'] { background: var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)); }
-.dt-roster-lamp[data-state='done'] { background: var(--dt-success, var(--dsw-alias-state-success-primary, #1f8a4c)); }
+.dt-roster-lamp[data-state='done'] { background: var(--dt-success, var(--dsw-alias-state-success-primary, #15803d)); }
 .dt-roster-lamp[data-state='blocked'] { background: var(--dt-ink-muted, var(--dsw-alias-state-warn-primary, #c47b12)); }
 .dt-roster-lamp[data-state='failed'] { background: var(--dt-danger, var(--dsw-alias-state-danger-primary, #c4382e)); }
 .dt-roster-archive { position: absolute; right: 4px; top: 50%; transform: translateY(-50%); border: 0.5px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.08)); border-radius: 6px; background: var(--dsw-alias-bg-layer-2, #fff); padding: 3px 6px; font: inherit; font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-secondary); cursor: pointer; opacity: 0; pointer-events: none; box-shadow: 0 1px 4px rgba(0, 0, 0, 0.06); transition: opacity 120ms ease; }

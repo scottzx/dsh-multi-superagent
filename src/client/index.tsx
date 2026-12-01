@@ -107,21 +107,75 @@ function SessionInspectorBody({ sessionId }: { sessionId?: string }) {
 export function SuperagentSessionInspector({ t, sessionId }: { t: T; sessionId?: string }) {
   return <PanelProvider t={t}><SessionInspectorBody sessionId={sessionId} /></PanelProvider>
 }
+/** Tab actions DSH's right sidebar gives every guide body; guarded so a host without them degrades cleanly. */
+type GuideTabActions = { openTab?: (kind: string, options?: { replaceTab?: boolean; params?: unknown }) => void }
+interface GuideTabInfo { tab?: { actions?: GuideTabActions } }
+type UseGuideTabInfo = () => GuideTabInfo
+export interface GuideInspectorProps {
+  t?: T
+  sessionId?: string
+  useTabInfo?: UseGuideTabInfo
+  tabInfo?: GuideTabInfo
+}
+const fallbackT = ((key: keyof typeof zh) => zh[key]) as T
+/** One-click bridges to DSH's native tabs; `files` and `terminal` are the shipped tab kinds. */
+function GuideQuickButtons({ openTab, t, compact }: { openTab?: GuideTabActions['openTab']; t: T; compact?: boolean }) {
+  return <>
+    {([['files', t('sidebarQuickFiles')], ['terminal', t('sidebarQuickTerminal')]] as const).map(([kind, label]) =>
+      <button key={kind} type="button" className={compact ? 'dt-rsb-action' : 'dt-si-launch-action'} disabled={!openTab}
+        onClick={() => openTab?.(kind, { replaceTab: true })}>{label}</button>)}
+  </>
+}
+/** Guide body without a hook: called with either the slot-injected `tabInfo` or the framework-bound hook's result. */
+function GuideInspectorBody({ t, sessionId, tabInfo }: Omit<GuideInspectorProps, 'useTabInfo'> & { tabInfo?: GuideTabInfo }) {
+  const text = t ?? fallbackT
+  const openTab = tabInfo?.tab?.actions?.openTab
+  if (isSuperagentSessionId(sessionId)) return <div className="dt-si-root">
+    <div className="dt-si-body"><SuperagentSessionInspector t={text} sessionId={sessionId} /></div>
+    {openTab ? <div className="dt-si-quickbar">
+      <span className="dt-si-quickbar-label">{text('sidebarQuickTitle')}</span>
+      <GuideQuickButtons openTab={openTab} t={text} compact />
+    </div> : null}
+  </div>
+  return <div className="dt-si-launch">
+    <h2 className="dt-si-launch-title">{text('sidebarQuickTitle')}</h2>
+    <p className="dt-si-launch-hint">{openTab ? text('sidebarQuickHint') : text('sidebarQuickUnavailable')}</p>
+    <div className="dt-si-launch-actions"><GuideQuickButtons openTab={openTab} t={text} /></div>
+  </div>
+}
+/** Split out so the injected hook is called unconditionally in exactly one component (React Rules of Hooks). */
+function GuideInspectorWithTab({ useTabInfo, ...rest }: GuideInspectorProps & { useTabInfo: UseGuideTabInfo }) {
+  const info = useTabInfo()
+  return <GuideInspectorBody {...rest} tabInfo={rest.tabInfo ?? info} />
+}
+/** DSH's guide-tab chain replacement: full inspector for our Sessions, native quick launches for all others. */
+export function GuideInspector(props: GuideInspectorProps): ReactNode {
+  return typeof props.useTabInfo === 'function'
+    ? <GuideInspectorWithTab {...props} useTabInfo={props.useTabInfo} />
+    : <GuideInspectorBody t={props.t} sessionId={props.sessionId} tabInfo={props.tabInfo} />
+}
+type GuideComponentProps = GuideInspectorProps & { [key: string]: unknown }
 type SlotAccess = {
   inject?: (name: string, register: () => void) => () => void
-  register?: (options: Record<string, unknown>, component: (props: { sessionId?: string }) => ReactNode) => () => void
+  register?: (options: Record<string, unknown>, component: (props: GuideComponentProps) => ReactNode) => () => void
 }
 /**
  * Add a 1:1 inspector to DSH's native session rightbar. Slot priority is ascending and the lowest live entry wins;
  * a second entry at an occupied cell's exact priority throws (`ui-slots` `SlotCore.register`). DSH's shipped sidebar
  * owns `rightbar.session` at the default priority 0, so this registers as a fallback at a high priority: it never
- * shadows the shipped sidebar, never races it, and still fills the seat when DSH leaves it unowned.
+ * shadows the shipped sidebar, never races it, and still fills the seat when DSH leaves it unowned. When the shipped
+ * sidebar is present, its guide tab is a `chain` slot: our selector elects it and keeps all native tools reachable.
  */
 export function registerSessionSidebar(ctx: ClientContext, t: T): () => void {
   const slots = ctx.slots as unknown as SlotAccess | undefined
   if (!slots?.inject || !slots.register) return () => {}
-  return slots.inject('rightbar.session', () => slots.register!({ name: 'rightbar.session', priority: 1_000_000, locale: NS },
-    (props: { sessionId?: string }) => <SuperagentSessionInspector t={t} sessionId={props.sessionId} />))
+  const disposeRightbar = slots.inject('rightbar.session', () => slots.register!({ name: 'rightbar.session', priority: 1_000_000, locale: NS },
+    (props: GuideComponentProps) => <SuperagentSessionInspector t={t} sessionId={props.sessionId} />))
+  const disposeGuide = slots.inject('sidebar.right.tab.guide', () => slots.register!({
+    name: 'sidebar.right.tab.guide', locale: NS, select: () => true,
+  }, (props: GuideComponentProps) => <GuideInspector t={t} sessionId={props.sessionId}
+    useTabInfo={props.useTabInfo} tabInfo={props.tabInfo} />))
+  return () => { disposeRightbar(); disposeGuide() }
 }
 
 /** Mounted management/settings panel wrapper. */

@@ -148,8 +148,10 @@ it('mounts the specialist inspector for a superagent Session and guards the opti
 it('lets the shipped priority-0 rightbar owner win without throwing', () => {
   // Real SlotCore: ascending priority, lowest live entry wins, and a duplicate priority throws.
   const core = new SlotCore()
-  core.register({ name: 'root', children: { 'rightbar.session': { kind: 'single', scope: 'session' } } } as never,
-    (() => null) as never)
+  core.register({ name: 'root', children: {
+    'rightbar.session': { kind: 'single', scope: 'session' },
+    'sidebar.right.tab.guide': { kind: 'chain', scope: 'session' },
+  } } as never, (() => null) as never)
   const shipped = () => null
   core.register({ name: 'rightbar.session' } as never, shipped as never)
   const slots = {
@@ -161,6 +163,9 @@ it('lets the shipped priority-0 rightbar owner win without throwing', () => {
   expect(entries).toHaveLength(2)
   expect(entries.map(entry => entry.options.priority ?? 0)).toEqual([0, 1_000_000])
   expect(core.entriesOfSlot('rightbar.session')[0]!.component).toBe(shipped)
+  const guides = core.entries('sidebar.right.tab.guide')
+  expect(guides).toHaveLength(1)
+  expect(guides[0]!.select!({} as never)).toBe(true)
 })
 
 it('groups the Team tab by group chats and the prompt editor into three indented part groups', async () => {

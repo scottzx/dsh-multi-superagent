@@ -1,0 +1,218 @@
+// @vitest-environment jsdom
+// PR 16.5 pre-main polish: overflow, guide-chain session takeover, drawer dismissal, contrast, error copy and search ARIA.
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { act, type ReactNode } from 'react'
+import { createRoot } from 'react-dom/client'
+import { afterEach, expect, it, vi } from 'vitest'
+import { SearchBox } from '../src/client/app.tsx'
+import { GuideInspector, registerSessionSidebar, type GuideInspectorProps } from '../src/client/index.tsx'
+import { en, zh } from '../src/client/locales.ts'
+import { PanelProvider } from '../src/client/provider.tsx'
+import { GroupChatPage } from '../src/client/group-chat.tsx'
+import { isLocalizedRawError, reasonDetail, type T } from '../src/client/text.ts'
+import { settle, translator, type, usePanel } from './fixtures/panel.tsx'
+import { server } from './fixtures/panel-server.ts'
+
+declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+usePanel()
+afterEach(() => { vi.unstubAllGlobals() })
+
+const read = (name: string) => readFileSync(join(process.cwd(), 'src/client', name), 'utf8')
+const rule = (source: string, selector: string) => source.split('\n').map(line => line.trim())
+  .find(line => line.startsWith(`${selector} {`) || line.startsWith(`${selector}{`)) ?? ''
+const lineStarting = (source: string, prefix: string) => source.split('\n').find(line => line.trimStart().startsWith(prefix)) ?? ''
+const t = translator(zh) as T
+
+async function render(node: ReactNode) {
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  await act(async () => { root.render(<PanelProvider t={translator(zh)}>{node}</PanelProvider>) })
+  await settle()
+  return { host, dispose: () => { act(() => root.unmount()); host.remove() } }
+}
+
+it('keeps the inspector label fixed and the value shrinkable so a 300px sidebar cannot collide', () => {
+  const css = read('right-sidebar.css')
+  const label = rule(css, '.dt-rsb-meta-label')
+  const value = rule(css, '.dt-rsb-meta-value')
+  expect(label).toContain('flex: none')
+  expect(label).toContain('white-space: nowrap')
+  expect(rule(css, '.dt-rsb-meta-item')).toContain('max-width: 100%')
+  expect(value).toContain('min-width: 0')
+  expect(value).toContain('overflow: hidden')
+  expect(value).toContain('text-overflow: ellipsis')
+  expect(rule(css, '.dt-rsb-ellipsis')).toContain('min-width: 0')
+  const source = read('right-sidebar.tsx')
+  expect(source).toContain('<span className="dt-rsb-meta-value" title={task.targetId}>{task.targetId}</span>')
+  expect(source).toContain('<span className="dt-rsb-meta-value" title={task.jobId}>{task.jobId}</span>')
+})
+
+it('wraps long team-card paths inside the card at both widths', () => {
+  const css = read('client.css')
+  const row = rule(css, '.dt-lv')
+  const value = rule(css, '.dt-lv-value')
+  expect(row).toContain('white-space: normal')
+  expect(row).not.toContain('white-space: nowrap')
+  expect(row).toContain('flex-wrap: wrap')
+  expect(row).toContain('align-items: baseline')
+  expect(rule(css, '.dt-lv-label')).toContain('flex: none')
+  expect(rule(css, '.dt-lv-label')).toContain('white-space: nowrap')
+  expect(value).toContain('min-width: 0')
+  expect(value).toContain('flex: 1 1 auto')
+  expect(value).toContain('overflow-wrap: anywhere')
+  expect(value).toContain('word-break: break-word')
+  expect(value).toContain('font-variant-numeric: tabular-nums')
+  // The actual directory/repository path is now a .dt-lv-value, not an unshrinkable bare mono span.
+  const team = read('team.tsx')
+  expect(team).toContain('dt-lv-value dt-mono">{member.directory}')
+  expect(team).toContain('dt-lv-value dt-mono">{member.repository}')
+})
+
+it('pins the AA-safe light and dark palette, including glossary headers and success dots', () => {
+  const css = read('client.css')
+  const light = lineStarting(css, 'body:not([data-ds-dark-theme]) {')
+  const dark = lineStarting(css, 'body[data-ds-dark-theme] {')
+  expect(light).toContain('--dt-success: #15803d')
+  expect(lineStarting(css, ':root {')).toContain('--dt-success: #15803d')
+  expect(dark).toContain('--dt-ink-muted: #9399a3')
+  expect(dark).toContain('--dt-success: #4ade80')
+  expect(rule(css, '.dt-glossary th')).toContain('var(--dt-ink-secondary')
+  const roster = read('roster.css')
+  expect(roster).toContain('#15803d')
+  expect(roster).not.toContain('#1f8a4c')
+})
+
+it('registers both the session fallback and the guide chain, and disposes them together', () => {
+  const disposers = { rightbar: vi.fn(), guide: vi.fn() }
+  const inject = vi.fn((name: string, callback: () => void) => {
+    callback()
+    return name === 'rightbar.session' ? disposers.rightbar : disposers.guide
+  })
+  const registered: { options: Record<string, unknown>; component: (props: Record<string, unknown>) => ReactNode }[] = []
+  const register = vi.fn((options: Record<string, unknown>, component: (props: Record<string, unknown>) => ReactNode) => {
+    registered.push({ options, component })
+    return () => {}
+  })
+  const dispose = registerSessionSidebar({ slots: { inject, register } } as never, t)
+  expect(inject.mock.calls.map(call => call[0])).toEqual(['rightbar.session', 'sidebar.right.tab.guide'])
+  const fallback = registered.find(entry => entry.options.name === 'rightbar.session')!
+  expect(fallback.options).toMatchObject({ name: 'rightbar.session', priority: 1_000_000, locale: 'dshSuperagent' })
+  const guide = registered.find(entry => entry.options.name === 'sidebar.right.tab.guide')!
+  expect(guide.options).toMatchObject({ name: 'sidebar.right.tab.guide', locale: 'dshSuperagent' })
+  expect((guide.options.select as () => unknown)()).toBe(true)
+  dispose()
+  expect(disposers.rightbar).toHaveBeenCalledTimes(1)
+  expect(disposers.guide).toHaveBeenCalledTimes(1)
+  expect(() => registerSessionSidebar({ slots: {} } as never, t)).not.toThrow()
+})
+
+it('guides superagent sessions into the three-tab inspector with native quick actions in the footer', async () => {
+  server.superagents = { superagents: [{ id: 'alice', name: 'Alice', role: 'specialist', directory: '/srv/alice',
+    workers: [{ ticketId: 't1', title: 'Draft', summary: 'Draft', stage: 'working', executor: 'dsh', archived: false,
+      updatedAt: '2026-12-01T00:00:00Z' }] }] }
+  const openTab = vi.fn()
+  const view = await render(<GuideInspector t={t} sessionId="superagent-alice"
+    tabInfo={{ tab: { actions: { openTab } } }} />)
+  try {
+    const sidebar = view.host.querySelector<HTMLElement>('.dt-rsb-root')!
+    expect(sidebar).not.toBeNull()
+    expect([...sidebar.querySelectorAll('[role="tab"]')].map(tab => tab.textContent)).toEqual([
+      zh['sidebarTab.tasks'], zh['sidebarTab.status'], zh['sidebarTab.memory'],
+    ])
+    const quick = [...view.host.querySelectorAll<HTMLButtonElement>('.dt-si-quickbar .dt-rsb-action')]
+    expect(quick.map(button => button.textContent)).toEqual([zh.sidebarQuickFiles, zh.sidebarQuickTerminal])
+    await act(async () => { quick[0]!.click() })
+    await act(async () => { quick[1]!.click() })
+    expect(openTab).toHaveBeenNthCalledWith(1, 'files', { replaceTab: true })
+    expect(openTab).toHaveBeenNthCalledWith(2, 'terminal', { replaceTab: true })
+  } finally { view.dispose() }
+})
+
+it('calls the injected tab hook unconditionally and gives ordinary sessions a quick-launch panel', async () => {
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+  const openTab = vi.fn()
+  const info = { tab: { actions: { openTab } } }
+  const view = await render(<GuideInspector t={t} sessionId="ordinary-session" useTabInfo={() => info} />)
+  try {
+    expect(view.host.querySelector('.dt-rsb-root')).toBeNull()
+    expect(view.host.querySelector('.dt-si-launch')).not.toBeNull()
+    expect(view.host.textContent).toContain(zh.sidebarQuickHint)
+    const buttons = [...view.host.querySelectorAll<HTMLButtonElement>('.dt-si-launch-action')]
+    expect(buttons.map(button => button.textContent)).toEqual([zh.sidebarQuickFiles, zh.sidebarQuickTerminal])
+    await act(async () => { buttons[0]!.click() })
+    await act(async () => { buttons[1]!.click() })
+    expect(openTab).toHaveBeenNthCalledWith(1, 'files', { replaceTab: true })
+    expect(openTab).toHaveBeenNthCalledWith(2, 'terminal', { replaceTab: true })
+    expect(errors.mock.calls.some(call => String(call[0]).includes('Rendered more hooks'))).toBe(false)
+  } finally { view.dispose(); errors.mockRestore() }
+})
+
+it('renders a harmless, non-blank fallback when no tab info is injected', async () => {
+  const view = await render(<GuideInspector t={t} sessionId="ordinary-session" />)
+  try {
+    expect(view.host.textContent).toContain(zh.sidebarQuickUnavailable)
+    expect([...view.host.querySelectorAll<HTMLButtonElement>('.dt-si-launch-action')].every(button => button.disabled)).toBe(true)
+  } finally { view.dispose() }
+})
+
+it('adds a click-to-close backdrop and Escape dismissal to the narrow group-chat drawer', async () => {
+  const css = read('group-chat.css')
+  expect(rule(css, '.dt-gc-sidebar-backdrop')).toContain('display: none')
+  expect(css).toMatch(/@media \(max-width: 1200px\)[\s\S]*?\.dt-gc-sidebar-backdrop \{ display: block/)
+  Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1024 })
+  const view = await render(<GroupChatPage teamId="team1" />)
+  try {
+    const toggle = () => view.host.querySelector<HTMLButtonElement>('.dt-gc-inspector-toggle')!
+    await act(async () => { toggle().click() })
+    expect(view.host.querySelector('.dt-gc-sidebar-backdrop')).not.toBeNull()
+    await act(async () => { view.host.querySelector<HTMLElement>('.dt-gc-sidebar-backdrop')!.click() })
+    expect(view.host.querySelector('.dt-gc-sidebar-backdrop')).toBeNull()
+    expect(view.host.querySelector('.dt-rsb-root')).toBeNull()
+
+    await act(async () => { toggle().click() })
+    expect(view.host.querySelector('.dt-gc-sidebar-backdrop')).not.toBeNull()
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    })
+    expect(view.host.querySelector('.dt-gc-sidebar-backdrop')).toBeNull()
+    expect(toggle().getAttribute('aria-expanded')).toBe('false')
+  } finally { view.dispose() }
+})
+
+it('localizes the read-only probe failure in both languages while preserving the raw text', () => {
+  const raw = 'Execution target unavailable: read_only_probe_failed'
+  expect(isLocalizedRawError(raw)).toBe(true)
+  for (const dict of [zh, en]) {
+    const translatorFor = ((key: string) => dict[key as keyof typeof dict] ?? key) as T
+    const detail = reasonDetail(translatorFor, raw)
+    expect(detail.label).toBe(dict['errorLocal.executionTargetUnavailable'])
+    expect(detail.hint).toBe(dict['errorLocalHint.executionTargetUnavailable'])
+    expect(detail.raw).toBe(raw)
+    expect(detail.code).toBe('executionTargetUnavailable')
+    expect(detail.label.length).toBeLessThanOrEqual(60)
+    expect(detail.label).not.toContain('read_only_probe_failed')
+    expect(dict['errorLocalHint.executionTargetUnavailable'].length).toBeGreaterThan(10)
+  }
+  expect(zh['errorLocal.executionTargetUnavailable']).toContain('执行目标暂不可用')
+  expect(en['errorLocalHint.executionTargetUnavailable']).toContain('A2A gateway is online')
+})
+
+it('does not point aria-controls at an unmounted listbox for a zero-result search', async () => {
+  server.search.items = []
+  server.search.threads = []
+  const view = await render(<SearchBox />)
+  try {
+    const input = view.host.querySelector<HTMLInputElement>('input[role="combobox"]')!
+    await type(input, 'no-such-ticket')
+    await act(async () => { view.host.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })) })
+    await settle()
+    expect(input.getAttribute('aria-expanded')).toBe('true')
+    expect(view.host.querySelector('.dt-search-results')).not.toBeNull()
+    expect(view.host.querySelector('[role="listbox"]')).toBeNull()
+    expect(input.getAttribute('aria-controls')).toBeNull()
+    expect(input.getAttribute('aria-activedescendant')).toBeNull()
+  } finally { view.dispose() }
+})

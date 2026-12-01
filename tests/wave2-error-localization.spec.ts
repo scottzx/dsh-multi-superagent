@@ -10,8 +10,10 @@ const zhT = translator(zh)
 const enT = translator(en)
 const dictionaries = [{ t: zhT, dict: zh }, { t: enT, dict: en }] as const
 
-type Kind = 'replacesJobRef' | 'timeout' | 'invalidParams' | 'lifecycleMode' | 'escalationDeclined' | 'sessionNotListed'
+type Kind = 'executionTargetUnavailable' | 'replacesJobRef' | 'timeout' | 'invalidParams' | 'lifecycleMode' | 'escalationDeclined' | 'sessionNotListed'
 const known: readonly (readonly [string, Kind])[] = [
+  ['Execution target unavailable: read_only_probe_failed', 'executionTargetUnavailable'],
+  ['execution target unavailable', 'executionTargetUnavailable'],
   ['replacesJobRef must use the same ledger source', 'replacesJobRef'],
   ['The operation was aborted due to timeout', 'timeout'],
   ['The operation timed out', 'timeout'],

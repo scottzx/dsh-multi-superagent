@@ -29,6 +29,13 @@ function color(id: string): string {
   return AVATAR_COLORS[hash % AVATAR_COLORS.length]!
 }
 
+/** The inspector is an overlay drawer below the same 1200px breakpoint declared in group-chat.css. */
+function narrowInspector(): boolean {
+  if (typeof window === 'undefined') return false
+  const matched = typeof window.matchMedia === 'function' ? window.matchMedia('(max-width: 1200px)').matches : undefined
+  return matched ?? window.innerWidth < 1200
+}
+
 function Avatar({ id, name, human, className = 'dt-gc-avatar' }: { id: string; name: string; human?: boolean; className?: string }) {
   return <span className={className} style={{ background: human ? '#5a6473' : color(id) }} aria-hidden>{letter(name)}</span>
 }
@@ -443,6 +450,17 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
     return () => clearViewing(`team:${activeId}`)
   }, [activeId])
 
+  // Escape dismisses the narrow overlay drawer. A composer that already handled Escape keeps its own state.
+  useEffect(() => {
+    if (!inspectorOpen) return undefined
+    const onEscape = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || !narrowInspector()) return
+      setInspectorOpen(false)
+    }
+    document.addEventListener('keydown', onEscape)
+    return () => document.removeEventListener('keydown', onEscape)
+  }, [inspectorOpen])
+
   const messageCount = detail.data?.messages.length ?? 0
   useEffect(() => {
     if (stick.current && typeof bottom.current?.scrollIntoView === 'function') bottom.current.scrollIntoView({ block: 'end' })
@@ -589,6 +607,9 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
           onCancelReply={() => setReplying(undefined)}
           onResume={() => { void resume.run().then(done => { if (done) notify(t('chatPauseToggled')) }) }} />
       </div>
+
+      {inspectorOpen && <button type="button" className="dt-gc-sidebar-backdrop" aria-label={t('sidebarHide')}
+        onClick={() => setInspectorOpen(false)} />}
 
       {drawerOpen && <InfoDrawer detail={data} statuses={statuses} onReload={() => detail.reload()}
         onOpenProfile={setProfile} onOpenManage={onOpenManage} />}

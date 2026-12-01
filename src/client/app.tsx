@@ -168,7 +168,7 @@ export function SearchBox() {
   return <form ref={form} className={result ? 'dt-search dt-search-open' : 'dt-search'} role="search" onSubmit={submit}>
     <Input type="search" icon={<Icon name="search" />} value={query} placeholder={t('searchPlaceholder')} aria-label={t('searchLabel')}
       role="combobox" aria-autocomplete="list" aria-expanded={result !== undefined}
-      aria-controls={result ? LISTBOX_ID : undefined} aria-activedescendant={safeActive >= 0 ? searchOptionId(safeActive) : undefined}
+      aria-controls={result && count > 0 ? LISTBOX_ID : undefined} aria-activedescendant={safeActive >= 0 ? searchOptionId(safeActive) : undefined}
       onChange={event => { setQuery(event.target.value); if (!event.target.value) show() }} onKeyDown={onKeyDown} />
     {result && <SearchResults result={result.value} query={result.query} onClose={show} active={safeActive}
       listboxId={LISTBOX_ID} optionId={searchOptionId} targets={targets} />}

@@ -193,8 +193,8 @@ function SpecialistsSection({ members, onReload }: { members: SuperagentRow[]; o
           {member.capabilities.map(cap => <Tag key={cap} tone="neutral">{cap}</Tag>)}
         </div> : null}
         {(member.directory || member.repository) && <div className="dt-member-meta">
-          {member.directory && <span className="dt-lv"><span className="dt-lv-label">{t('superagentProject')} </span><span className="dt-mono">{member.directory}</span></span>}
-          {member.repository && <span className="dt-lv"><span className="dt-lv-label">{t('superagentRepo')} </span><span className="dt-mono">{member.repository}</span></span>}
+          {member.directory && <span className="dt-lv"><span className="dt-lv-label">{t('superagentProject')} </span><span className="dt-lv-value dt-mono">{member.directory}</span></span>}
+          {member.repository && <span className="dt-lv"><span className="dt-lv-label">{t('superagentRepo')} </span><span className="dt-lv-value dt-mono">{member.repository}</span></span>}
         </div>}
         <div className="dt-member-actions">
           <Button variant="outline" size="sm" icon={<Icon name="session" size={14} />} disabled={!!member.disabled}

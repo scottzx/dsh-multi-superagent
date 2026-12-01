@@ -65,8 +65,11 @@ it('keeps done until the conversation is opened, and a request outranks work', (
 
 it('registers the management panel, dedicated group chat panel, sidebar entry and Plugin Manager row page, and no settings section', () => {
   const { entries, dictionaries, main, groupMain, nav } = fixture([])
-  expect(entries.map(entry => entry.options.name)).toEqual(['main', 'main', 'sidebar.panellist', 'plugins.row.config', 'rightbar.session', 'sidebar.workspaces'])
+  expect(entries.map(entry => entry.options.name)).toEqual(['main', 'main', 'sidebar.panellist', 'plugins.row.config', 'rightbar.session', 'sidebar.right.tab.guide', 'sidebar.workspaces'])
   expect(entries.find(entry => entry.options.name === 'rightbar.session')!.options).toMatchObject({ name: 'rightbar.session', priority: 1_000_000 })
+  const guide = entries.find(entry => entry.options.name === 'sidebar.right.tab.guide')!
+  expect(guide.options.locale).toBe('dshSuperagent')
+  expect(typeof (guide.options as { select?: unknown }).select).toBe('function')
   expect(entries[3]!.options).toMatchObject({ key: 'dsh-superagent#dsh-superagent', locale: 'dshSuperagent' })
   expect(Object.keys(dictionaries)).toEqual(['dshSuperagent'])
   expect(main.options).toMatchObject({ key: 'dsh-superagent', locale: 'dshSuperagent' })
