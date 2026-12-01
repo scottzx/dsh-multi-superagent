@@ -21,10 +21,11 @@ export function SetupMessage({ problem, lead }: { problem: Pick<SetupProblem, 'c
     {problem.values.output && <span className="dt-detail dt-mono dt-clamp">{problem.values.output}</span>}
   </>
 }
-export function Section({ title, count, children, action, hint, badge, icon }: {
+export function Section({ title, count, children, action, hint, badge, icon, band }: {
   title: string; count?: number | string; children: ReactNode; action?: ReactNode; hint?: string; badge?: ReactNode; icon?: IconName
+  band?: 'subtle' | 'band'
 }) {
-  return <section className="dt-section">
+  return <section className="dt-section" data-band={band ?? 'subtle'}>
     <h2 className="dt-section-title">
       {icon && <span className="dt-section-icon"><Icon name={icon} size={14} /></span>}<span className="dt-section-name">{title}</span>
       {count !== undefined && <span className="dt-count">{count}</span>}{hint && <InfoTip text={hint} />}{badge}

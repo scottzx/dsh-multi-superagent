@@ -30,7 +30,7 @@ export function TicketLine({ ticket, question, onChanged, context }: {
           {t('sidebarTarget')} </span><span className="dt-lv-value">{ticket.delegation.targetId}</span></span>}
         {ticket.threads.map(thread => <ThreadChip key={thread.key} thread={thread} />)}
         {context && <ContextTag />}
-        {ticket.undelivered > 0 && <LabelValue label={t('ticketUndeliveredLabel')} value={ticket.undelivered} />}
+        {ticket.undelivered > 0 && <LabelValue label={t('ticketUndeliveredLabel')} value={<span className="dt-count-badge">{ticket.undelivered}</span>} />}
         {note ? <span className={note.error ? 'dt-ticket-note dt-ticket-note-error' : 'dt-ticket-note'} title={localizedError?.raw ?? note.text}>
           {localizedError?.label ?? note.text}
           {localizedError?.raw && <details className="dt-ticket-raw"><summary>{t('errorRawHint')}</summary><code>{localizedError.raw}</code></details>}

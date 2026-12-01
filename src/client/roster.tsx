@@ -7,7 +7,7 @@ import { ALL_HANDS_ID } from '../core/model.ts'
 import { SessionNavigationError } from '../navigation.ts'
 import { usePoll } from './api.ts'
 import { Button, Icon, Input, Modal } from './controls.tsx'
-import { isViewing, usePresence, type Presence } from './presence.ts'
+import { isViewing, presenceShape, usePresence, type Presence } from './presence.ts'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { requestGroupChat, requestTeam } from './route.ts'
 import { Field } from './settings-kit.tsx'
@@ -70,10 +70,11 @@ function color(id: string): string {
   return AVATAR_COLORS[hash % AVATAR_COLORS.length]!
 }
 function Avatar({ name, id, presence, label, bob, shape }: { name: string; id: string; presence: Presence; label: string; bob?: boolean; shape?: string }) {
-  return <span className={bob ? 'dt-roster-avatar dt-roster-avatar-bob' : 'dt-roster-avatar'}
-    style={{ background: bob ? BOB_COLOR : color(id) }} aria-hidden>
-    {letter(name)}
-    <span className="dt-roster-presence" data-state={presence} data-shape={shape ?? lampShape(presence === 'request' ? 'request' : presence === 'working' ? 'working' : 'idle')} title={label} role="img" aria-label={label} />
+  // The letter is decorative, but the presence marker is a real image with a label: keep it outside the aria-hidden span.
+  return <span className="dt-roster-avatar-wrap">
+    <span className={bob ? 'dt-roster-avatar dt-roster-avatar-bob' : 'dt-roster-avatar'}
+      style={{ background: bob ? BOB_COLOR : color(id) }} aria-hidden>{letter(name)}</span>
+    <span className="dt-roster-presence" data-state={presence} data-shape={shape ?? presenceShape(presence)} title={label} role="img" aria-label={label} />
   </span>
 }
 
@@ -95,11 +96,16 @@ function lamp(stage: string): 'idle' | 'working' | 'done' | 'blocked' | 'failed'
   return 'request'
 }
 /** Second, non-color encoding of state: ring for working, filled for finished, cross for failure, square for a person. */
-function lampShape(state: ReturnType<typeof lamp>): 'ring' | 'dot' | 'cross' | 'square' {
+function lampShape(state: ReturnType<typeof lamp>): 'ring' | 'solid' | 'cross' | 'square' | 'dot' {
   if (state === 'working') return 'ring'
   if (state === 'failed' || state === 'blocked') return 'cross'
   if (state === 'request') return 'square'
+  if (state === 'done') return 'solid'
   return 'dot'
+}
+/** Shape-to-class map keeps the roster lamps and the Glossary legend on the same dual-encoding vocabulary. */
+function lampClass(shape: ReturnType<typeof lampShape>): string {
+  return shape === 'dot' ? 'dt-roster-lamp' : `dt-roster-lamp dt-dot-${shape}`
 }
 function matchesFilter(value: string | undefined, filter: string): boolean {
   return !filter || (value ?? '').toLocaleLowerCase().includes(filter)
@@ -150,7 +156,7 @@ function SpecialistBranch({ member, presence, active, disabled, label, filter, o
         <span title={member.name}>{member.name}</span>
         {member.builtin && <span className="dt-roster-pill" title={t('rosterBuiltin')}>{t('rosterBuiltin')}</span>}
       </span>
-      <span className="dt-roster-role" title={disabled ? t('superagentDisabled') : label}>{disabled ? t('superagentDisabled') : label}</span>
+      <span className="dt-roster-role dt-roster-status" title={disabled ? t('superagentDisabled') : label}>{disabled ? t('superagentDisabled') : label}</span>
     </span>
   </button>
   if (!children) return <li>{row}</li>
@@ -177,10 +183,10 @@ function SpecialistBranch({ member, presence, active, disabled, label, filter, o
         const open = () => remote ? onOpenA2A(worker) : worker.sessionId ? onOpenSession(worker.sessionId) : undefined
         return <li key={worker.ticketId} className="dt-roster-worker">
           <button type="button" className="dt-roster-row dt-roster-child" disabled={!remote && !worker.sessionId} onClick={open}>
-            <span className="dt-roster-lamp" data-state={state} data-shape={lampShape(state)} title={status} role="img" aria-label={status} />
+            <span className={lampClass(lampShape(state))} data-state={state} data-shape={lampShape(state)} title={status} role="img" aria-label={status} />
             <span className="dt-roster-copy">
               <span className="dt-roster-name dt-roster-name-clamp" title={worker.title}>{worker.summary ?? worker.title}</span>
-              <span className="dt-roster-role" title={status}>{status}</span>
+              <span className="dt-roster-role dt-roster-status" title={status}>{status}</span>
             </span>
           </button>
           {remote && worker.workbenchUrl && <a className="dt-roster-workbench" href={worker.workbenchUrl} target="_blank"
@@ -334,7 +340,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
           <span title={t('bobName')}>{t('bobName')}</span>
           <span className="dt-roster-badge" title={t('bobBadge')}>{t('bobBadge')}</span>
         </span>
-        <span className="dt-roster-role" title={bobPresence === 'idle' ? t('bobRole') : `${t('bobRole')} · ${label(bobPresence)}`}>
+        <span className="dt-roster-role dt-roster-status" title={bobPresence === 'idle' ? t('bobRole') : `${t('bobRole')} · ${label(bobPresence)}`}>
           {bobPresence === 'idle' ? t('bobRole') : `${t('bobRole')} · ${label(bobPresence)}`}
         </span>
       </span>

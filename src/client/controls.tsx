@@ -142,13 +142,21 @@ export function Switch({ checked, onChange, label,
 }
 
 export type DotState = 'done' | 'warning' | 'ongoing' | 'error' | 'idle'
-export function StateDot({ state, className }: { state: DotState; className?: string }) {
+/** Second, color-independent encoding of a state. Kept here so the Glossary legend and every indicator use the same shapes. */
+export type DotShape = 'ring' | 'solid' | 'cross' | 'square' | 'dot'
+export const DOT_SHAPES: Record<DotState, DotShape> = {
+  ongoing: 'ring', done: 'solid', error: 'cross', warning: 'square', idle: 'dot',
+}
+export function StateDot({ state, className, shape }: { state: DotState; className?: string; shape?: DotShape }) {
+  const resolved = shape ?? DOT_SHAPES[state]
   if (state === 'ongoing') {
-    return <svg className={cx('dt-spinner', className)} data-state="ongoing" width={14} height={14} viewBox="0 0 24 24" aria-hidden="true">
+    return <svg className={cx('dt-spinner', 'dt-dot-ring', className)} data-state="ongoing" data-shape={resolved} width={14} height={14} viewBox="0 0 24 24" aria-hidden="true">
       <g><circle cx="12" cy="12" r="9.5" /><circle cx="12" cy="12" r="9.5" /></g>
     </svg>
   }
-  return <span className={cx('dt-state-dot', className)} data-state={state} aria-hidden="true" />
+  const shapeClass = resolved === 'solid' ? 'dt-dot-solid' : resolved === 'cross' ? 'dt-dot-cross'
+    : resolved === 'square' ? 'dt-dot-square' : undefined
+  return <span className={cx('dt-state-dot', shapeClass, className)} data-state={state} data-shape={resolved} aria-hidden="true" />
 }
 export function Dot({ state, label }: { state: DotState; label?: string }) {
   const dot = <StateDot className="dt-dot" state={state} />

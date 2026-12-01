@@ -20,7 +20,7 @@ body:not([data-ds-dark-theme]) .dt-rsb-root { --dsw-alias-label-secondary: #5F63
 .dt-rsb-empty, .dt-rsb-hint { margin: 4px 0; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary, #5F6368); overflow-wrap: anywhere; }
 .dt-rsb-empty-block { padding: 10px 4px; }
 .dt-rsb-tasks, .dt-rsb-members, .dt-rsb-caps { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
-.dt-rsb-task { padding: 8px 10px; border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08)); border-radius: 10px; background: var(--dsw-alias-bg-base, #fff); display: flex; flex-direction: column; gap: 4px; }
+.dt-rsb-task { padding: 8px 10px; border: 0; border-radius: var(--dt-radius-card, 18px); background: var(--dt-surface-raised, var(--dsw-alias-bg-base, #fff)); box-shadow: var(--dt-shadow-card, var(--dsw-elevation-soft)); display: flex; flex-direction: column; gap: 4px; }
 .dt-rsb-task-top { display: flex; align-items: flex-start; gap: 6px; min-width: 0; }
 .dt-rsb-task-summary { flex: 1 1 auto; min-width: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-primary, #1f2329); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dt-rsb-task-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-tertiary, #5F6368); }
@@ -39,7 +39,7 @@ body:not([data-ds-dark-theme]) .dt-rsb-root { --dsw-alias-label-secondary: #5F63
 .dt-rsb-kv-value { flex: 1 1 120px; min-width: 0; color: var(--dsw-alias-label-secondary, #5F6368); overflow-wrap: anywhere; }
 .dt-rsb-kv-value[data-disabled='true'] { color: var(--dsw-alias-state-error-primary, #c4382e); }
 .dt-rsb-mono { font-family: var(--ds-font-family-code, Menlo, monospace); font-size: 11px; }
-.dt-rsb-member { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 5px 8px; border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08)); border-radius: 8px; background: var(--dsw-alias-bg-base, #fff); }
+.dt-rsb-member { display: flex; align-items: center; gap: 6px; min-width: 0; padding: 5px 8px; border: 0.5px solid var(--dt-hairline, var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08))); border-radius: 8px; background: var(--dsw-alias-bg-base, #fff); }
 .dt-rsb-member-name { flex: 1 1 auto; min-width: 0; padding: 0; border: 0; background: none; color: var(--dsw-alias-label-primary, #1f2329); font: inherit; font-size: 12px; line-height: 18px; text-align: left; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; cursor: pointer; }
 .dt-rsb-member-name:disabled { cursor: default; }
 .dt-rsb-member-status { flex: none; padding: 0 6px; border-radius: 999px; background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, 0.05)); color: var(--dsw-alias-label-tertiary, #5F6368); font-size: 11px; line-height: 16px; }
@@ -53,7 +53,7 @@ body:not([data-ds-dark-theme]) .dt-rsb-root { --dsw-alias-label-secondary: #5F63
 .dt-rsb-profile-state[data-state='ongoing'] { color: var(--dsw-alias-brand-primary, #2f6feb); }
 .dt-rsb-profile-state[data-state='done'] { color: var(--dsw-alias-state-success-primary, #1f8a4c); }
 .dt-rsb-cap { padding: 2px 8px; border-radius: 999px; background: var(--dsw-alias-bg-module-platform, rgba(0, 0, 0, 0.05)); color: var(--dsw-alias-label-secondary, #5F6368); font-size: 11px; line-height: 16px; overflow-wrap: anywhere; }
-.dt-rsb-handbook { margin-bottom: 10px; padding: 8px 10px; border: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08)); border-radius: 10px; background: var(--dsw-alias-bg-base, #fff); }
+.dt-rsb-handbook { margin-bottom: 10px; padding: 8px 10px; border: 0; border-radius: var(--dt-radius-card, 18px); background: var(--dt-surface-raised, var(--dsw-alias-bg-base, #fff)); box-shadow: var(--dt-shadow-card, var(--dsw-elevation-soft)); }
 .dt-rsb-handbook-name { margin-bottom: 4px; font-size: 11px; font-weight: 600; line-height: 16px; color: var(--dsw-alias-label-secondary, #5F6368); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dt-rsb-handbook-text { margin: 0; max-height: 220px; overflow-x: hidden; overflow-y: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--ds-font-family-code, Menlo, monospace); font-size: 11px; line-height: 17px; color: var(--dsw-alias-label-primary, #1f2329); }
 .dt-rsb-rail { width: 100%; height: 100%; display: flex; flex-direction: column; align-items: center; padding-top: 12px; }

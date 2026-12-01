@@ -468,6 +468,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/wave2-error-localization.spec.ts` | Localized host and gateway error phrases with an actionable hint and a folded raw original |
 | `tests/right-sidebar.spec.tsx` | The three inspector tabs in group and specialist modes, handbook and outcomes, and the A2A Workbench URL helper |
 | `tests/wave2-ui.spec.tsx` | A2A worker routing, a released local Session, the roster filter and state shapes, the group-chat breadcrumb and inspector mounts, and the grouped Team/prompt sections |
+| `tests/wave3-visual-system.spec.tsx` | Wave 3 design tokens for light and DSH dark modes, accent discipline, color+shape status encoding, the glossary legend and two-column grid, keyboard-navigable in-flow search results, anti-jitter widths and the unified card language |
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
 | `tests/views.spec.ts` | What the management views derive from the Store, such as the Thread a dropped message belongs to |
 | `tests/timeline.spec.ts` | A Thread's pages and a Trigger's neighbours by time and then id, with every received Trigger's time in one form |

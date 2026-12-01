@@ -1,5 +1,5 @@
 /** Root panel shell: header with global search and glossary, top-level navigation tabs, and active route view. */
-import { useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState, type FormEvent, type ReactNode } from 'react'
 import type { SearchView } from './api.ts'
 import { Button, Dot, Icon, Input, Modal, SegmentedTabs } from './controls.tsx'
 import type { DeploymentForm } from './deployment.tsx'
@@ -27,28 +27,32 @@ export interface AppProps {
   deploymentForm: DeploymentForm
 }
 
-function Glossary({ open, onClose }: { open: boolean; onClose: () => void }) {
+export function Glossary({ open, onClose }: { open: boolean; onClose: () => void }) {
   const { t } = usePanel()
   const chinese = t('tab.overview') === zh['tab.overview']
   const [own, other] = chinese ? [zh, en] : [en, zh]
   const heading = (group: keyof typeof GLOSSARY) => t(group === 'roles' ? 'glossaryGroup.roles' : `tab.${group}`)
+  const groups = Object.entries(GLOSSARY)
+  const middle = Math.ceil(groups.length / 2)
+  const columns = [groups.slice(0, middle), groups.slice(middle)]
+  const table = (entries: typeof groups, head: boolean) => <table className="dt-glossary">
+    {head && <thead><tr>
+      <th>{t(chinese ? 'glossaryChinese' : 'glossaryEnglish')}</th><th>{t(chinese ? 'glossaryEnglish' : 'glossaryChinese')}</th>
+      <th>{t('glossaryMeaning')}</th>
+    </tr></thead>}
+    {entries.map(([group, keys]) => <tbody key={group}>
+      <tr><th colSpan={3} scope="rowgroup" className="dt-glossary-group">{heading(group as keyof typeof GLOSSARY)}</th></tr>
+      {keys.map(key => <tr key={key}><td>{own[`term.${key}`]}</td><td>{other[`term.${key}`]}</td><td>{own[`meaning.${key}`]}</td></tr>)}
+    </tbody>)}
+  </table>
   return <Modal className="dt-glossary-modal" open={open} onClose={onClose} title={t('glossary')} closeLabel={t('close')}
     description={t('glossaryIntro')} footer={<Button variant="primary" onClick={onClose}>{t('close')}</Button>}>
     <div className="dt-glossary-body">
-      <table className="dt-glossary">
-        <thead><tr>
-          <th>{t(chinese ? 'glossaryChinese' : 'glossaryEnglish')}</th><th>{t(chinese ? 'glossaryEnglish' : 'glossaryChinese')}</th>
-          <th>{t('glossaryMeaning')}</th>
-        </tr></thead>
-        {Object.entries(GLOSSARY).map(([group, keys]) => <tbody key={group}>
-          <tr><th colSpan={3} scope="rowgroup" className="dt-glossary-group">{heading(group as keyof typeof GLOSSARY)}</th></tr>
-          {keys.map(key => <tr key={key}><td>{own[`term.${key}`]}</td><td>{other[`term.${key}`]}</td><td>{own[`meaning.${key}`]}</td></tr>)}
-        </tbody>)}
-      </table>
       <p className="dt-legend-title">{t('legendTitle')}</p>
-      <ul className="dt-legend">{(['done', 'ongoing', 'warning', 'error', 'idle'] as const).map(state => <li key={state}>
-        <Dot state={state} /><span>{t(`legend.${state}`)}</span>
+      <ul className="dt-legend dt-legend-bar">{(['done', 'ongoing', 'warning', 'error', 'idle'] as const).map(state => <li key={state}>
+        <Dot state={state} label={t(`legend.${state}`)} /><span>{t(`legend.${state}`)}</span>
       </li>)}</ul>
+      <div className="dt-glossary-grid">{columns.map((entries, index) => <Fragment key={index}>{table(entries, index === 0)}</Fragment>)}</div>
       <dl className="dt-values">{Object.entries(GLOSSARY_VALUES).map(([group, values]) => <div key={group} style={{ display: 'contents' }}>
         <dt>{own[`term.${group}` as DshSuperagentKey]}</dt>
         <dd>{values.map(key => `${own[key]} ${other[key]}`).join(' · ')}</dd>
@@ -62,41 +66,70 @@ function Highlight({ text, query }: { text: string; query: string }) {
   if (index < 0) return <>{text}</>
   return <>{text.slice(0, index)}<mark className="dt-mark">{text.slice(index, index + query.length)}</mark>{text.slice(index + query.length)}</>
 }
-function Result({ name, open, children }: { name: ReactNode; open: (() => void) | undefined; children: ReactNode }) {
-  return <li className="dt-row dt-link"><div className="dt-row-main">
-    <div className="dt-row-title">{open ? <button type="button" className="dt-open" onClick={open}>{name}</button> : name}</div>
-    <div className="dt-row-meta">{children}</div>
-  </div></li>
+function Result({ name, open, selected, navIndex, children }: {
+  name: ReactNode; open: (() => void) | undefined; selected: boolean; navIndex: number; children: ReactNode
+}) {
+  return <li className="dt-row dt-link" role="option" id={open ? `dt-search-option-${navIndex}` : undefined} aria-selected={selected}>
+    <div className="dt-row-main">
+      <div className="dt-row-title">{open ? <button type="button" className="dt-open" onClick={open}>{name}</button> : name}</div>
+      <div className="dt-row-meta">{children}</div>
+    </div>
+  </li>
 }
-function SearchResults({ result, query, onClose }: { result: SearchView; query: string; onClose: () => void }) {
+/** Keyboard-navigable result list: arrows move a virtual selection, Enter opens it, Escape closes the overlay. */
+export function SearchResults({ result, query, onClose }: { result: SearchView; query: string; onClose: () => void }) {
   const { t, navigate } = usePanel()
   const { setup } = usePanelData()
   const empty = !result.items.length && !result.threads.length && !result.tickets.length
   const counts = { tickets: result.tickets.length, threads: result.threads.length, items: result.items.length }
+  const [active, setActive] = useState(-1)
+  const container = useRef<HTMLDivElement>(null)
   const go = (route: Route) => () => { onClose(); navigate(route) }
-  return <div className="dt-search-results" role="region" aria-label={t('searchLabel')}>
+  type Option = { key: string; name: ReactNode; meta: ReactNode; open?: () => void; navIndex?: number }
+  const options: Option[] = []
+  for (const ticket of result.tickets) options.push({ key: `ticket:${ticket.id}`,
+    name: <Highlight text={ticket.title} query={query} />,
+    open: go({ page: 'execution', id: ticket.id }),
+    meta: <><span>{t('term.ticket')}</span><span>{ticket.stage === 'ended' ? t('ticket.ended') : ticketMark(t, ticket).label}</span></> })
+  for (const thread of result.threads) options.push({ key: `thread:${thread.key}`,
+    name: readableMarkers(t, thread.title), open: go({ page: 'trigger', id: thread.key }),
+    meta: <span>{t('term.thread')}</span> })
+  // Filtered triggers have no Thread and display their filter reason instead of a link.
+  for (const item of result.items) options.push({ key: `item:${item.id}`,
+    name: <Highlight text={readableMarkers(t, item.preview) || t('empty')} query={query} />,
+    open: item.filtered === undefined ? go({ page: 'trigger', id: item.threads[0]!, query: { trigger: item.id } }) : undefined,
+    meta: <><span>{valueLabel(t, 'source', item.source)}</span><span>{actorName(t, item.actor)}</span><When at={item.at} />
+      {item.threadTitle && <span className="dt-ellipsis">{t('inThread', { thread: readableMarkers(t, item.threadTitle) })}</span>}
+      {item.filtered !== undefined && <span>{t('searchFiltered', { reason: reasonLabel(t, item.filtered) })}</span>}</> })
+  let nav = -1
+  for (const option of options) if (option.open) option.navIndex = ++nav
+  const targets = useRef<(() => void)[]>([])
+  targets.current = options.filter(option => option.open).map(option => option.open!)
+  useEffect(() => setActive(-1), [result])
+  useEffect(() => {
+    const form = container.current?.closest('form')
+    if (!form) return
+    const onKey = (event: KeyboardEvent) => {
+      const count = targets.current.length
+      if (event.key === 'Escape') { setActive(-1); onClose(); return }
+      if (!count) return
+      if (event.key === 'ArrowDown') { event.preventDefault(); setActive(index => (index + 1) % count) }
+      else if (event.key === 'ArrowUp') { event.preventDefault(); setActive(index => index <= 0 ? count - 1 : index - 1) }
+      else if (event.key === 'Enter' && active >= 0) { event.preventDefault(); targets.current[active]?.() }
+    }
+    form.addEventListener('keydown', onKey)
+    return () => { form.removeEventListener('keydown', onKey) }
+  }, [active, onClose, result])
+  return <div ref={container} className="dt-search-results" role="region" aria-label={t('searchLabel')}>
     <div className="dt-search-head">
       <span className="dt-hint">{empty ? t(setup?.accounts?.feishu ? 'searchNone' : 'searchNoneGithub')
         : t(result.items.length >= 20 ? 'searchFoundCapped' : 'searchFound', counts)}</span>
       <Button variant="ghost" size="sm" icon={<Icon name="close" size={14} />} aria-label={t('close')} onClick={onClose} />
     </div>
-    {!empty && <ul className="dt-list">
-      {result.tickets.map(ticket => <Result key={ticket.id} name={<Highlight text={ticket.title} query={query} />}
-        open={go({ page: 'execution', id: ticket.id })}>
-        <span>{t('term.ticket')}</span><span>{ticket.stage === 'ended' ? t('ticket.ended') : ticketMark(t, ticket).label}</span>
-      </Result>)}
-      {result.threads.map(thread => <Result key={thread.key} name={readableMarkers(t, thread.title)} open={go({ page: 'trigger',
-        id: thread.key })}>
-        <span>{t('term.thread')}</span>
-      </Result>)}
-      {/* Filtered triggers have no Thread and display their filter reason instead of a link. */}
-      {result.items.map(item => <Result key={item.id} name={<Highlight text={readableMarkers(t, item.preview) || t('empty')}
-        query={query} />}
-        open={item.filtered === undefined ? go({ page: 'trigger', id: item.threads[0]!, query: { trigger: item.id } }) : undefined}>
-        <span>{valueLabel(t, 'source', item.source)}</span><span>{actorName(t, item.actor)}</span><When at={item.at} />
-        {item.threadTitle && <span className="dt-ellipsis">{t('inThread', { thread: readableMarkers(t, item.threadTitle) })}</span>}
-        {item.filtered !== undefined && <span>{t('searchFiltered', { reason: reasonLabel(t, item.filtered) })}</span>}
-      </Result>)}
+    {!empty && <ul className="dt-list" role="listbox" aria-label={t('searchLabel')} tabIndex={-1}
+      aria-activedescendant={active >= 0 ? `dt-search-option-${active}` : undefined}>
+      {options.map(option => <Result key={option.key} name={option.name} open={option.open}
+        selected={option.navIndex === active} navIndex={option.navIndex ?? -1}>{option.meta}</Result>)}
     </ul>}
   </div>
 }
@@ -127,7 +160,7 @@ function Header({ masterId }: { masterId: string | undefined }) {
   return <header className="dt-head">
     <div className="dt-head-title"><h1 className="dt-title">{t('title')}</h1></div>
     <div className="dt-toolbar">
-      <form ref={search} className="dt-search" role="search" onSubmit={submit} onKeyDown={event => { if (event.key === 'Escape') show() }}>
+      <form ref={search} className={result ? 'dt-search dt-search-open' : 'dt-search'} role="search" onSubmit={submit} onKeyDown={event => { if (event.key === 'Escape') show() }}>
         <Input type="search" icon={<Icon name="search" />} value={query} placeholder={t('searchPlaceholder')} aria-label={t('searchLabel')}
           onChange={event => { setQuery(event.target.value); if (!event.target.value) show() }} />
         {result && <SearchResults result={result.value} query={result.query} onClose={() => { show() }} />}

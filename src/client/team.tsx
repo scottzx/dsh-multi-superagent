@@ -199,13 +199,13 @@ function SpecialistsSection({ members, onReload }: { members: SuperagentRow[]; o
         <div className="dt-member-actions">
           <Button variant="outline" size="sm" icon={<Icon name="session" size={14} />} disabled={!!member.disabled}
             onClick={() => openMember(member)}>{t('superagentOpenChat')}</Button>
-          <Button variant="ghost" size="sm" onClick={() => setProfile(member)}>{t('superagentProfile')}</Button>
-          <Button variant="ghost" size="sm" onClick={() => setEditing(member)}>{t('superagentEdit')}</Button>
+          <Button variant="ghost" size="sm" className="dt-member-ghost" onClick={() => setProfile(member)}>{t('superagentProfile')}</Button>
+          <Button variant="ghost" size="sm" className="dt-member-ghost" onClick={() => setEditing(member)}>{t('superagentEdit')}</Button>
           {!member.builtin && (member.disabled
-            ? <Button variant="ghost" size="sm" disabled={toggle.busy} onClick={() => { void toggle.run(member) }}>
+            ? <Button variant="ghost" size="sm" className="dt-member-ghost" disabled={toggle.busy} onClick={() => { void toggle.run(member) }}>
                 {t('superagentEnable')}
               </Button>
-            : <span className="dt-member-danger"><ConfirmButton variant="outline" disabled={toggle.busy} label={t('superagentDisable')}
+            : <span className="dt-member-danger dt-member-ghost"><ConfirmButton variant="outline" disabled={toggle.busy} label={t('superagentDisable')}
                 title={t('superagentDisableTitle', { name: member.name })} message={t('superagentDisableConfirm')}
                 onConfirm={() => toggle.run(member)} /></span>)}
         </div>

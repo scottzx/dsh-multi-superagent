@@ -2,6 +2,12 @@
 import { useEffect, useRef, useState } from 'react'
 
 export type Presence = 'idle' | 'request' | 'working' | 'done'
+/** Color-independent shape for each presence state, shared by the roster markers and the Glossary legend. */
+export type PresenceShape = 'ring' | 'solid' | 'cross' | 'square' | 'dot'
+export const PRESENCE_SHAPES: Record<Presence, PresenceShape> = {
+  request: 'square', working: 'ring', done: 'solid', idle: 'dot',
+}
+export const presenceShape = (presence: Presence): PresenceShape => PRESENCE_SHAPES[presence]
 const MARKS = 'dsh-superagent/roster-unseen'
 const VIEWING = 'dsh-superagent/roster-viewing'
 const SEEN = 'dsh-superagent:roster-seen'
