@@ -7,8 +7,8 @@ import { usePoll } from './api.ts'
 import { ProfileForm } from './chat.tsx'
 import { Button, Dot, Icon, Tag } from './controls.tsx'
 import { clearViewing, viewing } from './presence.ts'
-import { useAction, usePanel } from './provider.tsx'
-import { ConversationRightSidebar, sidebarStyles, type SidebarTask } from './right-sidebar.tsx'
+import { useAction, usePanel, usePanelData } from './provider.tsx'
+import { ConversationRightSidebar, liveSidebarOutcomes, liveSidebarTasks, sidebarStyles, type SidebarTask } from './right-sidebar.tsx'
 import { ChangeOwner, CloseTeam, TASK_MARKS } from './team.tsx'
 import { errorText, teamName } from './text.ts'
 import { MarkdownLite, When } from './widgets.tsx'
@@ -413,7 +413,9 @@ function InfoDrawer({ detail, statuses, onReload, onOpenProfile, onOpenManage }:
 /** Dedicated Group Chat page: mirrors DSH's direct-chat layout, completely separate from the settings/management tabs. */
 export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpenManage?: () => void }) {
   const { t, call, navigate, openSession, notify } = usePanel()
+  const { state } = usePanelData()
   const list = usePoll<TeamListView>(() => call('GET teams'), [])
+  const directory = usePoll(() => call('GET superagents'), [])
   const fallbackId = useMemo(() => {
     const groups = (list.data?.teams ?? []).filter(item => item.kind === 'group')
     return groups.find(item => item.id === ALL_HANDS_ID)?.id ?? groups.find(item => !item.closed)?.id ?? groups[0]?.id
@@ -491,6 +493,11 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
   const sidebarOutcomes: SidebarTask[] = data.tasks.filter(task => task.state === 'done' || task.state === 'failed')
     .map(task => ({ id: task.id, summary: task.report || task.reason || task.text, title: task.text,
       stage: task.state, updatedAt: task.updatedAt ?? task.createdAt }))
+  // Group tasks come from the team view; member delegations and their A2A target/job/Workbench facts come from the live roster.
+  const rosterRows = directory.data?.superagents ?? state?.superagents ?? []
+  const memberWorkers = bots.flatMap(member => rosterRows.find(row => row.id === member.id)?.workers ?? [])
+  sidebarTasks.push(...liveSidebarTasks(memberWorkers))
+  sidebarOutcomes.push(...liveSidebarOutcomes(memberWorkers))
 
   const jumpToBottom = () => {
     stick.current = true
@@ -590,6 +597,7 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
         <style>{sidebarStyles}</style>
         <ConversationRightSidebar mode={{ kind: 'group', teamId: team.id, teamName: title, ownerId: team.leadId, ownerName,
           members: team.members, statuses, tasks: sidebarTasks, outcomes: sidebarOutcomes, closed: !!team.closed, paused: !!team.paused }}
+          gatewayUrl={state?.a2aWorkbenchUrl}
           open={inspectorOpen} onToggle={setInspectorOpen} onClose={() => setInspectorOpen(false)} onOpenManage={onOpenManage}
           onOpenTicket={id => navigate({ page: 'execution', id })}
           onOpenDirect={member => { void openSession(`superagent-${member.id}`).catch(error => notify(errorText(error))) }} />

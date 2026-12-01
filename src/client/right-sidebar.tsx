@@ -1,6 +1,6 @@
 /** Compact Muse-inspired conversation inspector: delegated tasks, live status, and read-only memory. */
 import { useEffect, useId, useMemo, useState } from 'react'
-import type { MemberStatusRow, SuperagentRow } from '../app/views/teams.ts'
+import type { MemberStatusRow, RosterWorkerRow, SuperagentRow } from '../app/views/teams.ts'
 import { usePoll } from './api.ts'
 import { Dot, Icon } from './controls.tsx'
 import type { Presence } from './presence.ts'
@@ -40,8 +40,25 @@ export interface ConversationRightSidebarProps {
   onOpenTicket?: (id: string) => void
   onOpenDirect?: (member: SuperagentRow) => void
   onOpenGroupChat?: (teamId: string) => void
+  /** A2A gateway base from the host's real state view, preferred over legacy window globals for Workbench links. */
+  gatewayUrl?: string
   className?: string
 }
+
+/** Map live delegation rows from `GET superagents` into the inspector's task and outcome rows. */
+function workerSidebarTasks(workers: readonly RosterWorkerRow[] | undefined, outcomes: boolean): SidebarTask[] {
+  return (workers ?? []).filter(worker => !worker.archived && (outcomes
+    ? ['ended', 'done', 'merged', 'closed', 'dropped', 'failed'].includes(worker.stage)
+    : !['ended', 'done', 'merged', 'closed', 'dropped', 'failed'].includes(worker.stage)))
+    .map(worker => ({ id: worker.ticketId, summary: worker.summary, title: worker.title, stage: worker.stage,
+      executor: worker.executor, ...worker.targetId ? { targetId: worker.targetId } : {},
+      ...worker.jobId ? { jobId: worker.jobId } : {}, ...worker.workbenchUrl ? { workbenchUrl: worker.workbenchUrl } : {},
+      updatedAt: worker.updatedAt }))
+}
+/** Active delegated tickets for a specialist or group, straight from the host's roster view. */
+export const liveSidebarTasks = (workers: readonly RosterWorkerRow[] | undefined): SidebarTask[] => workerSidebarTasks(workers, false)
+/** Recently finished delegated tickets, for the memory tab's outcome digest. */
+export const liveSidebarOutcomes = (workers: readonly RosterWorkerRow[] | undefined): SidebarTask[] => workerSidebarTasks(workers, true)
 
 /** Read-only subset of `ProfileView` used by the memory tab. */
 interface ProfileBrief {
@@ -108,12 +125,13 @@ function presenceStatus(t: T, presence: Presence | undefined): { lamp: Lamp; tex
 }
 
 /** Compact ticket rows with a detail action and, for remote work, a workbench link. */
-function TaskRows({ tasks, onOpenTicket, compact }: { tasks: readonly SidebarTask[]; onOpenTicket?: (id: string) => void; compact?: boolean }) {
+function TaskRows({ tasks, onOpenTicket, compact, gatewayUrl }: { tasks: readonly SidebarTask[]; onOpenTicket?: (id: string) => void;
+  compact?: boolean; gatewayUrl?: string }) {
   const { t } = usePanel()
   return <ul className={compact ? 'dt-rsb-tasks dt-rsb-tasks-compact' : 'dt-rsb-tasks'}>
     {tasks.map(task => {
       const label = stageLabel(t, task.stage)
-      const workbench = task.workbenchUrl || a2aWorkbenchUrl(configuredGateway(), task.jobId)
+      const workbench = task.workbenchUrl || a2aWorkbenchUrl(gatewayUrl ?? configuredGateway(), task.jobId)
       return <li key={task.id} className="dt-rsb-task" data-stage={task.stage}>
         <div className="dt-rsb-task-top">
           <Dot state={stageLamp(task.stage)} label={label} />
@@ -131,7 +149,7 @@ function TaskRows({ tasks, onOpenTicket, compact }: { tasks: readonly SidebarTas
           </span> : null}
         </div>
         <div className="dt-rsb-task-actions">
-          {workbench ? <a className="dt-rsb-action" href={workbench} target="_blank" rel="noreferrer"
+          {workbench ? <a className="dt-rsb-action" href={workbench} target="_blank" rel="noopener noreferrer"
             title={t('a2aOpenWorkbench')}>{t('a2aOpenWorkbench')}</a>
             : task.executor === 'a2a' ? <span className="dt-rsb-unavailable">{t('a2aTaskLinkUnavailable')}</span> : null}
           {onOpenTicket ? <button type="button" className="dt-rsb-action" onClick={() => onOpenTicket(task.id)}>
@@ -143,13 +161,13 @@ function TaskRows({ tasks, onOpenTicket, compact }: { tasks: readonly SidebarTas
   </ul>
 }
 
-function TasksPanel({ tasks, onOpenTicket }: { tasks?: SidebarTask[]; onOpenTicket?: (id: string) => void }) {
+function TasksPanel({ tasks, onOpenTicket, gatewayUrl }: { tasks?: SidebarTask[]; onOpenTicket?: (id: string) => void; gatewayUrl?: string }) {
   const { t } = usePanel()
   if (!tasks?.length) return <div className="dt-rsb-empty-block">
     <p className="dt-rsb-empty">{t('sidebarTasksEmpty')}</p>
     <p className="dt-rsb-hint">{t('sidebarTasksHint')}</p>
   </div>
-  return <TaskRows tasks={tasks} onOpenTicket={onOpenTicket} />
+  return <TaskRows tasks={tasks} onOpenTicket={onOpenTicket} gatewayUrl={gatewayUrl} />
 }
 
 function GroupStatus({ mode, onOpenDirect, onOpenManage, onOpenGroupChat }: {
@@ -236,7 +254,7 @@ function SpecialistStatus({ mode, onOpenDirect }: {
 }
 
 /** Read-only handbook and outcome digest; the profile fetch never writes to AGENTS.md. */
-function MemoryPanel({ mode, onOpenTicket }: { mode: ConversationSidebarMode; onOpenTicket?: (id: string) => void }) {
+function MemoryPanel({ mode, onOpenTicket, gatewayUrl }: { mode: ConversationSidebarMode; onOpenTicket?: (id: string) => void; gatewayUrl?: string }) {
   const { t, call } = usePanel()
   const ids = useMemo(() => mode.kind === 'specialist' ? [mode.member.id]
     : mode.members.filter(member => member.role !== 'human').slice(0, 6).map(member => member.id), [mode])
@@ -248,14 +266,16 @@ function MemoryPanel({ mode, onOpenTicket }: { mode: ConversationSidebarMode; on
   return <div className="dt-rsb-memory">
     <section className="dt-rsb-section">
       <h3 className="dt-rsb-section-title">{t('sidebarHandbook')}</h3>
+      {profiles.error ? <p className="dt-rsb-error dt-error" role="alert"
+        title={profiles.error.message}>{t('sidebarHandbookError')} {profiles.error.message}</p> : null}
       {handbook.length ? handbook.map(profile => <article key={profile.id} className="dt-rsb-handbook">
         <div className="dt-rsb-handbook-name" title={profile.name}>{profile.name}</div>
         <pre className="dt-rsb-handbook-text">{profile.agentsMd!.content}</pre>
-      </article>) : <p className="dt-rsb-empty">{profiles.loading ? t('loading') : t('sidebarHandbookEmpty')}</p>}
+      </article>) : !profiles.error ? <p className="dt-rsb-empty">{profiles.loading ? t('loading') : t('sidebarHandbookEmpty')}</p> : null}
     </section>
     <section className="dt-rsb-section">
       <h3 className="dt-rsb-section-title">{t('sidebarMemoryDigest')}</h3>
-      {outcomes.length ? <TaskRows tasks={outcomes} onOpenTicket={onOpenTicket} compact />
+      {outcomes.length ? <TaskRows tasks={outcomes} onOpenTicket={onOpenTicket} compact gatewayUrl={gatewayUrl} />
         : <p className="dt-rsb-empty">{t('sidebarMemoryEmpty')}</p>}
     </section>
   </div>
@@ -266,7 +286,7 @@ function MemoryPanel({ mode, onOpenTicket }: { mode: ConversationSidebarMode; on
  * and still notify the caller, while a changed prop resynchronizes the rail for callers that own the state.
  */
 export function ConversationRightSidebar({ mode, open, onToggle, onClose, onOpenManage, onOpenTicket, onOpenDirect,
-  onOpenGroupChat, className }: ConversationRightSidebarProps): JSX.Element {
+  onOpenGroupChat, gatewayUrl, className }: ConversationRightSidebarProps): JSX.Element {
   const { t } = usePanel()
   const [shown, setShown] = useState(open ?? true)
   const [tab, setTab] = useState<TabKey>('tasks')
@@ -322,11 +342,11 @@ export function ConversationRightSidebar({ mode, open, onToggle, onClose, onOpen
         </div>
         <div role="tabpanel" id={`${uid}-panel-${tab}`} aria-labelledby={`${uid}-tab-${tab}`}
           className="dt-rsb-panel" tabIndex={0}>
-          {tab === 'tasks' ? <TasksPanel tasks={tasks} onOpenTicket={onOpenTicket} />
+          {tab === 'tasks' ? <TasksPanel tasks={tasks} onOpenTicket={onOpenTicket} gatewayUrl={gatewayUrl} />
             : tab === 'status' ? mode.kind === 'group'
               ? <GroupStatus mode={mode} onOpenDirect={onOpenDirect} onOpenManage={onOpenManage} onOpenGroupChat={onOpenGroupChat} />
               : <SpecialistStatus mode={mode} onOpenDirect={onOpenDirect} />
-            : <MemoryPanel mode={mode} onOpenTicket={onOpenTicket} />}
+            : <MemoryPanel mode={mode} onOpenTicket={onOpenTicket} gatewayUrl={gatewayUrl} />}
         </div>
       </> : <div className="dt-rsb-rail">
         <button type="button" className="dt-rsb-rail-toggle" aria-label={t('sidebarToggle')} title={t('sidebarHide')}

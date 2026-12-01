@@ -24,10 +24,10 @@ function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () =
   const raw = (text: string | undefined) => {
     if (!text) return undefined
     const detail = reasonDetail(t, text)
-    return <p className="dt-error dt-clamp dt-mono" title={detail.raw ?? text}>{detail.label}
+    return <div className="dt-error dt-clamp dt-mono" title={detail.raw ?? text}>{detail.label}
       {detail.raw && <details className="dt-ticket-raw"><summary>{t('errorRawHint')}</summary><code>{detail.raw}</code></details>}
       {detail.hint && <span className="dt-ticket-hint">{detail.hint}</span>}
-    </p>
+    </div>
   }
   const worded = (text: string) => <p className="dt-error">{text}</p>
   switch (problem.kind) {

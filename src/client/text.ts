@@ -29,8 +29,8 @@ const RAW_ERROR_PATTERNS: readonly (readonly [RawErrorKind, RegExp])[] = [
   ['invalidParams', /invalid method parameters/],
   ['lifecycleMode', /formal lifecycle\s*mode/],
   ['escalationDeclined', /escalation\s*(?:was\s*)?declined/],
-  ['sessionNotListed', /sessionnotlisted|session reference.*released|session.*not listed/],
-  ['timeout', /aborted due to timeout|timed out/],
+  ['sessionNotListed', /^sessionnotlisted$|^session reference [a-z0-9 ]+ is released$|^session [a-z0-9 ]+ is not listed$/],
+  ['timeout', /^etimedout$|^the operation timed out$|^the operation was aborted due to timeout$/],
 ]
 /** Fold case, punctuation and camelCase word boundaries into one comparable form. */
 function normalizeRawError(value: string): string {

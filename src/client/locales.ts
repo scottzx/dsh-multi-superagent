@@ -113,6 +113,7 @@ const TEXT = {
   sidebarActive: ['启用中', 'Active'],
   sidebarHandbook: ['工作手册（AGENTS.md）', 'Handbook (AGENTS.md)'],
   sidebarHandbookEmpty: ['还没有工作手册。协作中的规则会沉淀到这里。', 'No handbook yet. Rules agreed during collaboration are recorded here.'],
+  sidebarHandbookError: ['工作手册读取失败。', 'Could not load the handbook.'],
   sidebarMemoryDigest: ['近期结果', 'Recent outcomes'],
   sidebarMemoryEmpty: ['暂无已完成的工单结果。', 'No completed ticket outcomes yet.'],
   sidebarGroupControls: ['群聊控制', 'Group controls'],

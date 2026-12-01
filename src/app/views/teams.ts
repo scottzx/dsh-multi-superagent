@@ -17,6 +17,8 @@ export interface RosterWorkerRow {
   executor?: 'dsh' | 'a2a'
   /** Remote A2A job id from the delegation mirror, when this worker was delegated remotely. */
   jobId?: string
+  /** Remote A2A target id from the delegation mirror, when this worker was delegated remotely. */
+  targetId?: string
   /** Workbench link for `jobId`, only when the host configured a base URL. */
   workbenchUrl?: string
   archived: boolean
@@ -123,9 +125,11 @@ function workersOf(store: Store, superagentId: string, a2aWorkbenchUrl?: string)
     const sessionId = openableSessionId(assignment?.delegation?.session_id, ticket.id, executor)
     const mirror = latestA2AAssignment(ticket)?.delegation
     const jobId = typeof mirror?.job_id === 'string' && mirror.job_id ? mirror.job_id : undefined
+    const targetId = typeof mirror?.target_id === 'string' && mirror.target_id ? mirror.target_id : undefined
     const workbenchUrl = a2aWorkbenchLink(a2aWorkbenchUrl, jobId)
     return [{ ticketId: ticket.id, title: ticket.title, summary: ticketBrief(ticket.title), ...sessionId ? { sessionId } : {},
-      stage: workerStage(ticket), executor, ...jobId ? { jobId } : {}, ...workbenchUrl ? { workbenchUrl } : {},
+      stage: workerStage(ticket), executor, ...jobId ? { jobId } : {}, ...targetId ? { targetId } : {},
+      ...workbenchUrl ? { workbenchUrl } : {},
       archived: archived.has(ticket.id), updatedAt: ticket.updatedAt }]
   }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 }

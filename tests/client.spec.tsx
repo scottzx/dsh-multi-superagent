@@ -11,7 +11,7 @@ import { SettingsSchema } from '../src/policy.ts'
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 
-type Entry = { options: { name: string; id?: string; key?: string; order?: number; locale?: string; label?: () => string }; component: ComponentType<Record<string, unknown>> }
+type Entry = { options: { name: string; id?: string; key?: string; order?: number; priority?: number; locale?: string; label?: () => string }; component: ComponentType<Record<string, unknown>> }
 const t = ((key: keyof typeof zh) => zh[key] ?? key) as never
 function fixture(listed: string[]) {
   const entries: Entry[] = []
@@ -65,7 +65,8 @@ it('keeps done until the conversation is opened, and a request outranks work', (
 
 it('registers the management panel, dedicated group chat panel, sidebar entry and Plugin Manager row page, and no settings section', () => {
   const { entries, dictionaries, main, groupMain, nav } = fixture([])
-  expect(entries.map(entry => entry.options.name)).toEqual(['main', 'main', 'sidebar.panellist', 'plugins.row.config', 'sidebar.workspaces'])
+  expect(entries.map(entry => entry.options.name)).toEqual(['main', 'main', 'sidebar.panellist', 'plugins.row.config', 'rightbar.session', 'sidebar.workspaces'])
+  expect(entries.find(entry => entry.options.name === 'rightbar.session')!.options).toMatchObject({ name: 'rightbar.session', priority: 1_000_000 })
   expect(entries[3]!.options).toMatchObject({ key: 'dsh-superagent#dsh-superagent', locale: 'dshSuperagent' })
   expect(Object.keys(dictionaries)).toEqual(['dshSuperagent'])
   expect(main.options).toMatchObject({ key: 'dsh-superagent', locale: 'dshSuperagent' })

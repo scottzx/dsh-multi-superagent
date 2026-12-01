@@ -3,7 +3,9 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { beforeEach, expect, it, vi } from 'vitest'
-import type { MemberStatusRow, SuperagentRow } from '../src/app/views/teams.ts'
+import type { MemberStatusRow, RosterWorkerRow, SuperagentRow } from '../src/app/views/teams.ts'
+import { GroupChatPage } from '../src/client/group-chat.tsx'
+import { SuperagentSessionInspector } from '../src/client/index.tsx'
 import { zh } from '../src/client/locales.ts'
 import type { Presence } from '../src/client/presence.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
@@ -183,4 +185,82 @@ it('builds A2A workbench links only from a gateway and a job id', () => {
   expect(a2aWorkbenchUrl('https://gw.example', undefined)).toBeUndefined()
   expect(a2aWorkbenchUrl('https://gw.example', '  ')).toBeUndefined()
   expect(a2aWorkbenchUrl('https://gw.example///', 'job 1')).toBe('https://gw.example/workbench?job=job%201')
+})
+
+const liveWorker: RosterWorkerRow = { ticketId: 't-live', title: 'Rewrite the gateway', summary: 'Gateway rewrite',
+  stage: 'working', executor: 'a2a', targetId: 'legacy:dsh', jobId: 'job-9', archived: false,
+  updatedAt: '2026-12-01T00:00:00Z' }
+const liveMember = member('writer', 'Writer', { directory: '/srv/writer', workers: [liveWorker] })
+const liveTeam = { id: 'g1', name: 'Copy group', kind: 'group' as const, leadId: 'writer',
+  members: [member('me', 'You', { role: 'human' }), liveMember],
+  counts: { proposed: 0, waiting: 0, working: 0, done: 0, failed: 0 } }
+
+/** A backend that advertises the A2A gateway in `state`, with no Workbench URL on the worker row itself. */
+function stubLiveBackend() {
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const path = new URL(String(input), 'http://localhost').pathname.replace('/orchestrator/api/', '')
+    const json = (value: unknown) => new Response(JSON.stringify(value), { status: 200,
+      headers: { 'content-type': 'application/json' } })
+    if (path === 'state') return json({ load: { running: 0, queued: 0, maxWorkers: 2 },
+      a2aWorkbenchUrl: 'https://state-gw.example', superagents: [liveMember] })
+    if (path === 'superagents') return json({ superagents: [liveMember] })
+    if (path === 'teams') return json({ teams: [liveTeam] })
+    if (path === 'teams/g1') return json({ team: liveTeam, tasks: [], messages: [], statuses: [] })
+    if (path === 'superagents/writer/profile') return json({ id: 'writer', name: 'Writer', directory: '/srv/writer',
+      agentsMd: handbook, skills: [] })
+    return json({})
+  }))
+}
+
+it('wires the specialist inspector to live workers and the state-supplied A2A gateway', async () => {
+  stubLiveBackend()
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => { root.render(<SuperagentSessionInspector t={translator(zh)} sessionId="superagent-writer" />) })
+    await settle()
+    const panel = () => host.querySelector<HTMLElement>('[role="tabpanel"]')!
+    expect(host.querySelector('.dt-rsb-root')).not.toBeNull()
+    expect(panel().textContent).toContain('Gateway rewrite')
+    expect(panel().textContent).toContain('legacy:dsh')
+    expect(panel().textContent).toContain('job-9')
+    expect(host.querySelector<HTMLAnchorElement>('a[href="https://state-gw.example/workbench?job=job-9"]')).not.toBeNull()
+  } finally { act(() => root.unmount()); host.remove() }
+})
+
+it('wires group member workers and the state-supplied A2A gateway into group chat', async () => {
+  stubLiveBackend()
+  Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1440 })
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => { root.render(<PanelProvider t={translator(zh)}><GroupChatPage teamId="g1" /></PanelProvider>) })
+    await settle()
+    const sidebar = host.querySelector<HTMLElement>('.dt-rsb-root')
+    expect(sidebar).not.toBeNull()
+    const panel = sidebar!.querySelector<HTMLElement>('[role="tabpanel"]')!
+    expect(panel.textContent).toContain('Gateway rewrite')
+    expect(panel.textContent).toContain('legacy:dsh')
+    expect(panel.textContent).toContain('job-9')
+    expect(sidebar!.querySelector<HTMLAnchorElement>('a[href="https://state-gw.example/workbench?job=job-9"]')).not.toBeNull()
+  } finally { act(() => root.unmount()); host.remove() }
+})
+
+it('shows the handbook load error in the memory tab instead of the empty state', async () => {
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const url = new URL(String(input), 'http://localhost')
+    if (url.pathname.endsWith('/orchestrator/api/state')) return new Response(JSON.stringify({ load: {} }),
+      { status: 200, headers: { 'content-type': 'application/json' } })
+    return new Response(JSON.stringify({ error: 'host unreachable' }), { status: 503,
+      headers: { 'content-type': 'application/json' } })
+  }))
+  const view = await render({ kind: 'specialist', member: member('writer', 'Writer'), tasks: [], outcomes: [] })
+  try {
+    await switchTab(view.host, zh['sidebarTab.memory'])
+    const panel = view.panel()
+    expect(panel.querySelector('[role="alert"]')?.textContent).toContain(zh.sidebarHandbookError)
+    expect(panel.textContent).not.toContain(zh.sidebarHandbookEmpty)
+  } finally { view.dispose() }
 })

@@ -127,6 +127,38 @@ it('keeps the narrow rail to marks and does not show the worker tree', async () 
   view.dispose()
 })
 
+it('shows every specialist in the narrow rail even when a stale wide-mode filter is set', async () => {
+  server.superagents = { superagents: [
+    { id: 'me', name: 'You', role: 'human' },
+    { id: 'pm', name: 'Mina', role: 'specialist' },
+    { id: 'nova', name: 'Nova', role: 'specialist' },
+  ] }
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const panel = (wide: boolean) => <PanelProvider t={translator(zh)} openSession={async () => {}}>
+    <Roster wide={wide} sessions={{ list: { getSnapshot: () => ({ byId: {} }), subscribe: () => () => {} } }} />
+  </PanelProvider>
+  try {
+    await act(async () => { root.render(panel(true)) })
+    await settle()
+    const input = host.querySelector<HTMLInputElement>('.dt-roster-filter input')!
+    await type(input, 'Mina')
+    expect(host.textContent).toContain('Mina')
+    expect(host.textContent).not.toContain('Nova')
+    // Collapse the same mounted Roster: filter state survives, but the rail must not inherit it.
+    await act(async () => { root.render(panel(false)) })
+    await settle()
+    expect(host.querySelector('.dt-roster-rail')).not.toBeNull()
+    const marks = [...host.querySelectorAll('.dt-roster-mark')]
+    expect(marks.some(mark => mark.getAttribute('title') === 'Mina')).toBe(true)
+    expect(marks.some(mark => mark.getAttribute('title') === 'Nova')).toBe(true)
+  } finally {
+    act(() => { root.unmount() })
+    host.remove()
+  }
+})
+
 it('clamps every worker title to two lines and keeps the full text on hover', async () => {
   pm()
   const view = await render(true, [])

@@ -19,7 +19,7 @@ import { en, zh } from './locales.ts'
 import { Roster } from './roster.tsx'
 import { useAction, usePanel, usePanelData, PanelProvider } from './provider.tsx'
 import { usePoll } from './api.ts'
-import { ConversationRightSidebar, sidebarStyles } from './right-sidebar.tsx'
+import { ConversationRightSidebar, liveSidebarOutcomes, liveSidebarTasks, sidebarStyles } from './right-sidebar.tsx'
 import { GROUP_OPEN, currentGroupChat, requestGroupChat } from './route.ts'
 import rosterStyles from './roster.css?raw'
 import type { T } from './text.ts'
@@ -97,7 +97,9 @@ function SessionInspectorBody({ sessionId }: { sessionId?: string }) {
   if (!id || !member) return null
   return <div className="dt-session-inspector">
     <style>{sidebarStyles}</style>
-    <ConversationRightSidebar mode={{ kind: 'specialist', member, presence: 'idle' }}
+    <ConversationRightSidebar mode={{ kind: 'specialist', member, presence: 'idle',
+      tasks: liveSidebarTasks(member.workers), outcomes: liveSidebarOutcomes(member.workers) }}
+      gatewayUrl={state?.a2aWorkbenchUrl}
       onOpenTicket={ticketId => navigate({ page: 'execution', id: ticketId })} />
   </div>
 }
@@ -108,16 +110,17 @@ export function SuperagentSessionInspector({ t, sessionId }: { t: T; sessionId?:
 type SlotAccess = {
   inject?: (name: string, register: () => void) => () => void
   register?: (options: Record<string, unknown>, component: (props: { sessionId?: string }) => ReactNode) => () => void
-  entries?: (key: string) => readonly unknown[]
 }
 /**
- * Register into DSH's native session rightbar only when the slot has no owner. The shipped Right Sidebar owns that seat
- * in a full DSH client; shadowing it would break every non-superagent Session, so this stays strictly additive/optional.
+ * Add a 1:1 inspector to DSH's native session rightbar. Slot priority is ascending and the lowest live entry wins;
+ * a second entry at an occupied cell's exact priority throws (`ui-slots` `SlotCore.register`). DSH's shipped sidebar
+ * owns `rightbar.session` at the default priority 0, so this registers as a fallback at a high priority: it never
+ * shadows the shipped sidebar, never races it, and still fills the seat when DSH leaves it unowned.
  */
 export function registerSessionSidebar(ctx: ClientContext, t: T): () => void {
   const slots = ctx.slots as unknown as SlotAccess | undefined
-  if (!slots?.inject || !slots.register || !slots.entries || slots.entries('rightbar.session').length > 0) return () => {}
-  return slots.inject('rightbar.session', () => slots.register!({ name: 'rightbar.session', locale: NS },
+  if (!slots?.inject || !slots.register) return () => {}
+  return slots.inject('rightbar.session', () => slots.register!({ name: 'rightbar.session', priority: 1_000_000, locale: NS },
     (props: { sessionId?: string }) => <SuperagentSessionInspector t={t} sessionId={props.sessionId} />))
 }
 

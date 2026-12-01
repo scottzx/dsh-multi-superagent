@@ -3,6 +3,7 @@
 import { act, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
+import { SlotCore } from '@deepseek-ai/dsh-client-ui-slots'
 import { zh } from '../src/client/locales.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
 import { Roster } from '../src/client/roster.tsx'
@@ -134,14 +135,32 @@ it('mounts the specialist inspector for a superagent Session and guards the opti
   expect(view.host.textContent).toContain(zh.sidebarHandbook)
   view.dispose()
 
-  const inject = vi.fn(() => () => {})
-  const entries = vi.fn(() => [])
-  registerSessionSidebar({ slots: { inject, register: () => () => {}, entries } } as never, translator(zh))
-  expect(entries).toHaveBeenCalledWith('rightbar.session')
-  expect(inject).toHaveBeenCalledTimes(1)
-  const occupied = vi.fn(() => () => {})
-  registerSessionSidebar({ slots: { inject: occupied, register: () => () => {}, entries: () => [{}] } } as never, translator(zh))
-  expect(occupied).not.toHaveBeenCalled()
+  const inject = vi.fn((_name: string, register: () => void) => { register(); return () => {} })
+  const register = vi.fn((_options: Record<string, unknown>, _component: never) => () => {})
+  registerSessionSidebar({ slots: { inject, register } } as never, translator(zh))
+  expect(inject).toHaveBeenCalledWith('rightbar.session', expect.any(Function))
+  expect(register).toHaveBeenCalledWith(expect.objectContaining({ name: 'rightbar.session', priority: 1_000_000 }),
+    expect.any(Function))
+  // Unavailable injection is a no-op, not a crash.
+  expect(() => registerSessionSidebar({ slots: {} } as never, translator(zh))).not.toThrow()
+})
+
+it('lets the shipped priority-0 rightbar owner win without throwing', () => {
+  // Real SlotCore: ascending priority, lowest live entry wins, and a duplicate priority throws.
+  const core = new SlotCore()
+  core.register({ name: 'root', children: { 'rightbar.session': { kind: 'single', scope: 'session' } } } as never,
+    (() => null) as never)
+  const shipped = () => null
+  core.register({ name: 'rightbar.session' } as never, shipped as never)
+  const slots = {
+    inject: (_name: string, callback: () => void) => { callback(); return () => {} },
+    register: (options: Record<string, unknown>, component: never) => core.register(options as never, component),
+  }
+  expect(() => registerSessionSidebar({ slots } as never, translator(zh))).not.toThrow()
+  const entries = core.entries('rightbar.session')
+  expect(entries).toHaveLength(2)
+  expect(entries.map(entry => entry.options.priority ?? 0)).toEqual([0, 1_000_000])
+  expect(core.entriesOfSlot('rightbar.session')[0]!.component).toBe(shipped)
 })
 
 it('groups the Team tab by group chats and the prompt editor into three indented part groups', async () => {

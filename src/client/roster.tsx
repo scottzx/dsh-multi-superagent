@@ -73,7 +73,7 @@ function Avatar({ name, id, presence, label, bob, shape }: { name: string; id: s
   return <span className={bob ? 'dt-roster-avatar dt-roster-avatar-bob' : 'dt-roster-avatar'}
     style={{ background: bob ? BOB_COLOR : color(id) }} aria-hidden>
     {letter(name)}
-    <span className="dt-roster-presence" data-state={presence} data-shape={shape ?? lampShape(presence === 'request' ? 'request' : presence === 'working' ? 'working' : 'idle')} title={label} />
+    <span className="dt-roster-presence" data-state={presence} data-shape={shape ?? lampShape(presence === 'request' ? 'request' : presence === 'working' ? 'working' : 'idle')} title={label} role="img" aria-label={label} />
   </span>
 }
 
@@ -177,7 +177,7 @@ function SpecialistBranch({ member, presence, active, disabled, label, filter, o
         const open = () => remote ? onOpenA2A(worker) : worker.sessionId ? onOpenSession(worker.sessionId) : undefined
         return <li key={worker.ticketId} className="dt-roster-worker">
           <button type="button" className="dt-roster-row dt-roster-child" disabled={!remote && !worker.sessionId} onClick={open}>
-            <span className="dt-roster-lamp" data-state={state} data-shape={lampShape(state)} title={status} />
+            <span className="dt-roster-lamp" data-state={state} data-shape={lampShape(state)} title={status} role="img" aria-label={status} />
             <span className="dt-roster-copy">
               <span className="dt-roster-name dt-roster-name-clamp" title={worker.title}>{worker.summary ?? worker.title}</span>
               <span className="dt-roster-role" title={status}>{status}</span>
@@ -224,6 +224,8 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
   const { t, call, navigate, openSession, notify } = usePanel()
   const [filter, setFilter] = useState('')
   const normalized = filter.trim().toLocaleLowerCase()
+  // The narrow rail has no filter input: ignore a filter left over from wide mode so marks never hide people or groups.
+  const effectiveFilter = wide ? normalized : ''
   useTick(sessions?.list)
   useTick(status)
   const { state } = usePanelData()
@@ -234,13 +236,13 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
   const groups = ((teams.data as TeamListView | undefined)?.teams ?? [])
     .filter(team => team.kind === 'group')
     .sort((a, b) => Number(b.id === ALL_HANDS_ID) - Number(a.id === ALL_HANDS_ID) || Number(!!a.closed) - Number(!!b.closed))
-    .filter(team => !normalized || matchesFilter(`${team.name} ${team.members.map(member => member.name).join(' ')} ${team.closed ? 'closed' : ''}`,
-      normalized))
+    .filter(team => !effectiveFilter || matchesFilter(`${team.name} ${team.members.map(member => member.name).join(' ')} ${team.closed ? 'closed' : ''}`,
+      effectiveFilter))
   const specialists = members
     .filter(member => member.role !== 'human')
     .sort((a, b) => Number(!!b.builtin) - Number(!!a.builtin) || Number(!!a.disabled) - Number(!!b.disabled))
-    .filter(member => !normalized || matchesFilter(`${member.name} ${member.role} ${member.disabled ? 'disabled' : ''} `
-      + (member.workers ?? []).flatMap(worker => [worker.title, worker.summary ?? '', worker.stage]).join(' '), normalized))
+    .filter(member => !effectiveFilter || matchesFilter(`${member.name} ${member.role} ${member.disabled ? 'disabled' : ''} `
+      + (member.workers ?? []).flatMap(worker => [worker.title, worker.summary ?? '', worker.stage]).join(' '), effectiveFilter))
   const sessionId = (member: SuperagentRow) => `superagent-${member.id}`
   const bobRow = rowOf(sessions, masterId)
   const bobKey = masterId ?? 'bob'

@@ -47,6 +47,20 @@ it('leaves unknown raw text verbatim, with no hint, raw disclosure or code', () 
   expect(isLocalizedRawError(unknown)).toBe(false)
 })
 
+it('does not localize human sentences that merely mention a timeout or an unlisted session', () => {
+  const humanNotes = [
+    'I timed out waiting for the meeting link',
+    'The session we discussed is not listed in the agenda',
+  ]
+  for (const note of humanNotes) {
+    expect(isLocalizedRawError(note)).toBe(false)
+    for (const { t } of dictionaries) {
+      expect(reasonDetail(t, note)).toEqual({ label: note })
+      expect(reasonLabel(t, note)).toBe(note)
+    }
+  }
+})
+
 it('keeps the existing host-error truncation and empty-reason behavior for unstructured strings', () => {
   expect(reasonLabel(zhT, 'TypeError: bad value\nsecond line')).toBe('TypeError: bad value')
   expect(reasonLabel(zhT, '')).toBe('')
