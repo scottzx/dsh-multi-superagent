@@ -26,6 +26,30 @@ it('leads the overview with the pending Tickets, then problems, the last day and
   expect(tab(zh['tab.execution']).getAttribute('aria-selected')).toBe('true')
 })
 
+it('explains the Overview executor counters with its own hint, leaving Execution on its own', async () => {
+  await mount()
+  const executor = all('.dt-section').find(section => section.querySelector('.dt-section-name')?.textContent === zh['term.executor'])!
+  expect(executor.querySelector('.dt-info')?.getAttribute('aria-label')).toBe(zh.overviewExecutorHint)
+  expect(zh.overviewExecutorHint).not.toBe(zh.loadMetricsHint)
+  for (const label of [zh.executingLabel, zh.maxWorkersLabel, zh.queuedLabel, zh.idleLabel]) {
+    expect(zh.overviewExecutorHint).toContain(label)
+  }
+  await click(tab(zh['tab.execution']))
+  const tips = all('.dt-info').map(node => node.getAttribute('aria-label'))
+  expect(tips).toContain(zh.loadMetricsHint)
+  expect(tips).not.toContain(zh.overviewExecutorHint)
+})
+
+it('words the Overview executor hint in English without the Execution wording', async () => {
+  await mount(en)
+  const executor = all('.dt-section').find(section => section.querySelector('.dt-section-name')?.textContent === en['term.executor'])!
+  expect(executor.querySelector('.dt-info')?.getAttribute('aria-label')).toBe(en.overviewExecutorHint)
+  expect(en.overviewExecutorHint).not.toBe(en.loadMetricsHint)
+  for (const label of [en.executingLabel, en.maxWorkersLabel, en.queuedLabel, en.idleLabel]) {
+    expect(en.overviewExecutorHint).toContain(label)
+  }
+})
+
 it('re-evaluates or dismisses an unjudged Eval from the problem list', async () => {
   await mount()
   await click(zh.requeue)

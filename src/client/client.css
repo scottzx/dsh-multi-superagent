@@ -1,6 +1,7 @@
 /* Panel layout and local UI controls styled with DSH `--dsw-alias-*` design tokens; one rule per line. */
-/* Wave 1 AA contrast: secondary copy at #5F6368 (~5.6:1) and tertiary/count marks at #6B7075 (~4.6:1) on white. */
-.dt-page, .dt-embedded, .dt-roster, .dt-gc-shell { --dsw-alias-label-secondary: #5F6368; --dsw-alias-label-tertiary: #5F6368; --dsw-alias-label-caption: #6B7075; --dsw-alias-label-dimmed: #6B7075; --dsw-alias-label-quaternary: #6B7075; }
+/* Wave 1 AA contrast (light theme only): secondary copy at #5F6368 (~6.05:1) and tertiary/count marks at #6B7075 (~5.0:1) on white. */
+/* DSH marks dark theme with body[data-ds-dark-theme]; leave the host's dark tokens in place there, never dark-on-dark copy. */
+body:not([data-ds-dark-theme]) .dt-page, body:not([data-ds-dark-theme]) .dt-embedded, body:not([data-ds-dark-theme]) .dt-roster, body:not([data-ds-dark-theme]) .dt-gc-shell { --dsw-alias-label-secondary: #5F6368; --dsw-alias-label-tertiary: #5F6368; --dsw-alias-label-caption: #6B7075; --dsw-alias-label-dimmed: #6B7075; --dsw-alias-label-quaternary: #6B7075; }
 .dt-empty-guidance { display: flex; flex-direction: column; gap: 4px; }
 .dt-member-danger { display: inline-flex; margin-left: auto; }
 .dt-member-danger .dt-btn { color: var(--dsw-alias-state-error-primary); border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, transparent); }

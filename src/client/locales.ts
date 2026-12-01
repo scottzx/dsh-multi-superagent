@@ -103,6 +103,7 @@ const TEXT = {
   maxWorkersLabel: ['并发上限', 'Concurrency limit'],
   idleWorkersLabel: ['空闲', 'Idle'],
   loadMetricsHint: ['执行中是在途会话数，可能大于并发上限；并发上限是执行器同时运行的工单数；空闲是按并发上限减去执行中算出的可用执行位（最低为 0）。', 'Executing counts in-flight sessions and can exceed the concurrency limit; the limit is how many Tickets the Executor runs at once; idle is the remaining slots (never below zero).'],
+  overviewExecutorHint: ['执行中是在途会话数；并发上限是执行器同时运行的工单数；等待新触发是处于该状态的工单数，不是剩余执行位；排队中是等待可用执行位的工单数。', 'Executing counts in-flight sessions; Concurrency limit is how many Tickets the Executor runs at once; Waiting for a Trigger counts Tickets in that stage, not free slots; Queued counts Tickets waiting for a free worker.'],
   resumeProcessing: ['恢复处理', 'Resume processing'],
   resumeProcessingConfirm: ['恢复后继续评估、派工和发送回复。', 'Resuming starts Evals, Assignments and replies again.'],
   restartInterrupts: ['保存会重启 dsh-superagent：{count} 个进行中的派工会中断，并带恢复说明重新开始。', 'Saving restarts dsh-superagent: {count} running Assignments stop and start again with a recovery note.'],

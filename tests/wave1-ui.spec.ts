@@ -43,14 +43,22 @@ const contrast = (a: string, b: string) => {
   return (Math.max(first, second) + 0.05) / (Math.min(first, second) + 0.05)
 }
 
-it('uses WCAG AA colors for secondary copy and count markers', () => {
-  const tokens = rule(client, '.dt-page, .dt-embedded, .dt-roster, .dt-gc-shell')!
+it('uses WCAG AA colors for secondary copy and count markers only in the light theme', () => {
+  const scoped = 'body:not([data-ds-dark-theme]) .dt-page, body:not([data-ds-dark-theme]) .dt-embedded, body:not([data-ds-dark-theme]) .dt-roster, body:not([data-ds-dark-theme]) .dt-gc-shell'
+  const tokens = rule(client, scoped)!
   expect(tokens).toContain('--dsw-alias-label-secondary: #5F6368')
   expect(tokens).toContain('--dsw-alias-label-tertiary: #5F6368')
   expect(tokens).toContain('--dsw-alias-label-caption: #6B7075')
   expect(tokens).toContain('--dsw-alias-label-quaternary: #6B7075')
   expect(contrast('#5F6368', '#ffffff')).toBeGreaterThanOrEqual(4.5)
   expect(contrast('#6B7075', '#ffffff')).toBeGreaterThanOrEqual(4.5)
+  expect(client).toContain('~6.05:1')
+  expect(client).toContain('~5.0:1')
+  // DSH's ThemePresenter marks dark theme with body[data-ds-dark-theme]; the fixed light values must never reach it.
+  const overrides = client.split('\n').filter(line => line.includes('--dsw-alias-label-secondary: #5F6368'))
+  expect(overrides).toHaveLength(1)
+  expect(overrides[0]).toContain('body:not([data-ds-dark-theme])')
+  expect(overrides[0]).not.toContain('body[data-ds-dark-theme]')
 })
 
 it('keeps group messages within a reading column and marks an active send button with the primary fill', () => {
