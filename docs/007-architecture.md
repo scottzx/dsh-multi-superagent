@@ -460,6 +460,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/gateway-manifest.spec.ts` | Coach gateway manifest: the eight live methods, a renamed method or parameter refused before `/invoke`, manifest fallback, and typed return values |
 | `tests/companion.spec.ts` | Companion session ids, the norms prompt and its hot override, superagent persona attributes and the worker-only skill scope, and that the companion is not a superagent or an all-hands member |
 | `tests/memory-tools.spec.ts` | The cross-store memory search tools: Bob and a specialist may call them, a specialist's inherited allow-list is exactly those two, and a worker keeps neither |
+| `tests/worker-native-subagent.spec.ts` | New local workers as native DSH subagents: header lineage, no orphan workspace, parent catalog v0 event and its idempotency, a missing parent, and the unchanged other roles |
 | `tests/missing-tool-recovery.spec.ts` | A missing-tool stop queues at most two corrections for master, superagent, and companion Sessions, and does not loop; the composed superagent prompt carries the warning once |
 | `tests/panel-roster.spec.tsx` | The sidebar tree: companion and worker rows, archive and unarchive, title tooltips and the initial-load skeleton |
 | `tests/group-chat.spec.tsx` | The dedicated Group Chat workspace: localized composer hint and active send state |

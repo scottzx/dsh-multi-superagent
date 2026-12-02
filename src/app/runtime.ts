@@ -21,7 +21,7 @@ import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
-import { DshExecutor, SuperagentRunnerImpl, sourceTrigger, superagentSessionId, triggerMessage, workerSessionId } from '../executor/dsh.ts'
+import { DshExecutor, SuperagentRunnerImpl, sourceTrigger, superagentSessionId, triggerMessage, workerParentSessionId, workerSessionId } from '../executor/dsh.ts'
 import { A2AExecutor, createLoopbackGateway } from '../executor/a2a.ts'
 import { CompositeExecutor } from '../executor/composite.ts'
 import { ticketCard } from './cards.ts'
@@ -165,17 +165,14 @@ export class Runtime extends Service implements SourceHost {
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
-      const dsh = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine,
+      const dsh = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine, masterId,
         lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
         repliedTo: trigger => repliedTo({ store, sources }, trigger) })
       const a2a = new A2AExecutor({ get engine() { return runtime.engine }, store, effects,
         gateway: createLoopbackGateway({ ...configuredGateway ? { baseUrl: configuredGateway } : {}, signal: () => runtime.lifetime }),
         pollIntervalMs: 5000,
         paused: () => runtime.paused(), closing: () => runtime.closing(), superagent: id => runtime.engine.superagent(id),
-        originSessionId: ticket => {
-          const basis = ticket.mandate.basis
-          return basis.via === 'team' && basis.delegator ? superagentSessionId(basis.delegator) : runtime.masterId
-        },
+        originSessionId: ticket => workerParentSessionId(ticket, runtime.masterId),
         ...process.env.DSH_A2A_TARGET_ID?.trim() ? { defaultTargetId: process.env.DSH_A2A_TARGET_ID.trim() } : {} })
       this.executor = new CompositeExecutor(dsh, a2a, {
         superagent: id => runtime.engine.superagent(id),

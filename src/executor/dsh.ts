@@ -31,6 +31,15 @@ export const INBOX_DEBOUNCE_MS = 2000
 export const superagentSessionId = (superagentId: string): string => `superagent-${superagentId}`
 /** Returns the superagent ID for a superagent session ID (`superagent-<superagentId>`), or undefined for other sessions. */
 export const superagentOfSession = (sessionId: string): string | undefined => sessionId.startsWith('superagent-') ? sessionId.slice('superagent-'.length) : undefined
+/**
+ * The Session a local worker is delegated from: the delegating specialist for a team Ticket, otherwise the main Session.
+ * This is the native DSH subagent parent of `worker-<ticketId>`, the same origin the A2A executor uses for its own jobs.
+ */
+export function workerParentSessionId(ticket: Ticket, masterId: string): string {
+  // Tolerate historical or mocked tickets without a mandate: they have no delegating specialist.
+  const basis = ticket.mandate?.basis
+  return basis?.via === 'team' && basis.delegator ? superagentSessionId(basis.delegator) : masterId
+}
 /** Builds the first message of a superagent's turn: its task, the team's talk, and the other tasks' reports. */
 export function superagentTaskMessage(team: Team, task: TeamTask, messages: TeamMessage[], others: TeamTask[]): string {
   const talk = messages.filter(message => message.from !== task.assigneeId).slice(-12)
@@ -104,6 +113,8 @@ export interface ExecutorHost {
   /** The `worker` health entry, which reports whether background worker event handling failed. */
   readonly health: HealthEntry
   readonly machine: Pick<Machine, 'stateDir'>
+  /** The main Session id, used as the native parent of workers that were not delegated by a superagent. */
+  readonly masterId: string
   readonly lifetime: AbortSignal
   /** Session manager for worker sessions and for relaying worker reports to the main Session. */
   readonly sessions: Pick<Sessions, 'ensure' | 'prompt' | 'promptedId' | 'relay' | 'holds'>
@@ -357,7 +368,7 @@ export class DshExecutor implements Executor {
         try {
           // Recreate the worker session if it was externally deleted.
           if (!this.host.context.agents.get(sessionId as SessionId)) {
-            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker')
+            await this.host.sessions.ensure(sessionId, ticket.execution?.directory ?? '', ticket.title, 'worker', workerParentSessionId(ticket, this.host.masterId))
           }
           if (input) await this.deliverInput(ticket, assignment, input)
         } catch (error) {
@@ -483,7 +494,7 @@ export class DshExecutor implements Executor {
     }
     if (!current()) return
     const sessionId = workerSessionId(ticket.id)
-    const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker')
+    const agent = await this.host.sessions.ensure(sessionId, workspace, ticket.title, 'worker', workerParentSessionId(ticket, this.host.masterId))
     if (!current()) return
     // The background work of the Assignment this one replaces stops first, so its end does not clear this one's message.
     await this.stopped(ticket.id)

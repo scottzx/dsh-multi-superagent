@@ -10,7 +10,7 @@ import { z } from 'zod'
 import { key, liveTicket, superagentActive, type Superagent, type Ticket } from '../core/index.ts'
 import { pmOfCompanionSession } from './companion.ts'
 import { COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, EXEMPLAR_CAPTURE_TOOL, EXEMPLARS_TOOL, TARGETS_TOOL } from './tools/coach.ts'
-import { mandateInstructions, superagentOfSession, ticketOfSession } from '../executor/dsh.ts'
+import { mandateInstructions, superagentOfSession, ticketOfSession, workerParentSessionId } from '../executor/dsh.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
@@ -74,6 +74,26 @@ declare module '@deepseek-ai/cordis' {
     /** DSH's agent preset registry selected `agentPreset` for a Session. */
     'agent-preset/selected'(sessionId: string, agentPreset: string): void
   }
+}
+declare module '@deepseek-ai/dsh-session/types' {
+  interface SessionEventMap {
+    /**
+     * DSH's parent-owned subagent catalog entry. The v0 continuable payload is read strictly by `dsh-subagent/catalog`:
+     * no extra keys, a non-negative integer creation time, and a string label.
+     */
+    'subagent/catalog': {
+      readonly version: 0
+      readonly childId: SessionId
+      readonly childCreatedAt: number
+      readonly mode: 'continuable'
+      readonly label: string
+    }
+  }
+}
+/** The part of DSH's preset registry used to compose and mount a Session's preset, as `sessionController.create` does. */
+interface WorkerPresets {
+  resolve(id?: string): Promise<{ id: string }>
+  mount(ctx: Context, id: string): Promise<unknown>
 }
 /**
  * The DSH tools an Executor Session works with: files, search, the shell and its jobs, the web, skills, its todo list and
@@ -186,36 +206,142 @@ export class Sessions {
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
     })
   }
-  /** Resolves or creates session `id` in workspace `cwd`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access` on a worker or the orchestrator only, and renames it to `title`. */
-  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker' | 'superagent' | 'companion'): Promise<Agent> {
+  /**
+   * Resolves or creates session `id`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access`
+   * on a worker or the orchestrator only, and renames it to `title`.
+   * A newly created local worker is a native DSH subagent: `ctx.agents.create` stamps `origin: 'subagent'`, `parentSession`
+   * and `delegationDepth: 1` into DSH's SessionHeader, so no orphan Workspace is registered for it. DSH deliberately
+   * refuses `sessionController` operations on such Sessions, so the worker is resolved, renamed and catalogued through
+   * the underlying agent/title services instead. `parentSessionId` is explicit when the caller knows it (the Executor);
+   * otherwise it is derived from the worker Ticket. Other roles keep their exact previous creation path.
+   */
+  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker' | 'superagent' | 'companion', parentSessionId?: string): Promise<Agent> {
     const ctx = this.ctx
-    let result = await ctx.sessionController.resolveAgent(id as SessionId)
-    const existed = !('error' in result)
-    if ('error' in result && result.error.code === 'session/not-found') {
-      const workspace = await ctx.workspaceRegistry.create(cwd)
-      // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
-      await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
-        agentPreset: role === 'worker' ? WORKER_PRESET : role === 'orchestrator' ? ROUTER_PRESET : SUPERAGENT_PRESET })
-      result = await ctx.sessionController.resolveAgent(id as SessionId)
+    const parent = role === 'worker' ? parentSessionId ?? this.parentOfWorker(id) : undefined
+    // A minimal unit-test host has no agent factory; it keeps the original sessionController path.
+    const native = parent !== undefined && cwd !== '' && typeof (ctx.agents as unknown as { create?: unknown } | undefined)?.create === 'function'
+    let agent: Agent
+    if (native) {
+      const live = ctx.agents.get(id as SessionId)
+      agent = live ?? await this.obtainNativeWorker(id, cwd, parent)
+    } else {
+      let result = await ctx.sessionController.resolveAgent(id as SessionId)
+      const existed = !('error' in result)
+      if ('error' in result && result.error.code === 'session/not-found') {
+        const workspace = await ctx.workspaceRegistry.create(cwd)
+        // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
+        await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
+          agentPreset: role === 'worker' ? WORKER_PRESET : role === 'orchestrator' ? ROUTER_PRESET : SUPERAGENT_PRESET })
+        result = await ctx.sessionController.resolveAgent(id as SessionId)
+      }
+      if ('error' in result) throw result.error
+      agent = result.agent
+      // A specialist and a companion own their directory: a Session that still runs in another one is moved, so its next request
+      // reads the brief of its own directory rather than the one it had.
+      if (existed && (role === 'superagent' || role === 'companion')) await this.moveTo(agent, cwd)
     }
-    if ('error' in result) throw result.error
-    // A specialist and a companion own their directory: a Session that still runs in another one is moved, so its next request
-    // reads the brief of its own directory rather than the one it had.
-    if (existed && (role === 'superagent' || role === 'companion')) await this.moveTo(result.agent, cwd)
     const settings = this.host.store.settings()
     const model = role === 'orchestrator' ? settings.eval.model : settings.executor.model
     try {
-      await initializeRoleModel(ctx, result.agent, model)
+      await initializeRoleModel(ctx, agent, model)
     } catch (error) {
       // Fall back to DSH's default model rather than leaving a newly created Session half-initialized and undeliverable.
       ctx.logger.warn('dsh-superagent: configured %s model (%s/%s) is unavailable, falling back to DSH default: %s',
         role, model?.provider ?? '', model?.model ?? '', String(error))
     }
-    await this.decorate(result.agent)
+    await this.decorate(agent)
     // A companion and a resident superagent stay on the preset's own permission. They never receive danger-full-access.
-    if (role === 'worker' || role === 'orchestrator') ctx.permissionPresets.set(result.agent.session, 'danger-full-access')
-    await ctx.sessionController.rename({ sessionId: id as SessionId, title })
-    return result.agent
+    if (role === 'worker' || role === 'orchestrator') ctx.permissionPresets.set(agent.session, 'danger-full-access')
+    if (native) await this.renameNativeWorker(agent, title)
+    else await ctx.sessionController.rename({ sessionId: id as SessionId, title })
+    if (native) await this.recordSubagentChild(agent, id, title, parent)
+    return agent
+  }
+  /** The native parent of a worker Session: its delegating specialist, or the main Session for every other Ticket. */
+  private parentOfWorker(id: string): string {
+    const ticketId = ticketOfSession(id)
+    const ticket = ticketId === undefined ? undefined : this.host.store.tickets.get(ticketId)
+    return ticket ? workerParentSessionId(ticket, this.host.masterId) : this.host.masterId
+  }
+  /** Resolve the preset id the way `sessionController` does before composing an Agent creation. */
+  private async resolveWorkerPreset(): Promise<string> {
+    const presets = this.ctx.get('agentPresets') as WorkerPresets | undefined
+    return presets ? (await presets.resolve(WORKER_PRESET)).id : WORKER_PRESET
+  }
+  /** Mount the worker preset in an Agent's creation scope; the same call `sessionController.composeAgent` makes in its setup. */
+  private async mountWorkerPreset(agentCtx: Context, presetId?: string): Promise<void> {
+    const presets = this.ctx.get('agentPresets') as WorkerPresets | undefined
+    if (!presets) return
+    await presets.mount(agentCtx, presetId ?? await this.resolveWorkerPreset())
+  }
+  /**
+   * Return the live worker, resume a persisted one, or create a new native subagent Session. `sessionController`
+   * reserves every `origin: 'subagent'` identity for subagent routing, so a cold worker is loaded through `ctx.agents`.
+   */
+  private async obtainNativeWorker(id: string, cwd: string, parentSessionId: string): Promise<Agent> {
+    const ctx = this.ctx
+    const result = await ctx.sessionController.resolveAgent(id as SessionId)
+    if (!('error' in result)) return result.agent
+    if (result.error.code === 'session/agent-busy') {
+      const resume = (ctx.agents as unknown as { resume?: (options: { resumeSessionId: SessionId; setup?: (agentCtx: Context) => Promise<void> }) => Promise<{ agent: Agent }> }).resume
+      if (typeof resume === 'function') return (await resume({ resumeSessionId: id as SessionId,
+        setup: agentCtx => this.mountWorkerPreset(agentCtx, WORKER_PRESET) })).agent
+    }
+    if (result.error.code !== 'session/not-found') throw result.error
+    const presetId = await this.resolveWorkerPreset()
+    mkdirSync(cwd, { recursive: true })
+    const created = await ctx.agents.create({
+      sessionId: id as SessionId,
+      meta: { cwd, agentPreset: presetId, origin: 'subagent', parentSession: parentSessionId as SessionId, delegationDepth: 1 },
+      setup: agentCtx => this.mountWorkerPreset(agentCtx, presetId),
+    })
+    await ctx.sessionPersistence.flush()
+    return created.agent
+  }
+  /** Rename a native worker through DSH's title service, which `sessionController.rename` itself calls for ordinary Sessions. */
+  private async renameNativeWorker(agent: Agent, title: string): Promise<void> {
+    const titles = this.ctx.get('sessionTitle') as { rename(session: Session, title: string): unknown } | undefined
+    if (!titles) {
+      this.ctx.logger.warn('dsh-superagent: no session-title service to rename native worker %s', agent.id)
+      return
+    }
+    titles.rename(agent.session, title)
+  }
+  /**
+   * Publish the worker in its parent's native DSH `subagent/catalog` so the parent's subagent dropdown can discover it.
+   * A missing or unresolvable parent is a warning, never a failed worker launch, and a child already catalogued is left alone.
+   */
+  private async recordSubagentChild(agent: Agent, id: string, title: string, parentSessionId: string): Promise<void> {
+    if (agent.session.header.origin !== 'subagent') return
+    const ctx = this.ctx
+    try {
+      const parent = ctx.agents.get(parentSessionId as SessionId) ?? await this.resolveParent(parentSessionId)
+      if (!parent) {
+        ctx.logger.warn('dsh-superagent: parent %s of worker %s is not available for its subagent catalog', parentSessionId, id)
+        return
+      }
+      const already = parent.session.snapshotEvents().some(event => event.type === 'subagent/catalog' && event.data.childId === id)
+      if (already) return
+      parent.session.append('subagent/catalog', {
+        version: 0,
+        childId: id as SessionId,
+        childCreatedAt: Math.max(0, Math.trunc(agent.session.header.createdAt)),
+        mode: 'continuable',
+        label: title,
+      })
+      await ctx.sessionPersistence.flush()
+    } catch (error) {
+      ctx.logger.warn('dsh-superagent: could not add worker %s to the subagent catalog of %s: %s', id, parentSessionId, String(error))
+    }
+  }
+  /** Resolve a parent Session that is not loaded yet without failing the worker that was delegated from it. */
+  private async resolveParent(parentSessionId: string): Promise<Agent | undefined> {
+    try {
+      const result = await this.ctx.sessionController.resolveAgent(parentSessionId as SessionId)
+      return 'error' in result ? undefined : result.agent
+    } catch {
+      return undefined
+    }
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
   async holds(sessionId: string, requestId: string): Promise<boolean> {
