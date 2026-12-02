@@ -275,28 +275,83 @@ export class Sessions {
     await presets.mount(agentCtx, presetId ?? await this.resolveWorkerPreset())
   }
   /**
-   * Return the live worker, resume a persisted one, or create a new native subagent Session. `sessionController`
-   * reserves every `origin: 'subagent'` identity for subagent routing, so a cold worker is loaded through `ctx.agents`.
+   * Return the live worker, resume a persisted one, or create a new native subagent Session. DSH 0.2.2-rc.5
+   * reserves every `origin: 'subagent'` identity for subagent routing, so a worker is loaded through `ctx.agents`
+   * (never through `sessionController.resolveAgent`, which rejects the worker with `session/agent-busy`).
    */
   private async obtainNativeWorker(id: string, cwd: string, parentSessionId: string): Promise<Agent> {
     const ctx = this.ctx
-    const result = await ctx.sessionController.resolveAgent(id as SessionId)
-    if (!('error' in result)) return result.agent
-    if (result.error.code === 'session/agent-busy') {
-      const resume = (ctx.agents as unknown as { resume?: (options: { resumeSessionId: SessionId; setup?: (agentCtx: Context) => Promise<void> }) => Promise<{ agent: Agent }> }).resume
-      if (typeof resume === 'function') return (await resume({ resumeSessionId: id as SessionId,
-        setup: agentCtx => this.mountWorkerPreset(agentCtx, WORKER_PRESET) })).agent
-    }
-    if (result.error.code !== 'session/not-found') throw result.error
+    const resumed = await this.resumeWorkerAgent(id)
+    if (resumed) return resumed
     const presetId = await this.resolveWorkerPreset()
     mkdirSync(cwd, { recursive: true })
+    const agentOptions = this.workerAgentOptions()
     const created = await ctx.agents.create({
       sessionId: id as SessionId,
+      ...(agentOptions === undefined ? {} : { agentOptions }),
       meta: { cwd, agentPreset: presetId, origin: 'subagent', parentSession: parentSessionId as SessionId, delegationDepth: 1 },
       setup: agentCtx => this.mountWorkerPreset(agentCtx, presetId),
     })
     await ctx.sessionPersistence.flush()
     return created.agent
+  }
+  /**
+   * Cold-resume a persisted worker through DSH's Agent factory, which (unlike `sessionController`) accepts an
+   * `origin: 'subagent'` identity. Returns `undefined` when the worker has no durable Session yet — `holds()` then
+   * answers `false` and `ensure()` creates it instead of treating absence as an error. `agentOptions` mirrors
+   * `sessionController.resumeObserved`, so a resumed worker keeps the default provider/model before
+   * `initializeRoleModel` installs its role-specific selection; the worker preset is mounted in setup as
+   * `sessionController.composeAgent` does on create.
+   */
+  private async resumeWorkerAgent(sessionId: string): Promise<Agent | undefined> {
+    const ctx = this.ctx
+    const resume = (ctx.agents as unknown as {
+      resume?: (options: { resumeSessionId: SessionId; agentOptions?: { provider: string; model: string };
+        setup?: (agentCtx: Context) => Promise<void> }) => Promise<{ agent: Agent }>
+    }).resume
+    if (typeof resume !== 'function') return undefined
+    // Do not make the factory fail on an identity that has no durable log yet; `ensure` creates it instead.
+    if (!(await this.workerSessionExists(sessionId))) return undefined
+    const presetId = await this.resolveWorkerPreset()
+    const agentOptions = this.workerAgentOptions()
+    try {
+      return (await resume({
+        resumeSessionId: sessionId as SessionId,
+        ...(agentOptions === undefined ? {} : { agentOptions }),
+        setup: agentCtx => this.mountWorkerPreset(agentCtx, presetId),
+      })).agent
+    } catch (error) {
+      if (this.isWorkerNotFound(error)) return undefined
+      throw error
+    }
+  }
+  /** Whether a durable log exists for a worker Session; hosts without `stat` (unit-test doubles) defer to `resume`. */
+  private async workerSessionExists(sessionId: string): Promise<boolean> {
+    const persistence = this.ctx.sessionPersistence as unknown as { stat?: (id: SessionId) => Promise<unknown> } | undefined
+    if (persistence === undefined || typeof persistence.stat !== 'function') return true
+    try {
+      return (await persistence.stat(sessionId as SessionId)) !== undefined
+    } catch {
+      return false
+    }
+  }
+  /** Whether a failed load merely means the worker has no durable Session yet. */
+  private isWorkerNotFound(error: unknown): boolean {
+    if (typeof error !== 'object' || error === null) return false
+    if ((error as { name?: unknown }).name === 'SessionPersistenceNotFoundError') return true
+    if ((error as { code?: unknown }).code === 'session/not-found') return true
+    const message = (error as { message?: unknown }).message
+    return typeof message === 'string' && /not found/i.test(message) && /session/i.test(message)
+  }
+  /**
+   * The default provider/model DSH gives a newly created or resumed Agent, mirroring `sessionController.agentOptions()`.
+   * Absent on minimal hosts, where the Agent factory's own default applies.
+   */
+  private workerAgentOptions(): { provider: string; model: string } | undefined {
+    const defaults = this.ctx.get('agentDefaultModel') as { currentSelection?: () => { provider: string; model: string } } | undefined
+    if (defaults === undefined || typeof defaults.currentSelection !== 'function') return undefined
+    const { provider, model } = defaults.currentSelection()
+    return provider && model ? { provider, model } : undefined
   }
   /** Rename a native worker through DSH's title service, which `sessionController.rename` itself calls for ordinary Sessions. */
   private async renameNativeWorker(agent: Agent, title: string): Promise<void> {
@@ -334,7 +389,11 @@ export class Sessions {
       ctx.logger.warn('dsh-superagent: could not add worker %s to the subagent catalog of %s: %s', id, parentSessionId, String(error))
     }
   }
-  /** Resolve a parent Session that is not loaded yet without failing the worker that was delegated from it. */
+  /**
+   * Resolve a parent Session that is not loaded yet without failing the worker that was delegated from it.
+   * A worker's parent is always an ordinary orchestrator/superagent Session, never an `origin: 'subagent'` child,
+   * so `sessionController.resolveAgent` stays safe here even if the parent lineage ever gains another level.
+   */
   private async resolveParent(parentSessionId: string): Promise<Agent | undefined> {
     try {
       const result = await this.ctx.sessionController.resolveAgent(parentSessionId as SessionId)
@@ -343,10 +402,31 @@ export class Sessions {
       return undefined
     }
   }
+  /**
+   * Resolve the Agent for a delivery target. Native worker Sessions must never go through
+   * `sessionController.resolveAgent`, which DSH 0.2.2-rc.5 rejects with `session/agent-busy` for every
+   * `origin: 'subagent'` Session — even one that is already live. On a host with the Agent factory, workers
+   * resolve through that registry (live first, else cold-resume); a minimal/legacy host without the factory
+   * keeps the original `sessionController` route, and every non-worker role keeps its behavior unchanged.
+   * A missing worker yields an error result so `holds()` can answer `false` without waking or creating anything.
+   */
+  private async resolveSessionAgent(sessionId: string): Promise<{ agent: Agent } | { error: unknown }> {
+    const ctx = this.ctx
+    if (ticketOfSession(sessionId) === undefined) return ctx.sessionController.resolveAgent(sessionId as SessionId)
+    // A minimal/legacy host without an Agent factory keeps the original sessionController route.
+    if (typeof (ctx.agents as unknown as { create?: unknown }).create !== 'function') {
+      return ctx.sessionController.resolveAgent(sessionId as SessionId)
+    }
+    const live = ctx.agents.get(sessionId as SessionId)
+    if (live) return { agent: live }
+    const resumed = await this.resumeWorkerAgent(sessionId)
+    return resumed ? { agent: resumed }
+      : { error: { code: 'session/not-found', message: `worker session "${sessionId}" has no durable log` } }
+  }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
   async holds(sessionId: string, requestId: string): Promise<boolean> {
-    const result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
-    return !('error' in result) && await this.agentDelivery.holds(result.agent, key(requestId))
+    const resolved = await this.resolveSessionAgent(sessionId)
+    return !('error' in resolved) && await this.agentDelivery.holds(resolved.agent, key(requestId))
   }
   /**
    * Move a live Session to the directory its role owns, when it still runs in another one. DSH reads `AGENTS.md` from the
@@ -365,9 +445,9 @@ export class Sessions {
   /** Deliver a message once per request id: to the next turn, the current one, or `inject`ed with its label without waking the agent. */
   async prompt(sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, authorize?: () => void,
     accepted?: () => void): Promise<void> {
-    const result = await this.ctx.sessionController.resolveAgent(sessionId as SessionId)
-    if ('error' in result) throw result.error
-    await this.agentDelivery.send(result.agent, key(requestId), text, mode, this.host.lifetime, authorize, accepted)
+    const resolved = await this.resolveSessionAgent(sessionId)
+    if ('error' in resolved) throw resolved.error
+    await this.agentDelivery.send(resolved.agent, key(requestId), text, mode, this.host.lifetime, authorize, accepted)
   }
   /** The id of the message `prompt` delivers under `requestId`, which DSH's inbox events name it by. */
   promptedId(requestId: string): MessageId { return messageId(key(requestId)) }
@@ -444,7 +524,11 @@ export class Sessions {
     await this.host.effects.idle('notice')
     return this.host.effects.pending('notice', name) ? 'pending' : 'injected'
   }
-  /** Injects a notice into the main Session without waking it; no-op if the main Session does not exist yet. */
+  /**
+   * Injects a notice into the main Session without waking it; no-op if the main Session does not exist yet.
+   * The main Session is always the orchestrator (never an `origin: 'subagent'` worker), so the ordinary
+   * `sessionController` route is correct here.
+   */
   private async inject(name: string, value: Record<string, unknown>, summary: string): Promise<void> {
     const resolved = await this.ctx.sessionController.resolveAgent(this.host.masterId as SessionId)
     if ('error' in resolved) return
