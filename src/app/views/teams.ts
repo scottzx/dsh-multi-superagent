@@ -3,7 +3,7 @@ import { latestAssignment, ticketStage, type Team, type TeamMessage, type TeamMe
 import { companionSessionId } from '../companion.ts'
 import { KV } from '../../kv.ts'
 import type { Store } from '../store.ts'
-import { a2aWorkbenchLink, latestA2AAssignment, ticketBrief, ticketReviewVerdict } from './records.ts'
+import { a2aWorkbenchLink, latestA2AAssignment, ticketBrief, ticketExecutor, ticketReviewVerdict } from './records.ts'
 
 /** One temporary worker a specialist delegated, as the sidebar tree shows it. */
 export interface RosterWorkerRow {
@@ -129,7 +129,7 @@ function workersOf(store: Store, superagentId: string, a2aWorkbenchUrl?: string)
   return store.tickets.list().flatMap(ticket => {
     if (ticket.mandate.basis.via !== 'team' || ticket.mandate.basis.delegator !== superagentId) return []
     const assignment = latestAssignment(ticket)
-    const executor = assignment?.executor ?? (assignment?.delegation ? 'a2a' as const : 'dsh' as const)
+    const executor = ticketExecutor(ticket)
     const sessionId = openableSessionId(assignment?.delegation?.session_id, ticket.id, executor)
     const mirror = latestA2AAssignment(ticket)?.delegation
     const jobId = typeof mirror?.job_id === 'string' && mirror.job_id ? mirror.job_id : undefined

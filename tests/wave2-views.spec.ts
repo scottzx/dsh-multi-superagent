@@ -171,3 +171,53 @@ it('ticket list filters by delegator and by executor kind', () => {
   // Leaving both filters out keeps the old behaviour: every open Ticket.
   expect(ticketList(view, 'open', 0, 10).items.map(item => item.id).sort()).toEqual(['t-other', 'w-a2a', 'w-dsh'])
 })
+
+/** A team-delegation ticket with an arbitrary assignment list, for the shared latest-assignment executor rule. */
+function saveAssignments(id: string, title: string, assignments: Ticket['assignments'], delegator = 'lead'): Ticket {
+  store.tickets.save({ id, title, decisionId: '', channels: [], undelivered: [], createdAt: at, updatedAt: at,
+    mandate: { strength: 'explicit' as const, policyVersion: 'v', basis: { via: 'team' as const, team: 'dev', task: 'task-1',
+      lead: { source: 'team', id: 'lead' }, delegator }, actor: { source: 'team', id: 'lead' }, scope: '' },
+    origin: { triggerId: '', triggerIds: [] }, assignments, inputs: [] })
+  return store.tickets.get(id)!
+}
+
+it('uses one latest-assignment rule for the executor filter, roster rows and the A2A delegation projection', () => {
+  store.team.superagents.save({ id: 'lead', name: 'Lead', role: 'specialist', createdAt: '' })
+  // Older records may name `dsh` while carrying a delegation mirror: A2A by the shared rule.
+  saveAssignments('mirror-dsh', '旧镜像', [{ id: 'a1', state: 'running' as const, createdAt: at, startedAt: at,
+    executor: 'dsh' as const, delegation: { job_id: 'job-m', updated_at: at } }])
+  // Resumed locally after an earlier A2A delegation: DSH now, so the row shows no delegation badge.
+  saveAssignments('resumed', '本地重开', [
+    { id: 'a1', state: 'ended' as const, createdAt: at, executor: 'a2a' as const,
+      delegation: { job_id: 'job-old', updated_at: at } },
+    { id: 'a2', state: 'running' as const, createdAt: at, startedAt: at, executor: 'dsh' as const }])
+  const view = host()
+  expect(ticketList(view, 'open', 0, 10, { executor: 'a2a' }).items.map(item => item.id).sort()).toEqual(['mirror-dsh'])
+  expect(ticketList(view, 'open', 0, 10, { executor: 'dsh' }).items.map(item => item.id).sort()).toEqual(['resumed'])
+  expect(ticketRow(snapshot(view), store.tickets.get('mirror-dsh')!).delegation).toMatchObject({ executor: 'a2a', jobId: 'job-m' })
+  expect(ticketRow(snapshot(view), store.tickets.get('resumed')!).delegation).toBeUndefined()
+  const workers = superagentList(store).superagents[0]!.workers!
+  expect(workers.map(worker => [worker.ticketId, worker.executor]).sort()).toEqual([['mirror-dsh', 'a2a'], ['resumed', 'dsh']])
+})
+
+it('projects stopped, human-accepted and reopen outcomes into a Ticket\'s delivery reviews like the Eval track', () => {
+  store.team.superagents.save({ id: 'lead', name: 'Lead', role: 'specialist', createdAt: '' })
+  const stoppedAt = '2026-09-24T08:00:00.000Z', acceptedAt = '2026-09-24T07:00:00.000Z', reopenAt = '2026-09-24T06:00:00.000Z'
+  saveAssignments('t-stopped', '停止的工单', [{ id: 'a1', state: 'ended' as const, createdAt: at, executor: 'a2a' as const,
+    delegation: { job_id: 'job-stop', updated_at: at } }])
+  store.tickets.save({ ...store.tickets.get('t-stopped')!, ended: { at: stoppedAt, by: 'executor', outcome: 'stopped', reason: '人工取消' } })
+  saveAssignments('t-accepted', '人工验收', [{ id: 'a1', state: 'ended' as const, createdAt: at, executor: 'dsh' as const }])
+  store.tickets.save({ ...store.tickets.get('t-accepted')!, ended: { at: acceptedAt, by: 'human', outcome: 'completed', reason: 'LGTM' } })
+  saveAssignments('t-reopen', '被驳回', [{ id: 'a1', state: 'running' as const, createdAt: at, startedAt: at, executor: 'dsh' as const }])
+  store.tickets.save({ ...store.tickets.get('t-reopen')!, inputs: [{ id: 'i-reopen', kind: 'reopen', decisionId: 'd-reopen', at: reopenAt }] })
+  store.decisions.save({ id: 'd-reopen', evalId: 'e', threadKey: 'team:dev', triggerIds: [], policyVersion: 'v',
+    at: reopenAt, kind: 'reopen', reason: [{ code: 'said', values: { text: '请调整文案' } }], strength: 'explicit' })
+  expect(ticketDetail(host(), 't-stopped')!.reviews.map(review => [review.verdict, review.note])).toEqual([['stopped', '人工取消']])
+  expect(ticketDetail(host(), 't-accepted')!.reviews.map(review => [review.verdict, review.note])).toEqual([['accepted', 'LGTM']])
+  expect(ticketDetail(host(), 't-reopen')!.reviews.map(review => [review.verdict, review.note])).toEqual([['changes_requested', '请调整文案']])
+  // A gateway mirror's stopped review_status now yields a stopped row verdict (records.ticketReviewVerdict accepts `stopped`).
+  saveAssignments('t-mirror-stop', '镜像停止', [{ id: 'a1', state: 'ended' as const, createdAt: at, executor: 'a2a' as const,
+    delegation: { job_id: 'job-ms', review_status: 'stopped', reviewed_at: stoppedAt, updated_at: at } as never }])
+  const mirrorStopped = ticketLine(snapshot(host()), store.tickets.get('t-mirror-stop')!)
+  expect(mirrorStopped.reviewVerdict).toBe('stopped')
+})

@@ -9,7 +9,7 @@ import { SuperagentSessionInspector } from '../src/client/index.tsx'
 import { zh } from '../src/client/locales.ts'
 import type { Presence } from '../src/client/presence.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
-import { a2aWorkbenchUrl, ConversationRightSidebar, type ConversationRightSidebarProps,
+import { a2aWorkbenchUrl, ConversationRightSidebar, ticketWorkbenchUrl, type ConversationRightSidebarProps,
   type ConversationSidebarMode, type SidebarTask } from '../src/client/right-sidebar.tsx'
 import { settle, translator, usePanel } from './fixtures/panel.tsx'
 
@@ -185,6 +185,67 @@ it('builds A2A workbench links only from a gateway and a job id', () => {
   expect(a2aWorkbenchUrl('https://gw.example', undefined)).toBeUndefined()
   expect(a2aWorkbenchUrl('https://gw.example', '  ')).toBeUndefined()
   expect(a2aWorkbenchUrl('https://gw.example///', 'job 1')).toBe('https://gw.example/workbench?job=job%201')
+})
+
+it('accepts only an http(s) gateway and never invents a loopback gateway', () => {
+  // Protocol whitelist, mirroring the server's a2aWorkbenchLink.
+  expect(a2aWorkbenchUrl('ftp://gw.example', 'job-1')).toBeUndefined()
+  expect(a2aWorkbenchUrl('javascript:alert(1)', 'job-1')).toBeUndefined()
+  expect(a2aWorkbenchUrl('file:///tmp/gw', 'job-1')).toBeUndefined()
+  expect(a2aWorkbenchUrl('http://gw.example', 'job-1')).toBe('http://gw.example/workbench?job=job-1')
+  // A delegation with no own URL and no configured gateway has no link (no hardcoded 127.0.0.1:36814 fallback).
+  expect(ticketWorkbenchUrl({ jobId: 'job-1' })).toBeUndefined()
+  expect(ticketWorkbenchUrl({ jobId: 'job-1', workbenchUrl: 'https://gw.example/workbench?job=job-1' }))
+    .toBe('https://gw.example/workbench?job=job-1')
+  expect(ticketWorkbenchUrl({ jobId: 'job-1' }, 'https://gw.example')).toBe('https://gw.example/workbench?job=job-1')
+})
+
+it('shows the A2A link-unavailable hint without a gateway and a deep link with one', async () => {
+  const remote = task('t1', '远程修复', 'working', { executor: 'a2a', jobId: 'job-9' })
+  const unavailable = await render({ kind: 'specialist', member: member('writer', 'Writer'), tasks: [remote] })
+  try {
+    expect(unavailable.panel().textContent).toContain(zh.a2aTaskLinkUnavailable)
+    expect(unavailable.host.querySelector('a[href*="36814"]')).toBeNull()
+    expect(unavailable.host.querySelector('a[href*="/workbench?job=job-9"]')).toBeNull()
+  } finally { unavailable.dispose() }
+  const linked = await render({ kind: 'specialist', member: member('writer', 'Writer'), tasks: [remote] },
+    { gatewayUrl: 'https://gw.example/' })
+  try {
+    expect(linked.host.querySelector<HTMLAnchorElement>('a[href="https://gw.example/workbench?job=job-9"]')).not.toBeNull()
+    expect(linked.panel().textContent).not.toContain(zh.a2aTaskLinkUnavailable)
+  } finally { linked.dispose() }
+})
+
+it('keeps a "view all tickets" action in the specialist empty state', async () => {
+  const navigate = vi.fn()
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => {
+      root.render(<PanelProvider t={translator(zh)} navigate={navigate}>
+        <ConversationRightSidebar mode={{ kind: 'specialist', member: member('writer', 'Writer'), tasks: [] }} />
+      </PanelProvider>)
+    })
+    await settle()
+    expect(host.textContent).toContain(zh.sidebarTasksEmpty)
+    const all = [...host.querySelectorAll('button')].find(item => item.textContent?.trim() === zh.sidebarOpenAllTickets)!
+    expect(all).toBeTruthy()
+    await act(async () => { all.click() })
+    expect(navigate).toHaveBeenCalledWith({ page: 'execution', query: { superagent: 'writer' } })
+  } finally { act(() => root.unmount()); host.remove() }
+})
+
+it('counts a failed task as a pending item in the filter', async () => {
+  const view = await render({ kind: 'specialist', member: member('writer', 'Writer'),
+    tasks: [task('t1', '失败的工单', 'failed'), task('t2', '正在执行的事项', 'working')] })
+  try {
+    const pending = [...view.host.querySelectorAll('button')].find(item => item.textContent?.trim() === zh['sidebarFilter.pending'])!
+    await act(async () => { pending.click() })
+    await settle()
+    expect(view.panel().textContent).toContain('失败的工单')
+    expect(view.panel().textContent).not.toContain('正在执行的事项')
+  } finally { view.dispose() }
 })
 
 const liveWorker: RosterWorkerRow = { ticketId: 't-live', title: 'Rewrite the gateway', summary: 'Gateway rewrite',

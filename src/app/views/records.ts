@@ -168,12 +168,22 @@ const teamA2A = (ticket: Ticket) =>
 export function ticketReviewVerdict(ticket: Ticket): 'accepted' | 'changes_requested' | 'stopped' | undefined {
   const latest = ticket.reviews?.at(-1)
   if (latest) return latest.verdict
-  const status = latestA2AAssignment(ticket)?.delegation?.review_status
-  return status === 'accepted' || status === 'changes_requested' ? status : undefined
+  // A gateway may report a terminal `stopped` the typed mirror does not model, so read the raw status as unknown.
+  const status: unknown = latestA2AAssignment(ticket)?.delegation?.review_status
+  return status === 'accepted' || status === 'changes_requested' || status === 'stopped' ? status : undefined
 }
 /** The ticket's latest A2A assignment: named as such, or carrying a delegation mirror from an older record. */
 export const latestA2AAssignment = (ticket: Ticket): Assignment | undefined =>
   ticket.assignments.findLast(item => item.executor === 'a2a' || !!item.delegation)
+/**
+ * The executor of a Ticket's latest Assignment: A2A when that Assignment named A2A or carries a delegation mirror,
+ * otherwise the local DSH executor. One rule for the executor filter, roster rows and the delegation projection, so the
+ * `executor=dsh/a2a` filter and a row's A2A badge never disagree.
+ */
+export function ticketExecutor(ticket: Ticket): 'dsh' | 'a2a' {
+  const assignment = latestAssignment(ticket)
+  return assignment?.executor === 'a2a' || !!assignment?.delegation ? 'a2a' : 'dsh'
+}
 /**
  * Workbench URL shape: `<a2aWorkbenchUrl>/workbench?job=<encoded job id>`, with a trailing slash on the base trimmed.
  * Kept as one helper so ticket views and roster rows render the same link.
@@ -187,6 +197,10 @@ export function a2aWorkbenchLink(base: string | undefined, jobId: string | undef
 }
 /** Display facts of the ticket's latest A2A assignment, if any; never fetches or mutates the mirror. */
 export function ticketDelegation(ticket: Ticket, host?: Pick<ViewHost, 'a2aWorkbenchUrl'>): TicketDelegationView | undefined {
+  // Only the A2A executor `ticketExecutor` reports owns a delegation mirror; a local ticket has nothing to project,
+  // which keeps the executor filter and a row's A2A badge consistent.
+  const executor = ticketExecutor(ticket)
+  if (executor !== 'a2a') return undefined
   const assignment = latestA2AAssignment(ticket)
   if (!assignment) return undefined
   const { delegation } = assignment
@@ -205,7 +219,7 @@ export function ticketDelegation(ticket: Ticket, host?: Pick<ViewHost, 'a2aWorkb
     ...a2a?.replacesJobId ? { replacesJobId: a2a.replacesJobId } : {},
     ...a2a?.roleId ? { roleId: a2a.roleId } : {},
     ...a2a?.cwd ? { cwd: a2a.cwd } : {},
-    executor: assignment.executor === 'dsh' && !delegation ? 'dsh' as const : 'a2a' as const }
+    executor }
 }
 
 /** Single-line summary of why a ticket in the `person` stage is waiting on human action (omitted once answered and back with the Executor). */

@@ -1,9 +1,9 @@
 /** Ticket list, ticket detail, mandate basis formatting, and executor load views. */
-import { latestAssignment, liveTicket, threadKey, ticketStage, type AcceptMode, type AdmissionCell, type MandateBasis, type Ticket,
+import { latestAssignment, liveTicket, reasonText, threadKey, ticketStage, type AcceptMode, type AdmissionCell, type MandateBasis, type Ticket,
   type TicketStage } from '../../core/index.ts'
 import { workerSessionId } from '../../executor/dsh.ts'
 import type { Store } from '../store.ts'
-import { channelLink, decisionView, latestA2AAssignment, newestFirst, page, snapshot, threadSummary, ticketLine, type Snapshot,
+import { channelLink, decisionView, latestA2AAssignment, newestFirst, page, snapshot, threadSummary, ticketExecutor, ticketLine, type Snapshot,
   type ViewHost } from './records.ts'
 import { REVIEW_VERDICTS, type ReviewVerdict } from './reviews.ts'
 import { markdown, preview } from './text.ts'
@@ -33,11 +33,11 @@ export function basisFacts(basis: MandateBasis, rule: Snapshot['rule']): { facts
   if (authority) facts.push({ name: 'legacyAuthority', value: authority })
   return { facts, legacy: authority !== undefined }
 }
-/** The executor of a Ticket's latest Assignment, defaulting to the local DSH executor. */
-function ticketExecutor(ticket: Ticket): 'dsh' | 'a2a' {
-  const assignment = latestAssignment(ticket)
-  return assignment?.executor ?? (assignment?.delegation ? 'a2a' : 'dsh')
-}
+/**
+ * The executor of a Ticket's latest Assignment, from the shared `ticketExecutor` rule, defaults to the local DSH executor.
+ * Shared with the roster rows and the delegation projection so the filter and the A2A badge agree.
+ */
+export { ticketExecutor }
 export function ticketList(host: ViewHost, stage: 'open' | TicketStage['stage'], offset: number, limit: number,
   filter: { superagent?: string; executor?: 'dsh' | 'a2a' } = {}) {
   const view = snapshot(host)
@@ -80,18 +80,29 @@ const str = (value: unknown): string | undefined => typeof value === 'string' &&
 const verdictOf = (value: unknown): ReviewVerdict | undefined => REVIEW_VERDICTS.find(verdict => verdict === value)
 const reviewTime = (value: string): number => { const time = Date.parse(value); return Number.isFinite(time) ? time : -Infinity }
 /**
- * The Ticket's delivery reviews newest first: the Coach-written `ticket.reviews`, plus a gateway mirror's terminal
- * review when it is not already recorded there (the same de-duplication as the Eval panel's review projection).
+ * The Ticket's delivery reviews newest first, from the same sources as the Eval panel's delivery track (`views/reviews.ts`):
+ * the Coach-written `ticket.reviews`, a gateway mirror's terminal review when not already recorded, a stopped or a
+ * person-accepted end of the Ticket, and a `reopen` input as a change request. Each event is deduplicated so a mirror or
+ * Ticket-level outcome never repeats a Coach review.
  */
-function ticketReviews(ticket: Ticket): TicketReviewView[] {
+function ticketReviews(ticket: Ticket, store: Pick<Store, 'decisions'>): TicketReviewView[] {
   const delegation = record(latestA2AAssignment(ticket)?.delegation)
   const mirrorJobId = str(delegation?.job_id)
   const rows: TicketReviewView[] = []
+  // Verdict + job id of Coach-written reviews, so a mirror or Ticket-level outcome never repeats one.
   const explicit = new Set<string>()
+  // Verdict + time + note of every emitted row, so a Ticket-level outcome never duplicates a mirror row either.
+  const seen = new Set<string>()
+  const add = (row: TicketReviewView): void => {
+    const key = `${row.verdict}|${row.at}|${row.note ?? ''}`
+    if (seen.has(key)) return
+    seen.add(key)
+    rows.push(row)
+  }
   for (const review of ticket.reviews ?? []) {
     const jobId = str(review.jobId) ?? mirrorJobId
     explicit.add(`${review.verdict}|${jobId ?? ''}`)
-    rows.push({ verdict: review.verdict, at: review.at, ...str(review.note) ? { note: str(review.note) } : {},
+    add({ verdict: review.verdict, at: review.at, ...str(review.note) ? { note: str(review.note) } : {},
       ...str(review.reviewer) ? { reviewer: str(review.reviewer) } : {} })
   }
   const mirrorReview = record(delegation?.review)
@@ -101,9 +112,25 @@ function ticketReviews(ticket: Ticket): TicketReviewView[] {
     const reviewer = str(mirrorReview?.reviewer ?? delegation?.reviewer)
     const at = str(mirrorReview?.at ?? mirrorReview?.reviewed_at ?? delegation?.reviewed_at) ?? str(delegation?.updated_at)
       ?? ticket.updatedAt
-    rows.push({ verdict: status, at, ...note ? { note } : {}, ...reviewer ? { reviewer } : {},
+    add({ verdict: status, at, ...note ? { note } : {}, ...reviewer ? { reviewer } : {},
       ...str(delegation?.result_revision) ? { resultRevision: str(delegation?.result_revision) } : {},
       ...str(delegation?.result_digest) ? { resultDigest: str(delegation?.result_digest) } : {} })
+  }
+  // A stopped Ticket, or one a person accepted, is the same Ticket-level outcome the Eval track projects.
+  if (ticket.ended) {
+    const note = str(ticket.ended.reason)
+    if (ticket.ended.outcome === 'stopped') {
+      if (!explicit.has(`stopped|${mirrorJobId ?? ''}`)) add({ verdict: 'stopped', at: ticket.ended.at, ...note ? { note } : {} })
+    } else if (ticket.ended.by === 'human') {
+      if (!explicit.has(`accepted|${mirrorJobId ?? ''}`)) add({ verdict: 'accepted', at: ticket.ended.at, ...note ? { note } : {} })
+    }
+  }
+  // A reopen input is a change request, exactly as the Eval track reads it.
+  for (const input of ticket.inputs) {
+    if (input.kind !== 'reopen') continue
+    const decided = store.decisions.get(input.decisionId)
+    const note = decided ? reasonText(decided.reason) : undefined
+    if (!explicit.has(`changes_requested|${mirrorJobId ?? ''}`)) add({ verdict: 'changes_requested', at: input.at, ...note ? { note } : {} })
   }
   return rows.sort((a, b) => reviewTime(b.at) - reviewTime(a.at))
 }
@@ -137,7 +164,7 @@ export function ticketDetail(host: ViewHost, id: string) {
           ? { turnEndedAt: assignment.report.at } : {} }
     }),
     inputs: ticket.inputs.slice().reverse().map(input),
-    reviews: ticketReviews(ticket),
+    reviews: ticketReviews(ticket, store),
     // Threads followed for context only (e.g., related issues) grant no authority and are marked with `context: true`.
     threads: view.threadsOf(id).map(thread => ({ ...threadSummary(view, thread),
       ...thread.context?.includes(id) ? { context: true as const } : {} })) }

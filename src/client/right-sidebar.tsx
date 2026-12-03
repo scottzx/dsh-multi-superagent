@@ -86,22 +86,22 @@ type T = ReturnType<typeof usePanel>['t']
 type Lamp = 'idle' | 'done' | 'warning' | 'error' | 'ongoing'
 type TabKey = 'tasks' | 'status' | 'memory'
 
-/** Build the gateway workbench link for a remote job. Blank inputs have no usable link. */
+/** Build the gateway workbench link for a remote job. Only an http(s) gateway base makes a usable link. */
 export function a2aWorkbenchUrl(gatewayUrl: string | undefined, jobId: string | undefined): string | undefined {
   if (!gatewayUrl?.trim() || !jobId?.trim()) return undefined
+  let url: URL
+  try { url = new URL(gatewayUrl) } catch { return undefined }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
   return `${gatewayUrl.replace(/\/+$/, '')}/workbench?job=${encodeURIComponent(jobId)}`
 }
-/** Default loopback A2A gateway origin, used for a Workbench link when the host advertises no base URL. */
-const A2A_GATEWAY_ORIGIN = 'http://127.0.0.1:36814'
 /**
- * A ticket row's Workbench link: the delegation's own URL first, then the host's configured gateway, then the default
- * loopback A2A gateway. A row without a job id has no usable link.
+ * A ticket row's Workbench link: the delegation's own URL first, then the host's configured gateway. A row without a job
+ * id or a configured gateway has no usable link, matching the server's `a2aWorkbenchUrl` (never a hardcoded loopback).
  */
 export function ticketWorkbenchUrl(delegation: { workbenchUrl?: string; jobId?: string } | undefined,
   gatewayUrl?: string): string | undefined {
   if (!delegation) return undefined
   return delegation.workbenchUrl ?? a2aWorkbenchUrl(gatewayUrl ?? configuredGateway(), delegation.jobId)
-    ?? a2aWorkbenchUrl(A2A_GATEWAY_ORIGIN, delegation.jobId)
 }
 
 /** Gateway base advertised by the host deployment, when one was configured. */
@@ -208,9 +208,9 @@ function TaskRows({ tasks, onOpenTicket, compact, gatewayUrl }: { tasks: readonl
 }
 
 type TaskFilter = 'all' | 'pending' | 'active'
-/** Which filter bucket a stage falls into: awaiting a person, actively executing, or neither. */
+/** Which filter bucket a stage falls into: awaiting a person (a failed Ticket is the most urgent todo), executing, or neither. */
 function taskBucket(stage: string): TaskFilter | 'other' {
-  if (['answer', 'review', 'blocked', 'delivery', 'queued'].includes(stage)) return 'pending'
+  if (['answer', 'review', 'blocked', 'failed', 'delivery', 'queued'].includes(stage)) return 'pending'
   if (stage === 'working') return 'active'
   return 'other'
 }
@@ -221,6 +221,8 @@ function TasksPanel({ tasks, mode, onOpenTicket, gatewayUrl }: { tasks?: Sidebar
   if (!tasks?.length) return <div className="dt-rsb-empty-block">
     <p className="dt-rsb-empty">{t('sidebarTasksEmpty')}</p>
     <p className="dt-rsb-hint">{t('sidebarTasksHint')}</p>
+    {mode.kind === 'specialist' && <button type="button" className="dt-rsb-open-all"
+      onClick={() => navigate({ page: 'execution', query: { superagent: mode.member.id } })}>{t('sidebarOpenAllTickets')}</button>}
   </div>
   const shown = filter === 'all' ? tasks : tasks.filter(task => taskBucket(task.stage) === filter)
   return <div className="dt-rsb-tasks-wrap">

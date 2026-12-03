@@ -120,7 +120,7 @@ export function TicketPage({ id }: { id: string }) {
   const failedText = /^(?:\w+Error|Error)\b[:：]/.test(data.reportSummary)
   const failed = data.stage === 'person' && data.action === 'failed'
   const remote = data.delegation?.executor === 'a2a' || !!data.delegation?.jobId
-  const cwd = data.delegation?.cwd ?? data.directory
+  const cwd = data.delegation?.cwd || data.directory
   const workbench = ticketWorkbenchUrl(data.delegation)
   const opening = data.threads.find(thread => thread.url)
   const ended = data.ended && (() => {
@@ -145,7 +145,7 @@ export function TicketPage({ id }: { id: string }) {
       <LabelValue label={t('ticketMandateLabel')} value={valueLabel(t, 'strength', data.mandate.strength)} />
       <LabelValue label={t('ticketActorLabel')} value={`${valueLabel(t, 'source', data.mandate.actor.source)} · ${actor}`} />
       {data.delegator && <LabelValue label={t('ticketDelegatorLabel')} value={data.delegator.name} />}
-      {data.delegation && cwd && <LabelValue label={t('ticketWorkdirLabel')} value={<span className="dt-mono">{cwd}</span>} />}
+      {cwd && <LabelValue label={t('ticketWorkdirLabel')} value={<span className="dt-mono">{cwd}</span>} />}
       <LabelValue label={t('ticketUpdatedLabel')} value={when(data.updatedAt, t('lang'))} />
     </div>
     {ended && <Hint>{ended}</Hint>}
