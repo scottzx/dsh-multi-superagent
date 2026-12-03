@@ -70,18 +70,10 @@ const BANNED: [rule: string, where: RegExp, phrase: RegExp][] = [
   ['A stop goes through orchestrator_route, not through an assessment', /^assessment instructions$/, /decision=stop/i],
 ]
 /**
- * Known failures tolerated for now, by the file that owns the text; keep it empty except for text the A2A cutover left behind.
- * PR 19 deleted the local executor's worker tools (`orchestrator_report`, `orchestrator_ack`) but the shared team sections and
- * `prompts/replies.md` still tell their reader to call them. They are reported, not fixed here: each line goes as soon as
- * those prompts stop naming a tool no Session has (the test then fails until the entry is dropped).
+ * Known failures tolerated for now, by the file that owns the text. It is empty: the A2A cutover is complete, so no
+ * prompt may name a tool no Session has. Keep it empty and fix the text instead of adding an entry.
  */
-const KNOWN_FAILURES: [owner: string, failure: string][] = [
-  ['prompts/team/communication.md', 'orchestrator prompt communication: orchestrator_report is not a tool'],
-  ['prompts/team/delivery.md', 'orchestrator prompt delivery: orchestrator_report is not a tool'],
-  ['prompts/team/communication.md', 'superagent prompt communication: orchestrator_report is not a tool'],
-  ['prompts/team/delivery.md', 'superagent prompt delivery: orchestrator_report is not a tool'],
-  ['prompts/replies.md', 'orchestrator prompt runtime/replies: orchestrator_ack is not a tool'],
-]
+const KNOWN_FAILURES: [owner: string, failure: string][] = []
 
 const MEMBER = 'ou_alice', CHAT = 'oc_team'
 const feishu = (id: string, text: string, overrides: Record<string, unknown> = {}) => feishuTrigger({ message_id: `om_${id}`, chat_id: CHAT,

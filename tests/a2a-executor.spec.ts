@@ -3,7 +3,8 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { EXECUTION_STATUSES, GOVERNANCE_PROPOSAL_KINDS, LIFECYCLE_MODES as PROTOCOL_LIFECYCLE_MODES, PROTOCOL_VERSION, type ActorRef as GovernanceActorRef } from '@1agents/dreammate-network'
 import { Engine, MemoryRepositories, type A2ADelegationSpec, type Assignment, type Executor, type GovernanceActorRef as ExportedGovernanceActorRef, type Policy, type Ticket } from '../src/core/index.ts'
-import { A2AExecutor, A2A_GATEWAY_URL, GatewayHttpError, HIGH_RISK, InvalidGatewayParameters, LIFECYCLE_MODES, MissingExecutionTarget,
+import { A2AExecutor, A2A_GATEWAY_URL, GatewayHttpError, GatewayProtocolError, GatewayRejectionError, HIGH_RISK, InvalidGatewayParameters,
+  LIFECYCLE_MODES, MissingExecutionTarget,
   continueClientRequestId, createLoopbackGateway, delegationOf, delegationPrompt, gatewayRun, isFixedRoleTarget, isGatewayTargetId,
   isPermanentA2AFailure, jobBoundary, mapExecutionToReport, mirrorFrom, submitClientRequestId, toL0ExecutionStatus,
   type A2AExecutorHost, type A2AGatewayClient, type ExecutionSnapshot, type ExecutionSubmitRequest, type GatewayRun } from '../src/executor/a2a.ts'
@@ -250,6 +251,30 @@ describe('loopback gateway', () => {
     expect(moved.result_revision).toBe('result-2')
     expect(moved.result_digest).toBe('dig-2')
     expect(moved.review_status).toBeUndefined()
+  })
+  it('treats a 2xx whose body names an error as the gateway\'s refusal, and fails the launch instead of retrying', async () => {
+    const fetch = vi.fn(async (_url: string, init?: RequestInit) => {
+      const { method } = JSON.parse(String(init?.body)) as { method: string }
+      // The gateway took the HTTP call and refused the request itself: only the submit is answered that way.
+      return method === 'execution_submit'
+        ? new Response(JSON.stringify({ error: 'target disabled' }), { status: 200 })
+        : new Response(JSON.stringify({ targetId: 'acp-1', kind: 'host' }), { status: 200 })
+    })
+    const gateway = createLoopbackGateway({ fetch: fetch as typeof globalThis.fetch })
+    const refusal = await gateway.execution_submit({ originSessionId: 'superagent-alice', targetId: 'acp-1',
+      clientRequestId: 'a2a-submit:t1:a1', input: { prompt: 'build' } }).then(() => undefined, (error: unknown) => error)
+    expect(refusal).toBeInstanceOf(GatewayRejectionError)
+    expect(isPermanentA2AFailure(refusal)).toBe(true)
+    // A definite rejection fails the Ticket at once; the launch effect does not rethrow, so nothing retries it.
+    const submits = () => fetch.mock.calls.filter(([, init]) => (JSON.parse(String(init?.body)) as { method: string }).method === 'execution_submit')
+    const before = submits().length
+    const box = harness(gateway)
+    box.repo.tickets.save(ticket({ id: 't-refused-body' }))
+    await box.handlers.get('a2a-launch')!({ ticketId: 't-refused-body', assignmentId: 'a1' })
+    expect(box.repo.tickets.get('t-refused-body')!.assignments[0]!.report).toMatchObject({ state: 'failed',
+      summary: expect.stringContaining('target disabled') })
+    // The launch submitted once and was refused: no retry followed.
+    expect(submits()).toHaveLength(before + 1)
   })
 })
 
@@ -616,6 +641,9 @@ describe('A2A executor', () => {
     expect(isPermanentA2AFailure(new InvalidGatewayParameters())).toBe(true)
     expect(isPermanentA2AFailure(new GatewayHttpError(400, 'bad request'))).toBe(true)
     expect(isPermanentA2AFailure(new GatewayHttpError(404, 'no such job'))).toBe(true)
+    // A `2xx` whose body names an `error` is the gateway's own refusal, and a body with no job id breaks the run contract.
+    expect(isPermanentA2AFailure(new GatewayRejectionError('a2a-gateway execution_submit was refused: target disabled'))).toBe(true)
+    expect(isPermanentA2AFailure(new GatewayProtocolError('a2a-gateway returned no job id'))).toBe(true)
     // These may pass: a network error, a timeout, throttling, or a server that is briefly down.
     expect(isPermanentA2AFailure(new GatewayHttpError(408, 'timeout'))).toBe(false)
     expect(isPermanentA2AFailure(new GatewayHttpError(429, 'slow down'))).toBe(false)
@@ -650,6 +678,18 @@ describe('A2A executor', () => {
     await refusedBox.handlers.get('a2a-launch')!({ ticketId: 't-refused', assignmentId: 'a1' })
     expect(refusedBox.repo.tickets.get('t-refused')!.assignments[0]!.report).toMatchObject({ state: 'failed',
       summary: 'a2a-gateway execution_submit failed: 400' })
+  })
+  it('fails a launch at once when the submit body carries no job id, which no retry could repair', async () => {
+    // `gatewayRun` has nothing to track without a job id: that is a broken contract, not a transient failure.
+    const broken = (() => { try { return gatewayRun({ executionStatus: 'running' }) } catch (error) { return error } })()
+    expect(broken).toBeInstanceOf(GatewayProtocolError)
+    expect(isPermanentA2AFailure(broken)).toBe(true)
+    const box = harness({ ...plainGateway(), execution_submit: vi.fn(async () => gatewayRun({ executionStatus: 'running' })) })
+    box.repo.tickets.save(ticket({ id: 't-no-job' }))
+    await box.handlers.get('a2a-launch')!({ ticketId: 't-no-job', assignmentId: 'a1' })
+    const stored = box.repo.tickets.get('t-no-job')!
+    expect(stored.assignments[0]!.report).toMatchObject({ state: 'failed', summary: 'a2a-gateway returned no job id' })
+    expect(stored.assignments[0]!.delegation).toBeUndefined()
   })
   it('records a delivery failure on the Ticket, never a failed report on the running work', async () => {
     const refused = { ...plainGateway(), execution_continue: vi.fn(async () => { throw new GatewayHttpError(400, 'the remote worker rejected the prompt') }) }

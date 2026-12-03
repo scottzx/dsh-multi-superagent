@@ -303,5 +303,5 @@ it('tells a resumed ticket\'s input what resuming it means', async () => {
   const resumed = inputMessage({ id: 'r', kind: 'resumed', triggerId: 't', at: '' })!
   expect(resumed).toContain('This ticket ended earlier')
   expect(resumed).toContain('under the same mandate')
-  expect(resumed).toContain('hand it back with orchestrator_trigger_handback')
+  expect(resumed).toContain('hand it back with a one-sentence reason')
 })

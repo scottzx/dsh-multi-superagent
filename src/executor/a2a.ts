@@ -295,6 +295,23 @@ export class GatewayHttpError extends Error {
     this.status = status
   }
 }
+/**
+ * The gateway answered `2xx` with an `error` in the body: it received the request and refused this one, so the body is the
+ * answer, not a transport hiccup. Kept apart from {@link GatewayHttpError}, whose status alone cannot say that.
+ */
+export class GatewayRejectionError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'GatewayRejectionError'
+  }
+}
+/** A gateway body this client cannot read as a run: it breaks the protocol, so no retry of the same request can fix it. */
+export class GatewayProtocolError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'GatewayProtocolError'
+  }
+}
 /** No gateway target is configured. Retrying cannot help: a person has to name one. */
 export class MissingExecutionTarget extends Error {
   constructor() { super('No A2A execution target. Set target_id on the delegation or DSH_A2A_TARGET_ID.') }
@@ -303,12 +320,13 @@ export class MissingExecutionTarget extends Error {
 const RETRIABLE_HTTP = new Set([408, 429])
 /**
  * Whether a gateway failure is a definite rejection, after which retrying the same request cannot succeed:
- * a missing target, parameters the gateway does not accept, or a `4xx` answer other than `408` and `429`.
- * Everything else (a network or fetch error, a timeout, `408`, `429`, `5xx`) may pass, so the launch and delivery
- * effects retry it with their backoff.
+ * a missing target, parameters the gateway does not accept, a `2xx` whose body names an `error`, a body this client cannot
+ * read as a run, or a `4xx` answer other than `408` and `429`. Everything else (a network or fetch error, a timeout, `408`,
+ * `429`, `5xx`) may pass, so the launch and delivery effects retry it with their backoff.
  */
 export function isPermanentA2AFailure(error: unknown): boolean {
   if (error instanceof InvalidGatewayParameters || error instanceof MissingExecutionTarget) return true
+  if (error instanceof GatewayRejectionError || error instanceof GatewayProtocolError) return true
   if (error instanceof GatewayHttpError) return error.status >= 400 && error.status < 500 && !RETRIABLE_HTTP.has(error.status)
   return false
 }
@@ -371,7 +389,7 @@ export function gatewayRun(body: unknown, fallbackJobId?: string, now = new Date
   const count = record.pendingProposalCount ?? record.pending_proposal_count
   const rawStatus = record.executionStatus ?? record.status
   const jobId = pickString(record, 'jobId', 'job_id') ?? fallbackJobId
-  if (!jobId) throw new Error('a2a-gateway returned no job id')
+  if (!jobId) throw new GatewayProtocolError('a2a-gateway returned no job id')
   const rawMirror = isRecord(record.delegationMirror) ? record.delegationMirror : undefined
   const mirror = isRecord(rawMirror) ? sanitizeDelegationMirror(rawMirror, now, jobId) : undefined
   const reviewNote = pickString(acceptance, 'reviewNote', 'review_note') ?? pickString(record, 'review_note', 'reviewNote') ?? (rawMirror ? pickString(rawMirror, 'review_note') : undefined)
@@ -409,6 +427,18 @@ export function gatewayRun(body: unknown, fallbackJobId?: string, now = new Date
   }
 }
 /**
+ * The error a gateway answer stands for, or `undefined` when it is a usable answer: parameters this client's caller cannot
+ * send to a `.strict()` gateway, a refused request (an `error` body on any status, including `2xx`), or a non-`2xx` status.
+ * A `2xx` whose body names an `error` is a rejection, not something a retry may clear.
+ */
+function gatewayFailure(response: Response, body: unknown, method: string): Error | undefined {
+  const message = isRecord(body) && typeof body.error === 'string' ? body.error : ''
+  if (message === 'Invalid method parameters') return new InvalidGatewayParameters()
+  if (!response.ok) return new GatewayHttpError(response.status, message || `a2a-gateway ${method} failed: ${response.status}`)
+  if (message) return new GatewayRejectionError(`a2a-gateway ${method} was refused: ${message}`)
+  return undefined
+}
+/**
  * POST `{baseUrl}/invoke` with `{ method, params }` and no `service_id`. Defaults to `http://127.0.0.1:36814`.
  * `execution_get` sends `includeDelegationMirror: true` first and, if that gateway is still `.strict()` on the 1.1.4
  * shape, retries once without it.
@@ -423,11 +453,8 @@ export function createLoopbackGateway(options: { baseUrl?: string; fetch?: typeo
       ...options.signal?.() ? { signal: options.signal() } : {},
     })
     const body = await response.json().catch(() => ({})) as unknown
-    const message = isRecord(body) && typeof body.error === 'string' ? body.error : ''
-    if (!response.ok || message) {
-      if (message === 'Invalid method parameters') throw new InvalidGatewayParameters()
-      throw new GatewayHttpError(response.status, message || `a2a-gateway ${method} failed: ${response.status}`)
-    }
+    const failure = gatewayFailure(response, body, method)
+    if (failure) throw failure
     return gatewayRun(body, fallbackJobId)
   }
   return {
@@ -441,24 +468,26 @@ export function createLoopbackGateway(options: { baseUrl?: string; fetch?: typeo
       }
     },
     async execution_cancel(request) {
+      const method = 'execution_cancel'
       const response = await fetchImpl(`${baseUrl}/invoke`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ method: 'execution_cancel', params: request }),
+        body: JSON.stringify({ method, params: request }),
         ...options.signal?.() ? { signal: options.signal() } : {},
       })
       const body = await response.json().catch(() => ({})) as unknown
-      const message = isRecord(body) && typeof body.error === 'string' ? body.error : ''
-      if (!response.ok || message) throw new GatewayHttpError(response.status, message || `a2a-gateway execution_cancel failed: ${response.status}`)
+      const failure = gatewayFailure(response, body, method)
+      if (failure) throw failure
     },
     async execution_target_get(request) {
+      const method = 'execution_target_get'
       const response = await fetchImpl(`${baseUrl}/invoke`, {
         method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ method: 'execution_target_get', params: request }),
+        body: JSON.stringify({ method, params: request }),
         ...options.signal?.() ? { signal: options.signal() } : {},
       })
       const body = await response.json().catch(() => ({})) as unknown
-      const message = isRecord(body) && typeof body.error === 'string' ? body.error : ''
-      if (!response.ok || message) throw new GatewayHttpError(response.status, message || `a2a-gateway execution_target_get failed: ${response.status}`)
+      const failure = gatewayFailure(response, body, method)
+      if (failure) throw failure
       return body
     },
   }
