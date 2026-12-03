@@ -283,7 +283,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 - `src/app/links.ts` resolves Feishu message links and `repliedTo`. It and Runtime read settings with `feishuSettings`.
 - `src/app/resources.ts` reads the `feishu/` and `github/` originals; `src/app/cards.ts` uses `pullOf` for Ticket cards.
 - Runtime sends `pullEndNotices` for merged or closed Tickets.
-- Executor tools bind reported pull requests with `readPull` and `claimPull`, using the GitHub context exposed by Runtime.
+- The GitHub Source binds reported pull requests with `readPull` and `claimPull`, using the GitHub context exposed by Runtime.
 - MasterAssessor reads repository files with `readRepositoryPath`.
 - Sessions and Prompts register built-in skills only for GitHub and Feishu. Migration converts their schema-10 records.
 - Setup probes only GitHub and Feishu account fields (`SETUP_FIELDS`). Only those Sources receive account setup problems through `SourceContext.problem`.
@@ -549,28 +549,23 @@ The main Session also has DeepSeek Harness's `skill`, `bash`, `read`, `read_imag
 
 ### Presets and wait limits
 
-New main Sessions use `dsh-superagent-router` (`ROUTER_PRESET`). Shell commands and job waits return after 5 seconds. If the Web UI selects another preset before the first turn, `Sessions` restores this preset, or `WORKER_PRESET` for a worker.
+New main Sessions use `dsh-superagent-router` (`ROUTER_PRESET`). Shell commands and job waits return after 5 seconds. If the Web UI selects another preset before the first turn, `Sessions` restores this preset, or `SUPERAGENT_PRESET` for a specialist Session.
 
 The `noWait` guard in `src/app/sessions.ts` refuses main-Session shell commands that invoke `sleep` at a command position, shell `timeoutMs` above 30 seconds, and `job_output` waits above 5 seconds. Reports and job results arrive automatically, so waiting only delays incoming candidates.
 
 Existing main Sessions on `standard` also need explicit timeouts for foreground commands and job waits; otherwise that preset's defaults hold the step for 60 and 30 seconds respectively. The host determines the current preset through `presetForSession`, falls back to the Session projection or header, and assumes `standard` if it cannot read the value.
 
-### Executor tools
+### Executor reporting
 
-Each Executor has six application tools:
+Every Executor runs remotely: `A2AExecutor` (`src/executor/a2a.ts`) submits each Assignment to the 1ACP `a2a-gateway` at `A2A_GATEWAY_URL`, continues the running job with each Input, and reads that job's snapshot back. No local Executor Session or worktree is created: what the remote agent reads, it reads with the tools of its own target, and everything it reports returns as the job's result instead of a tool call.
 
-| Tool | Purpose |
-| --- | --- |
-| `orchestrator_read` | Read resources available to its own Ticket |
-| `orchestrator_ack` | Acknowledge a request |
-| `orchestrator_report` | Report progress or an outcome, binding a pull request under the pull-request rules |
-| `orchestrator_thread_unrelated` | Drop an unrelated attached Thread, hand back its owned follow-ups and tell the main Session why |
-| `orchestrator_thread_follow` | Subscribe to a related Thread for context and tell the main Session |
-| `orchestrator_trigger_handback` | Hand back a message once, with a reason carried by its candidate |
+A launch prompt is the Assignment's source Trigger or Input as the host renders it, with `mandateInstructions` in `src/executor/messages.ts` adding an inferred mandate's limits and `delegationPrompt` appending the mode, checks and outputs. Later Inputs continue the same job as `execution_continue` prompts.
 
-A hand-back returns `queued: false` if another Ticket still owns the message, or this Ticket never owned it. For example, a bot message went to Eval independently.
+This plugin decorates three kinds of Session: the main Session, with the routing tools listed above; a superagent's, with the team, delegation and coach tools in `src/app/tools/superagent.ts` and `src/app/tools/coach.ts`; and a companion's, restricted to the read-only set in `src/app/sessions.ts`. An Executor is none of them: its target runs the agent remotely, and this host registers no tools for it.
 
-The worker preset is defined in `cordis.patch.yml` and selected through `WORKER_PRESET`. `WORK_TOOLS` in `src/app/sessions.ts` retains available file, search, shell, job, web, skill, todo and subagent tools. Workers do not receive tools for asking or presenting to a person, changing the profile, scheduling work outside worker slots, starting or messaging other Sessions, or editing external documents. Tool calls are refused after the Ticket ends.
+Reporting is the job's result, not a tool call. `mapExecutionToReport` maps the snapshot's `status`, `review_status`, `escalated`, `requires_user_action` and `summary` onto one report state, `progress`, `waiting`, `ready`, `blocked`, `failed` or `dropped`, and the host records it as the Assignment's Report and relays it to the main Session through `reportRelay` in `src/app/notices.ts`. A team Ticket's report wakes its delegating specialist instead, and a closed or paused team falls back to the main Session. When the gateway sends no `summary`, the mapped state supplies a fixed sentence.
+
+The worker preset remains declared in `cordis.patch.yml` for Sessions created before the A2A cutover; `WORKER_PRESET` in `src/app/sessions.ts` keeps its name, and no new Session runs under it.
 
 ### Result shapes and assessment context
 
@@ -586,7 +581,7 @@ Settings and prompt saves return the saved configuration. Policy sync returns th
 - A Thread window: the first five messages and five on either side of the Trigger. Messages use `{id, from, at, text}`, normally limited to 400 characters, or 1,200 for the two on either side. Truncated messages include `chars`; image references use `images`.
 - Other loaded messages as `{id, from, preview}` stubs of 50 characters. `orchestrator_eval_read` expands them by id.
 
-Ticket cards use the closed `TICKET_STATES` set from `src/app/cards.ts`: an open stage such as `person/review` or `working/queued`, or an ended outcome. Acknowledgements are limited to 100 words whether submitted through accept, assessment or `orchestrator_ack`.
+Ticket cards use the closed `TICKET_STATES` set from `src/app/cards.ts`: an open stage such as `person/review` or `working/queued`, or an ended outcome. Acknowledgements are limited to 100 words whether submitted through accept, assessment or a report.
 
 ### Read resources
 
