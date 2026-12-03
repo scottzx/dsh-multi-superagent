@@ -155,6 +155,21 @@ export interface TicketDelegationView {
   workbenchUrl?: string
   sessionId?: string
   executor?: 'dsh' | 'a2a'
+  caseId?: string
+  peerJobId?: string
+  replacesJobId?: string
+  roleId?: string
+  cwd?: string
+}
+/** The mandate's A2A delegation spec, only for a team delegation; other bases carry none. */
+const teamA2A = (ticket: Ticket) =>
+  ticket.mandate.basis.via === 'team' ? ticket.mandate.basis.a2a : undefined
+/** The latest review verdict, preferring coach-written Ticket reviews over an A2A mirror's review status. */
+export function ticketReviewVerdict(ticket: Ticket): 'accepted' | 'changes_requested' | 'stopped' | undefined {
+  const latest = ticket.reviews?.at(-1)
+  if (latest) return latest.verdict
+  const status = latestA2AAssignment(ticket)?.delegation?.review_status
+  return status === 'accepted' || status === 'changes_requested' ? status : undefined
 }
 /** The ticket's latest A2A assignment: named as such, or carrying a delegation mirror from an older record. */
 export const latestA2AAssignment = (ticket: Ticket): Assignment | undefined =>
@@ -178,12 +193,18 @@ export function ticketDelegation(ticket: Ticket, host?: Pick<ViewHost, 'a2aWorkb
   const jobId = typeof delegation?.job_id === 'string' && delegation.job_id ? delegation.job_id : undefined
   const sessionId = typeof delegation?.session_id === 'string' && delegation.session_id ? delegation.session_id : undefined
   const workbenchUrl = a2aWorkbenchLink(host?.a2aWorkbenchUrl, jobId)
+  const a2a = teamA2A(ticket)
   return { ...delegation?.target_id ? { targetId: delegation.target_id } : {},
     ...jobId ? { jobId } : {},
     ...delegation?.status ? { status: delegation.status } : {},
     ...delegation?.pending_approval_id ? { pendingApprovalId: delegation.pending_approval_id } : {},
     ...sessionId ? { sessionId } : {},
     ...workbenchUrl ? { workbenchUrl } : {},
+    ...a2a?.caseId ? { caseId: a2a.caseId } : {},
+    ...a2a?.peerJobId ? { peerJobId: a2a.peerJobId } : {},
+    ...a2a?.replacesJobId ? { replacesJobId: a2a.replacesJobId } : {},
+    ...a2a?.roleId ? { roleId: a2a.roleId } : {},
+    ...a2a?.cwd ? { cwd: a2a.cwd } : {},
     executor: assignment.executor === 'dsh' && !delegation ? 'dsh' as const : 'a2a' as const }
 }
 
@@ -221,7 +242,12 @@ export function threadFacts(store: Store, thread: Thread) {
 export type ThreadFactsView = ReturnType<typeof threadFacts>
 export const ticketLine = (view: Snapshot, ticket: Ticket) => {
   const delegation = ticketDelegation(ticket, view)
-  return { ...ticketSummary(ticket), ...delegation ? { delegation } : {},
+  const basis = ticket.mandate.basis
+  const delegator = basis.via === 'team' && basis.delegator
+    ? { id: basis.delegator, name: view.store.team.superagents.get(basis.delegator)?.name ?? basis.delegator } : undefined
+  const reviewVerdict = ticketReviewVerdict(ticket)
+  return { ...ticketSummary(ticket), ...delegation ? { delegation } : {}, ...delegator ? { delegator } : {},
+    ...reviewVerdict ? { reviewVerdict } : {},
     threads: view.threadsOf(ticket.id).map(thread => threadFacts(view.store, thread)) }
 }
 export function threadTitle(store: Pick<Store, 'read'>, thread: Thread): string {

@@ -10,8 +10,8 @@ import { GLOSSARY, GLOSSARY_VALUES, en, zh, type DshSuperagentKey } from './loca
 import { OverviewPage } from './overview.tsx'
 import { PanelProvider, usePanel, usePanelData } from './provider.tsx'
 import { clearViewing, viewing } from './presence.ts'
-import { HOME, TABS, TEAM_OPEN, initialLocation, lastSettingsGroup, remember, routeLabel, settingsRoute, type Location, type Route,
-  type Tab } from './route.ts'
+import { HOME, ROUTE_OPEN, TABS, TEAM_OPEN, initialLocation, lastSettingsGroup, parseRoute, remember, routeLabel, settingsRoute,
+  type Location, type Route, type Tab } from './route.ts'
 import { SettingsPage } from './settings.tsx'
 import { SourceStatus } from './source.tsx'
 import { TeamPage } from './team.tsx'
@@ -210,7 +210,8 @@ function Pages({ route, openTab, deploymentForm, openGroupChat }: {
       case 'eval': return <EvalStatus filter={route.query?.filter ?? 'work'} window={route.query?.window}
         track={route.query?.track ?? 'intake'} verdict={route.query?.verdict ?? 'all'} paused={!!state?.paused} />
       case 'execution': return route.id !== undefined ? <TicketPage key={route.id} id={route.id} />
-        : state ? <ExecutionStatus filter={route.query?.filter ?? 'open'} state={state} reload={reload} /> : waiting
+        : state ? <ExecutionStatus filter={route.query?.filter ?? 'open'} superagent={route.query?.superagent}
+          executor={route.query?.executor} state={state} reload={reload} /> : waiting
       case 'team': return <TeamPage key={route.id ?? 'list'} id={route.id} openGroup={openGroupChat} />
       case 'settings': return state ? <SettingsPage key={state.masterId} group={route.query.group} query={route.query} state={state}
         deploymentForm={deploymentForm} /> : waiting
@@ -253,6 +254,14 @@ export function App({ t, openSession, openGroupChat, deploymentForm }: AppProps)
     }
     window.addEventListener(TEAM_OPEN, onOpen)
     return () => window.removeEventListener(TEAM_OPEN, onOpen)
+  }, [navigate])
+  useEffect(() => {
+    const onRoute = (event: Event) => {
+      const parsed = parseRoute((event as CustomEvent<unknown>).detail)
+      if (parsed) navigate(parsed)
+    }
+    window.addEventListener(ROUTE_OPEN, onRoute)
+    return () => window.removeEventListener(ROUTE_OPEN, onRoute)
   }, [navigate])
   return <PanelProvider t={t} openSession={openSession} navigate={navigate} back={back} backLabel={routeLabel(t, location.stack.at(-1) ?? HOME)}>
     <Pages route={location.route} openTab={openTab} deploymentForm={deploymentForm} openGroupChat={openGroupChat} />

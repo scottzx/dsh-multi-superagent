@@ -12,7 +12,7 @@ export type Route = { page: 'overview' | 'source'; id?: undefined; query?: undef
   | { page: 'trigger'; id?: undefined; query?: { filter?: ThreadFilter } }
   | { page: 'trigger'; id: string; query?: { trigger?: string } }
   | { page: 'eval'; id?: undefined; query?: { filter?: DecisionFilter; window?: '24h'; track?: EvalTrack; verdict?: ReviewFilter } }
-  | { page: 'execution'; id?: undefined; query?: { filter?: TicketFilter } }
+  | { page: 'execution'; id?: undefined; query?: { filter?: TicketFilter; superagent?: string; executor?: 'dsh' | 'a2a' } }
   | { page: 'execution'; id: string; query?: undefined }
   | { page: 'team'; id?: undefined; query?: undefined }
   | { page: 'team'; id: string; query?: undefined }
@@ -42,7 +42,8 @@ export function parseRoute(value: unknown): Route | undefined {
     case 'eval': return { page, query: compact({ filter: pick(DECISION_FILTERS, query?.filter),
       window: query?.window === '24h' ? '24h' as const : undefined, track: pick(EVAL_TRACKS, query?.track),
       verdict: pick(REVIEW_FILTERS, query?.verdict) }) }
-    case 'execution': return record ? { page, id: record } : { page, query: compact({ filter: pick(TICKET_FILTERS, query?.filter) }) }
+    case 'execution': return record ? { page, id: record } : { page, query: compact({ filter: pick(TICKET_FILTERS, query?.filter),
+      superagent: text('superagent'), executor: pick(['dsh', 'a2a'] as const, query?.executor) }) }
     case 'team': return record ? { page, id: record } : { page }
     case 'settings': return { page, query: { group: pick(SETTINGS_GROUPS, query?.group) ?? 'source',
       ...compact({ source: text('source'), version: text('version') }) } }
@@ -70,6 +71,17 @@ export function currentGroupChat(): string | undefined {
 export function requestGroupChat(id: string): void {
   try { sessionStorage.setItem(GROUP_KEY, id) } catch { /* Group memory is a convenience. */ }
   window.dispatchEvent(new CustomEvent(GROUP_OPEN, { detail: id }))
+}
+/** Opens any typed route in the management panel from another slot (roster, group chat, session inspector). */
+export const ROUTE_OPEN = 'dsh-superagent:open-route'
+/** Ask a mounted management panel to navigate to `route`, remembering it for a panel that mounts next. */
+export function requestRoute(route: Route): void {
+  try {
+    const stored = JSON.parse(sessionStorage.getItem(ROUTE_KEY) ?? 'null') as { stack?: unknown; group?: unknown } | null
+    sessionStorage.setItem(ROUTE_KEY, JSON.stringify({ route,
+      stack: Array.isArray(stored?.stack) ? stored.stack : [], ...stored?.group ? { group: stored.group } : {} }))
+  } catch { /* Route memory is a convenience. */ }
+  window.dispatchEvent(new CustomEvent(ROUTE_OPEN, { detail: route }))
 }
 export interface Location { route: Route; stack: Route[]; group?: SettingsGroup | undefined }
 export const lastSettingsGroup = ({ route, group }: Location): SettingsGroup => route.page === 'settings' ? route.query.group

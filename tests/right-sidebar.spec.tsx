@@ -264,3 +264,75 @@ it('shows the handbook load error in the memory tab instead of the empty state',
     expect(panel.textContent).not.toContain(zh.sidebarHandbookEmpty)
   } finally { view.dispose() }
 })
+
+it('never offers a Ticket detail for a team chore, but still offers it for a delegated Ticket', async () => {
+  const view = await render({ kind: 'specialist', member: member('writer', 'Writer'),
+    tasks: [task('task1', '改文案', 'working', { kind: 'team_task' })] }, { onOpenTicket: () => {} })
+  try {
+    expect(view.panel().textContent).toContain('改文案')
+    expect([...view.panel().querySelectorAll('button')].some(item => item.textContent?.trim() === zh.sidebarOpenTicket)).toBe(false)
+  } finally { view.dispose() }
+  const other = await render({ kind: 'specialist', member: member('writer', 'Writer'),
+    tasks: [task('t1', '修复回归', 'working')] }, { onOpenTicket: () => {} })
+  try {
+    expect([...other.panel().querySelectorAll('button')].some(item => item.textContent?.trim() === zh.sidebarOpenTicket)).toBe(true)
+  } finally { other.dispose() }
+})
+
+it('shows a pending-approval badge, a review verdict and a compact working directory', async () => {
+  const view = await render({ kind: 'specialist', member: member('writer', 'Writer'),
+    tasks: [task('t1', '远程修复', 'working', { pendingApprovalId: 'appr-7', reviewVerdict: 'changes_requested',
+      cwd: '/srv/projects/copy' })] })
+  try {
+    const content = view.panel().textContent ?? ''
+    expect(content).toContain(zh.sidebarPendingApproval)
+    expect(content).toContain(zh['reviewVerdict.changes_requested'])
+    expect(content).toContain('copy')
+    expect(content).not.toContain('/srv/projects/copy')
+  } finally { view.dispose() }
+})
+
+it('filters tasks by status and jumps to the filtered Execution page for a specialist', async () => {
+  const navigate = vi.fn()
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => {
+      root.render(<PanelProvider t={translator(zh)} navigate={navigate}>
+        <ConversationRightSidebar mode={{ kind: 'specialist', member: member('writer', 'Writer'),
+          tasks: [task('t1', '等待处理的事项', 'answer'), task('t2', '正在执行的事项', 'working')] }} />
+      </PanelProvider>)
+    })
+    await settle()
+    const panel = () => host.querySelector<HTMLElement>('[role="tabpanel"]')!
+    expect(panel().textContent).toContain('等待处理的事项')
+    const pending = [...host.querySelectorAll('button')].find(item => item.textContent?.trim() === zh['sidebarFilter.pending'])!
+    await act(async () => { pending.click() })
+    await settle()
+    expect(panel().textContent).toContain('等待处理的事项')
+    expect(panel().textContent).not.toContain('正在执行的事项')
+    const all = [...host.querySelectorAll('button')].find(item => item.textContent?.trim() === zh.sidebarOpenAllTickets)!
+    await act(async () => { all.click() })
+    expect(navigate).toHaveBeenCalledWith({ page: 'execution', query: { superagent: 'writer' } })
+  } finally { act(() => root.unmount()); host.remove() }
+})
+
+it('computes the specialist Session presence from the live host instead of a hardcoded idle', async () => {
+  stubLiveBackend()
+  const status = { getSnapshot: () => new Map([['superagent-writer', { pendingInteraction: { kind: 'approval' } }]]),
+    subscribe: () => () => {} }
+  const sessions = { list: { getSnapshot: () => ({ phase: 'ready', byId: { 'superagent-writer': { running: true } } }),
+    subscribe: () => () => {} } }
+  const ctx = { sessions, uiWorkspace: { openSession: vi.fn() },
+    get: (name: string) => name === 'uiSession' ? { sessionStatus: status } : undefined }
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => { root.render(<SuperagentSessionInspector t={translator(zh)} sessionId="superagent-writer" ctx={ctx as never} />) })
+    await settle()
+    await switchTab(host, zh['sidebarTab.status'])
+    expect(host.querySelector<HTMLElement>('[role="tabpanel"]')?.textContent).toContain(zh['rosterStatus.request'])
+  } finally { act(() => root.unmount()); host.remove() }
+})

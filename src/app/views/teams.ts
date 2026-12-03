@@ -3,7 +3,7 @@ import { latestAssignment, ticketStage, type Team, type TeamMessage, type TeamMe
 import { companionSessionId } from '../companion.ts'
 import { KV } from '../../kv.ts'
 import type { Store } from '../store.ts'
-import { a2aWorkbenchLink, latestA2AAssignment, ticketBrief } from './records.ts'
+import { a2aWorkbenchLink, latestA2AAssignment, ticketBrief, ticketReviewVerdict } from './records.ts'
 
 /** One temporary worker a specialist delegated, as the sidebar tree shows it. */
 export interface RosterWorkerRow {
@@ -21,6 +21,14 @@ export interface RosterWorkerRow {
   targetId?: string
   /** Workbench link for `jobId`, only when the host configured a base URL. */
   workbenchUrl?: string
+  /** A governance approval the remote job is waiting on, from the delegation mirror. */
+  pendingApprovalId?: string
+  /** The latest delivery review verdict on the delegated Ticket. */
+  reviewVerdict?: 'accepted' | 'changes_requested' | 'stopped'
+  /** A2A lineage hints carried by the team mandate, when the specialist delegated them. */
+  caseId?: string
+  roleId?: string
+  cwd?: string
   archived: boolean
   updatedAt: string
 }
@@ -127,9 +135,16 @@ function workersOf(store: Store, superagentId: string, a2aWorkbenchUrl?: string)
     const jobId = typeof mirror?.job_id === 'string' && mirror.job_id ? mirror.job_id : undefined
     const targetId = typeof mirror?.target_id === 'string' && mirror.target_id ? mirror.target_id : undefined
     const workbenchUrl = a2aWorkbenchLink(a2aWorkbenchUrl, jobId)
+    const pendingApprovalId = typeof mirror?.pending_approval_id === 'string' && mirror.pending_approval_id
+      ? mirror.pending_approval_id : undefined
+    const a2a = ticket.mandate.basis.via === 'team' ? ticket.mandate.basis.a2a : undefined
+    const reviewVerdict = ticketReviewVerdict(ticket)
+    const cwd = a2a?.cwd || ticket.execution?.directory || undefined
     return [{ ticketId: ticket.id, title: ticket.title, summary: ticketBrief(ticket.title), ...sessionId ? { sessionId } : {},
       stage: workerStage(ticket), executor, ...jobId ? { jobId } : {}, ...targetId ? { targetId } : {},
-      ...workbenchUrl ? { workbenchUrl } : {},
+      ...workbenchUrl ? { workbenchUrl } : {}, ...pendingApprovalId ? { pendingApprovalId } : {},
+      ...reviewVerdict ? { reviewVerdict } : {}, ...a2a?.caseId ? { caseId: a2a.caseId } : {},
+      ...a2a?.roleId ? { roleId: a2a.roleId } : {}, ...cwd ? { cwd } : {},
       archived: archived.has(ticket.id), updatedAt: ticket.updatedAt }]
   }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 }

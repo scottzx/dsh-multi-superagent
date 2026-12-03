@@ -3,7 +3,7 @@ import { expect, it, vi } from 'vitest'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import { openKnownSession } from '../src/navigation.ts'
-import { initialLocation, parseRoute, remember, setupPage } from '../src/client/route.ts'
+import { initialLocation, parseRoute, remember, requestRoute, ROUTE_OPEN, setupPage } from '../src/client/route.ts'
 const id = 'orchestrator-test' as SessionId
 function fixture(ready = false) {
   const pending = Promise.withResolvers<void>()
@@ -63,4 +63,21 @@ it('reads each page a tab remembered with the parameters it takes, and leaves ou
 it('opens the settings that fix each setup problem: the Deployment group, or the card of the Source it names', () => {
   expect(setupPage('deployment')).toEqual({ page: 'settings', query: { group: 'deployment' } })
   for (const place of ['github', 'feishu'] as const) expect(setupPage(place)).toEqual({ page: 'settings', query: { group: 'source', source: place } })
+})
+
+it('reads the execution business-lead and executor filters, and broadcasts a typed route for another slot to open', () => {
+  expect(parseRoute({ page: 'execution', query: { filter: 'working', superagent: 'lead', executor: 'a2a' } }))
+    .toEqual({ page: 'execution', query: { filter: 'working', superagent: 'lead', executor: 'a2a' } })
+  // An unknown executor value is dropped rather than trusted.
+  expect(parseRoute({ page: 'execution', query: { executor: 'bogus', superagent: 'lead' } }))
+    .toEqual({ page: 'execution', query: { superagent: 'lead' } })
+  const seen: unknown[] = []
+  const listener = (event: Event) => seen.push((event as CustomEvent<unknown>).detail)
+  window.addEventListener(ROUTE_OPEN, listener)
+  try {
+    sessionStorage.clear()
+    requestRoute({ page: 'execution', query: { superagent: 'lead', executor: 'a2a' } })
+    expect(seen).toEqual([{ page: 'execution', query: { superagent: 'lead', executor: 'a2a' } }])
+    expect(initialLocation().route).toEqual({ page: 'execution', query: { superagent: 'lead', executor: 'a2a' } })
+  } finally { window.removeEventListener(ROUTE_OPEN, listener) }
 })

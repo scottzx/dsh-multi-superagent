@@ -11,12 +11,13 @@ import { ConfigHistory, Field, Fields, ModelField, numberOf, useBlockDraft, useS
 import { localized } from './text.ts'
 import { ConfirmButton, Hint, LabelValue, LoadMore, LoadState, Section, StatusHead } from './widgets.tsx'
 
-export function ExecutionStatus({ filter: current, state, reload }: {
-  filter: TicketFilter; state: StateView; reload: () => Promise<void>
+export function ExecutionStatus({ filter: current, superagent, executor, state, reload }: {
+  filter: TicketFilter; superagent?: string; executor?: 'dsh' | 'a2a'; state: StateView; reload: () => Promise<void>
 }) {
   const { t, call, navigate } = usePanel()
   const [limit, setLimit] = useState(20)
-  const { data, error, reload: reloadTickets } = usePoll(() => call('GET tickets', { query: { state: current, limit } }), [current, limit])
+  const { data, error, reload: reloadTickets } = usePoll(() => call('GET tickets', { query: { state: current, limit,
+    ...superagent ? { superagent } : {}, ...executor ? { executor } : {} } }), [current, limit, superagent, executor])
   const { paused, load: { running, queued, maxWorkers, a2aRunning } } = state
   // `running` counts in-flight sessions and may exceed the worker cap; idle is the remaining slots, never negative.
   const idle = Math.max(0, maxWorkers - running)
@@ -26,6 +27,17 @@ export function ExecutionStatus({ filter: current, state, reload }: {
     label: t('processingPaused') }
     : { tone: 'ongoing', label: t('executorRunning') }
   const action = paused ? 'resumeProcessing' : 'pauseProcessing'
+  // Filters merge with the ones already on the route; `open` and unset values are dropped so the route stays canonical.
+  const go = (patch: { filter?: TicketFilter; superagent?: string; executor?: 'dsh' | 'a2a' }) => {
+    const nextFilter = patch.filter ?? current
+    const nextSuperagent = 'superagent' in patch ? patch.superagent : superagent
+    const nextExecutor = 'executor' in patch ? patch.executor : executor
+    const query = { ...nextFilter !== 'open' ? { filter: nextFilter } : {},
+      ...nextSuperagent ? { superagent: nextSuperagent } : {}, ...nextExecutor ? { executor: nextExecutor } : {} }
+    setLimit(20)
+    navigate({ page: 'execution', query }, true)
+  }
+  const specialists = (state.superagents ?? []).filter(member => member.role === 'specialist')
   return <>
     <StatusHead title={t('statusTitle.execution')} hint={t('executionStatusIntro')} settings="execution" />
     <div className="dt-row-meta dt-status-line">
@@ -42,8 +54,17 @@ export function ExecutionStatus({ filter: current, state, reload }: {
     </div>
     <div className="dt-filters">
       {TICKET_FILTERS.map(value => <Pill key={value} active={current === value}
-        onClick={() => { setLimit(20); navigate({ page: 'execution', query: value === 'open' ? {} : { filter: value } },
-          true) }}>{t(`ticketFilter.${value}`)}</Pill>)}
+        onClick={() => go({ filter: value })}>{t(`ticketFilter.${value}`)}</Pill>)}
+    </div>
+    {specialists.length > 0 && <div className="dt-filters dt-exec-owners" role="group" aria-label={t('execFilter.owners')}>
+      <Pill active={!superagent} onClick={() => go({ superagent: undefined })}>{t('execFilter.allOwners')}</Pill>
+      {specialists.map(member => <Pill key={member.id} active={superagent === member.id}
+        onClick={() => go({ superagent: member.id })}>{member.name}</Pill>)}
+    </div>}
+    <div className="dt-filters dt-exec-executor" role="group" aria-label={t('execFilter.executor')}>
+      <Pill active={!executor} onClick={() => go({ executor: undefined })}>{t('execFilter.allExecutors')}</Pill>
+      <Pill active={executor === 'dsh'} onClick={() => go({ executor: 'dsh' })}>{t('execFilter.dsh')}</Pill>
+      <Pill active={executor === 'a2a'} onClick={() => go({ executor: 'a2a' })}>{t('execFilter.a2a')}</Pill>
     </div>
     {current === 'idle' && <Hint>{t('idleHint')}</Hint>}
     <LoadState error={error} loading={!data} />

@@ -4,6 +4,7 @@ import { ApiError, usePoll, type TicketPageView } from './api.ts'
 import { DisclosureRow, Dot, Icon, Tag, type IconName } from './controls.tsx'
 import { decisionMark, reportDot, ticketMark } from './marks.ts'
 import { usePanel } from './provider.tsx'
+import { ticketWorkbenchUrl } from './right-sidebar.tsx'
 import { settingsRoute } from './route.ts'
 import { Earlier, ThreadLine, automatedRuns } from './rows.tsx'
 import { actorName, localized, readableMarkers, reasonLabel, valueLabel, when } from './text.ts'
@@ -119,6 +120,8 @@ export function TicketPage({ id }: { id: string }) {
   const failedText = /^(?:\w+Error|Error)\b[:：]/.test(data.reportSummary)
   const failed = data.stage === 'person' && data.action === 'failed'
   const remote = data.delegation?.executor === 'a2a' || !!data.delegation?.jobId
+  const cwd = data.delegation?.cwd ?? data.directory
+  const workbench = ticketWorkbenchUrl(data.delegation)
   const opening = data.threads.find(thread => thread.url)
   const ended = data.ended && (() => {
     const outcome = valueLabel(t, 'outcome', data.ended.outcome), reason = reasonLabel(t, data.ended.reason), time = when(data.ended.at,
@@ -133,17 +136,24 @@ export function TicketPage({ id }: { id: string }) {
         message={t('retryConfirm', { title: data.title })}
         onConfirm={() => after(call('POST tickets/:id/retry', { id }))} />}
       {data.sessionId && !remote && <SessionButton variant="outline" sessionId={data.sessionId} />}
-      {remote && data.delegation?.workbenchUrl && <ActionLink href={data.delegation.workbenchUrl}>{t('a2aOpenWorkbench')}</ActionLink>}
-      {remote && !data.delegation?.workbenchUrl && <span className="dt-hint">{t('a2aTaskLinkUnavailable')}</span>}
+      {remote && workbench && <ActionLink href={workbench}>{t('a2aOpenWorkbench')}</ActionLink>}
+      {remote && !workbench && <span className="dt-hint">{t('a2aTaskLinkUnavailable')}</span>}
     </PageHead>
     {error && <LoadState error={error} loading={false} />}
     <div className="dt-row-meta dt-status-line">
       <StageMark state={status.dot} icon={status.icon} label={status.label} />
       <LabelValue label={t('ticketMandateLabel')} value={valueLabel(t, 'strength', data.mandate.strength)} />
       <LabelValue label={t('ticketActorLabel')} value={`${valueLabel(t, 'source', data.mandate.actor.source)} · ${actor}`} />
+      {data.delegator && <LabelValue label={t('ticketDelegatorLabel')} value={data.delegator.name} />}
+      {data.delegation && cwd && <LabelValue label={t('ticketWorkdirLabel')} value={<span className="dt-mono">{cwd}</span>} />}
       <LabelValue label={t('ticketUpdatedLabel')} value={when(data.updatedAt, t('lang'))} />
     </div>
     {ended && <Hint>{ended}</Hint>}
+    {data.delegation?.pendingApprovalId && <div className="dt-banner dt-approval-banner" role="status">
+      <span className="dt-banner-label">{t('ticketPendingApprovalPrefix')}</span>
+      <span className="dt-mono">{data.delegation.pendingApprovalId}</span>
+      {workbench && <div className="dt-banner-actions"><ActionLink href={workbench} icon="external">{t('a2aOpenWorkbench')}</ActionLink></div>}
+    </div>}
     {data.attention && <div className="dt-banner"><span className="dt-banner-label">{t('attentionPrefix')}</span><MarkdownLite
       text={data.attention.question} />
       {channel && <div className="dt-banner-actions">
@@ -157,6 +167,39 @@ export function TicketPage({ id }: { id: string }) {
       <span className="dt-banner-label">{t('deliveryFailedPrefix')}</span>{data.deliveryError}
     </p>}
     <MandateDetails ticket={data} actor={actor} />
+    {data.delegation && (() => {
+      const d = data.delegation!
+      const mono = (value: string) => <span className="dt-mono">{value}</span>
+      const rows: [string, ReactNode][] = [
+        ...d.targetId ? [[t('sidebarTarget'), mono(d.targetId)] as [string, ReactNode]] : [],
+        ...d.jobId ? [[t('sidebarJob'), mono(d.jobId)] as [string, ReactNode]] : [],
+        ...d.status ? [[t('a2aStatusLabel'), d.status] as [string, ReactNode]] : [],
+        ...d.roleId ? [[t('sidebarRole'), mono(d.roleId)] as [string, ReactNode]] : [],
+        ...d.caseId ? [[t('sidebarCase'), mono(d.caseId)] as [string, ReactNode]] : [],
+        ...d.peerJobId ? [[t('a2aPeerJobLabel'), mono(d.peerJobId)] as [string, ReactNode]] : [],
+        ...d.replacesJobId ? [[t('a2aReplacesJobLabel'), mono(d.replacesJobId)] as [string, ReactNode]] : [],
+        ...cwd ? [[t('ticketWorkdirLabel'), mono(cwd)] as [string, ReactNode]] : [],
+        ...workbench ? [[t('a2aWorkbench'), <ExternalLink href={workbench}>{t('a2aOpenWorkbench')}</ExternalLink>] as [string, ReactNode]] : [],
+      ]
+      return <Section title={t('a2aDelegationSection')} icon="external"><KeyValues rows={rows} /></Section>
+    })()}
+    {data.reviews.length > 0 && <Section title={t('ticketReviewsSection')} count={data.reviews.length}>
+      <ul className="dt-list">{data.reviews.map((review, index) => {
+        const tone = review.verdict === 'accepted' ? 'success' : review.verdict === 'stopped' ? 'danger' : 'warning'
+        return <li key={`${review.at}:${index}`} className="dt-row">
+          <Tag tone={tone}>{t(`reviewVerdict.${review.verdict}`)}</Tag>
+          <div className="dt-row-main">
+            <div className="dt-row-title">{t('reviewRound', { count: data.reviews.length - index })}</div>
+            <div className="dt-row-meta">
+              {review.reviewer && <span>{t('reviewBy', { name: review.reviewer })}</span>}
+              <When at={review.at} />
+              {review.resultRevision && <span className="dt-mono">{t('reviewRevisionLabel')} {review.resultRevision}</span>}
+            </div>
+            {review.note && <div className="dt-row-quote">{review.note}</div>}
+          </div>
+        </li>
+      })}</ul>
+    </Section>}
     {undelivered.length > 0 && <Section title={t('undeliveredInputs')} count={undelivered.length}>
       <Hint>{data.deliveryError ? t('inputRetryHint') : data.paused ? t('inputPausedHint') : t('inputWaitingHint')}</Hint>
       <InputList inputs={undelivered} />

@@ -224,3 +224,57 @@ it('sends one stop for a double click on Confirm', async () => {
   await act(async () => { confirm.click(); confirm.click() })
   expect(server.requests.filter(request => request.path === 'tickets/t1/stop')).toHaveLength(1)
 })
+
+it('filters Tickets by business lead and by executor, carrying both into GET tickets', async () => {
+  await mount()
+  await click(zh['tab.execution'])
+  expect(all('.dt-exec-owners .dt-pill').map(pill => pill.textContent)).toEqual([zh['execFilter.allOwners'], 'Lead', 'Writer', 'Researcher'])
+  await click('Writer')
+  expect(server.requests.some(request => request.path.includes('superagent=writer'))).toBe(true)
+  await click(zh['execFilter.dsh'])
+  const last = server.requests.filter(request => request.path.startsWith('tickets?')).at(-1)!
+  expect(last.path).toContain('superagent=writer')
+  expect(last.path).toContain('executor=dsh')
+  expect(find(zh['execFilter.dsh']).getAttribute('aria-pressed')).toBe('true')
+})
+
+it('shows an A2A delegation row with its pending approval and verdict on the execution list', async () => {
+  server.tickets.open = [ticketSummary({ id: 'ta2a', title: '远程修复',
+    delegator: { id: 'lead', name: 'Lead' }, reviewVerdict: 'accepted',
+    delegation: { jobId: 'job-9', targetId: 'legacy:dsh', pendingApprovalId: 'appr-1',
+      workbenchUrl: 'http://127.0.0.1:36814/workbench?job=job-9', executor: 'a2a' } })]
+  await mount()
+  await click(zh['tab.execution'])
+  const row = document.querySelector<HTMLElement>('.dt-ticket')!
+  expect(row.textContent).toContain(zh.a2aDelegationLabel)
+  expect(row.textContent).toContain(zh.ticketPendingApproval)
+  expect(row.textContent).toContain(zh['reviewVerdict.accepted'])
+  expect(row.textContent).toContain(zh.ticketDelegator.replace('{name}', 'Lead'))
+  expect(row.textContent).toContain('legacy:dsh')
+  expect(row.querySelector<HTMLAnchorElement>('a[href="http://127.0.0.1:36814/workbench?job=job-9"]')).not.toBeNull()
+})
+
+it('shows the business lead, pending approval banner, A2A lineage and delivery reviews on a Ticket', async () => {
+  const t1 = server.ticketDetails.t1!
+  server.ticketDetails.t1 = { ...t1, delegator: { id: 'lead', name: 'Lead' }, reviewVerdict: 'changes_requested',
+    delegation: { jobId: 'job-9', targetId: 'legacy:dsh', status: 'running', pendingApprovalId: 'appr-3',
+      workbenchUrl: 'http://127.0.0.1:36814/workbench?job=job-9', executor: 'a2a', roleId: 'architect', caseId: 'case-7',
+      peerJobId: 'peer-1', replacesJobId: 'old-2', cwd: '/srv/projects/copy' },
+    reviews: [{ verdict: 'changes_requested' as const, at: '2026-09-22T00:00:00Z', reviewer: 'lead', note: '再改一下',
+      resultRevision: 'r2' }] }
+  at({ page: 'execution', id: 't1' })
+  await mount()
+  expect(document.querySelector('.dt-status-line')?.textContent).toContain(zh.ticketDelegatorLabel)
+  expect(document.querySelector('.dt-status-line')?.textContent).toContain('Lead')
+  expect(all('.dt-banner.dt-approval-banner').map(banner => banner.textContent)).toEqual([expect.stringContaining('appr-3')])
+  expect(text()).toContain(zh.a2aDelegationSection)
+  expect(text()).toContain('case-7')
+  expect(text()).toContain('peer-1')
+  expect(text()).toContain('old-2')
+  expect(text()).toContain('/srv/projects/copy')
+  expect(document.querySelector<HTMLAnchorElement>('.dt-approval-banner a')?.getAttribute('href'))
+    .toBe('http://127.0.0.1:36814/workbench?job=job-9')
+  expect(text()).toContain(zh.ticketReviewsSection)
+  expect(text()).toContain('再改一下')
+  expect(text()).toContain(zh['reviewVerdict.changes_requested'])
+})

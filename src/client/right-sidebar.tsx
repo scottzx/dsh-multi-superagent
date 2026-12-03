@@ -2,7 +2,7 @@
 import { useEffect, useId, useMemo, useState } from 'react'
 import type { MemberStatusRow, RosterWorkerRow, SuperagentRow } from '../app/views/teams.ts'
 import { usePoll } from './api.ts'
-import { Dot, Icon } from './controls.tsx'
+import { Dot, Icon, Tag } from './controls.tsx'
 import type { Presence } from './presence.ts'
 import { usePanel } from './provider.tsx'
 import sidebarCss from './right-sidebar.css?raw'
@@ -13,11 +13,21 @@ export interface SidebarTask {
   summary: string
   title?: string
   stage: string
+  /** `ticket` (default) opens a Ticket detail; `team_task` is a team chore with no Ticket behind it. */
+  kind?: 'ticket' | 'team_task'
   executor?: 'dsh' | 'a2a'
   targetId?: string
   jobId?: string
   status?: string
   workbenchUrl?: string
+  /** A governance approval the remote job waits on. */
+  pendingApprovalId?: string
+  /** The latest delivery review verdict on the delegated Ticket. */
+  reviewVerdict?: 'accepted' | 'changes_requested' | 'stopped'
+  /** A2A lineage hints carried by the team mandate. */
+  caseId?: string
+  roleId?: string
+  cwd?: string
   /** Local ticket detail link, when the caller has one. */
   href?: string
   updatedAt?: string
@@ -53,7 +63,10 @@ function workerSidebarTasks(workers: readonly RosterWorkerRow[] | undefined, out
     .map(worker => ({ id: worker.ticketId, summary: worker.summary, title: worker.title, stage: worker.stage,
       executor: worker.executor, ...worker.targetId ? { targetId: worker.targetId } : {},
       ...worker.jobId ? { jobId: worker.jobId } : {}, ...worker.workbenchUrl ? { workbenchUrl: worker.workbenchUrl } : {},
-      updatedAt: worker.updatedAt }))
+      ...worker.pendingApprovalId ? { pendingApprovalId: worker.pendingApprovalId } : {},
+      ...worker.reviewVerdict ? { reviewVerdict: worker.reviewVerdict } : {},
+      ...worker.caseId ? { caseId: worker.caseId } : {}, ...worker.roleId ? { roleId: worker.roleId } : {},
+      ...worker.cwd ? { cwd: worker.cwd } : {}, updatedAt: worker.updatedAt }))
 }
 /** Active delegated tickets for a specialist or group, straight from the host's roster view. */
 export const liveSidebarTasks = (workers: readonly RosterWorkerRow[] | undefined): SidebarTask[] => workerSidebarTasks(workers, false)
@@ -77,6 +90,18 @@ type TabKey = 'tasks' | 'status' | 'memory'
 export function a2aWorkbenchUrl(gatewayUrl: string | undefined, jobId: string | undefined): string | undefined {
   if (!gatewayUrl?.trim() || !jobId?.trim()) return undefined
   return `${gatewayUrl.replace(/\/+$/, '')}/workbench?job=${encodeURIComponent(jobId)}`
+}
+/** Default loopback A2A gateway origin, used for a Workbench link when the host advertises no base URL. */
+const A2A_GATEWAY_ORIGIN = 'http://127.0.0.1:36814'
+/**
+ * A ticket row's Workbench link: the delegation's own URL first, then the host's configured gateway, then the default
+ * loopback A2A gateway. A row without a job id has no usable link.
+ */
+export function ticketWorkbenchUrl(delegation: { workbenchUrl?: string; jobId?: string } | undefined,
+  gatewayUrl?: string): string | undefined {
+  if (!delegation) return undefined
+  return delegation.workbenchUrl ?? a2aWorkbenchUrl(gatewayUrl ?? configuredGateway(), delegation.jobId)
+    ?? a2aWorkbenchUrl(A2A_GATEWAY_ORIGIN, delegation.jobId)
 }
 
 /** Gateway base advertised by the host deployment, when one was configured. */
@@ -124,14 +149,20 @@ function presenceStatus(t: T, presence: Presence | undefined): { lamp: Lamp; tex
   }
 }
 
-/** Compact ticket rows with a detail action and, for remote work, a workbench link. */
+/** The final path segment, so a long working directory never overflows the 320px rail. */
+function lastSegment(path: string): string {
+  const trimmed = path.replace(/\/+$/, '')
+  return trimmed.split('/').pop() || trimmed
+}
+/** Compact ticket rows with signal badges, a detail action, and, for remote work, a workbench link. */
 function TaskRows({ tasks, onOpenTicket, compact, gatewayUrl }: { tasks: readonly SidebarTask[]; onOpenTicket?: (id: string) => void;
   compact?: boolean; gatewayUrl?: string }) {
   const { t } = usePanel()
   return <ul className={compact ? 'dt-rsb-tasks dt-rsb-tasks-compact' : 'dt-rsb-tasks'}>
     {tasks.map(task => {
       const label = stageLabel(t, task.stage)
-      const workbench = task.workbenchUrl || a2aWorkbenchUrl(gatewayUrl ?? configuredGateway(), task.jobId)
+      const workbench = ticketWorkbenchUrl(task, gatewayUrl)
+      const verdictTone = task.reviewVerdict === 'accepted' ? 'success' : task.reviewVerdict === 'stopped' ? 'danger' : 'warning'
       return <li key={task.id} className="dt-rsb-task" data-stage={task.stage}>
         <div className="dt-rsb-task-top">
           <Dot state={stageLamp(task.stage)} label={label} />
@@ -141,33 +172,68 @@ function TaskRows({ tasks, onOpenTicket, compact, gatewayUrl }: { tasks: readonl
           <span className="dt-rsb-stage">{label}</span>
           {task.status ? <span className="dt-rsb-meta-item">{task.status}</span> : null}
           {task.executor === 'a2a' ? <span className="dt-rsb-meta-item">{t('a2aDelegationLabel')}</span> : null}
+          {task.pendingApprovalId ? <span className="dt-rsb-meta-item">
+            <Tag tone="warning" title={task.pendingApprovalId}>{t('sidebarPendingApproval')}</Tag>
+          </span> : null}
+          {task.reviewVerdict ? <span className="dt-rsb-meta-item">
+            <Tag tone={verdictTone}>{t(`reviewVerdict.${task.reviewVerdict}`)}</Tag>
+          </span> : null}
           {task.targetId ? <span className="dt-rsb-meta-item">
             <span className="dt-rsb-meta-label">{t('sidebarTarget')}</span><span className="dt-rsb-meta-value" title={task.targetId}>{task.targetId}</span>
           </span> : null}
           {task.jobId ? <span className="dt-rsb-meta-item">
             <span className="dt-rsb-meta-label">{t('sidebarJob')}</span><span className="dt-rsb-meta-value" title={task.jobId}>{task.jobId}</span>
           </span> : null}
+          {task.roleId ? <span className="dt-rsb-meta-item">
+            <span className="dt-rsb-meta-label">{t('sidebarRole')}</span><span className="dt-rsb-meta-value" title={task.roleId}>{task.roleId}</span>
+          </span> : null}
+          {task.caseId ? <span className="dt-rsb-meta-item">
+            <span className="dt-rsb-meta-label">{t('sidebarCase')}</span><span className="dt-rsb-meta-value" title={task.caseId}>{task.caseId}</span>
+          </span> : null}
+          {task.cwd ? <span className="dt-rsb-meta-item">
+            <span className="dt-rsb-meta-label">{t('sidebarCwd')}</span><span className="dt-rsb-meta-value" title={task.cwd}>{lastSegment(task.cwd)}</span>
+          </span> : null}
         </div>
         <div className="dt-rsb-task-actions">
           {workbench ? <a className="dt-rsb-action" href={workbench} target="_blank" rel="noopener noreferrer"
             title={t('a2aOpenWorkbench')}>{t('a2aOpenWorkbench')}</a>
             : task.executor === 'a2a' ? <span className="dt-rsb-unavailable">{t('a2aTaskLinkUnavailable')}</span> : null}
-          {onOpenTicket ? <button type="button" className="dt-rsb-action" onClick={() => onOpenTicket(task.id)}>
+          {task.kind !== 'team_task' && (onOpenTicket ? <button type="button" className="dt-rsb-action" onClick={() => onOpenTicket(task.id)}>
             {t('sidebarOpenTicket')}
-          </button> : task.href ? <a className="dt-rsb-action" href={task.href}>{t('sidebarOpenTicket')}</a> : null}
+          </button> : task.href ? <a className="dt-rsb-action" href={task.href}>{t('sidebarOpenTicket')}</a> : null)}
         </div>
       </li>
     })}
   </ul>
 }
 
-function TasksPanel({ tasks, onOpenTicket, gatewayUrl }: { tasks?: SidebarTask[]; onOpenTicket?: (id: string) => void; gatewayUrl?: string }) {
-  const { t } = usePanel()
+type TaskFilter = 'all' | 'pending' | 'active'
+/** Which filter bucket a stage falls into: awaiting a person, actively executing, or neither. */
+function taskBucket(stage: string): TaskFilter | 'other' {
+  if (['answer', 'review', 'blocked', 'delivery', 'queued'].includes(stage)) return 'pending'
+  if (stage === 'working') return 'active'
+  return 'other'
+}
+function TasksPanel({ tasks, mode, onOpenTicket, gatewayUrl }: { tasks?: SidebarTask[]; mode: ConversationSidebarMode;
+  onOpenTicket?: (id: string) => void; gatewayUrl?: string }) {
+  const { t, navigate } = usePanel()
+  const [filter, setFilter] = useState<TaskFilter>('all')
   if (!tasks?.length) return <div className="dt-rsb-empty-block">
     <p className="dt-rsb-empty">{t('sidebarTasksEmpty')}</p>
     <p className="dt-rsb-hint">{t('sidebarTasksHint')}</p>
   </div>
-  return <TaskRows tasks={tasks} onOpenTicket={onOpenTicket} gatewayUrl={gatewayUrl} />
+  const shown = filter === 'all' ? tasks : tasks.filter(task => taskBucket(task.stage) === filter)
+  return <div className="dt-rsb-tasks-wrap">
+    {tasks.length > 1 && <div className="dt-rsb-filter" role="group" aria-label={t('sidebarFilterLabel')}>
+      {(['all', 'pending', 'active'] as const).map(key => <button key={key} type="button" className="dt-rsb-filter-btn"
+        aria-pressed={filter === key} data-active={filter === key ? 'true' : undefined}
+        onClick={() => setFilter(key)}>{t(`sidebarFilter.${key}`)}</button>)}
+    </div>}
+    {shown.length ? <TaskRows tasks={shown} onOpenTicket={onOpenTicket} gatewayUrl={gatewayUrl} />
+      : <p className="dt-rsb-empty">{t('sidebarFilterEmpty')}</p>}
+    {mode.kind === 'specialist' && <button type="button" className="dt-rsb-open-all"
+      onClick={() => navigate({ page: 'execution', query: { superagent: mode.member.id } })}>{t('sidebarOpenAllTickets')}</button>}
+  </div>
 }
 
 function GroupStatus({ mode, onOpenDirect, onOpenManage, onOpenGroupChat }: {
@@ -342,7 +408,7 @@ export function ConversationRightSidebar({ mode, open, onToggle, onClose, onOpen
         </div>
         <div role="tabpanel" id={`${uid}-panel-${tab}`} aria-labelledby={`${uid}-tab-${tab}`}
           className="dt-rsb-panel" tabIndex={0}>
-          {tab === 'tasks' ? <TasksPanel tasks={tasks} onOpenTicket={onOpenTicket} gatewayUrl={gatewayUrl} />
+          {tab === 'tasks' ? <TasksPanel tasks={tasks} mode={mode} onOpenTicket={onOpenTicket} gatewayUrl={gatewayUrl} />
             : tab === 'status' ? mode.kind === 'group'
               ? <GroupStatus mode={mode} onOpenDirect={onOpenDirect} onOpenManage={onOpenManage} onOpenGroupChat={onOpenGroupChat} />
               : <SpecialistStatus mode={mode} onOpenDirect={onOpenDirect} />

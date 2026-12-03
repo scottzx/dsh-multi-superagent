@@ -246,6 +246,7 @@ const ticketDetail = (): TicketPageView => ({
   inputs: [{ id: 'i1', kind: 'trigger', triggerId: 'e2', at: '2026-09-22T00:03:00Z', delivered: false,
     trigger: { id: 'e2', actor: actor('feishu', MEMBER), human: true, preview: '顺便改标题', thread: 'feishu:oc_1:om_root' } },
   { id: 'i2', kind: 'policy-changed', at: '2026-09-22T00:04:00Z', delivered: true, from: 'aaaaaaaaaaaaaaaa', to: 'bbbbbbbbbbbbbbbb' }],
+  reviews: [],
 })
 function threadPage(key: string, { before, around }: { before?: string; around?: string }): ThreadPageView | undefined {
   if (key !== threadSummary().key) return undefined
@@ -358,8 +359,12 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
       .filter(row => !since || row.at >= since)
     return page(rows)
   } },
-  'GET tickets': { query: ['state', 'offset', 'limit'], answer: ({ query }) => page(server.tickets[query.state === 'ended' ? 'ended'
-    : 'open']) },
+  'GET tickets': { query: ['state', 'offset', 'limit', 'superagent', 'executor'], answer: ({ query }) => {
+    let rows = server.tickets[query.state === 'ended' ? 'ended' : 'open']
+    if (query.superagent) rows = rows.filter(row => row.delegator?.id === query.superagent)
+    if (query.executor) rows = rows.filter(row => (row.delegation?.executor ?? 'dsh') === query.executor)
+    return page(rows)
+  } },
   'GET tickets/:id': { answer: ({ params }) => server.ticketDetails[params.id] ?? refuse(404, 'Ticket not found') },
   'POST tickets/:id/retry': { answer: ({ params }) => {
     const ticket = ticketOf(params.id)

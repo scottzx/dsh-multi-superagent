@@ -509,10 +509,10 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
   const standing = team.id === ALL_HANDS_ID
   const observer = !!team.observerOnly
   const sidebarTasks: SidebarTask[] = data.tasks.map(task => ({ id: task.id, summary: task.text, title: task.text,
-    stage: task.state, updatedAt: task.updatedAt ?? task.createdAt }))
+    stage: task.state, kind: 'team_task' as const, updatedAt: task.updatedAt ?? task.createdAt }))
   const sidebarOutcomes: SidebarTask[] = data.tasks.filter(task => task.state === 'done' || task.state === 'failed')
     .map(task => ({ id: task.id, summary: task.report || task.reason || task.text, title: task.text,
-      stage: task.state, updatedAt: task.updatedAt ?? task.createdAt }))
+      stage: task.state, kind: 'team_task' as const, updatedAt: task.updatedAt ?? task.createdAt }))
   // Group tasks come from the team view; member delegations and their A2A target/job/Workbench facts come from the live roster.
   const rosterRows = directory.data?.superagents ?? state?.superagents ?? []
   const memberWorkers = bots.flatMap(member => rosterRows.find(row => row.id === member.id)?.workers ?? [])

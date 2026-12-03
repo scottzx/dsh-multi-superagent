@@ -20,7 +20,8 @@ import { Roster } from './roster.tsx'
 import { useAction, usePanel, usePanelData, PanelProvider } from './provider.tsx'
 import { usePoll } from './api.ts'
 import { ConversationRightSidebar, liveSidebarOutcomes, liveSidebarTasks, sidebarStyles } from './right-sidebar.tsx'
-import { GROUP_OPEN, currentGroupChat, requestGroupChat } from './route.ts'
+import { GROUP_OPEN, currentGroupChat, requestGroupChat, requestRoute, type Route } from './route.ts'
+import { usePresence, type Presence } from './presence.ts'
 import rosterStyles from './roster.css?raw'
 import type { T } from './text.ts'
 
@@ -53,6 +54,38 @@ function useOpenSession(ctx: ClientContext, t: T) {
       throw error
     }
   }, [ctx, t])
+}
+
+/** Navigate the management panel from another slot: remember the route and make sure the panel is shown. */
+function usePanelNavigate(ctx: ClientContext) {
+  return useCallback((route: Route) => { requestRoute(route); selectPanel(ctx, PANEL_ID) }, [ctx])
+}
+
+const REQUESTS = new Set(['approval', 'plan-review', 'question'])
+/** Re-render when a host store changes, which is what keeps a presence lamp live without polling. */
+function useTick(source: { subscribe(listener: () => void): () => void } | undefined): void {
+  const [, bump] = useState(0)
+  useEffect(() => typeof source?.subscribe === 'function' ? source.subscribe(() => bump(value => value + 1)) : undefined, [source])
+}
+function sessionRowOf(sessions: Pick<ISessions, 'list'> | undefined, id: string) {
+  return sessions ? sessions.list.getSnapshot().byId[id as SessionId] as { running?: boolean; retainedBy?: { mainView?: number } } | undefined
+    : undefined
+}
+function sessionRequested(status: StatusSource | undefined, id: string): boolean {
+  const kind = status?.getSnapshot().get(id)?.pendingInteraction?.kind
+  return kind !== undefined && REQUESTS.has(kind)
+}
+/** Real-time presence of one `superagent-<id>` Session, degrading to `idle` when the host gives no Session source. */
+function useSessionPresence(sessions: Pick<ISessions, 'list'> | undefined, status: StatusSource | undefined,
+  id: string | undefined): Presence {
+  useTick(sessions?.list)
+  useTick(status)
+  const sessionId = id ? `superagent-${id}` : ''
+  const row = sessionId ? sessionRowOf(sessions, sessionId) : undefined
+  const entries = sessionId ? [{ id: sessionId, request: sessionRequested(status, sessionId), running: row?.running === true,
+    open: (row?.retainedBy?.mainView ?? 0) > 0 }] : []
+  const presence = usePresence(entries)
+  return sessionId ? presence[sessionId] ?? 'idle' : 'idle'
 }
 
 function useSelectedGroup(): string | undefined {
@@ -88,24 +121,35 @@ function specialistIdFromSession(id: string | undefined): string | undefined {
   const value = id!.replace(/^superagent-|^orchestrator-/, '')
   return value && !value.startsWith('companion-') ? value : undefined
 }
-function SessionInspectorBody({ sessionId }: { sessionId?: string }) {
+function SessionInspectorBody({ sessionId, sessions, status }: { sessionId?: string
+  sessions?: Pick<ISessions, 'list'>; status?: StatusSource }) {
   const { t, call, navigate } = usePanel()
   const { state } = usePanelData()
   const id = specialistIdFromSession(sessionId)
+  const presence = useSessionPresence(sessions, status, id)
   const roster = usePoll(() => id ? call('GET superagents') : Promise.resolve(undefined), [id])
   const member = id ? (roster.data?.superagents ?? state?.superagents ?? []).find(item => item.id === id) : undefined
   if (!id || !member) return null
   return <div className="dt-session-inspector">
     <style>{sidebarStyles}</style>
-    <ConversationRightSidebar mode={{ kind: 'specialist', member, presence: 'idle',
+    <ConversationRightSidebar mode={{ kind: 'specialist', member, presence,
       tasks: liveSidebarTasks(member.workers), outcomes: liveSidebarOutcomes(member.workers) }}
       gatewayUrl={state?.a2aWorkbenchUrl}
       onOpenTicket={ticketId => navigate({ page: 'execution', id: ticketId })} />
   </div>
 }
+/** The inspector bound to the live host: real panel navigation, Session opening and presence for a mounted session. */
+function BoundSessionInspector({ t, sessionId, ctx }: { t: T; sessionId?: string; ctx: ClientContext }) {
+  const navigate = usePanelNavigate(ctx)
+  const openSession = useOpenSession(ctx, t)
+  return <PanelProvider t={t} navigate={navigate} openSession={openSession}>
+    <SessionInspectorBody sessionId={sessionId} sessions={ctx.sessions} status={sessionStatus(ctx)} />
+  </PanelProvider>
+}
 /** Optional right-column body for a superagent Session, used when DSH leaves `rightbar.session` unowned. */
-export function SuperagentSessionInspector({ t, sessionId }: { t: T; sessionId?: string }) {
-  return <PanelProvider t={t}><SessionInspectorBody sessionId={sessionId} /></PanelProvider>
+export function SuperagentSessionInspector({ t, sessionId, ctx }: { t: T; sessionId?: string; ctx?: ClientContext }) {
+  return ctx ? <BoundSessionInspector t={t} sessionId={sessionId} ctx={ctx} />
+    : <PanelProvider t={t}><SessionInspectorBody sessionId={sessionId} /></PanelProvider>
 }
 /** Tab actions DSH's right sidebar gives every guide body; guarded so a host without them degrades cleanly. */
 type GuideTabActions = { openTab?: (kind: string, options?: { replaceTab?: boolean; params?: unknown }) => void }
@@ -120,6 +164,7 @@ type GetGuideEntries = () => readonly NativeGuideEntry[] | undefined
 export interface GuideInspectorProps {
   t?: T
   sessionId?: string
+  ctx?: ClientContext
   useTabInfo?: UseGuideTabInfo
   tabInfo?: GuideTabInfo
   getGuideEntries?: GetGuideEntries
@@ -144,11 +189,11 @@ function GuideQuickButtons({ openTab, t, compact, getGuideEntries }: { openTab?:
   </>
 }
 /** Guide body without a hook: called with either the slot-injected `tabInfo` or the framework-bound hook's result. */
-function GuideInspectorBody({ t, sessionId, tabInfo, getGuideEntries }: Omit<GuideInspectorProps, 'useTabInfo'> & { tabInfo?: GuideTabInfo }) {
+function GuideInspectorBody({ t, sessionId, ctx, tabInfo, getGuideEntries }: Omit<GuideInspectorProps, 'useTabInfo'> & { tabInfo?: GuideTabInfo }) {
   const text = t ?? fallbackT
   const openTab = tabInfo?.tab?.actions?.openTab
   if (isSuperagentSessionId(sessionId)) return <div className="dt-si-root">
-    <div className="dt-si-body"><SuperagentSessionInspector t={text} sessionId={sessionId} /></div>
+    <div className="dt-si-body"><SuperagentSessionInspector t={text} sessionId={sessionId} ctx={ctx} /></div>
     {openTab ? <div className="dt-si-quickbar">
       <span className="dt-si-quickbar-label">{text('sidebarQuickTitle')}</span>
       <GuideQuickButtons openTab={openTab} t={text} compact getGuideEntries={getGuideEntries} />
@@ -169,7 +214,7 @@ function GuideInspectorWithTab({ useTabInfo, ...rest }: GuideInspectorProps & { 
 export function GuideInspector(props: GuideInspectorProps): ReactNode {
   return typeof props.useTabInfo === 'function'
     ? <GuideInspectorWithTab {...props} useTabInfo={props.useTabInfo} />
-    : <GuideInspectorBody t={props.t} sessionId={props.sessionId} tabInfo={props.tabInfo} getGuideEntries={props.getGuideEntries} />
+    : <GuideInspectorBody t={props.t} sessionId={props.sessionId} ctx={props.ctx} tabInfo={props.tabInfo} getGuideEntries={props.getGuideEntries} />
 }
 type GuideComponentProps = GuideInspectorProps & { [key: string]: unknown }
 type SlotAccess = {
@@ -190,10 +235,10 @@ export function registerSessionSidebar(ctx: ClientContext, t: T): () => void {
   if (!slots?.inject || !slots.register) return () => {}
   const getGuideEntries: GetGuideEntries = () => (ctx.get?.('sidebarRightTabs') as GuideTabs | undefined)?.guide?.()
   const disposeRightbar = slots.inject('rightbar.session', () => slots.register!({ name: 'rightbar.session', priority: 1_000_000, locale: NS },
-    (props: GuideComponentProps) => <SuperagentSessionInspector t={t} sessionId={props.sessionId} />))
+    (props: GuideComponentProps) => <SuperagentSessionInspector t={t} sessionId={props.sessionId} ctx={ctx} />))
   const disposeGuide = slots.inject('sidebar.right.tab.guide', () => slots.register!({
     name: 'sidebar.right.tab.guide', locale: NS, select: () => true,
-  }, (props: GuideComponentProps) => <GuideInspector t={t} sessionId={props.sessionId}
+  }, (props: GuideComponentProps) => <GuideInspector t={t} sessionId={props.sessionId} ctx={ctx}
     useTabInfo={props.useTabInfo} tabInfo={props.tabInfo} getGuideEntries={getGuideEntries} />))
   return () => { disposeRightbar(); disposeGuide() }
 }
@@ -212,18 +257,20 @@ function Mounted({ ctx, t }: { ctx: ClientContext; t: T }) {
 /** Mounted dedicated Group Chat panel, completely separate from the settings/management tabs. */
 function MountedGroupChat({ ctx, t }: { ctx: ClientContext; t: T }) {
   const openSession = useOpenSession(ctx, t)
+  const navigate = usePanelNavigate(ctx)
   const groupId = useSelectedGroup()
-  return <PanelProvider t={t} openSession={openSession}>
+  return <PanelProvider t={t} openSession={openSession} navigate={navigate}>
     <GroupChatPage teamId={groupId} onOpenManage={() => selectPanel(ctx, PANEL_ID)} />
   </PanelProvider>
 }
 
 function MountedRoster({ ctx, t, wide }: { ctx: ClientContext; t: T; wide: boolean }) {
   const openSession = useOpenSession(ctx, t)
+  const navigate = usePanelNavigate(ctx)
   const activePanel = useActivePanelId(ctx)
   const groupId = useSelectedGroup()
   return <RosterBoundary>
-    <PanelProvider t={t} openSession={openSession}>
+    <PanelProvider t={t} openSession={openSession} navigate={navigate}>
       <style>{rosterStyles}</style>
       <Roster wide={wide} sessions={ctx.sessions} status={sessionStatus(ctx)}
         activeGroupId={activePanel === GROUP_PANEL_ID ? groupId : undefined}

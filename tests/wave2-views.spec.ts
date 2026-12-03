@@ -9,8 +9,8 @@ import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind } from '../src/sources/github.ts'
 import { feishuLink } from '../src/sources/feishu-channel.ts'
 import { githubLink } from '../src/sources/github-channel.ts'
-import { snapshot, ticketBrief, ticketSummary, type ViewHost } from '../src/app/views/records.ts'
-import { executorLoad, ticketDetail, ticketRow } from '../src/app/views/tickets.ts'
+import { snapshot, ticketBrief, ticketLine, ticketSummary, type ViewHost } from '../src/app/views/records.ts'
+import { executorLoad, ticketDetail, ticketList, ticketRow } from '../src/app/views/tickets.ts'
 import { superagentList } from '../src/app/views/teams.ts'
 import type { ChannelRef, Ticket } from '../src/core/index.ts'
 
@@ -108,4 +108,66 @@ it('roster worker rows carry a brief summary plus the A2A job id and workbench l
   expect(worker).toMatchObject({ ticketId: 'w1', title, summary: '修复登录页在 Safari 上的崩溃', jobId: 'job-7',
     sessionId: 'sess-7', executor: 'a2a', workbenchUrl: 'https://workbench.example/workbench?job=job-7' })
   expect(superagentList(store).superagents[0]!.workers![0]!.workbenchUrl).toBeUndefined()
+})
+
+/** A team delegation whose mandate carries A2A lineage hints and whose assignment mirrors a job. */
+function saveTeamTicket(id: string, title: string, extra: { a2a?: Record<string, unknown>; delegation?: Record<string, unknown>;
+  reviews?: Ticket['reviews']; delegator?: string; executor?: 'dsh' | 'a2a' } = {}): Ticket {
+  const executor = extra.executor ?? 'a2a'
+  store.tickets.save({ id, title, decisionId: '', channels: [], undelivered: [], createdAt: at, updatedAt: at,
+    mandate: { strength: 'explicit' as const, policyVersion: 'v', basis: { via: 'team' as const, team: 'dev', task: 'task-1',
+      lead: { source: 'team', id: 'lead' }, delegator: extra.delegator ?? 'lead', ...extra.a2a ? { a2a: extra.a2a as never } : {} },
+      actor: { source: 'team', id: 'lead' }, scope: '' },
+    origin: { triggerId: '', triggerIds: [] },
+    assignments: [{ id: 'a1', state: 'running' as const, createdAt: at, startedAt: at, executor,
+      ...extra.delegation ? { delegation: extra.delegation as never } : {} }],
+    inputs: [], ...extra.reviews ? { reviews: extra.reviews } : {} })
+  return store.tickets.get(id)!
+}
+
+it('roster worker rows carry A2A lineage, a pending approval and the latest review verdict', () => {
+  store.team.superagents.save({ id: 'lead', name: 'Lead', role: 'specialist', createdAt: '' })
+  saveTeamTicket('w1', '远程任务', { a2a: { targetId: 'legacy:dsh', roleId: 'architect', caseId: 'case-9', cwd: '/srv/case' },
+    delegation: { job_id: 'job-7', target_id: 'legacy:dsh', pending_approval_id: 'appr-1', review_status: 'changes_requested', updated_at: at },
+    reviews: [{ id: 'r1', verdict: 'accepted', at, reviewer: 'lead', note: 'ok' }] })
+  const reviewsFirst = superagentList(store).superagents[0]!.workers!.find(item => item.ticketId === 'w1')!
+  expect(reviewsFirst).toMatchObject({ ticketId: 'w1', pendingApprovalId: 'appr-1', reviewVerdict: 'accepted',
+    caseId: 'case-9', roleId: 'architect', cwd: '/srv/case' })
+  // Without a Coach review the mirror's terminal status is used instead, and cwd falls back to the execution directory.
+  saveTeamTicket('w2', '落回执行目录', { a2a: { roleId: 'architect' },
+    delegation: { job_id: 'job-8', review_status: 'changes_requested', updated_at: at } })
+  store.tickets.save({ ...store.tickets.get('w2')!, execution: { name: 'w2', directory: '/srv/exec-dir', assignment: '' } })
+  const worker = superagentList(store).superagents[0]!.workers!.find(item => item.ticketId === 'w2')!
+  expect(worker).toMatchObject({ reviewVerdict: 'changes_requested', cwd: '/srv/exec-dir' })
+})
+
+it('ticket rows and detail carry the delegator, the review verdict and a newest-first review list', () => {
+  store.team.superagents.save({ id: 'lead', name: 'Lead', role: 'specialist', createdAt: '' })
+  saveTeamTicket('t-rev', '带审阅的工单', { a2a: { targetId: 'legacy:dsh' },
+    delegation: { job_id: 'job-9', review_status: 'accepted', result_revision: 'r2', result_digest: 'd2', updated_at: at },
+    reviews: [{ id: 'r1', verdict: 'changes_requested', at: '2026-09-20T00:00:00.000Z', reviewer: 'lead', note: 'again' }] })
+  const view = snapshot(host())
+  const row = ticketLine(view, store.tickets.get('t-rev')!)
+  expect(row.delegator).toEqual({ id: 'lead', name: 'Lead' })
+  expect(row.reviewVerdict).toBe('changes_requested')
+  const detail = ticketDetail(host(), 't-rev')!
+  // The Coach review (Sep 20) plus the mirror's terminal review the Ticket has not recorded (Sep 23 update), newest first.
+  expect(detail.reviews.map(review => review.verdict)).toEqual(['accepted', 'changes_requested'])
+  expect(detail.reviews[0]).toMatchObject({ verdict: 'accepted', resultRevision: 'r2', resultDigest: 'd2' })
+})
+
+it('ticket list filters by delegator and by executor kind', () => {
+  store.team.superagents.save({ id: 'lead', name: 'Lead', role: 'specialist', createdAt: '' })
+  saveTeamTicket('w-a2a', '远程', { delegation: { job_id: 'job-1', updated_at: at } })
+  saveTeamTicket('w-dsh', '本地', { executor: 'dsh', delegator: 'lead' })
+  saveTicket('t-other', '普通工单')
+  const view = host()
+  expect(ticketList(view, 'open', 0, 10, { superagent: 'lead' }).items.map(item => item.id).sort())
+    .toEqual(['w-a2a', 'w-dsh'])
+  expect(ticketList(view, 'open', 0, 10, { executor: 'a2a' }).items.map(item => item.id).sort())
+    .toEqual(['w-a2a'])
+  expect(ticketList(view, 'open', 0, 10, { executor: 'dsh' }).items.map(item => item.id).sort())
+    .toEqual(['t-other', 'w-dsh'])
+  // Leaving both filters out keeps the old behaviour: every open Ticket.
+  expect(ticketList(view, 'open', 0, 10).items.map(item => item.id).sort()).toEqual(['t-other', 'w-a2a', 'w-dsh'])
 })

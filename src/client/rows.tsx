@@ -4,6 +4,7 @@ import type { DecisionRow, ReviewRow, ThreadFacts, ThreadRow, TicketRow } from '
 import { Icon, Tag } from './controls.tsx'
 import { decisionMark, threadMark, ticketMark } from './marks.ts'
 import { usePanel } from './provider.tsx'
+import { ticketWorkbenchUrl } from './right-sidebar.tsx'
 import { actorName, localized, readableMarkers, reasonDetail, reasonLabel, valueLabel } from './text.ts'
 import { ActionLink, ConfirmButton, LabelValue, SessionButton, StageMark, When } from './widgets.tsx'
 
@@ -17,7 +18,9 @@ export function TicketLine({ ticket, question, onChanged, context }: {
   // Known host/gateway errors become a concise localized phrase plus an actionable hint; the raw text stays behind a disclosure.
   const localizedError = note?.error ? reasonDetail(t, note.text) : undefined
   const answer = ticket.reply && ticket.stage === 'person' && ticket.action === 'answer' ? ticket.reply : undefined
-  const delegated = !!ticket.delegation?.jobId
+  const delegated = !!ticket.delegation
+  const workbench = ticketWorkbenchUrl(ticket.delegation)
+  const verdictTone = ticket.reviewVerdict === 'accepted' ? 'success' : ticket.reviewVerdict === 'stopped' ? 'danger' : 'warning'
   return <li className={question ? 'dt-row dt-link dt-ticket dt-ticket-action-card' : 'dt-row dt-link dt-ticket'}
     data-state={question ? status.dot : undefined}>
     <div className="dt-ticket-stage"><StageMark state={status.dot} icon={status.icon} label={status.label} /></div>
@@ -25,9 +28,13 @@ export function TicketLine({ ticket, question, onChanged, context }: {
       <div className="dt-row-title"><button type="button" className="dt-open" title={ticket.title}
         onClick={() => navigate({ page: 'execution', id: ticket.id })}>{ticket.summary || ticket.title}</button></div>
       <div className="dt-row-meta dt-ticket-meta">
-        {question && delegated && <Tag tone="info" title={ticket.delegation?.jobId}>{t('a2aDelegationLabel')}</Tag>}
-        {question && delegated && ticket.delegation?.targetId && <span className="dt-lv"><span className="dt-lv-label">
+        {ticket.delegator && <Tag tone="info" title={ticket.delegator.id}>{t('ticketDelegator', { name: ticket.delegator.name })}</Tag>}
+        {delegated && <Tag tone="info" title={ticket.delegation?.jobId}>{t('a2aDelegationLabel')}</Tag>}
+        {delegated && ticket.delegation?.targetId && <span className="dt-lv"><span className="dt-lv-label">
           {t('sidebarTarget')} </span><span className="dt-lv-value">{ticket.delegation.targetId}</span></span>}
+        {delegated && ticket.delegation?.pendingApprovalId && <Tag tone="warning" title={ticket.delegation.pendingApprovalId}>
+          {t('ticketPendingApproval')}</Tag>}
+        {ticket.reviewVerdict && <Tag tone={verdictTone}>{t(`reviewVerdict.${ticket.reviewVerdict}`)}</Tag>}
         {ticket.threads.map(thread => <ThreadChip key={thread.key} thread={thread} />)}
         {context && <ContextTag />}
         {ticket.undelivered > 0 && <LabelValue label={t('ticketUndeliveredLabel')} value={<span className="dt-count-badge">{ticket.undelivered}</span>} />}
@@ -46,13 +53,12 @@ export function TicketLine({ ticket, question, onChanged, context }: {
             message={t('retryConfirm', { title: ticket.title })}
             onConfirm={() => after(call('POST tickets/:id/retry', { id: ticket.id }))} />}
           {ticket.actions.retry && ticket.sessionId && <SessionButton variant="outline" sessionId={ticket.sessionId} />}
-          {ticket.actions.retry && !ticket.sessionId && delegated && ticket.delegation?.workbenchUrl
-            && <a className="dt-action-link" href={ticket.delegation.workbenchUrl} target="_blank" rel="noopener noreferrer"
-              title={t('a2aOpenWorkbench')}><Icon name="external" size={12} />{t('a2aOpenWorkbench')}</a>}
           {ticket.actions.stop && <ConfirmButton variant="outline" icon="stop" label={t('stop')} title={t('stopConfirmTitle')}
             message={t('stopConfirm', { title: ticket.title })}
             onConfirm={() => after(call('POST tickets/:id/stop', { id: ticket.id }))} />}
         </>}
+        {delegated && workbench && <a className="dt-action-link" href={workbench} target="_blank" rel="noopener noreferrer"
+          title={t('a2aOpenWorkbench')}><Icon name="external" size={12} />{t('a2aOpenWorkbench')}</a>}
         <button type="button" className="dt-textlink" onClick={() => navigate({ page: 'execution', id: ticket.id })}>
           <Icon name="chevron-right" size={12} />{t('details')}</button>
       </div>

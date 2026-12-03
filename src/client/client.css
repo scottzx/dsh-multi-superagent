@@ -45,6 +45,8 @@ body:not([data-ds-dark-theme]) .dt-page, body:not([data-ds-dark-theme]) .dt-embe
 .dt-error { margin: 0; font-size: var(--dt-text-md); line-height: 20px; color: var(--dt-danger, var(--dsw-alias-state-error-primary)); }
 .dt-banner { margin: 0; padding: 8px 12px; border-radius: 10px; font-size: 13px; line-height: 20px; background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 10%, transparent); overflow-wrap: anywhere; }
 .dt-banner.dt-danger { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent); }
+.dt-approval-banner { border-left: 3px solid var(--dsw-alias-state-warn-primary, #c47b12); }
+.dt-exec-owners, .dt-exec-executor { margin-top: -4px; }
 .dt-list { list-style: none; margin: 0 -8px; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .dt-row { position: relative; min-width: 0; border-radius: 12px; padding: 10px 8px; display: flex; flex-wrap: wrap; gap: 4px 12px; align-items: flex-start; }
 .dt-row.dt-link:hover { background: var(--dsw-alias-interactive-bg-hover); }
