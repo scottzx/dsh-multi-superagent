@@ -169,7 +169,7 @@ function SpecialistsSection({ members, onReload }: { members: SuperagentRow[]; o
     await call('POST superagents/:id', { id: member.id, body: { disabled: !member.disabled } })
   }, { reload: async () => { onReload() } })
   const openMember = (member: SuperagentRow) => {
-    void openSession(`superagent-${member.id}`).catch((error: unknown) => {
+    void openSession(member.sessionId || `superagent-${member.id}`).catch((error: unknown) => {
       notify(error instanceof SessionNavigationError ? t('rosterOpenFailed') : errorText(error))
     })
   }

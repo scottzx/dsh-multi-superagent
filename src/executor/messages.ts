@@ -3,9 +3,9 @@
  * and the historical `worker-<ticketId>` Session name that tickets executed before the A2A cutover still display.
  */
 import { key, threadKey } from '../core/index.ts'
-import type { Mandate, PolicyEffect, Ticket, TicketInput, Trigger } from '../core/index.ts'
+import type { Mandate, PolicyEffect, Superagent, Ticket, TicketInput, Trigger } from '../core/index.ts'
 import type { Store } from '../app/store.ts'
-import { superagentSessionId } from './superagent.ts'
+import { resolveSuperagentSessionId } from './superagent.ts'
 
 /**
  * Returns the worker session ID (`worker-<ticketId>`) that a ticket executed in before the A2A cutover.
@@ -13,13 +13,16 @@ import { superagentSessionId } from './superagent.ts'
  */
 export const workerSessionId = (ticketId: string): string => `worker-${ticketId}`
 /**
- * The Session a ticket was delegated from in the local-executor era: the delegating specialist for a team Ticket, otherwise
- * the main Session. It is what an A2A job's `originSessionId` is, so the remote job reports back to the same origin.
+ * The Session a ticket was delegated from: the delegating specialist for a team Ticket, otherwise the main Session. It is
+ * what an A2A job's `originSessionId` is, so the remote job reports back to the same origin. A specialist that addresses a
+ * custom Session, such as one promoted from an ordinary Session, is found through `superagent`, so the report reaches the
+ * conversation it actually runs in.
  */
-export function workerParentSessionId(ticket: Ticket, masterId: string): string {
+export function workerParentSessionId(ticket: Ticket, masterId: string, superagent?: (id: string) => Pick<Superagent, 'id' | 'sessionId'> | undefined): string {
   // Tolerate historical or mocked tickets without a mandate: they have no delegating specialist.
   const basis = ticket.mandate?.basis
-  return basis?.via === 'team' && basis.delegator ? superagentSessionId(basis.delegator) : masterId
+  if (basis?.via !== 'team' || !basis.delegator) return masterId
+  return resolveSuperagentSessionId(basis.delegator, superagent?.(basis.delegator))
 }
 /** Looks up a ticket's origin trigger in Store. */
 export const sourceTrigger = (host: { store: Pick<Store, 'triggers'> }, ticket: Ticket): Trigger | undefined =>

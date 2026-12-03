@@ -51,8 +51,9 @@ export const threadSummary = (fields: Partial<ThreadRow> = {}): ThreadRow => ({
 })
 /** A team summary for the panel's team tab. */
 export const TEAM_SUMMARY = { id: 'team1', name: '文案团队', kind: 'group' as const, leadId: 'lead',
-  members: [{ id: 'lead', name: 'Lead', role: 'specialist' }, { id: 'writer', name: 'Writer', role: 'specialist', directory: '/Users/scott/projects/copy' },
-    { id: 'a', name: 'Researcher', role: 'specialist' }],
+  members: [{ id: 'lead', name: 'Lead', role: 'specialist', sessionId: 'superagent-lead' },
+    { id: 'writer', name: 'Writer', role: 'specialist', sessionId: 'superagent-writer', directory: '/Users/scott/projects/copy' },
+    { id: 'a', name: 'Researcher', role: 'specialist', sessionId: 'superagent-a' }],
   counts: { proposed: 1, waiting: 1, working: 1, done: 0, failed: 0 } }
 /** The team list the panel's team tab reads. */
 export const teamListView = (): ApiResponse<'GET teams'> => ({ teams: [TEAM_SUMMARY] })
@@ -130,6 +131,8 @@ export interface PanelServer {
   down: boolean
   /** Count of responses not yet consumed by the client. */
   pending: number
+  /** Every `POST superagents/promote` body the panel sent, with the Session the fake host minted for it. */
+  promoted: (Record<string, unknown> & { id: string; sessionId: string })[]
   form?: ConfigForm<Record<string, unknown>> | undefined
   opened: string[]
   dropped: DroppedReply[]
@@ -274,7 +277,7 @@ function initial(): PanelServer {
     en: 'Feishu message' } }
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
-    health: {}, down: false, pending: 0, opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [], profiles: {},
+    health: {}, down: false, pending: 0, promoted: [], opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [], profiles: {},
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repository: 'acme/widgets', agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
         name: 'Widgets Bot' } } },
@@ -410,7 +413,8 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     ? { paused: body.paused } : refuse(404, 'Team not found') },
   'POST teams': { body: true, answer: ({ body }) => {
     const id = `team-${server.teams.teams.length + 1}`
-    const members = body.member_ids.map(memberId => server.superagents.superagents.find(row => row.id === memberId) ?? { id: memberId, name: memberId, role: 'specialist' })
+    const members = body.member_ids.map(memberId => server.superagents.superagents.find(row => row.id === memberId)
+      ?? { id: memberId, name: memberId, role: 'specialist', sessionId: `superagent-${memberId}` })
     const summary = { id, name: body.name, kind: body.kind ?? 'group', members, ...body.lead_id ? { leadId: body.lead_id } : {},
       counts: { proposed: 0, waiting: 0, working: 0, done: 0, failed: 0 } }
     server.teams = { teams: [...server.teams.teams, summary] }
@@ -450,12 +454,28 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET superagents/:id/skills/:name': { answer: ({ params }) => ({ name: params.name, content: `# ${params.name}` }) },
   'POST superagents': { body: true, answer: ({ body }) => {
     server.superagents = { superagents: [...server.superagents.superagents, { id: body.id, name: body.name, role: 'specialist',
+      sessionId: `superagent-${body.id}`,
       ...body.capabilities ? { capabilities: body.capabilities } : {}, ...body.persona ? { persona: body.persona } : {},
       ...body.directory ? { directory: body.directory } : {}, ...body.repository ? { repository: body.repository } : {},
       ...body.feishuCli ? { feishuCli: body.feishuCli } : {},
       ...body.acpRoleId ? { acpRoleId: body.acpRoleId } : {},
       ...body.companionRoleId ? { companionRoleId: body.companionRoleId, companionSessionId: `superagent-companion-${body.id}` } : {} }] }
     return { id: body.id }
+  } },
+  'POST superagents/promote': { body: true, answer: ({ body }) => {
+    // A fork is a new Session; a bind keeps the source. Either way the roster records it and the panel opens it.
+    const sessionId = body.mode === 'bind' ? body.sourceSessionId : `session-fork-${server.superagents.superagents.length + 1}`
+    const target = body.targetSuperagentId
+      ? server.superagents.superagents.find(row => row.id === body.targetSuperagentId)
+      : undefined
+    if (body.targetSuperagentId && !target) return refuse(404, `Unknown superagent ${body.targetSuperagentId}`)
+    if (!target && !body.id) return refuse(400, 'A promotion needs targetSuperagentId, or id and name for a new superagent')
+    const id = target?.id ?? body.id!
+    server.promoted.push({ ...body, id, sessionId })
+    server.superagents = { superagents: target
+      ? server.superagents.superagents.map(row => row.id === id ? { ...row, sessionId } : row)
+      : [...server.superagents.superagents, { id, name: body.name ?? id, role: 'specialist', sessionId }] }
+    return { id, sessionId, sourceSessionId: body.sourceSessionId, mode: body.mode ?? 'fork' }
   } },
   'POST superagents/:id': { body: true, answer: ({ params, body }) => {
     server.superagents = { superagents: server.superagents.superagents.map(member => {

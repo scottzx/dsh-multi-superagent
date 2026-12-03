@@ -14,14 +14,14 @@ import type {} from '@deepseek-ai/dsh-working-directory'
 import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, legacySuperagentDirectories, reasonText, superagentActive, superagentRoleDirectory, type EngineForSettings, type ReceiveResult, type Superagent, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, key, legacySuperagentDirectories, reasonText, sessionIdOfSuperagent, superagentActive, superagentRoleDirectory, type EngineForSettings, type ReceiveResult, type Superagent, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
-import { SuperagentRunnerImpl, superagentSessionId } from '../executor/superagent.ts'
+import { SuperagentRunnerImpl, resolveSuperagentSessionId } from '../executor/superagent.ts'
 import { A2AExecutor, createLoopbackGateway, type A2AGatewayClient } from '../executor/a2a.ts'
 import { inputMessage, sourceTrigger, triggerMessage, workerParentSessionId } from '../executor/messages.ts'
 import { ticketCard } from './cards.ts'
@@ -54,6 +54,7 @@ import { superagentTools } from './tools/superagent.ts'
 import { companionSessionId, ensureCompanionSession } from './companion.ts'
 import { COACH_GATEWAY_ORIGIN, coachTools, HttpCoachGateway } from './tools/coach.ts'
 import { COACH_GATEWAY_SERVICE_ID, DEFAULT_NODE_MANIFEST_URL } from './tools/gateway-manifest.ts'
+import { promoteSuperagent, type PromoteRequest, type PromoteResult } from './promote.ts'
 
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
@@ -186,7 +187,7 @@ export class Runtime extends Service implements SourceHost {
         gateway: options.a2aGateway ?? createLoopbackGateway({ ...configuredGateway ? { baseUrl: configuredGateway } : {}, signal: () => runtime.lifetime }),
         pollIntervalMs: options.a2aPollIntervalMs ?? 5000,
         paused: () => runtime.paused(), closing: () => runtime.closing(), superagent: id => runtime.engine.superagent(id),
-        originSessionId: ticket => workerParentSessionId(ticket, runtime.masterId),
+        originSessionId: ticket => workerParentSessionId(ticket, runtime.masterId, id => runtime.store.team.superagents.get(id)),
         relay: (ticketId, text) => sessions.relay(ticketId, text),
         formatInput: (ticket, inputId) => runtime.formatInput(ticket, inputId),
         ...defaultTargetId ? { defaultTargetId } : {} })
@@ -304,7 +305,7 @@ export class Runtime extends Service implements SourceHost {
     this.profiles.read(superagent)
     if (!this.configured() || this.closing()) return
     const workspace = superagentRoleDirectory(superagent, this.machine.stateDir)
-    const sid = superagentSessionId(superagent.id)
+    const sid = sessionIdOfSuperagent(superagent)
     await this.sessions.ensure(sid, workspace, superagent.name, 'superagent')
     const host = process.env.DSH_A2A_SESSION_HOST?.trim()
     if (!host || !this.coachGateway.sessionBind || this.boundSessions.has(sid)) return
@@ -315,6 +316,14 @@ export class Runtime extends Service implements SourceHost {
       // The Session is already open. A bind failure must not undo it or stop startup.
       this.ctx.logger.warn('dsh-superagent could not bind superagent session %s: %s', sid, String(error))
     }
+  }
+  /**
+   * Promote an ordinary Session into a business superagent: fork it (the default) or bind it, record the Session on the
+   * superagent, and decorate it as a standard one. Validation runs before the fork, so a refused request creates nothing.
+   */
+  promote(request: PromoteRequest): Promise<PromoteResult> {
+    return promoteSuperagent({ context: this.ctx, store: this.store, engine: this.engine, machine: this.machine, masterId: this.masterId,
+      ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent) }, request)
   }
   /** Open the specialist's companion Session when one was configured. It is not added to the team. */
   async ensureCompanionSession(superagent: Superagent): Promise<void> {
@@ -385,6 +394,7 @@ export class Runtime extends Service implements SourceHost {
       checkSetup: () => { setup.check() }, restart: () => { setup.restart() }, requestPass: () => { passes.request() },
       ensureSuperagentSession: superagent => runtime.ensureSuperagentSession(superagent),
       ensureCompanionSession: superagent => runtime.ensureCompanionSession(superagent),
+      promote: request => runtime.promote(request),
       delivery: runtime.delivery,
       models: () => this.ctx.sessionController.modelCatalog() }
   }
@@ -394,7 +404,8 @@ export class Runtime extends Service implements SourceHost {
     this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
     try {
       this.assessor.stop()
-      const superagentIds = this.store.team.teams.list().flatMap(team => this.store.team.tasks.list(team.id).map(task => superagentSessionId(task.assigneeId)))
+      const superagentIds = this.store.team.teams.list().flatMap(team => this.store.team.tasks.list(team.id)
+        .map(task => resolveSuperagentSessionId(task.assigneeId, this.store.team.superagents.get(task.assigneeId))))
       const companionIds = this.store.team.superagents.list().flatMap(superagent => superagent.companionRoleId ? [companionSessionId(superagent.id)] : [])
       const ids = [this.masterId, ...superagentIds, ...companionIds]
       const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)

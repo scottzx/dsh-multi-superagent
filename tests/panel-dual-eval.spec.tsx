@@ -181,10 +181,10 @@ it('shows the Business Lead routing badge and the group-jump button on a Decisio
 
 it('offers only active specialists in the rule routing dropdown and persists the chosen Business Lead', async () => {
   server.superagents = { superagents: [
-    { id: 'me', name: 'You', role: 'human' },
-    { id: 'lead', name: 'Lead', role: 'specialist' },
-    { id: 'writer', name: 'Writer', role: 'specialist' },
-    { id: 'retired', name: 'Retired', role: 'specialist', disabled: { at: '2026-09-01T00:00:00Z', by: 'panel' } },
+    { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+    { id: 'lead', name: 'Lead', role: 'specialist', sessionId: 'superagent-lead' },
+    { id: 'writer', name: 'Writer', role: 'specialist', sessionId: 'superagent-writer' },
+    { id: 'retired', name: 'Retired', role: 'specialist', sessionId: 'superagent-retired', disabled: { at: '2026-09-01T00:00:00Z', by: 'panel' } },
   ] }
   await mount()
   await click(tab(zh['tab.settings']))
@@ -205,10 +205,10 @@ it('offers only active specialists in the rule routing dropdown and persists the
 
 it('shows an explicit unavailable option for a rule bound to a stale or disabled Business Lead', async () => {
   server.superagents = { superagents: [
-    { id: 'me', name: 'You', role: 'human' },
-    { id: 'lead', name: 'Lead', role: 'specialist' },
-    { id: 'writer', name: 'Writer', role: 'specialist' },
-    { id: 'retired', name: 'Retired', role: 'specialist', disabled: { at: '2026-09-01T00:00:00Z', by: 'panel' } },
+    { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+    { id: 'lead', name: 'Lead', role: 'specialist', sessionId: 'superagent-lead' },
+    { id: 'writer', name: 'Writer', role: 'specialist', sessionId: 'superagent-writer' },
+    { id: 'retired', name: 'Retired', role: 'specialist', sessionId: 'superagent-retired', disabled: { at: '2026-09-01T00:00:00Z', by: 'panel' } },
   ] }
   server.settings.policy.rules[0]!.targetSuperagentId = 'ghost'
   server.settings.policy.rules.push({ id: 'extra', name: 'Extra', enabled: true, instruction: 'Fix the footer.', targetSuperagentId: 'retired' })

@@ -254,7 +254,7 @@ export interface A2AExecutorHost {
   paused(): boolean
   closing(): boolean
   superagent(id: string): Pick<Superagent, 'acpRoleId' | 'directory'> | undefined
-  /** `superagent-${delegator}`, or the deployment's main Session id when the ticket has no delegator. */
+  /** The delegator's Session id (its own `sessionId`, or `superagent-<id>`), or the main Session's when it has no delegator. */
   originSessionId(ticket: Ticket): string
   /**
    * Steers a Report to the main Session, which is what a person talks to. A team Ticket reports inside its team instead, so

@@ -235,7 +235,7 @@ A resident superagent reads no local `work`, subscription or reply instructions:
 
 ### Sessions
 
-`Sessions` (`src/app/sessions.ts`) manages the three DeepSeek Harness Session roles the plugin owns: the orchestrator (Bob), each resident specialist, and each specialist's companion. `ensure` creates a Session with its role's model. `install` follows agent events and registers prompts, skills and tools for managed Sessions.
+`Sessions` (`src/app/sessions.ts`) manages the three DeepSeek Harness Session roles the plugin owns: the orchestrator (Bob), each resident specialist, and each specialist's companion. `ensure` creates a Session with its role's model. `install` follows agent events and registers prompts, skills and tools for managed Sessions. A specialist addresses its own `Superagent.sessionId` when one was set, such as after a promotion from an ordinary Session, and `superagent-<id>` otherwise; every lookup (`superagentOf`, the `agent-preset/selected` listener, `recoveryRole`, the runner, delivery, the A2A origin and the roster) goes through `sessionIdOfSuperagent` or `findSuperagentBySession` rather than reading a prefix.
 
 `prompt` delivers once per request id. `relay` and `notify` enqueue main-Session messages handled by the `relay` and `notice` effects. `src/app/notices.ts` defines their content; `delivery` checks whether a message arrived.
 
@@ -340,6 +340,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/missing-tool-recovery.ts` | `MissingToolRecovery`: bounded corrections (at most two consecutive) when a gateway replaces a missing tool call with its plain-text stop |
 | `src/app/companion.ts` | Companion session ids, the built-in `{who}` companion prompt template, and the standing norms Session for a specialist that set `companionRoleId`; it is not a superagent and it is not in all-hands |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
+| `src/app/promote.ts` | `promoteSuperagent`: forks an ordinary Session (or binds it) into a business superagent — every check that can fail runs before the fork, then the Session is recorded and decorated |
 | `src/app/retry-health.ts` | `RetryHealth`: which Sessions wait on a model budget retry, for the `models` health entry |
 | `src/app/role-models.ts` | Resolves the Eval and Executor models, and seeds a new Session with its role's model |
 | `src/app/assessment.ts` | The MasterAssessor, the assessment schema and the window `orchestrator_eval` answers |
@@ -457,6 +458,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/memory-tools.spec.ts` | The cross-store memory search tools: Bob and a specialist may call them, and a specialist's inherited allow-list is exactly those two |
 | `tests/missing-tool-recovery.spec.ts` | A missing-tool stop queues at most two corrections for master, superagent, and companion Sessions, and does not loop; the composed superagent prompt carries the warning once |
 | `tests/panel-roster.spec.tsx` | The sidebar tree: companion and worker rows, archive and unarchive, title tooltips and the initial-load skeleton |
+| `tests/promote-superagent.spec.ts`, `tests/promote-superagent.spec.tsx` | Forking an ordinary Session into a business superagent: the `Superagent.sessionId` rules (uniqueness, reserved prefixes, the person), `POST superagents/promote` in `fork` and `bind` mode, validation that short-circuits before `fork()` so no orphan Session is created, the inherited project directory, and the whole chain that then addresses the new Session — `TeamMessageDelivery`, `SuperagentRunnerImpl`, `workerParentSessionId` and the roster the panel reads — plus, in the jsdom half, the panel's fork offer and the full inspector a promoted `session-<uuid>` opens |
 | `tests/group-chat.spec.tsx` | The dedicated Group Chat workspace: localized composer hint and active send state |
 | `tests/wave1-ui.spec.ts` | Wave 1 CSS geometry, AA contrast tokens and localized headings, empty states and confirmation copy |
 | `tests/wave2-views.spec.ts` | Wave 2 ticket briefs, A2A delegation metadata and the local/A2A executor load split |

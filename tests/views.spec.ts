@@ -73,11 +73,11 @@ it("carries each member's bound project directory into the team list and detail 
   store.team.superagents.save({ id: 'a', name: 'A', role: 'specialist', directory: '/srv/copy', createdAt: '' })
   store.team.superagents.save({ id: 'b', name: 'B', role: 'specialist', createdAt: '' })
   store.team.teams.save({ id: 't1', name: 't1', kind: 'group', memberIds: ['lead', 'a', 'b'], leadId: 'lead', createdAt: '' })
-  // A bound directory is shown; an unset one is left off the row.
+  // A bound directory is shown; an unset one is left off the row. Every row carries the Session it addresses.
   expect(teamList(store).teams[0]!.members).toEqual([
-    { id: 'lead', name: 'Lead', role: 'specialist' },
-    { id: 'a', name: 'A', role: 'specialist', directory: '/srv/copy' },
-    { id: 'b', name: 'B', role: 'specialist' },
+    { id: 'lead', name: 'Lead', role: 'specialist', sessionId: 'superagent-lead' },
+    { id: 'a', name: 'A', role: 'specialist', sessionId: 'superagent-a', directory: '/srv/copy' },
+    { id: 'b', name: 'B', role: 'specialist', sessionId: 'superagent-b' },
   ])
   expect(teamDetail(store, 't1')!.team.members.find(member => member.id === 'a')?.directory).toBe('/srv/copy')
   expect(teamDetail(store, 't1')!.team.members.find(member => member.id === 'b')?.directory).toBeUndefined()

@@ -466,8 +466,20 @@ export interface Superagent {
   acpRoleId?: string
   /** Companion role bound to this superagent, stored for the panel and later routing. The core does not interpret it. */
   companionRoleId?: string
+  /**
+   * The DSH Session this superagent addresses, when it is not the default one. A superagent promoted from an ordinary
+   * Session keeps that Session's id, so its whole history, tasks and Outcomes stay in the conversation it opens. Absent
+   * means `superagent-<id>`, which is what every superagent registered before this field existed uses.
+   */
+  sessionId?: string
   createdAt: string
 }
+/**
+ * The Session a superagent addresses: its own `sessionId` when one was set, and `superagent-<id>` otherwise. Every lookup
+ * by Session goes through this, so a superagent that was promoted from an ordinary Session is addressed like any other.
+ */
+export const sessionIdOfSuperagent = (superagent: Pick<Superagent, 'id' | 'sessionId'>): string =>
+  superagent.sessionId?.trim() || `superagent-${superagent.id}`
 /** Whether a superagent may take a turn or a message: it has not been disabled. */
 export const superagentActive = (superagent: Pick<Superagent, 'disabled'>): boolean => !superagent.disabled
 /**

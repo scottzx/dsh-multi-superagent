@@ -77,6 +77,24 @@ export interface Api {
   'PUT superagents/:id/agents-md': { body: AgentsMdWrite; response: ProfileView }
   'GET superagents/:id/skills/:name': { response: { name: string; content: string } }
   'POST superagents': { body: { id: string; name: string; capabilities?: string[]; persona?: string; directory?: string; repository?: string; feishuCli?: string; acpRoleId?: string; companionRoleId?: string }; response: { id: string } }
+  'POST superagents/promote': {
+    body: {
+      sourceSessionId: string
+      mode?: 'fork' | 'bind'
+      targetSuperagentId?: string
+      id?: string
+      name?: string
+      capabilities?: string[]
+      persona?: string
+      directory?: string
+      repository?: string
+      feishuCli?: string
+      acpRoleId?: string
+      companionRoleId?: string
+      atSeq?: number
+    }
+    response: { id: string; sessionId: string; sourceSessionId: string; mode: 'fork' | 'bind'; directory?: string }
+  }
   'POST superagents/:id': { body: { name?: string; capabilities?: string[] | null; persona?: string | null; directory?: string | null; repository?: string | null; feishuCli?: string | null; acpRoleId?: string | null; companionRoleId?: string | null; disabled?: boolean }; response: { id: string } }
   'POST executor/pause': { body: { paused: boolean }; response: { paused: boolean } }
   'PUT settings/:block': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }

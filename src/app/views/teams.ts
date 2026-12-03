@@ -1,5 +1,6 @@
 /** Team views: the list of team conversations and one team's tasks and messages. */
-import { latestAssignment, ticketStage, type Team, type TeamMessage, type TeamMessageKind, type TeamTask, type TeamTaskState, type Ticket } from '../../core/index.ts'
+import { latestAssignment, sessionIdOfSuperagent, ticketStage, type Team, type TeamMessage, type TeamMessageKind, type TeamTask, type TeamTaskState,
+  type Ticket } from '../../core/index.ts'
 import { companionSessionId } from '../companion.ts'
 import { KV } from '../../kv.ts'
 import type { Store } from '../store.ts'
@@ -33,7 +34,10 @@ export interface RosterWorkerRow {
   updatedAt: string
 }
 /** A superagent identity as the panel shows it. */
-export interface SuperagentRow { id: string; name: string; role: string; builtin?: boolean; /** The project path it is responsible for, when one was set. */ directory?: string;
+export interface SuperagentRow { id: string; name: string; role: string;
+  /** The DSH Session this superagent addresses: its own `sessionId` when one was set, `superagent-<id>` otherwise. */
+  sessionId: string
+  builtin?: boolean; /** The project path it is responsible for, when one was set. */ directory?: string;
   capabilities?: string[]; persona?: string; skills?: string[]; repository?: string; feishuCli?: string; disabled?: { at: string; by: string };
   /** ACP role bound to this superagent, when one was set. */ acpRoleId?: string; /** Companion role bound to this superagent, when one was set. */ companionRoleId?: string
   /** Standing companion Session, when this specialist has a companion role. */
@@ -151,7 +155,8 @@ function workersOf(store: Store, superagentId: string, a2aWorkbenchUrl?: string)
 function superagentRow(store: Store, id: string, a2aWorkbenchUrl?: string): SuperagentRow {
   const superagent = store.team.superagents.get(id)
   const workers = workersOf(store, id, a2aWorkbenchUrl)
-  return { id, name: name(store, id), role: superagent?.role ?? 'specialist', ...superagent?.builtin ? { builtin: true } : {},
+  return { id, name: name(store, id), role: superagent?.role ?? 'specialist',
+    sessionId: superagent ? sessionIdOfSuperagent(superagent) : `superagent-${id}`, ...superagent?.builtin ? { builtin: true } : {},
     ...superagent?.directory ? { directory: superagent.directory } : {},
     ...superagent?.capabilities?.length ? { capabilities: superagent.capabilities } : {}, ...superagent?.persona ? { persona: superagent.persona } : {},
     ...superagent?.skills?.length ? { skills: superagent.skills } : {}, ...superagent?.repository ? { repository: superagent.repository } : {},

@@ -10,7 +10,7 @@ import { z } from 'zod'
 import { key, liveTicket, superagentActive, type Superagent, type Ticket } from '../core/index.ts'
 import { pmOfCompanionSession } from './companion.ts'
 import { COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, EXEMPLAR_CAPTURE_TOOL, EXEMPLARS_TOOL, TARGETS_TOOL } from './tools/coach.ts'
-import { superagentOfSession } from '../executor/superagent.ts'
+import { findSuperagentBySession } from '../executor/superagent.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
@@ -161,11 +161,12 @@ export class Sessions {
     // its first turn DSH refuses any selection, which leaves it as it is.
     ctx.inject(['agentPresets'], child => {
       child.on('agent-preset/selected', (sessionId, preset) => {
-        const superagentId = superagentOfSession(sessionId), agent = ctx.agents.get(sessionId as SessionId)
+        const agent = ctx.agents.get(sessionId as SessionId)
         const companion = pmOfCompanionSession(sessionId)
+        // A promoted superagent addresses a `session-<uuid>`, so the roster decides, not the id's prefix.
         const ours = sessionId === this.host.masterId ? ROUTER_PRESET
           : companion ? SUPERAGENT_PRESET
-            : superagentId && this.host.store.team.superagents.get(superagentId) ? SUPERAGENT_PRESET : undefined
+            : findSuperagentBySession(sessionId, this.host.store.team.superagents.list()) ? SUPERAGENT_PRESET : undefined
         if (!ours || preset === ours || !agent) return
         const presets = child.get('agentPresets') as { select(agent: Agent, preset: string): Promise<string> }
         presets.select(agent, ours).catch(() => {})
@@ -429,10 +430,12 @@ export class Sessions {
     const acpRole = superagent.acpRoleId ? `\nDefault ACP execution target/role: ${superagent.acpRoleId}` : ''
     return `\n\nYou are ${superagent.name} (${superagent.role}).${capabilities}${skills}${repository}${feishu}${directory}${acpRole}`
   }
-  /** The superagent identity of `agent`'s Session, or undefined when it is not a superagent Session. */
+  /**
+   * The superagent identity of `agent`'s Session, or undefined when it is not a superagent Session. Looked up by the
+   * Session the superagent actually addresses, so one promoted from an ordinary `session-<uuid>` is found too.
+   */
   private superagentOf(agent: Agent): Superagent | undefined {
-    const id = superagentOfSession(agent.id)
-    return id === undefined ? undefined : this.host.store.team.superagents.get(id)
+    return findSuperagentBySession(agent.id, this.host.store.team.superagents.list())
   }
   /**
    * The memory search tools this Session actually inherits. `restrict()` refuses an unknown tool name, so a profile
@@ -489,7 +492,7 @@ export class Sessions {
     if (sessionId === this.host.masterId) return 'master'
     // A companion id also starts with `superagent-`, so it has to win over the superagent prefix.
     if (pmOfCompanionSession(sessionId)) return 'companion'
-    if (superagentOfSession(sessionId)) return 'superagent'
+    if (findSuperagentBySession(sessionId, this.host.store.team.superagents.list())) return 'superagent'
     return undefined
   }
   /**

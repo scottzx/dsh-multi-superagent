@@ -340,7 +340,7 @@ function InfoDrawer({ detail, statuses, onReload, onOpenProfile, onOpenManage }:
     { reload: async () => { onReload() } })
 
   const openDirect = (member: SuperagentRow) => {
-    void openSession(`superagent-${member.id}`).catch((error: unknown) => {
+    void openSession(member.sessionId || `superagent-${member.id}`).catch((error: unknown) => {
       notify(error instanceof SessionNavigationError ? t('rosterOpenFailed') : errorText(error))
     })
   }
@@ -623,7 +623,7 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
           gatewayUrl={state?.a2aWorkbenchUrl}
           open={inspectorOpen} onToggle={setInspectorOpen} onClose={() => setInspectorOpen(false)} onOpenManage={onOpenManage}
           onOpenTicket={id => navigate({ page: 'execution', id })}
-          onOpenDirect={member => { void openSession(`superagent-${member.id}`).catch(error => notify(errorText(error))) }} />
+          onOpenDirect={member => { void openSession(member.sessionId || `superagent-${member.id}`).catch(error => notify(errorText(error))) }} />
       </div>}
     </div>
 

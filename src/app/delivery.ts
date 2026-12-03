@@ -4,7 +4,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { freezeMessage, MessageId, type ContextFormed, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
-import { TEAM_MENTION_LIMIT, UserError, superagentActive, type EngineForTeamPanel, type Superagent, type TeamDeliveryMode } from '../core/index.ts'
+import { TEAM_MENTION_LIMIT, UserError, sessionIdOfSuperagent, superagentActive, type EngineForTeamPanel, type Superagent, type TeamDeliveryMode } from '../core/index.ts'
 import type { Sessions } from './sessions.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -109,7 +109,7 @@ export interface TeamDeliveryResponse {
   /** `'direct'` when delivered straight to a specialist's native 1:1 DSH Session (`superagent-<id>`); `'group'` when delivered into a Team group. */
   channel: 'direct' | 'group'
   routed: 'direct' | 'fallback'
-  /** Target native DSH session id (`superagent-<id>`) when `channel === 'direct'`. */
+  /** Target native DSH session id (`superagent-<id>`, or the superagent's own `sessionId`) when `channel === 'direct'`. */
   sessionId?: string
   /** Target Team id when `channel === 'group'`. */
   teamId?: string
@@ -125,7 +125,8 @@ export interface TeamMessageDeliveryHost {
   ensureSuperagentSession?(superagent: Superagent): Promise<void>
 }
 
-const directSessionId = (superagentId: string): string => `superagent-${superagentId}`
+/** The Session a 1:1 message goes to: the superagent's own `sessionId` when it has one, `superagent-<id>` otherwise. */
+const directSessionId = (superagent: Pick<Superagent, 'id' | 'sessionId'>): string => sessionIdOfSuperagent(superagent)
 
 function directEventMessage(request: TeamDeliveryRequest): string {
   return JSON.stringify({
@@ -141,7 +142,8 @@ function directEventMessage(request: TeamDeliveryRequest): string {
 }
 
 /**
- * Unified message delivery facade: prefers direct 1:1 delivery to a specialist's native DSH Session (`superagent-<id>`)
+ * Unified message delivery facade: prefers direct 1:1 delivery to a specialist's native DSH Session (`superagent-<id>`,
+ * or the custom `sessionId` of a superagent promoted from an ordinary Session)
  * via idempotent `AgentDelivery`, and falls back to Team group delivery (`Teams.notifyEvent`) for explicit `teamId`,
  * `mode: 'group'`, multi-recipient coordination, or `all-hands` fallback.
  */
@@ -161,7 +163,7 @@ export class TeamMessageDelivery {
         const targetId = requested[0]!
         const target = this.host.engine.superagents().find(item => item.id === targetId)
         if (target && target.role !== 'human' && superagentActive(target) && this.host.sessions) {
-          const sessionId = directSessionId(target.id)
+          const sessionId = directSessionId(target)
           const requestId = `team-event:${request.source}:${request.eventId}`
           const dedupeKey = `${sessionId}:${requestId}`
           const messageId = String(this.host.sessions.promptedId(requestId))

@@ -5,7 +5,8 @@
 import { GOVERNANCE_PROPOSAL_KINDS, PROCESS_REQUEST_KINDS, type ReviewStatus } from '@1agents/dreammate-network'
 import { z } from 'zod'
 import { COACH_GATEWAY_METHODS, COACH_GATEWAY_SERVICE_ID, CoachContractError, GatewayContract, extractService, loadGatewayContract, type Manifest, type Service } from './gateway-manifest.ts'
-import { latestAssignment, liveTicket, openTeam, UserError, type DeliveryReview, type DeliveryReviewVerdict, type Superagent, type Team, type Ticket, type WorkerReport } from '../../core/index.ts'
+import { latestAssignment, liveTicket, openTeam, sessionIdOfSuperagent, UserError, type DeliveryReview, type DeliveryReviewVerdict, type Superagent,
+  type Team, type Ticket, type WorkerReport } from '../../core/index.ts'
 import { key } from '../../core/ids.ts'
 import type { Tool } from './tool.ts'
 
@@ -550,7 +551,7 @@ function signalCompanion(host: CoachToolsHost, event: 'reopen' | 'accepted', tic
   if (!host.superagent.companionRoleId?.trim()) return
   const sessionId = `superagent-companion-${host.superagent.id}`
   const text = [`Companion signal: ${event}`, `ticket_id: ${ticketId}`, `job_id: ${jobId}`, summary].join('\n')
-  const origin = `superagent-${host.superagent.id}`
+  const origin = sessionIdOfSuperagent(host.superagent)
   try {
     const pending = host.deliver
       ? host.deliver.prompt(sessionId, `companion-signal:${event}:${ticketId}:${key(summary)}`, text, 'queue')
@@ -849,7 +850,7 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         const ticket = requireOwned(host, args.ticket_id)
         const assignment = latestAssignment(ticket)
         const jobId = jobIdOf(ticket)
-        const origin = `superagent-${host.superagent.id}`
+        const origin = sessionIdOfSuperagent(host.superagent)
         const [execution, approvals, gatewayTicket] = await Promise.all([
           jobId ? gateway.executionGet(jobId, origin) : Promise.resolve(null),
           jobId ? gateway.approvalsList(jobId, origin) : Promise.resolve([]),
@@ -870,7 +871,7 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         const ticket = requireOwned(host, args.ticket_id)
         const jobId = jobIdOf(ticket)
         if (!jobId) throw new UserError('delegationMissing')
-        const origin = `superagent-${host.superagent.id}`
+        const origin = sessionIdOfSuperagent(host.superagent)
         const execution = await gateway.executionGet(jobId, origin)
         const approvals = await gateway.approvalsList(jobId, origin)
         const gatewayTicket = await gateway.ticketGet(jobId, origin)
@@ -906,7 +907,7 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         const jobId = jobIdOf(ticket)
         if (!jobId) throw new UserError('delegationMissing')
         const summary = [args.feedback, ...(args.issues ?? [])].join('\n')
-        const origin = `superagent-${host.superagent.id}`
+        const origin = sessionIdOfSuperagent(host.superagent)
         const execution = await gateway.executionGet(jobId, origin)
         const delegation = latestAssignment(ticket)?.delegation
         const attemptId = attemptIdOf(execution, delegation)
@@ -937,7 +938,7 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         }
         const updated = engine.stopTicket(ticket.id, args.reason)
         recordReview(ticket, 'stopped', args.reason)
-        const origin = `superagent-${host.superagent.id}`
+        const origin = sessionIdOfSuperagent(host.superagent)
         const jobId = jobIdOf(ticket)
         if (args.approval_id) {
           if (!jobId) throw new UserError('delegationMissing')
@@ -966,7 +967,7 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         if (host.deliver) {
           await host.deliver.prompt(sessionId, `companion-note:${host.superagent.id}:${key(text)}`, text, 'queue')
         } else {
-          await gateway.sessionMessageSend({ sessionId, text, deliveryMode: 'queue', summary: args.summary, originSessionId: `superagent-${host.superagent.id}`,
+          await gateway.sessionMessageSend({ sessionId, text, deliveryMode: 'queue', summary: args.summary, originSessionId: sessionIdOfSuperagent(host.superagent),
             ...evidence?.ticket_id || evidence?.job_id ? { correlation: { ...evidence.ticket_id ? { ticket_id: evidence.ticket_id } : {},
               ...evidence.job_id ? { job_id: evidence.job_id } : {} } } : {} })
         }
@@ -1036,7 +1037,7 @@ export function coachTools(host: CoachToolsHost): Tool[] {
           throw new Error('artifact_paths entries must be absolute paths starting with /')
         }
         if (!gateway.exemplarCapture) throw new Error('Gateway does not support exemplar capture (exemplar_capture)')
-        const origin = `superagent-${host.superagent.id}`
+        const origin = sessionIdOfSuperagent(host.superagent)
         let source: ExemplarCaptureSource
         let originSessionId: string | undefined
         if (args.ticket_id) {

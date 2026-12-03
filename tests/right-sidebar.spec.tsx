@@ -42,7 +42,8 @@ beforeEach(() => {
   }))
 })
 
-const member = (id: string, name: string, extra: Partial<SuperagentRow> = {}): SuperagentRow => ({ id, name, role: 'specialist', ...extra })
+const member = (id: string, name: string, extra: Partial<SuperagentRow> = {}): SuperagentRow =>
+  ({ id, name, role: 'specialist', sessionId: `superagent-${id}`, ...extra })
 const status = (id: string, state: MemberStatusRow['state'], queued = 0): MemberStatusRow => ({ id, state, queued })
 const task = (id: string, summary: string, stage: string, extra: Partial<SidebarTask> = {}): SidebarTask =>
   ({ id, summary, stage, ...extra })

@@ -12,8 +12,8 @@ usePanel()
 
 function pm() {
   server.superagents = { superagents: [
-    { id: 'me', name: 'You', role: 'human' },
-    { id: 'pm', name: 'Mina', role: 'specialist', companionRoleId: 'norms', companionSessionId: 'superagent-companion-pm',
+    { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+    { id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'superagent-pm', companionRoleId: 'norms', companionSessionId: 'superagent-companion-pm',
       workers: [
         { ticketId: 't-live', title: 'Fix the sidebar', summary: 'Fix the sidebar', sessionId: 'worker-t-live', stage: 'working', executor: 'dsh', archived: false, updatedAt: '2026-09-23T00:00:00.000Z' },
         { ticketId: 't-old', title: 'Old draft', summary: 'Old draft', sessionId: 'worker-t-old', stage: 'ended', executor: 'a2a', archived: true, updatedAt: '2026-09-22T00:00:00.000Z' },
@@ -129,9 +129,9 @@ it('keeps the narrow rail to marks and does not show the worker tree', async () 
 
 it('shows every specialist in the narrow rail even when a stale wide-mode filter is set', async () => {
   server.superagents = { superagents: [
-    { id: 'me', name: 'You', role: 'human' },
-    { id: 'pm', name: 'Mina', role: 'specialist' },
-    { id: 'nova', name: 'Nova', role: 'specialist' },
+    { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+    { id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'superagent-pm' },
+    { id: 'nova', name: 'Nova', role: 'specialist', sessionId: 'superagent-nova' },
   ] }
   const host = document.createElement('div')
   document.body.append(host)

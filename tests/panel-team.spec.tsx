@@ -140,8 +140,8 @@ it('shows Bob as the HR-orchestrator outside groups and opens his Session', asyn
 
 it('creates a specialist with ACP and companion roles, shows them, and clears them on edit', async () => {
   server.superagents = { superagents: [
-    { id: 'me', name: 'You', role: 'human' },
-    { id: 'writer', name: 'Writer', role: 'specialist', acpRoleId: 'builder', companionRoleId: 'norms' },
+    { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+    { id: 'writer', name: 'Writer', role: 'specialist', sessionId: 'superagent-writer', acpRoleId: 'builder', companionRoleId: 'norms' },
   ] }
   await mount()
   await click(tab(zh['tab.team']))
@@ -188,9 +188,9 @@ it('creates a specialist with ACP and companion roles, shows them, and clears th
 
 it('filters the human out of specialist cards and lets you edit a specialist or open its brief', async () => {
   server.superagents = { superagents: [
-    { id: 'me', name: 'You', role: 'human' },
-    { id: 'alice', name: 'Alice', role: 'specialist', builtin: true, capabilities: ['general'] },
-    { id: 'writer', name: 'Writer', role: 'specialist', capabilities: ['copy'], directory: '/Users/scott/projects/copy' },
+    { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+    { id: 'alice', name: 'Alice', role: 'specialist', sessionId: 'superagent-alice', builtin: true, capabilities: ['general'] },
+    { id: 'writer', name: 'Writer', role: 'specialist', sessionId: 'superagent-writer', capabilities: ['copy'], directory: '/Users/scott/projects/copy' },
   ] }
   await mount()
   await click(tab(zh['tab.team']))
@@ -245,8 +245,8 @@ it('marks all-hands as standing and hides the close action on its detail page', 
   const allHands = {
     id: 'all-hands', name: 'All-hands', kind: 'group' as const,
     members: [
-      { id: 'me', name: 'You', role: 'human' },
-      { id: 'alice', name: 'Alice', role: 'specialist', builtin: true },
+      { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+      { id: 'alice', name: 'Alice', role: 'specialist', sessionId: 'superagent-alice', builtin: true },
     ],
     leadId: 'alice',
     counts: { proposed: 0, waiting: 0, working: 0, done: 0, failed: 0 },
@@ -267,8 +267,8 @@ it('keeps sidebar clean without duplicate direct-team section and renders specia
     leadId: 'lead',
     observerOnly: true as const,
     members: [
-      { id: 'lead', name: 'Lead', role: 'specialist' },
-      { id: 'writer', name: 'Writer', role: 'specialist' },
+      { id: 'lead', name: 'Lead', role: 'specialist', sessionId: 'superagent-lead' },
+      { id: 'writer', name: 'Writer', role: 'specialist', sessionId: 'superagent-writer' },
     ],
     counts: { proposed: 0, waiting: 0, working: 0, done: 0, failed: 0 },
   }
@@ -315,8 +315,8 @@ it('keeps sidebar clean without duplicate direct-team section and renders specia
 
 it('confirms before disabling a specialist and keeps the danger action visually separate from editing', async () => {
   server.superagents = { superagents: [
-    { id: 'me', name: 'You', role: 'human' },
-    { id: 'writer', name: 'Writer', role: 'specialist', persona: 'A long persona that needs a tooltip when clamped' },
+    { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+    { id: 'writer', name: 'Writer', role: 'specialist', sessionId: 'superagent-writer', persona: 'A long persona that needs a tooltip when clamped' },
   ] }
   await mount()
   await click(tab(zh['tab.team']))

@@ -1,7 +1,7 @@
 /** Superagent runner: one resident DSH Session per specialist, launched and delivered to like an Assignment. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { superagentRoleDirectory, type InboxBatch } from '../core/index.ts'
+import { sessionIdOfSuperagent, superagentRoleDirectory, type InboxBatch } from '../core/index.ts'
 import type { EngineForSuperagentRunner, Superagent, SuperagentRunner, Team, TeamMessage, TeamTask } from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
 import type { Store } from '../app/store.ts'
@@ -10,10 +10,25 @@ import type { Sessions } from '../app/sessions.ts'
 
 /** How long a member's mentions are gathered before one batch is delivered, so a burst is read at once rather than one by one. */
 export const INBOX_DEBOUNCE_MS = 2000
-/** Returns the superagent session ID (`superagent-<superagentId>`) for a superagent identity. */
+/** Returns the default superagent session ID (`superagent-<superagentId>`) for a superagent that has no `sessionId` of its own. */
 export const superagentSessionId = (superagentId: string): string => `superagent-${superagentId}`
-/** Returns the superagent ID for a superagent session ID (`superagent-<superagentId>`), or undefined for other sessions. */
+/** Returns the superagent ID for a default superagent session ID (`superagent-<superagentId>`), or undefined for other sessions. */
 export const superagentOfSession = (sessionId: string): string | undefined => sessionId.startsWith('superagent-') ? sessionId.slice('superagent-'.length) : undefined
+/**
+ * The Session `superagent` addresses: its own `sessionId` when one was set, such as when it was promoted from an ordinary
+ * Session, and `superagent-<id>` otherwise. Every lookup, delivery and cancel goes through this.
+ */
+export const resolveSuperagentSessionId = (id: string, superagent?: Pick<Superagent, 'id' | 'sessionId'>): string =>
+  superagent ? sessionIdOfSuperagent(superagent) : superagentSessionId(id)
+/**
+ * The superagent a Session belongs to, by the Session id it actually addresses. A promoted superagent addresses a Session
+ * such as `session-<uuid>`, so the prefix alone no longer identifies one: the roster does. The person in the team chat runs
+ * no Session, and a companion's Session (`superagent-companion-*`) is not a superagent's, so neither matches.
+ */
+export function findSuperagentBySession(sessionId: string, superagents: readonly Superagent[]): Superagent | undefined {
+  return superagents.find(superagent => superagent.role !== 'human' && !superagent.sessionId?.trim().startsWith('superagent-companion-')
+    && sessionIdOfSuperagent(superagent) === sessionId)
+}
 /** Builds the first message of a superagent's turn: its task, the team's talk, and the other tasks' reports. */
 export function superagentTaskMessage(team: Team, task: TeamTask, messages: TeamMessage[], others: TeamTask[]): string {
   const talk = messages.filter(message => message.from !== task.assigneeId).slice(-12)
@@ -91,15 +106,20 @@ export class SuperagentRunnerImpl implements SuperagentRunner {
   stop(team: Team, task: TeamTask, _reason: string): void {
     this.host.store.afterCommit(() => {
       if (task.turn?.state === 'ended') return
-      this.host.context.agents.get(superagentSessionId(task.assigneeId) as SessionId)?.cancel({ kind: 'user' }, { keepInbox: false })
+      this.host.context.agents.get(this.sessionIdOf(task.assigneeId) as SessionId)?.cancel({ kind: 'user' }, { keepInbox: false })
     })
+  }
+  /** The Session `superagentId` addresses today: its own `sessionId` when it has one, `superagent-<id>` otherwise. */
+  private sessionIdOf(superagentId: string): string {
+    const superagent = this.host.store.team.superagents.get(superagentId)
+    return resolveSuperagentSessionId(superagentId, superagent)
   }
   private async launch({ teamId, taskId }: { teamId: string; taskId: string }): Promise<void> {
     if (this.host.closing() || this.host.paused()) throw new Later('Processing is paused')
     const team = this.host.store.team.teams.get(teamId)
     const task = team && this.host.store.team.tasks.get(taskId)
     if (!team || !task || task.teamId !== teamId || !task.turn || task.turn.state !== 'pending') return
-    const sessionId = superagentSessionId(task.assigneeId)
+    const sessionId = this.sessionIdOf(task.assigneeId)
     const requestId = `superagent-task:${task.id}`
     // A finished task, or a prompt this session already holds, must not be prompted again. Sync the turn when it is still working.
     const held = task.state === 'working' && await this.host.sessions.holds(sessionId, requestId)
@@ -136,7 +156,7 @@ export class SuperagentRunnerImpl implements SuperagentRunner {
     // Do not steer the assignee's own lines back into the turn that just sent them.
     const messages = this.host.store.team.messages.list(teamId).filter(message => message.from !== task.assigneeId && (!delivered || message.at > delivered))
     if (!messages.length) return
-    const sessionId = superagentSessionId(task.assigneeId)
+    const sessionId = this.sessionIdOf(task.assigneeId)
     // A superagent keeps its role directory across deliveries, so it reads the same brief every time.
     const superagent = this.host.store.team.superagents.get(task.assigneeId)
     const workspace = superagentRoleDirectory(superagent, this.host.machine.stateDir)
@@ -163,7 +183,7 @@ export class SuperagentRunnerImpl implements SuperagentRunner {
     if (Date.now() - Date.parse(first.at) < INBOX_DEBOUNCE_MS) throw new Later('Waiting for mentions to settle')
     const batch = this.host.engine.takeBatch(botId)
     if (!batch) return
-    const sessionId = superagentSessionId(botId)
+    const sessionId = this.sessionIdOf(botId)
     const requestId = `superagent-inbox:${batch.batchId}`
     const workspace = superagentRoleDirectory(superagent, this.host.machine.stateDir)
     await this.host.sessions.ensure(sessionId, workspace, superagent.name, 'superagent')
@@ -202,7 +222,8 @@ export class SuperagentRunnerImpl implements SuperagentRunner {
   install(): void {
     const ctx = this.host.context
     this.disposers.push(ctx.on('agent/status', ({ agent, status }) => {
-      const superagentId = superagentOfSession(agent.id)
+      // A promoted superagent addresses a `session-<uuid>` of its own, so the roster, not the prefix, names it.
+      const superagentId = findSuperagentBySession(agent.id, this.host.store.team.superagents.list())?.id
       if (superagentId === undefined) return
       if (status === 'running') return
       if (status !== 'idle' || this.host.lifetime.aborted || this.host.closing()) return
@@ -212,7 +233,7 @@ export class SuperagentRunnerImpl implements SuperagentRunner {
   /** Cancels every superagent Session that runs a task, keeping their inbox. */
   async shutdown(): Promise<void> {
     const ids = [...new Set(this.host.store.team.teams.list().flatMap(team => this.host.store.team.tasks.list(team.id).map(task => task.assigneeId)))]
-    for (const id of ids) this.host.context.agents.get(superagentSessionId(id) as SessionId)?.cancel({ kind: 'user' }, { keepInbox: true })
+    for (const id of ids) this.host.context.agents.get(this.sessionIdOf(id) as SessionId)?.cancel({ kind: 'user' }, { keepInbox: true })
   }
   /** Unsubscribes from host agent events. */
   dispose(): void { for (const dispose of this.disposers.splice(0)) dispose() }

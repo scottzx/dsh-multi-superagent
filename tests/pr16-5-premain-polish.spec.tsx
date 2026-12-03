@@ -118,7 +118,7 @@ it('registers both the session fallback and the guide chain, and disposes them t
 })
 
 it('guides superagent sessions into the three-tab inspector with native quick actions in the footer', async () => {
-  server.superagents = { superagents: [{ id: 'alice', name: 'Alice', role: 'specialist', directory: '/srv/alice',
+  server.superagents = { superagents: [{ id: 'alice', name: 'Alice', role: 'specialist', sessionId: 'superagent-alice', directory: '/srv/alice',
     workers: [{ ticketId: 't1', title: 'Draft', summary: 'Draft', stage: 'working', executor: 'dsh', archived: false,
       updatedAt: '2026-12-01T00:00:00Z' }] }] }
   const openTab = vi.fn()

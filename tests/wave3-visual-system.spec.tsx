@@ -229,8 +229,8 @@ it('clamps aria-activedescendant to the current options and closes once on Escap
 
 it('gives narrow-rail icon buttons accessible names containing the member, group and orchestrator names', async () => {
   server.superagents = { superagents: [
-    { id: 'me', name: 'You', role: 'human' },
-    { id: 'pm', name: 'Mina', role: 'specialist' },
+    { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+    { id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'superagent-pm' },
   ] }
   const host = document.createElement('div')
   document.body.append(host)

@@ -33,8 +33,8 @@ const translator = (dictionary: Record<string, string>) => ((key: string, params
 
 it('opens an A2A worker ticket through the detail route and Workbench, never the local Session catalog', async () => {
   server.superagents = { superagents: [
-    { id: 'me', name: 'You', role: 'human' },
-    { id: 'pm', name: 'Mina', role: 'specialist', workers: [{ ticketId: 't-a2a', title: 'Please rewrite the whole remote pipeline',
+    { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+    { id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'superagent-pm', workers: [{ ticketId: 't-a2a', title: 'Please rewrite the whole remote pipeline',
       summary: 'Remote brief', sessionId: 'session-remote-uuid', stage: 'working', executor: 'a2a', jobId: 'job-1',
       workbenchUrl: 'http://gw.local/workbench?job=job-1', archived: false, updatedAt: '2026-12-01T00:00:00Z' }] },
   ] }
@@ -54,7 +54,7 @@ it('opens an A2A worker ticket through the detail route and Workbench, never the
 })
 
 it('does not call openSession for a released local specialist Session', async () => {
-  server.superagents = { superagents: [{ id: 'me', name: 'You', role: 'human' }, { id: 'pm', name: 'Mina', role: 'specialist' }] }
+  server.superagents = { superagents: [{ id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' }, { id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'superagent-pm' }] }
   const sessions = { list: { getSnapshot: () => ({ phase: 'ready', byId: {} }), subscribe: () => () => {} } }
   const opened: string[] = []
   const view = await render(<Roster wide sessions={sessions as never} />, { openSession: async id => { opened.push(id) } })
@@ -67,8 +67,8 @@ it('does not call openSession for a released local specialist Session', async ()
 
 it('filters the roster by ticket title and encodes a failed state with a cross', async () => {
   server.superagents = { superagents: [
-    { id: 'me', name: 'You', role: 'human' },
-    { id: 'pm', name: 'Mina', role: 'specialist', workers: [
+    { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+    { id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'superagent-pm', workers: [
       { ticketId: 't1', title: 'Alpha task', summary: 'Alpha task', stage: 'working', executor: 'dsh', archived: false, updatedAt: '2026-12-01T00:00:00Z' },
       { ticketId: 't2', title: 'Beta task', summary: 'Beta task', stage: 'failed', executor: 'dsh', archived: false, updatedAt: '2026-12-01T00:00:00Z' },
     ] },
@@ -83,7 +83,7 @@ it('filters the roster by ticket title and encodes a failed state with a cross',
 })
 
 const TEAM = { id: 'g1', name: 'Copy group', kind: 'group' as const, leadId: 'alice',
-  members: [{ id: 'me', name: 'You', role: 'human' as const }, { id: 'alice', name: 'Alice', role: 'specialist' as const, directory: '/srv/alice' }],
+  members: [{ id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' as const }, { id: 'alice', name: 'Alice', role: 'specialist', sessionId: 'superagent-alice' as const, directory: '/srv/alice' }],
   counts: { proposed: 0, waiting: 0, working: 1, done: 1, failed: 0 } }
 function stubConversationApi() {
   vi.stubGlobal('fetch', vi.fn(async (url: string) => {

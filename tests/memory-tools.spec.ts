@@ -65,7 +65,7 @@ function harness() {
       tickets: { get: (id: string) => id === ticket.id ? ticket : undefined, list: () => [] },
       settings: () => ({ eval: { model: null }, executor: { model: null } }),
       team: {
-        superagents: { get: (id: string) => id === pm.id ? pm : undefined },
+        superagents: { get: (id: string) => id === pm.id ? pm : undefined, list: () => [pm] },
         teams: { list: () => [] },
         tasks: { list: () => [] },
       },

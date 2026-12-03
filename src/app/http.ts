@@ -11,7 +11,8 @@ import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, b
 import { policyVersion } from '../policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
-import { HUMAN_ID, UserError, superagentActive, type EngineForPeople, type EngineForTeamPanel, type Superagent, type Ticket } from '../core/index.ts'
+import { HUMAN_ID, UserError, sessionIdOfSuperagent, superagentActive, type EngineForPeople, type EngineForTeamPanel, type Superagent,
+  type Ticket } from '../core/index.ts'
 import { KV } from '../kv.ts'
 import { clashesWithCompanion } from './companion.ts'
 import type { Deployment, Machine } from '../deployment.ts'
@@ -35,6 +36,7 @@ import type { Profiles } from './profiles.ts'
 import { AgentsMdConflict } from './profiles.ts'
 import { superagentList, teamDetail, teamList, teamMessages } from './views/teams.ts'
 import { TeamMessageDelivery } from './delivery.ts'
+import { PromoteError, type PromoteRequest, type PromoteResult } from './promote.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -70,13 +72,15 @@ export interface HttpHost {
   ensureCompanionSession?(superagent: Superagent): Promise<void>
   /** Unified direct-first team message delivery facade shared across HTTP and MCP callers. */
   readonly delivery?: TeamMessageDelivery
+  /** Promote an ordinary Session into a business superagent, forking it or binding it. */
+  promote?(request: PromoteRequest): Promise<PromoteResult>
   models(): Promise<ModelCatalog>
 }
 /**
  * Represents a client-facing 400 or 404 error raised during management route parsing or lookup.
  * Route handlers throw it when request bodies are malformed or target records are missing, and registerHttp serializes its status and message in the HTTP response.
  */
-class RouteError extends Error { constructor(readonly status: 400 | 404 | 409, message: string) { super(message) } }
+class RouteError extends Error { constructor(readonly status: 400 | 404 | 409 | 500 | 501, message: string) { super(message) } }
 async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<unknown> {
   let size = 0; const chunks: Buffer[] = []
   for await (const chunk of req) {
@@ -347,7 +351,7 @@ function routes(runtime: HttpHost): Routes {
       const after = query?.after || undefined
       const rawLimit = query?.limit === undefined ? 50 : Number(query.limit)
       const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 200) : 50
-      const sessionId = `superagent-${superagent.id}`
+      const sessionId = sessionIdOfSuperagent(superagent)
       const read = runtime.sessions.readMessages
         ? await runtime.sessions.readMessages(sessionId, { ...after ? { after } : {}, limit })
         : { status: 'offline' as const, messages: [] }
@@ -390,6 +394,37 @@ function routes(runtime: HttpHost): Routes {
       await runtime.ensureSuperagentSession?.(superagent)
       if (superagent.companionRoleId) await runtime.ensureCompanionSession?.(superagent)
       return { id: superagent.id }
+    },
+    'POST superagents/promote': async ({ body }) => {
+      const args = z.object({
+        sourceSessionId: z.string().trim().min(1).max(400),
+        mode: z.enum(['fork', 'bind']).optional(),
+        targetSuperagentId: z.string().trim().min(1).max(200).optional(),
+        id: z.string().trim().min(1).max(200).optional(),
+        name: z.string().trim().min(1).max(160).optional(),
+        capabilities: z.array(z.string().trim().min(1).max(200)).max(16).optional(),
+        persona: z.string().trim().min(1).max(4000).optional(),
+        directory: z.string().trim().min(1).max(1000).optional(),
+        repository: z.string().trim().max(200).optional(),
+        feishuCli: z.string().trim().max(1000).optional(),
+        acpRoleId: z.string().trim().min(1).max(200).optional(),
+        companionRoleId: z.string().trim().min(1).max(200).optional(),
+        atSeq: z.number().int().nonnegative().optional(),
+      }).strict().parse(await body())
+      if (!runtime.promote) throw new RouteError(501, 'This deployment cannot promote a Session')
+      try {
+        return await runtime.promote({ sourceSessionId: args.sourceSessionId, ...args.mode ? { mode: args.mode } : {},
+          ...args.targetSuperagentId ? { targetSuperagentId: args.targetSuperagentId } : {},
+          ...args.targetSuperagentId ? {} : { newSuperagent: { id: args.id ?? '', name: args.name ?? '',
+            ...args.capabilities ? { capabilities: args.capabilities } : {}, ...args.persona ? { persona: args.persona } : {},
+            ...args.repository ? { repository: args.repository } : {}, ...args.feishuCli ? { feishuCli: args.feishuCli } : {},
+            ...args.acpRoleId ? { acpRoleId: args.acpRoleId } : {}, ...args.companionRoleId ? { companionRoleId: args.companionRoleId } : {} } },
+          ...args.atSeq !== undefined ? { atSeq: args.atSeq } : {}, ...args.directory ? { directory: args.directory } : {} })
+      } catch (error) {
+        // A promotion failure carries its own status; DSH's own fork codes were already mapped by `promoteSuperagent`.
+        if (error instanceof PromoteError) throw new RouteError(error.status, error.message)
+        throw error
+      }
     },
     'POST superagents/:id': async ({ params, body }) => {
       const args = z.object({ name: z.string().trim().min(1).max(160).optional(),

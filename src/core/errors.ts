@@ -76,6 +76,10 @@ export const USER_ERRORS = {
   delegationMissing: ['refused', 'This ticket has no delegation job to review on the gateway'],
   companionMissing: ['refused', 'This superagent has no companion. Set companionRoleId before sending a note'],
   companionIdReserved: ['refused', 'A superagent id cannot start with companion-; that session id belongs to a companion ({id})'],
+  invalidSessionId: ['refused', 'A Session id must be non-empty and must not start with superagent-companion-, worker- or orchestrator-: {sessionId}'],
+  humanHasNoSession: ['refused', 'The person in the team chat runs no Session, so it cannot be given one'],
+  sessionIdTaken: ['refused', 'Another superagent already addresses Session {sessionId}'],
+  sourceSessionNotPromotable: ['refused', 'That Session cannot be promoted: it is the orchestrator\'s, a companion\'s or a worker\'s ({sessionId})'],
 } as const satisfies Record<string, readonly ['missing' | 'refused', string]>
 export type UserErrorCode = keyof typeof USER_ERRORS
 

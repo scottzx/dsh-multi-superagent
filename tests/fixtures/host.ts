@@ -293,18 +293,28 @@ export async function startRuntime(seed?: (store: Store) => void, options: Runti
   const deliveries = vi.fn<(request: Delivery) => void>()
   let http!: HttpHandler
   const resolveDefault = async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }
-  const controller = {
-    create: vi.fn(async ({ sessionId, workspaceId }: { sessionId: string; workspaceId: string }) => {
+  /** Each Session's `restrict` allow-list, its guard, and the text of its policy prompt section. */
+  const sections = new Map<string, (context: { signal?: AbortSignal }) => string>()
+  const allows = new Map<string, string[]>(), guards = new Map<string, (execution: { name: string }) => string | undefined>()
+  /** Create one live Session in `cwd`, as DSH does for a new or forked Session. */
+  const spawn = (sessionId: string, cwd: string) => {
       if (agents.has(sessionId)) return
       // A Session starts in the workspace it was created for, as DSH does.
-      workingDirectory.current.set(sessionId, workspaceId)
+      workingDirectory.current.set(sessionId, cwd)
       const agentCtx = new Context()
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
       const register = (tool: RegisteredTool) => { sessionTools.set(tool.name, tool); return () => sessionTools.delete(tool.name) }
-      agentCtx.reflect.provide('tools', { register, get: () => undefined, restrict: vi.fn(() => () => {}), guard: vi.fn(() => () => {}) })
+      // The profile's tdai-memory plugin registers these two on every Session, so a superagent inherits them.
+      agentCtx.reflect.provide('tools', { register,
+        get: (name: string) => ['tdai_memory_search', 'tdai_conversation_search'].includes(name) ? { name } : undefined,
+        restrict: vi.fn((rule: { allow: string[] }) => { allows.set(sessionId, rule.allow); return () => {} }),
+        guard: vi.fn((check: (execution: { name: string }) => string | undefined) => { guards.set(sessionId, check); return () => {} }) })
       agentCtx.reflect.provide('skills', { register: () => () => {} })
-      agentCtx.reflect.provide('systemPrompt', { section: () => () => {} })
+      agentCtx.reflect.provide('systemPrompt', { section: (spec: { name?: string; text?: (context: { signal?: AbortSignal }) => string }) => {
+        if (spec.name === 'dsh-superagent-policy' && spec.text) sections.set(sessionId, spec.text)
+        return () => {}
+      } })
       const inbox = { nextTurn: [] as UserMessage[], nextStep: [] as UserMessage[],
         // A pending message taken out, as DSH's inbox does by its id.
         remove: (id: string) => [inbox.nextTurn, inbox.nextStep].some(list => {
@@ -356,8 +366,25 @@ export async function startRuntime(seed?: (store: Store) => void, options: Runti
         get status() { return status }, set status(next: string) { status = next; if (next === 'idle') for (const wake of idle.splice(0)) wake() },
         // Once its turn ended, as DSH's does.
         whenIdle: () => status === 'idle' ? Promise.resolve() : new Promise<void>(resolve => { idle.push(resolve) }) } as never)
+  }
+  let forks = 0
+  /** Every Session title a role set, so a test can see the rename a promotion performs. */
+  const renames: { sessionId: string; title: string }[] = []
+  const controller = {
+    create: vi.fn(async ({ sessionId, workspaceId }: { sessionId: string; workspaceId: string }) => { spawn(sessionId, workspaceId) }),
+    /**
+     * Fork as DSH's Session controller does: a new `session-<uuid>` that starts in the source Session's directory and
+     * inherits its history. A source that does not exist answers `session/not-found`, as the real one does.
+     */
+    fork: vi.fn(async ({ sessionId, atSeq }: { sessionId: string; atSeq?: number }) => {
+      if (!agents.has(sessionId)) throw Object.assign(new Error(`session "${sessionId}" not found`), { code: 'session/not-found' })
+      if (atSeq !== undefined && atSeq < 0) throw Object.assign(new Error('atSeq must be a non-negative safe integer'), { code: 'gateway/bad-request' })
+      const childId = `session-fork-${++forks}`
+      spawn(childId, workingDirectory.current.get(sessionId) ?? '')
+      return { sessionId: childId }
     }),
-    selectModel: vi.fn(async () => {}), resolveAgent: vi.fn(resolveDefault), rename: vi.fn(async () => {}),
+    selectModel: vi.fn(async () => {}), resolveAgent: vi.fn(resolveDefault),
+    rename: vi.fn(async ({ sessionId, title }: { sessionId: string; title: string }) => { renames.push({ sessionId, title }); return { title, seq: 0 } }),
     prompt: vi.fn(() => { throw new Error('Plugin delivery must not use user RPC') }),
     inspect: vi.fn(async () => ({ events: [] })),
   }
@@ -437,7 +464,7 @@ export async function startRuntime(seed?: (store: Store) => void, options: Runti
   const step = (sessionId: string) => { steps.get(sessionId)!() }
   /** A step of the worker claims what waits for it, and is cut off before the Session took it. */
   const claim = (sessionId: string) => { claims.get(sessionId)!() }
-  return { runtime, ctx, directory, agents, tools, deliveries, relays, candidates, runTool, route, acceptedTicket, api, controller, subprocess, hooks, resolveDefault, stop,
+  return { runtime, ctx, directory, agents, tools, allows, guards, sections, renames, deliveries, relays, candidates, runTool, route, acceptedTicket, api, controller, subprocess, hooks, resolveDefault, stop,
     jobs, subagents, step, claim, workingDirectory, a2a: gateway, remote, complete }
 }
 export type Host = Awaited<ReturnType<typeof startRuntime>>

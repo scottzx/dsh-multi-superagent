@@ -1,7 +1,8 @@
 /** Teams: the team of superagents — identities, conversations, tasks, and the dispatch state machine. */
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { ALICE_ID, ALL_HANDS_ID, TEAM_BOT_LIMIT, TEAM_HOP_LIMIT, TEAM_MENTION_LIMIT, latestAssignment, openTeam, superagentActive } from './model.ts'
+import { ALICE_ID, ALL_HANDS_ID, TEAM_BOT_LIMIT, TEAM_HOP_LIMIT, TEAM_MENTION_LIMIT, latestAssignment, openTeam, sessionIdOfSuperagent,
+  superagentActive } from './model.ts'
 import type { A2ADelegationSpec, InboxItem, Superagent, SuperagentTurn, Team, TeamKind, TeamMandateBasis, TeamMessage, TeamMessageKind,
   TeamTask, Ticket } from './model.ts'
 import type { Reason } from './reasons.ts'
@@ -35,12 +36,18 @@ export class Teams extends EnginePart {
 
   // Superagents and teams
 
-  /** Register a superagent identity. @throws UserError when the id is taken or reserved for a companion Session. */
+  /**
+   * Register a superagent identity. @throws UserError when the id is taken, reserved for a companion Session, or when the
+   * custom `sessionId` is invalid or already addressed by another superagent.
+   */
   addSuperagent(superagent: Superagent): Superagent {
     const at = this.now()
     if (clashesWithCompanion(superagent.id)) throw new UserError('companionIdReserved', { id: superagent.id })
     if (this.repo.team.superagents.get(superagent.id)) throw new UserError('superagentExists')
-    const value = { ...superagent, createdAt: superagent.createdAt || at }
+    const sessionId = superagent.sessionId === undefined ? undefined
+      : checkedSessionId(superagent.sessionId, { role: superagent.role, superagents: this.repo.team.superagents.list() })
+    const value = { ...superagent, ...sessionId ? { sessionId } : {}, createdAt: superagent.createdAt || at }
+    if (sessionId === undefined) delete value.sessionId
     this.repo.team.superagents.save(value)
     this.emit('superagent.added', { superagentId: value.id })
     // A new business member joins the standing all-hands group. Bob is not a superagent, so he never joins it.
@@ -89,13 +96,18 @@ export class Teams extends EnginePart {
     return next
   }
   /**
-   * Change a superagent's persona, skills, directory or disabled state. A field left out is kept; `null` clears it.
-   * @throws UserError when the superagent is unknown.
+   * Change a superagent's persona, skills, directory, disabled state or the Session it addresses. A field left out is kept;
+   * `null` clears it, and clearing `sessionId` returns the superagent to `superagent-<id>`.
+   * @throws UserError when the superagent is unknown, or the Session id is invalid or already addressed by another one.
    */
   updateSuperagent(id: string, change: SuperagentChange): Superagent {
     const current = this.repo.team.superagents.get(id)
     if (!current) throw new UserError('unknownSuperagent', { superagent: id })
     const next = { ...current }
+    if (change.sessionId === null) delete next.sessionId
+    else if (change.sessionId !== undefined) {
+      next.sessionId = checkedSessionId(change.sessionId, { role: current.role, selfId: id, superagents: this.repo.team.superagents.list() })
+    }
     if (change.name !== undefined) next.name = change.name
     if (change.capabilities === null) delete next.capabilities
     else if (change.capabilities) next.capabilities = [...change.capabilities]
@@ -874,10 +886,31 @@ export const taskReason = (reason: string): Reason => ({ code: 'teamTaskFailed',
 export function clashesWithCompanion(superagentId: string): boolean {
   return superagentId.startsWith('companion-')
 }
+/**
+ * Prefixes a superagent's own Session id may not use: a companion's Session (`superagent-companion-…`) belongs to a
+ * companion, `worker-…` names a historical Ticket worker, and `orchestrator-…` is the main Session's own namespace.
+ */
+export const RESERVED_SESSION_PREFIXES = ['superagent-companion-', 'worker-', 'orchestrator-'] as const
+/**
+ * Normalizes the Session id a person gave a superagent and proves it may address that Session: it is not blank, it is not in
+ * a reserved namespace, the person in the team chat has none at all, and no other superagent already addresses that Session.
+ * @throws UserError `humanHasNoSession`, `invalidSessionId` or `sessionIdTaken`.
+ */
+export function checkedSessionId(sessionId: string, options: { role?: Superagent['role']; selfId?: string;
+  superagents: readonly Superagent[] }): string {
+  if (options.role === 'human') throw new UserError('humanHasNoSession')
+  const value = sessionId.trim()
+  if (!value || RESERVED_SESSION_PREFIXES.some(prefix => value.startsWith(prefix))) throw new UserError('invalidSessionId', { sessionId: value })
+  const taken = options.superagents.some(superagent => superagent.id !== options.selfId && sessionIdOfSuperagent(superagent) === value)
+  if (taken) throw new UserError('sessionIdTaken', { sessionId: value })
+  return value
+}
 /** A change to a superagent: a field left out is kept, and `null` clears an optional one. */
 export interface SuperagentChange { name?: string; capabilities?: string[] | null; persona?: string | null;
   skills?: string[] | null; directory?: string | null; repository?: string | null; feishuCli?: string | null;
-  disabled?: { at: string; by: string } | null; acpRoleId?: string | null; companionRoleId?: string | null }
+  disabled?: { at: string; by: string } | null; acpRoleId?: string | null; companionRoleId?: string | null;
+  /** The Session this superagent addresses; `null` goes back to `superagent-<id>`. */
+  sessionId?: string | null }
 /** What a `sendMessage` may carry besides its text and kind. */
 export interface SendOptions { mentions?: readonly string[]; replyTo?: string; taskId?: string; triggerId?: string }
 /** Input to `Teams.notifyEvent`: an external Channel 2 group event with idempotency and Strategy 3 group routing. */

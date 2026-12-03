@@ -249,7 +249,8 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
     .sort((a, b) => Number(!!b.builtin) - Number(!!a.builtin) || Number(!!a.disabled) - Number(!!b.disabled))
     .filter(member => !effectiveFilter || matchesFilter(`${member.name} ${member.role} ${member.disabled ? 'disabled' : ''} `
       + (member.workers ?? []).flatMap(worker => [worker.title, worker.summary ?? '', worker.stage]).join(' '), effectiveFilter))
-  const sessionId = (member: SuperagentRow) => `superagent-${member.id}`
+  // A superagent promoted from an ordinary Session addresses that Session, not `superagent-<id>`.
+  const sessionId = (member: SuperagentRow) => member.sessionId || `superagent-${member.id}`
   const bobRow = rowOf(sessions, masterId)
   const bobKey = masterId ?? 'bob'
   const entries = [
@@ -282,7 +283,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       notify(error instanceof SessionNavigationError ? t('rosterOpenFailed') : error instanceof Error ? error.message : t('rosterOpenFailed'))
     })
   }
-  const openAny = (id: string) => openMember({ id, name: id, role: 'specialist' }, id)
+  const openAny = (id: string) => openMember({ id, name: id, role: 'specialist', sessionId: id }, id)
   const openA2A = (worker: RosterWorkerRow) => navigate({ page: 'execution', id: worker.ticketId })
   const archive = async (ticketId: string, archived: boolean) => {
     try {
