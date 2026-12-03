@@ -6,6 +6,7 @@
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { latestAssignment, waitsForPerson, type Ticket, type Trigger } from '../src/core/index.ts'
+import { GatewayHttpError } from '../src/executor/a2a.ts'
 import { inputMessage, mandateInstructions, triggerMessage } from '../src/executor/messages.ts'
 import { Commands } from '../src/infra/commands.ts'
 import { deferred, waitUntil } from './fixtures/async.ts'
@@ -102,16 +103,33 @@ describe('a paused host', () => {
   })
 })
 
-it('reports a launch the gateway refused as a failed report, and a person\'s retry submits the job again', async () => {
-  const submit = vi.spyOn(h.a2a.client, 'execution_submit').mockRejectedValueOnce(new Error('a2a-gateway execution_submit failed: 503'))
+it('leaves a launch the gateway could not answer for the effect to retry, without failing the Ticket', async () => {
+  const submit = vi.spyOn(h.a2a.client, 'execution_submit').mockRejectedValueOnce(new GatewayHttpError(503, 'a2a-gateway execution_submit failed: 503'))
+  const { ticket } = await opened(feishu('1', '@bot 修一'))
+  expect(submit).toHaveBeenCalledOnce()
+  expect(h.a2a.submits).toEqual([])
+  // A 5xx is uncertainty, not a refusal: the Assignment stays pending with no failed Report, and the launch row waits to
+  // retry, so a gateway that recovers needs no person.
+  expect(ticket().assignments[0]).toMatchObject({ state: 'pending' })
+  expect(ticket().assignments[0]!.report).toBeUndefined()
+  expect(waitsForPerson(ticket())).toBe(false)
+  expect(h.runtime.effects.pending('a2a-launch')).toBe(true)
+  // Once the 5 s backoff passes, the same launch runs again and its idempotent `clientRequestId` submits the job.
+  vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 6000 })
+  try { await h.runtime.pump(); await h.runtime.idle() } finally { vi.useRealTimers() }
+  expect(h.a2a.submits).toHaveLength(1)
+  expect(ticket().assignments[0]).toMatchObject({ state: 'running', executor: 'a2a', delegation: { job_id: 'job-1' } })
+})
+
+it('reports a launch the gateway definitely refused as a failed Report, and a person\'s retry submits the job again', async () => {
+  const submit = vi.spyOn(h.a2a.client, 'execution_submit').mockRejectedValueOnce(new GatewayHttpError(400, 'a2a-gateway execution_submit failed: 400'))
   const { ticketId, ticket } = await opened(feishu('1', '@bot 修一'))
   expect(submit).toHaveBeenCalledOnce()
   expect(h.a2a.submits).toEqual([])
   const failed = ticket()
-  expect(failed.assignments[0]).toMatchObject({ state: 'pending', report: { state: 'failed', summary: expect.stringContaining('503') } })
+  expect(failed.assignments[0]).toMatchObject({ state: 'pending', report: { state: 'failed', summary: expect.stringContaining('400') } })
   expect(waitsForPerson(failed)).toBe(true)
-  // The executor reports the failure on the ticket itself instead of leaving the row to the queue's retry: no launch is
-  // waiting to run, so nothing launches again on its own when the queue's first retry delay passes.
+  // A definite rejection is not retried by the queue: the Ticket itself carries the failure.
   expect(h.runtime.effects.pending('a2a-launch')).toBe(false)
   vi.useFakeTimers({ toFake: ['Date'], now: Date.now() + 6000 })
   try { await h.runtime.pump(); await h.runtime.idle() } finally { vi.useRealTimers() }
@@ -166,8 +184,8 @@ describe('a person\'s message on a running job', () => {
   it('continues the job with the rendered message rather than submitting another', async () => {
     const { ticketId, ticket } = await opened(feishu('1', '@bot 修一'))
     const message = followUp('2', '按钮再大一点', 'om_1')
-    // The message must be recorded after the Assignment started: one recorded at the same instant counts as an Input the
-    // launch already carried, which the delivery only marks as delivered.
+    // The launch records exactly the Inputs its prompt rendered, so an Input recorded in the same millisecond is no longer
+    // misread; this wait only keeps the follow-up plainly a later event than the launch it continues.
     await new Promise(resolve => setTimeout(resolve, 5))
     h.runtime.receive(message); await h.runtime.idle()
     expect(h.a2a.submits).toHaveLength(1)
@@ -204,7 +222,9 @@ describe('a person\'s message on an ended ticket', () => {
     const { ticketId, ticket } = await opened(feishu('1', '@bot 修一'))
     await h.complete()
     expect(ticket()).toMatchObject({ ended: { by: 'executor', outcome: 'completed' } })
-    await waitUntil(() => h.a2a.cancels.length === 1)
+    // An accepted result is not cancelled: the remote job delivered it, so `stop` leaves that job alone.
+    await h.runtime.idle()
+    expect(h.a2a.cancels).toEqual([])
     await h.runtime.settings.pause(true, 'panel')
     h.runtime.receive(followUp('2', '再改一下', 'om_1')); await h.runtime.idle()
     // While processing is paused the message waits on the ended ticket, which stays ended.
@@ -225,7 +245,8 @@ describe('a person\'s message on an ended ticket', () => {
   it('takes nothing from an ended ticket whose Mandate the current Policy no longer holds', async () => {
     const { ticketId } = await opened(feishu('1', '@bot 修一'))
     await h.complete()
-    await waitUntil(() => h.a2a.cancels.length === 1)
+    await h.runtime.idle()
+    expect(h.a2a.cancels).toEqual([])
     await h.runtime.settings.pause(true, 'panel')
     h.runtime.receive(followUp('2', '再改一下', 'om_1')); await h.runtime.idle()
     expect(h.runtime.store.tickets.get(ticketId)!.undelivered).toHaveLength(1)
@@ -265,20 +286,31 @@ describe('resume after a restart', () => {
       channels: [], assignments: [{ id: `${id}-a1`, createdAt: at, ...assignment }], inputs: [], undelivered: [], createdAt: at, updatedAt: at,
       origin: { triggerId: `tr-${id}`, triggerIds: [`tr-${id}`] } }
   }
-  it('launches a pending a2a Assignment again and leaves a historical dsh Assignment untouched', async () => {
+  it('relaunches a pending a2a Assignment and unlocks a historical dsh one at startup', async () => {
     await h.stop()
     h = await startRuntime(store => {
-      store.tickets.save(leftOpen('ticket-pending', { state: 'pending' }))
+      store.tickets.save(leftOpen('ticket-pending', { state: 'pending', executor: 'a2a' }))
+      store.tickets.save(leftOpen('ticket-stale', { state: 'pending' }))
       store.tickets.save(leftOpen('ticket-legacy', { state: 'running', executor: 'dsh' }))
     })
-    await waitUntil(() => h.a2a.submits.length === 1)
+    await waitUntil(() => h.a2a.submits.length === 2)
     await h.runtime.idle()
-    // The pending Assignment was submitted on the gateway and marked running.
-    expect(h.a2a.submits[0]).toMatchObject({ title: 'Left open ticket-pending', input: { prompt: 'Left open ticket-pending' } })
-    expect(h.runtime.store.tickets.get('ticket-pending')!.assignments[0]).toMatchObject({ state: 'running', executor: 'a2a', delegation: { job_id: 'job-1' } })
-    // The dsh Assignment is history this executor never ran: nothing is read from the gateway and nothing is submitted for it.
-    expect(h.runtime.store.tickets.get('ticket-legacy')!.assignments[0]).toMatchObject({ state: 'running', executor: 'dsh' })
-    expect(h.runtime.store.tickets.get('ticket-legacy')!.assignments[0]).not.toHaveProperty('report')
+    const submitted = (title: string) => h.a2a.submits.find(item => item.title === title)!
+    // The pending A2A Assignment was submitted on the gateway and marked running.
+    expect(submitted('Left open ticket-pending')).toMatchObject({ input: { prompt: 'Left open ticket-pending' } })
+    expect(h.runtime.store.tickets.get('ticket-pending')!.assignments[0]).toMatchObject({ state: 'running', executor: 'a2a',
+      delegation: { job_id: expect.any(String) } })
+    // A pending Assignment with no executor is history: it is not thrown onto the remote executor at startup.
+    expect(h.runtime.store.tickets.get('ticket-stale')!.assignments[0]).toMatchObject({ state: 'pending' })
+    expect(h.runtime.store.tickets.get('ticket-stale')!.assignments[0]!.executor).toBeUndefined()
+    // A running historical local Assignment is interrupted instead of left `working` forever: the Ticket restarts as a new
+    // A2A Assignment carrying a recovery note, and becomes retryable and stoppable again.
+    const unlocked = h.runtime.store.tickets.get('ticket-legacy')!
+    expect(unlocked.assignments[0]).toMatchObject({ state: 'ended', endedReason: 'hostRestarted', executor: 'dsh' })
+    expect(unlocked.assignments).toHaveLength(2)
+    expect(unlocked.assignments[1]).toMatchObject({ state: 'running', executor: 'a2a' })
+    expect(submitted('Left open ticket-legacy').input.prompt).toContain('The host restarted during this ticket')
+    // The retired executor's work is never read or cancelled through the gateway.
     expect(h.a2a.gets).toEqual([])
     expect(h.a2a.cancels).toEqual([])
   })

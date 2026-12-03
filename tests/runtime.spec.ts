@@ -90,8 +90,9 @@ async function complete(jobId?: string, accepted = true) {
 /** The prompt of the first submit of a job, the newest by default. */
 const submitted = (jobId?: string) => a2a.job(jobId).prompts[0]!
 /**
- * Let the clock pass the Assignment's start. The Executor treats an Input stamped at or before `startedAt` as already part
- * of the launch prompt, so an Input created in the same millisecond as the Assignment would be marked delivered, never sent.
+ * Let the clock pass the Assignment's start. The Executor records exactly the Inputs its launch prompt rendered and marks
+ * only those delivered, so this is no longer what keeps a message from being swallowed; it keeps the follow-up clearly a
+ * later event than the launch, which is what these cases describe.
  */
 const afterStart = () => new Promise<void>(resolve => setTimeout(resolve, 5))
 let services: Record<string, unknown>
@@ -253,14 +254,16 @@ it('relays an explicit member mention as a candidate and submits the ticket to t
   expect(ticket).toMatchObject({ title: '修复回归', mandate: { strength: 'explicit', basis: expect.objectContaining({ via: 'addressed', source: 'feishu', sender: 'Alice', addressed: 'mention', scope: expect.objectContaining({ chatId: CHAT }) }) },
     origin: expect.objectContaining({ triggerId: trigger.id }) })
   expect(ticket).not.toHaveProperty('ended')
-  // The Sources' values from its Trigger are the ticket's, for whoever runs it; the remote job gets the state directory as its cwd.
+  // The Sources' values from its Trigger are the ticket's, for whoever runs it; the remote target uses its own workspace.
   expect(Object.fromEntries(runtime.ticketEnvironment(ticket).map(variable => [variable.key, variable.value]))).toMatchObject({ DSH_SUPERAGENT_TICKET: ticket.id, DSH_SUPERAGENT_FEISHU_CHAT: CHAT, DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets', DSH_SUPERAGENT_GITHUB_ACCOUNT: 'agent-bot', DSH_SUPERAGENT_GITHUB_NUMBER: '' })
   // The Assignment is pinned to the A2A executor and was submitted remotely: the gateway holds the job and its mirror names it.
   expect(ticket.assignments).toEqual([expect.objectContaining({ state: 'running', startedAt: expect.any(String), executor: 'a2a',
     delegation: expect.objectContaining({ job_id: a2a.latest().jobId, target_id: 'test:a2a-target', status: 'queued' }) })])
   expect(a2a.submits).toHaveLength(1)
-  expect(a2a.latest()).toMatchObject({ targetId: 'test:a2a-target', originSessionId: runtime.masterId, title: '修复回归',
-    cwd: directory, status: 'queued' })
+  // No project directory is named, so no cwd travels: the orchestrator's state directory (database, locks, agent config)
+  // is never handed to a remote executor.
+  expect(a2a.latest()).toMatchObject({ targetId: 'test:a2a-target', originSessionId: runtime.masterId, title: '修复回归', status: 'queued' })
+  expect(a2a.latest().cwd).toBeUndefined()
   expect(runtime.store.threads.get(`feishu:${CHAT}:om_1`)?.subscriptions).toEqual([ticket.id])
   expect(runtime.store.replyStatus(key('ack', trigger.id))).toBe('sent')
   const larkCalls = vi.mocked(Commands.prototype.lark).mock.calls.map(([args]) => args)

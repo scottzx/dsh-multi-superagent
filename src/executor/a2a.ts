@@ -243,7 +243,8 @@ export interface A2AGatewayClient {
   execution_target_get?(request: ExecutionTargetGetRequest): Promise<unknown>
 }
 export interface A2AExecutorHost {
-  readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'assignmentExecutor' | 'assignmentDelegation' | 'report' | 'inputsDelivered'>
+  readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'assignmentExecutor' | 'assignmentDelegation' | 'reportDetailed'
+    | 'inputsDelivered' | 'deliveryFailed' | 'assignmentInterrupted'>
   readonly store: {
     tickets: { get(id: string): Ticket | undefined; open(): Ticket[] }
     afterCommit(action: () => void): void
@@ -266,7 +267,11 @@ export interface A2AExecutorHost {
    * Omitted by hosts that have no Trigger store; the executor then falls back to the short input text.
    */
   formatInput?: (ticket: Ticket, inputId: string) => Promise<string | undefined>
-  /** Absolute fallback directory when neither the delegation, the ticket, nor the delegating specialist names one. */
+  /**
+   * Absolute fallback directory when neither the delegation, the ticket, nor the delegating specialist names one.
+   * Omitted by the Runtime: without an explicit project directory an external Ticket sends no `cwd`, so the target uses its
+   * own workspace rather than the orchestrator's state directory, which holds its database, locks and agent configuration.
+   */
   defaultDirectory?: () => string | undefined
   /** Registered gateway target used when the mandate does not name `targetId`. From `DSH_A2A_TARGET_ID` at runtime. */
   defaultTargetId?: string
@@ -280,6 +285,32 @@ export interface A2AExecutorHost {
 /** Thrown when a `.strict()` gateway rejects `includeDelegationMirror`. */
 export class InvalidGatewayParameters extends Error {
   constructor() { super('Invalid method parameters') }
+}
+/** The gateway answered with an HTTP status. Kept apart from a transport failure so a launch can tell them apart. */
+export class GatewayHttpError extends Error {
+  readonly status: number
+  constructor(status: number, message?: string) {
+    super(message || `a2a-gateway answered HTTP ${status}`)
+    this.name = 'GatewayHttpError'
+    this.status = status
+  }
+}
+/** No gateway target is configured. Retrying cannot help: a person has to name one. */
+export class MissingExecutionTarget extends Error {
+  constructor() { super('No A2A execution target. Set target_id on the delegation or DSH_A2A_TARGET_ID.') }
+}
+/** HTTP statuses a retry may succeed after: a timeout, throttling, or a server that is briefly down. */
+const RETRIABLE_HTTP = new Set([408, 429])
+/**
+ * Whether a gateway failure is a definite rejection, after which retrying the same request cannot succeed:
+ * a missing target, parameters the gateway does not accept, or a `4xx` answer other than `408` and `429`.
+ * Everything else (a network or fetch error, a timeout, `408`, `429`, `5xx`) may pass, so the launch and delivery
+ * effects retry it with their backoff.
+ */
+export function isPermanentA2AFailure(error: unknown): boolean {
+  if (error instanceof InvalidGatewayParameters || error instanceof MissingExecutionTarget) return true
+  if (error instanceof GatewayHttpError) return error.status >= 400 && error.status < 500 && !RETRIABLE_HTTP.has(error.status)
+  return false
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -395,7 +426,7 @@ export function createLoopbackGateway(options: { baseUrl?: string; fetch?: typeo
     const message = isRecord(body) && typeof body.error === 'string' ? body.error : ''
     if (!response.ok || message) {
       if (message === 'Invalid method parameters') throw new InvalidGatewayParameters()
-      throw new Error(message || `a2a-gateway ${method} failed: ${response.status}`)
+      throw new GatewayHttpError(response.status, message || `a2a-gateway ${method} failed: ${response.status}`)
     }
     return gatewayRun(body, fallbackJobId)
   }
@@ -417,7 +448,7 @@ export function createLoopbackGateway(options: { baseUrl?: string; fetch?: typeo
       })
       const body = await response.json().catch(() => ({})) as unknown
       const message = isRecord(body) && typeof body.error === 'string' ? body.error : ''
-      if (!response.ok || message) throw new Error(message || `a2a-gateway execution_cancel failed: ${response.status}`)
+      if (!response.ok || message) throw new GatewayHttpError(response.status, message || `a2a-gateway execution_cancel failed: ${response.status}`)
     },
     async execution_target_get(request) {
       const response = await fetchImpl(`${baseUrl}/invoke`, {
@@ -427,7 +458,7 @@ export function createLoopbackGateway(options: { baseUrl?: string; fetch?: typeo
       })
       const body = await response.json().catch(() => ({})) as unknown
       const message = isRecord(body) && typeof body.error === 'string' ? body.error : ''
-      if (!response.ok || message) throw new Error(message || `a2a-gateway execution_target_get failed: ${response.status}`)
+      if (!response.ok || message) throw new GatewayHttpError(response.status, message || `a2a-gateway execution_target_get failed: ${response.status}`)
       return body
     },
   }
@@ -560,8 +591,10 @@ function mirrorUnchanged(previous: DelegationMirror | undefined, next: Delegatio
 const TARGET_CACHE_TTL_MS = 60_000
 
 /**
- * Runs every Ticket's Assignment on the a2a-gateway. Launch and delivery are effects; `stop` cancels after commit.
- * `resume` reads `execution_get` and never calls `assignmentInterrupted`.
+ * Runs every Ticket's Assignment on the a2a-gateway. Launch and delivery are effects; `stop` cancels after commit, except
+ * for work its Ticket already accepted. `resume` reads each running A2A job with `execution_get` and never interrupts one;
+ * the only Assignment it interrupts is a historical `dsh` one, which this executor never ran and which would otherwise stay
+ * `working` forever.
  */
 export class A2AExecutor {
   private tail: Promise<void> = Promise.resolve()
@@ -591,10 +624,11 @@ export class A2AExecutor {
   /**
    * After the ending transaction commits, cancel the remote job. A rolled-back end does not cancel it.
    * A retry is the exception: the Assignment that replaces the stalled one continues the same job, so canceling it here would
-   * kill the work the retry asks for.
+   * kill the work the retry asks for. A completed Ticket is the other: its remote job delivered the accepted result, and a
+   * gateway that accepts and finishes at different moments must not have that result cancelled under it.
    */
   stop(ticket: Ticket, assignment: Assignment, reason: string): void {
-    if (reason === 'retried') return
+    if (reason === 'retried' || reason === 'completed' || assignment.report?.state === 'ready') return
     const jobId = assignment.delegation?.job_id
     if (!jobId) return
     const originSessionId = this.host.originSessionId(ticket)
@@ -602,17 +636,20 @@ export class A2AExecutor {
   }
   install(): void {}
   /**
-   * Reconcile open A2A assignments after a restart. A running job is read with `execution_get`; it is not interrupted.
-   * A pending job is launched again, unless it was pinned to the retired local executor.
-   * A historical `dsh` Assignment is skipped untouched: this executor never ran it, and reconciling it would interrupt work
-   * it does not own. Its Ticket stays readable as history.
+   * Reconcile open Assignments after a restart. A running A2A job is read with `execution_get`; it is not interrupted.
+   * A pending A2A job is launched again. An Assignment of the retired local executor is never launched or read here:
+   * `executor` absent means a historical `dsh` Assignment, the same rule `views/records.ts` `ticketExecutor` applies.
+   * A historical `dsh` Assignment still `running` is interrupted instead, which restarts the Ticket as a new A2A
+   * Assignment with a recovery note: otherwise it would stay `working` forever and could be neither retried nor stopped.
    */
   resume(): void {
     for (const ticket of this.host.store.tickets.open().slice().sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
       const running = runningAssignment(ticket)
       const latest = latestAssignment(ticket)
-      if (running?.executor === 'a2a') this.track(this.reconcile(ticket, running))
-      else if (latest?.state === 'pending' && (latest.executor ?? 'a2a') === 'a2a' && !waitsForPerson(ticket)) this.start(ticket, latest)
+      if (running) {
+        if (running.executor === 'a2a') this.track(this.reconcile(ticket, running))
+        else this.host.engine.assignmentInterrupted(ticket.id, running.id)
+      } else if (latest?.state === 'pending' && latest.executor === 'a2a' && !waitsForPerson(ticket)) this.start(ticket, latest)
     }
     this.armPolling()
   }
@@ -688,7 +725,7 @@ export class A2AExecutor {
   private origin(ticket: Ticket): string { return this.host.originSessionId(ticket) }
   private target(_ticket: Ticket, spec: ResolvedDelegation): string {
     const configured = spec.targetId?.trim() || this.host.defaultTargetId?.trim()
-    if (!configured) throw new Error('No A2A execution target. Set target_id on the delegation or DSH_A2A_TARGET_ID.')
+    if (!configured) throw new MissingExecutionTarget()
     return configured
   }
   /** Write the mirror before any later await, so `session_id` is durable as soon as the gateway returns it. */
@@ -715,13 +752,20 @@ export class A2AExecutor {
       const spec = this.spec(ticket)
       const previous = previousAssignment(ticket, assignment.id)
       const boundary = this.boundaryFor(ticket, assignment, previous)
-      const text = await this.launchText(ticket)
+      const { text, inputIds } = await this.launchText(ticket)
       const run = boundary.kind === 'continue'
         ? await this.continueJob(ticket, assignment, boundary.jobId, text, 'launch')
         : await this.submitJob(ticket, assignment, spec, text, boundary)
       this.observe(ticket, assignment, run, boundary.kind === 'continue' ? boundary.jobId : undefined)
+      // Mark exactly the Inputs this launch prompt rendered, now that the Assignment runs. An Input that arrived while the
+      // gateway was submitting is not in `inputIds`, so it stays undelivered and the delivery effect continues the job with
+      // it; one the prompt carried is not continued a second time.
+      if (inputIds.length) this.host.engine.inputsDelivered(ticket.id, assignment.id, inputIds)
     } catch (error) {
       if (this.host.closing() || error instanceof Later) throw error
+      // A transient failure (network, timeout, 408/429/5xx) is rethrown so the `a2a-launch` effect retries with backoff,
+      // which its `clientRequestId` makes idempotent, instead of failing a Ticket whose gateway may recover.
+      if (!isPermanentA2AFailure(error)) throw error
       this.fail(payload.ticketId, payload.assignmentId, error)
     }
   }
@@ -742,21 +786,25 @@ export class A2AExecutor {
    * The text a launch sends: the request the Ticket was accepted for, then every Input waiting for it. The origin Trigger is
    * not one of the Ticket's Inputs, so it has to be rendered here; otherwise a follow-up that arrives while the launch is
    * queued would replace the original request instead of joining it.
+   * The returned `inputIds` are exactly the waiting Inputs that made it into the text, in order, which is what makes
+   * "already in the prompt" a recorded fact rather than a guess from timestamps.
    */
-  private async launchText(ticket: Ticket): Promise<string> {
+  private async launchText(ticket: Ticket): Promise<{ text: string; inputIds: string[] }> {
     const origin = await this.render(ticket, ticket.origin.triggerId)
-    const waiting = await this.renderInputs(ticket, ticket.undelivered)
-    const parts = [...origin ? [origin] : [], ...waiting]
-    return parts.length ? parts.join('\n\n') : workText(ticket)
+    // The snapshot is taken before the first await, so an Input that arrives while this prompt is assembled is not counted
+    // as rendered.
+    const waiting = await this.renderInputs(ticket, [...ticket.undelivered])
+    const parts = [...origin ? [origin] : [], ...waiting.texts]
+    return { text: parts.length ? parts.join('\n\n') : workText(ticket), inputIds: waiting.ids }
   }
-  /** Renders each of `ids` that yields text, in order. */
-  private async renderInputs(ticket: Ticket, ids: readonly string[]): Promise<string[]> {
-    const texts: string[] = []
+  /** Renders each of `ids` that yields text, in order, and names the ones it rendered. */
+  private async renderInputs(ticket: Ticket, ids: readonly string[]): Promise<{ texts: string[]; ids: string[] }> {
+    const texts: string[] = [], rendered: string[] = []
     for (const id of ids) {
       const text = await this.render(ticket, id)
-      if (text) texts.push(text)
+      if (text) { texts.push(text); rendered.push(id) }
     }
-    return texts
+    return { texts, ids: rendered }
   }
   /** One Input or origin Trigger rendered by the host with its source link and reply context, or its short text without one. */
   private async render(ticket: Ticket, inputId: string): Promise<string | undefined> {
@@ -815,13 +863,16 @@ export class A2AExecutor {
     this.apply(ticket.id, assignment.id, run.snapshot, previous)
   }
   /**
-   * Record a Report and steer it to the main Session when the Ticket is not a team delegation: a person talks to the main
-   * Session, so a question, a result or a failure of an external Ticket has to reach it. A team Ticket reports in its team,
-   * which wakes the delegating specialist, so relaying it too would say it twice.
+   * Record a Report and steer it to the main Session. A team Ticket reports inside its team, which wakes the delegating
+   * specialist, so relaying it too would say it twice; but a closed or paused team, or one with no active member left,
+   * notifies nobody, and then the report falls back to the main Session instead of being lost. A Ticket that is not a team
+   * delegation always relays, because a person talks to the main Session.
    */
   private report(ticketId: string, report: WorkerReport): void {
-    const updated = this.host.engine.report(ticketId, report)
-    const relay = updated.mandate.basis.via === 'team' || !this.host.relay ? undefined : reportRelay(updated, report)
+    const { ticket: updated, teamNotified } = this.host.engine.reportDetailed(ticketId, report)
+    const inTeam = updated.mandate.basis.via === 'team'
+    if (!this.host.relay || (inTeam && teamNotified)) return
+    const relay = reportRelay(updated, report)
     if (relay) this.host.relay!(relay.id, relay.text)
   }
   /**
@@ -861,6 +912,10 @@ export class A2AExecutor {
     }
     if (mapped.state === 'dropped') this.report(ticketId, { state: 'dropped', summary: snapshot.summary?.trim() || 'The remote execution was canceled.' })
   }
+  /**
+   * Continue the running job with each Input that still waits on the Ticket. A launch marks the Inputs its prompt rendered
+   * delivered, so whatever remains here was never in a prompt: it is delivered as it is, in order, with no timestamp guess.
+   */
   private async deliverQueued(ticketId: string): Promise<void> {
     if (this.host.paused()) throw new Later('Processing is paused')
     const first = this.host.store.tickets.get(ticketId)
@@ -875,16 +930,6 @@ export class A2AExecutor {
         const spec = this.spec(ticket)
         const mirror = assignment.delegation
         if (!mirror?.job_id) return
-        // Inputs recorded before the Assignment started were already in its launch prompt. One recorded in the same
-        // millisecond may not have been, so it is continued rather than counted as delivered and silently dropped.
-        const prior = ticket.undelivered.filter(id => {
-          const input = ticket.inputs.find(item => item.id === id)
-          return !!input && !!assignment.startedAt && input.at < assignment.startedAt
-        })
-        if (prior.length) {
-          this.host.engine.inputsDelivered(ticketId, assignment.id, prior)
-          continue
-        }
         const boundary = jobBoundary({ ticketId, live: true, next: spec, previous: mirror, replacesJobId: spec.replacesJobId, submissionUnknown: assignment.a2aSubmissionUnknown === true })
         const text = await this.render(ticket, inputId)
         const run = boundary.kind === 'continue'
@@ -899,7 +944,12 @@ export class A2AExecutor {
       if (this.host.closing() || error instanceof Later) throw error
       const ticket = this.host.store.tickets.get(ticketId)
       const assignment = ticket ? runningAssignment(ticket) : undefined
-      if (ticket && assignment && liveTicket(ticket)) this.fail(ticketId, assignment.id, error)
+      if (!ticket || !assignment || !liveTicket(ticket)) return
+      // A delivery that failed is recorded on the Ticket (`ticket.delivery`), never a `failed` report: the work is still
+      // running remotely and its Input waits to be delivered. A transient failure is rethrown so `a2a-delivery` retries
+      // with backoff; a definite rejection stays recorded for a person to see.
+      this.host.engine.deliveryFailed(ticketId, assignment.id, error instanceof Error ? error.message : String(error))
+      if (!isPermanentA2AFailure(error)) throw error
     }
   }
   private async reconcile(ticket: Ticket, assignment: Assignment): Promise<void> {

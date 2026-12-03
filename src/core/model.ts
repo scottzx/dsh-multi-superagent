@@ -289,8 +289,9 @@ export interface Assignment {
   endedAt?: string
   endedReason?: string
   /**
-   * The executor that launched this Assignment. Absent on Assignments started before executors were named, which the
-   * local DSH executor still owns. Once set, deliver, stop and resume follow it.
+   * The executor that launched this Assignment. Absent on Assignments started before executors were named: those are the
+   * historical local `dsh` Assignments, whose executor has since been retired (`views/records.ts` `ticketExecutor` reads the
+   * absence the same way). Once set, deliver, stop and resume follow it.
    */
   executor?: AssignmentExecutor
   /**

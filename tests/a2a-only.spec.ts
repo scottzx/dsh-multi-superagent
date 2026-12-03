@@ -197,9 +197,9 @@ describe('an external Eval Ticket on the A2A executor', () => {
     expect(submitted.input.prompt).toContain(`feishu/${trigger.id}/message`)
     // An inferred Mandate carries its limits into the delegation.
     expect(submitted.input.prompt).toContain(mandateInstructions({ strength: 'inferred' }))
-    // A directory is absolute, and never the repository's `owner/repo` slug.
-    expect(submitted.input.cwd?.startsWith('/')).toBe(true)
-    expect(submitted.input.cwd).not.toContain('acme/widgets')
+    // No project directory is named, so no cwd travels: the target uses its own workspace. Never a repository slug, and
+    // never the orchestrator's state directory, which holds its database and locks.
+    expect(submitted.input.cwd).toBeUndefined()
     expect(submitted.input.roleId).toBeUndefined()
     // A remote result reaches the main Session, which is what a person talks to.
     await h.complete()
@@ -211,29 +211,54 @@ describe('a Ticket executed before the A2A cutover', () => {
   const hosts: Host[] = []
   afterEach(async () => { for (const host of hosts.splice(0)) await host.stop() })
 
-  /** A stored Ticket whose one Assignment is still running under the retired local executor. */
-  const historical = (store: Store): void => {
+  /**
+   * A stored Ticket whose one Assignment is one the retired local executor ran: `executor: 'dsh'`, or absent, which is the
+   * same historical Assignment.
+   */
+  const historical = (overrides: Partial<Ticket> = {}): ((store: Store) => void) => (store: Store): void => {
     const mandate: Ticket['mandate'] = { strength: 'explicit', policyVersion: 'v', actor: { source: 'team', id: 'lead' }, scope: 'Old work',
       basis: { via: 'team', team: 'dev', task: 'task-old', lead: { source: 'team', id: 'lead' }, delegator: 'lead' } }
     store.tickets.save({ id: 't-historical', title: 'Old local work', decisionId: '', mandate, channels: [],
       assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'dsh' }],
       inputs: [{ id: 'i1', kind: 'text', text: 'old request', at }], undelivered: [],
-      createdAt: at, updatedAt: at, origin: { triggerId: '', triggerIds: [] } } as Ticket)
+      createdAt: at, updatedAt: at, origin: { triggerId: '', triggerIds: [] }, ...overrides } as Ticket)
   }
 
-  it('is left to history by resume and still renders read-only in the tickets and records views', async () => {
-    const h = await startRuntime(historical)
+  it('unlocks a running historical dsh Assignment at startup instead of leaving its Ticket working forever', async () => {
+    const h = await startRuntime(historical())
     hosts.push(h)
-    // Startup's `resume` reconciles A2A work only: the historical local Assignment is neither continued nor canceled.
-    expect(h.a2a.submits).toEqual([])
-    expect(h.a2a.continues).toEqual([])
+    // `resume` interrupts the local Assignment, which restarts the Ticket as a new A2A Assignment carrying a recovery note:
+    // the Ticket is retryable again, rather than `working` with a job_id no gateway knows.
+    await h.runtime.idle()
+    const unlocked = h.runtime.store.tickets.get('t-historical')!
+    expect(unlocked.assignments[0]).toMatchObject({ id: 'a1', state: 'ended', endedReason: 'hostRestarted', executor: 'dsh' })
+    expect(unlocked.assignments).toHaveLength(2)
+    expect(unlocked.assignments[1]).toMatchObject({ state: 'running', executor: 'a2a', delegation: { job_id: expect.any(String) } })
+    expect(h.a2a.submits).toHaveLength(1)
+    expect(h.a2a.submits[0]!.input.prompt).toContain('The host restarted during this ticket')
+    // The retired executor's work is never read or cancelled through the gateway: only the new Assignment is launched.
+    expect(h.a2a.gets).toEqual([])
     expect(h.a2a.cancels).toEqual([])
-    expect(h.runtime.store.tickets.get('t-historical')!.assignments[0]!.state).toBe('running')
+  })
+
+  it('does not launch a historical dsh Assignment that is only pending', async () => {
+    const h = await startRuntime(historical({ assignments: [{ id: 'a1', state: 'pending', createdAt: at, executor: 'dsh' }] }))
+    hosts.push(h)
+    // A stale pending Assignment is not thrown onto the only executor at startup, which now runs remote work only.
+    expect(h.runtime.store.tickets.get('t-historical')!.assignments[0]).toMatchObject({ state: 'pending', executor: 'dsh' })
+    expect(h.a2a.submits).toEqual([])
+  })
+
+  it('renders a historical dsh Ticket read-only in the tickets and records views', async () => {
+    const h = await startRuntime(historical({ assignments: [{ id: 'a1', state: 'ended', endedReason: 'completed', createdAt: at,
+      startedAt: at, endedAt: at, executor: 'dsh' }], ended: { at, by: 'executor', outcome: 'completed' } }))
+    hosts.push(h)
+    expect(h.a2a.submits).toEqual([])
     const host = { store: h.runtime.store, sources: h.runtime.sources, links: h.runtime.links() }
     const detail = ticketDetail(host, 't-historical')!
     expect(detail.assignments[0]).toMatchObject({ id: 'a1', executor: 'dsh', ref: workerSessionId('t-historical') })
-    expect(ticketList(host, 'open', 0, 10, { executor: 'dsh' }).items.map(item => item.id)).toEqual(['t-historical'])
-    expect(ticketList(host, 'open', 0, 10, { executor: 'a2a' }).items).toEqual([])
+    expect(ticketList(host, 'ended', 0, 10, { executor: 'dsh' }).items.map(item => item.id)).toEqual(['t-historical'])
+    expect(ticketList(host, 'ended', 0, 10, { executor: 'a2a' }).items).toEqual([])
     // The records view names the historical worker Session instead of failing on a Session that no longer exists.
     expect(ticketSummary(h.runtime.store.tickets.get('t-historical')!)).toMatchObject({ id: 't-historical', sessionId: workerSessionId('t-historical') })
   })

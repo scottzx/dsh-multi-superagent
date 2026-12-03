@@ -3,7 +3,9 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { EXECUTION_STATUSES, GOVERNANCE_PROPOSAL_KINDS, LIFECYCLE_MODES as PROTOCOL_LIFECYCLE_MODES, PROTOCOL_VERSION, type ActorRef as GovernanceActorRef } from '@1agents/dreammate-network'
 import { Engine, MemoryRepositories, type A2ADelegationSpec, type Assignment, type Executor, type GovernanceActorRef as ExportedGovernanceActorRef, type Policy, type Ticket } from '../src/core/index.ts'
-import { A2AExecutor, A2A_GATEWAY_URL, HIGH_RISK, LIFECYCLE_MODES, continueClientRequestId, createLoopbackGateway, delegationOf, delegationPrompt, gatewayRun, isFixedRoleTarget, isGatewayTargetId, jobBoundary, mapExecutionToReport, mirrorFrom, submitClientRequestId, toL0ExecutionStatus,
+import { A2AExecutor, A2A_GATEWAY_URL, GatewayHttpError, HIGH_RISK, InvalidGatewayParameters, LIFECYCLE_MODES, MissingExecutionTarget,
+  continueClientRequestId, createLoopbackGateway, delegationOf, delegationPrompt, gatewayRun, isFixedRoleTarget, isGatewayTargetId,
+  isPermanentA2AFailure, jobBoundary, mapExecutionToReport, mirrorFrom, submitClientRequestId, toL0ExecutionStatus,
   type A2AExecutorHost, type A2AGatewayClient, type ExecutionSnapshot, type ExecutionSubmitRequest, type GatewayRun } from '../src/executor/a2a.ts'
 import { mandateInstructions } from '../src/executor/messages.ts'
 
@@ -32,7 +34,7 @@ function run(overrides: Partial<GatewayRun> & { jobId?: string } = {}): GatewayR
 
 function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}, defaultTargetId?: string,
   options: { pollIntervalMs?: number; paused?: () => boolean; closing?: () => boolean; directories?: Record<string, string>;
-    formatInput?: A2AExecutorHost['formatInput']; defaultDirectory?: string } = {}) {
+    formatInput?: A2AExecutorHost['formatInput']; defaultDirectory?: string; relay?: A2AExecutorHost['relay'] } = {}) {
   const repo = new MemoryRepositories()
   const executor: Executor = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }
   const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy, assessor: { request: vi.fn() }, executor,
@@ -53,6 +55,7 @@ function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}, 
     ...options.pollIntervalMs !== undefined ? { pollIntervalMs: options.pollIntervalMs } : {},
     ...options.formatInput ? { formatInput: options.formatInput } : {},
     ...options.defaultDirectory !== undefined ? { defaultDirectory: () => options.defaultDirectory } : {},
+    ...options.relay ? { relay: options.relay } : {},
   }
   const a2a = new A2AExecutor(host)
   return { repo, engine, a2a, handlers, gateway, effects, interrupted: vi.spyOn(engine, 'assignmentInterrupted') }
@@ -62,6 +65,12 @@ async function launch(box: ReturnType<typeof harness>, value: Ticket = ticket())
   await box.handlers.get('a2a-launch')!({ ticketId: value.id, assignmentId: value.assignments.at(-1)!.id })
   return box.repo.tickets.get(value.id)!
 }
+/** A gateway that accepts every submit as a new queued job and records no snapshot of its own. */
+const plainGateway = (): A2AGatewayClient => ({ execution_submit: vi.fn(async () => run()), execution_continue: vi.fn(),
+  execution_get: vi.fn(), execution_cancel: vi.fn(async () => {}) })
+/** The prompt of the last `execution_submit`. */
+const lastSubmitPrompt = (gateway: A2AGatewayClient) =>
+  ((gateway.execution_submit as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as ExecutionSubmitRequest).input.prompt
 
 describe('L2 to L1 status mapping', () => {
   const mapped = (snapshot: ExecutionSnapshot) => mapExecutionToReport(snapshot)
@@ -414,7 +423,7 @@ describe('A2A executor', () => {
     const box = harness(gateway)
     box.repo.tickets.save(ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a', report: { state: 'ready', summary: 'done', at },
       delegation: mirror({ status: 'completed', review_status: 'accepted', result_revision: 'rev-1', result_digest: 'dig-1' }) }] }))
-    const report = vi.spyOn(box.engine, 'report')
+    const report = vi.spyOn(box.engine, 'reportDetailed')
     box.a2a.resume()
     await box.a2a.settled()
     expect(report).not.toHaveBeenCalled()
@@ -512,17 +521,17 @@ describe('A2A executor', () => {
     expect(entered).toBe(1)
     expect(gateway.execution_get).toHaveBeenCalledTimes(1)
   })
-  it('continues a running job when a later input arrives, and cancels on stop', async () => {
+  it('continues a running job with an Input no prompt has carried yet, and cancels on stop', async () => {
     const gateway: A2AGatewayClient = {
       execution_submit: vi.fn(), execution_get: vi.fn(), execution_cancel: vi.fn(async () => {}),
       execution_continue: vi.fn(async request => run({ jobId: request.jobId, snapshot: { status: 'running' } })),
     }
     const box = harness(gateway)
     const value = ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a', delegation: mirror({ status: 'running' }) }],
-      // `i1` was there before the Assignment started, so its launch prompt carried it; `i2` arrived after.
+      // `i1` was rendered into the launch prompt and marked delivered then; only `i2` still waits, so only it is continued.
       inputs: [{ id: 'i1', kind: 'text', text: 'do the work', at: '2025-12-31T00:00:00.000Z' },
         { id: 'i2', kind: 'text', text: 'also this', at: '2026-02-01T00:00:00.000Z' }],
-      undelivered: ['i1', 'i2'] })
+      undelivered: ['i2'] })
     box.repo.tickets.save(value)
     await box.handlers.get('a2a-delivery')!({ ticketId: 't1', assignmentId: 'a1' })
     expect(gateway.execution_continue).toHaveBeenCalledTimes(1)
@@ -531,8 +540,140 @@ describe('A2A executor', () => {
       input: { prompt: 'also this' },
     }))
     expect(box.repo.tickets.get('t1')!.undelivered).toEqual([])
+    // A stop that ends the Ticket cancels the remote job once the ending transaction commits.
     box.a2a.stop(box.repo.tickets.get('t1')!, box.repo.tickets.get('t1')!.assignments[0]!, 'stopped')
     expect(gateway.execution_cancel).toHaveBeenCalledWith({ originSessionId: 'superagent-alice', jobId: 'job-old' })
+  })
+  it('does not cancel a remote job whose work the ending Ticket already accepted, retried, or reported ready', async () => {
+    const gateway: A2AGatewayClient = {
+      execution_submit: vi.fn(), execution_get: vi.fn(), execution_cancel: vi.fn(async () => {}), execution_continue: vi.fn(),
+    }
+    const box = harness(gateway)
+    const value = ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a', delegation: mirror({ status: 'running' }) }] })
+    box.repo.tickets.save(value)
+    const stored = box.repo.tickets.get('t1')!
+    // A retry keeps the same job for the Assignment that replaces the stalled one.
+    box.a2a.stop(stored, stored.assignments[0]!, 'retried')
+    // A completed Ticket means the remote job delivered the accepted result; a gateway that accepts and finishes at
+    // different moments must not have that result cancelled under it.
+    box.a2a.stop(stored, stored.assignments[0]!, 'completed')
+    box.a2a.stop(stored, { ...stored.assignments[0]!, report: { state: 'ready', summary: 'accepted', at } }, 'dropped')
+    expect(gateway.execution_cancel).not.toHaveBeenCalled()
+    // Any other end, such as a person stopping the work, still cancels it.
+    box.a2a.stop(stored, stored.assignments[0]!, 'stopped')
+    expect(gateway.execution_cancel).toHaveBeenCalledOnce()
+  })
+  it('records exactly the Inputs its launch prompt rendered, and continues one that arrived while submitting', async () => {
+    const gate = Promise.withResolvers<void>()
+    const gateway: A2AGatewayClient = {
+      execution_get: vi.fn(), execution_continue: vi.fn(async request => run({ jobId: request.jobId, snapshot: { status: 'running' } })),
+      execution_cancel: vi.fn(async () => {}),
+      execution_submit: vi.fn(async () => { await gate.promise; return run({ jobId: 'job-1', snapshot: { status: 'running' } }) }),
+    }
+    const box = harness(gateway)
+    const value = ticket({ id: 't-inflight', origin: { triggerId: '', triggerIds: [] }, inputs: [], undelivered: [] })
+    box.repo.tickets.save(value)
+    // The launch renders its prompt and then waits for the gateway. A person's message arrives inside that window: after the
+    // render, before `startedAt` is recorded.
+    const launching = box.handlers.get('a2a-launch')!({ ticketId: 't-inflight', assignmentId: 'a1' })
+    await vi.waitFor(() => expect(gateway.execution_submit).toHaveBeenCalled())
+    const late = { id: 'i-late', kind: 'text' as const, text: 'late but not lost', at: '2026-02-01T00:00:00.000Z' }
+    const during = box.repo.tickets.get('t-inflight')!
+    box.repo.tickets.save({ ...during, inputs: [...during.inputs, late], undelivered: [...during.undelivered, late.id] })
+    gate.resolve()
+    await launching
+    const launched = box.repo.tickets.get('t-inflight')!
+    // The launch prompt did not carry it, so it stays undelivered: it was not marked delivered behind the worker's back.
+    expect(lastSubmitPrompt(gateway)).not.toContain('late but not lost')
+    expect(launched.assignments[0]).toMatchObject({ state: 'running', startedAt: expect.any(String) })
+    expect(launched.undelivered).toEqual(['i-late'])
+    // The delivery effect continues the job with it, and only then is it delivered.
+    await box.handlers.get('a2a-delivery')!({ ticketId: 't-inflight', assignmentId: 'a1' })
+    expect(gateway.execution_continue).toHaveBeenCalledWith(expect.objectContaining({ jobId: 'job-1', input: { prompt: 'late but not lost' } }))
+    expect(box.repo.tickets.get('t-inflight')!.undelivered).toEqual([])
+  })
+  it('never continues an Input its launch prompt already rendered, even when both carry the same millisecond', async () => {
+    vi.useFakeTimers({ toFake: ['Date'], now: Date.parse('2026-03-01T00:00:00.000Z') })
+    try {
+      const gateway = plainGateway()
+      const box = harness(gateway)
+      const same = '2026-03-01T00:00:00.000Z'
+      await launch(box, ticket({ id: 't-same', inputs: [{ id: 'i-same', kind: 'text', text: 'the same millisecond', at: same }],
+        undelivered: ['i-same'] }))
+      const stored = box.repo.tickets.get('t-same')!
+      // The Assignment started in the same millisecond the Input was recorded, which timestamps cannot tell apart.
+      expect(stored.assignments[0]!.startedAt).toBe(same)
+      expect(lastSubmitPrompt(gateway)).toContain('the same millisecond')
+      expect(stored.undelivered).toEqual([])
+      // The launch recorded it as rendered, so delivery has nothing to continue: the message is never said twice.
+      await box.handlers.get('a2a-delivery')!({ ticketId: 't-same', assignmentId: stored.assignments[0]!.id })
+      expect(gateway.execution_continue).not.toHaveBeenCalled()
+    } finally { vi.useRealTimers() }
+  })
+  it('tells a definite rejection apart from a transient failure', () => {
+    // A retry cannot succeed: a person has to name a target, a gateway refuses the parameters, or it answers a 4xx.
+    expect(isPermanentA2AFailure(new MissingExecutionTarget())).toBe(true)
+    expect(isPermanentA2AFailure(new InvalidGatewayParameters())).toBe(true)
+    expect(isPermanentA2AFailure(new GatewayHttpError(400, 'bad request'))).toBe(true)
+    expect(isPermanentA2AFailure(new GatewayHttpError(404, 'no such job'))).toBe(true)
+    // These may pass: a network error, a timeout, throttling, or a server that is briefly down.
+    expect(isPermanentA2AFailure(new GatewayHttpError(408, 'timeout'))).toBe(false)
+    expect(isPermanentA2AFailure(new GatewayHttpError(429, 'slow down'))).toBe(false)
+    expect(isPermanentA2AFailure(new GatewayHttpError(502, 'bad gateway'))).toBe(false)
+    expect(isPermanentA2AFailure(new GatewayHttpError(503, 'unavailable'))).toBe(false)
+    expect(isPermanentA2AFailure(new TypeError('fetch failed'))).toBe(false)
+    expect(isPermanentA2AFailure(new Error('No A2A execution target. Set target_id on the delegation or DSH_A2A_TARGET_ID.'))).toBe(false)
+  })
+  it('leaves a launch for the effect to retry after a transient gateway failure, and fails only a definite rejection', async () => {
+    // A 502 says the gateway may recover: the launch is rethrown so `a2a-launch` retries with its backoff, its
+    // `clientRequestId` making the retry idempotent.
+    const flaky = { ...plainGateway(), execution_submit: vi.fn(async () => { throw new GatewayHttpError(502, 'a2a-gateway execution_submit failed: 502') }) }
+    const box = harness(flaky)
+    box.repo.tickets.save(ticket())
+    await expect(box.handlers.get('a2a-launch')!({ ticketId: 't1', assignmentId: 'a1' })).rejects.toThrow('502')
+    const pending = box.repo.tickets.get('t1')!
+    expect(pending.assignments[0]).toMatchObject({ state: 'pending' })
+    expect(pending.assignments[0]!.report).toBeUndefined()
+    expect(pending.ended).toBeUndefined()
+
+    // A fetch error is the same kind of uncertainty.
+    const offline = { ...plainGateway(), execution_submit: vi.fn(async () => { throw new TypeError('fetch failed') }) }
+    const offlineBox = harness(offline)
+    offlineBox.repo.tickets.save(ticket({ id: 't-offline' }))
+    await expect(offlineBox.handlers.get('a2a-launch')!({ ticketId: 't-offline', assignmentId: 'a1' })).rejects.toThrow('fetch failed')
+    expect(offlineBox.repo.tickets.get('t-offline')!.assignments[0]!.report).toBeUndefined()
+
+    // A 400 is a definite rejection: retrying the same request would fail the same way, so the Ticket fails closed.
+    const refused = { ...plainGateway(), execution_submit: vi.fn(async () => { throw new GatewayHttpError(400, 'a2a-gateway execution_submit failed: 400') }) }
+    const refusedBox = harness(refused)
+    refusedBox.repo.tickets.save(ticket({ id: 't-refused' }))
+    await refusedBox.handlers.get('a2a-launch')!({ ticketId: 't-refused', assignmentId: 'a1' })
+    expect(refusedBox.repo.tickets.get('t-refused')!.assignments[0]!.report).toMatchObject({ state: 'failed',
+      summary: 'a2a-gateway execution_submit failed: 400' })
+  })
+  it('records a delivery failure on the Ticket, never a failed report on the running work', async () => {
+    const refused = { ...plainGateway(), execution_continue: vi.fn(async () => { throw new GatewayHttpError(400, 'the remote worker rejected the prompt') }) }
+    const box = harness(refused)
+    const running = (id: string) => ticket({ id, assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a',
+      delegation: mirror({ status: 'running' }) }], inputs: [{ id: 'i2', kind: 'text', text: 'also this', at }], undelivered: ['i2'] })
+    box.repo.tickets.save(running('t-deliver'))
+    await box.handlers.get('a2a-delivery')!({ ticketId: 't-deliver', assignmentId: 'a1' })
+    const stored = box.repo.tickets.get('t-deliver')!
+    // The Input waits on the Ticket's `delivery`, a person can see it, and the remote work itself stays running.
+    expect(stored.delivery).toMatchObject({ error: 'the remote worker rejected the prompt' })
+    expect(stored.assignments[0]).toMatchObject({ state: 'running' })
+    expect(stored.assignments[0]!.report).toBeUndefined()
+    expect(stored.undelivered).toEqual(['i2'])
+    expect(stored.ended).toBeUndefined()
+    // A transient failure is recorded the same way and rethrown, so `a2a-delivery` retries it with backoff.
+    const flaky = { ...plainGateway(), execution_continue: vi.fn(async () => { throw new TypeError('fetch failed') }) }
+    const flakyBox = harness(flaky)
+    flakyBox.repo.tickets.save(running('t-deliver-retry'))
+    await expect(flakyBox.handlers.get('a2a-delivery')!({ ticketId: 't-deliver-retry', assignmentId: 'a1' })).rejects.toThrow('fetch failed')
+    const retrying = flakyBox.repo.tickets.get('t-deliver-retry')!
+    expect(retrying.delivery).toMatchObject({ error: 'fetch failed' })
+    expect(retrying.assignments[0]!.report).toBeUndefined()
+    expect(retrying.undelivered).toEqual(['i2'])
   })
   it('includes a frozen result revision in the team report idempotency key', () => {
     const repo = new MemoryRepositories()
@@ -563,7 +704,7 @@ describe('A2A executor', () => {
     }
     const box = harness(gateway)
     box.repo.tickets.save(ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a', delegation: mirror({ status: 'running' }) }] }))
-    const report = vi.spyOn(box.engine, 'report')
+    const report = vi.spyOn(box.engine, 'reportDetailed')
     box.a2a.resume()
     await box.a2a.settled()
     expect(report).toHaveBeenCalledTimes(1)
@@ -584,7 +725,7 @@ describe('A2A executor', () => {
     }
     const box = harness(gateway)
     box.repo.tickets.save(ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a', delegation: mirror({ status: 'running' }) }] }))
-    const report = vi.spyOn(box.engine, 'report')
+    const report = vi.spyOn(box.engine, 'reportDetailed')
     await box.a2a.pollOnce()
     expect(report).toHaveBeenCalledTimes(1)
     expect(report).toHaveBeenCalledWith('t1', { state: 'waiting', summary: 'The remote execution is waiting.' })
@@ -613,7 +754,7 @@ describe('A2A executor', () => {
     }
     const box = harness(gateway)
     box.repo.tickets.save(ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a', delegation: mirror({ status: 'running' }) }] }))
-    const report = vi.spyOn(box.engine, 'report')
+    const report = vi.spyOn(box.engine, 'reportDetailed')
     await box.a2a.pollOnce()
     expect(report).toHaveBeenCalledTimes(1)
     expect(report).toHaveBeenCalledWith('t1', { state: 'waiting', summary: 'round 2' })
@@ -646,6 +787,29 @@ describe('A2A executor', () => {
     expect(notices[0]!.text).toContain('shipped')
     await box.a2a.pollOnce()
     expect(box.engine.messages('dev').filter(message => message.eventType === 'ticket.waiting')).toHaveLength(1)
+  })
+  it('relays a team Ticket\'s Report to the main Session when the team notifies nobody', async () => {
+    const failedJob = () => ({ ...plainGateway(), execution_get: vi.fn(async () => run({ snapshot: { status: 'failed', summary: 'the remote job failed' } })) })
+    const running = (id: string) => ticket({ id, assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a',
+      delegation: mirror({ status: 'running' }) }] })
+    // The team the mandate names no longer exists (or was closed), so its Report wakes nobody there.
+    const relay = vi.fn()
+    const orphan = harness(failedJob(), {}, undefined, { relay })
+    orphan.repo.tickets.save(running('t-orphan'))
+    await orphan.a2a.pollOnce()
+    expect(relay).toHaveBeenCalledOnce()
+    expect(JSON.parse(relay.mock.calls[0]![1] as string)).toMatchObject({ kind: 'worker_report', state: 'failed',
+      ticket: expect.objectContaining({ ticket_id: 't-orphan' }) })
+
+    // A team with an active member to wake reports inside the team, and the main Session is not told twice.
+    const teamRelay = vi.fn()
+    const open = harness(failedJob(), {}, undefined, { relay: teamRelay })
+    open.engine.addSuperagent({ id: 'alice', name: 'Alice', role: 'specialist', createdAt: '' })
+    open.engine.addTeam({ id: 'dev', name: 'Dev', kind: 'group', memberIds: ['alice'], leadId: 'alice', createdAt: '' })
+    open.repo.tickets.save(running('t-team'))
+    await open.a2a.pollOnce()
+    expect(open.engine.messages('dev').filter(message => message.eventType === 'ticket.failed')).toHaveLength(1)
+    expect(teamRelay).not.toHaveBeenCalled()
   })
 })
 
@@ -935,15 +1099,18 @@ describe('A2A-only cutover', () => {
     expect(gateway.execution_submit).not.toHaveBeenCalled()
   })
 
-  it('resumes a running a2a job, relaunches a pending one, and leaves a historical dsh assignment untouched', async () => {
+  it('resumes a running a2a job, relaunches a pending a2a Assignment, and unlocks a historical dsh one', async () => {
     const gateway = plain()
     gateway.execution_get = vi.fn(async request => run({ jobId: request.jobId, snapshot: { status: 'running' } }))
     const box = harness(gateway)
     box.repo.tickets.save(ticket({ id: 't-run', assignments: [{ id: 'r1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a',
       delegation: mirror({ job_id: 'job-run', status: 'running' }) }] }))
-    box.repo.tickets.save(ticket({ id: 't-pending', undelivered: [], assignments: [{ id: 'p1', state: 'pending', createdAt: at }] }))
+    box.repo.tickets.save(ticket({ id: 't-pending', undelivered: [], assignments: [{ id: 'p1', state: 'pending', createdAt: at, executor: 'a2a' }] }))
     box.repo.tickets.save(ticket({ id: 't-dsh', undelivered: [], assignments: [{ id: 'd1', state: 'running', createdAt: at, startedAt: at,
       executor: 'dsh', delegation: mirror({ job_id: 'job-dsh', status: 'running' }) }] }))
+    // No `executor` field is a historical `dsh` Assignment too, the same rule the panel's `ticketExecutor` applies: a stale
+    // pending one is not thrown onto the only executor at startup.
+    box.repo.tickets.save(ticket({ id: 't-undated', undelivered: [], assignments: [{ id: 'u1', state: 'pending', createdAt: at }] }))
     box.a2a.resume()
     await box.a2a.settled()
     // The running A2A job is read, not interrupted, and stays running while the gateway reports it working.
@@ -951,20 +1118,29 @@ describe('A2A-only cutover', () => {
     expect(gateway.execution_get).toHaveBeenCalledWith({ originSessionId: 'superagent-alice', jobId: 'job-run' })
     expect(box.repo.tickets.get('t-run')!.assignments[0]).toMatchObject({ state: 'running', executor: 'a2a' })
     expect(box.repo.tickets.get('t-run')!.assignments[0]!.report).toBeUndefined()
-    // The pending Assignment is pinned and its launch queued; running that launch submits the job.
+    // The pending A2A Assignment is launched; the stale one without an executor is left where it was.
     const launch = box.effects.enqueue.mock.calls.filter(([kind]) => kind === 'a2a-launch')
     expect(launch).toEqual([['a2a-launch', 'p1', { ticketId: 't-pending', assignmentId: 'p1' }]])
     expect(box.repo.tickets.get('t-pending')!.assignments[0]!.executor).toBe('a2a')
     await box.handlers.get('a2a-launch')!({ ticketId: 't-pending', assignmentId: 'p1' })
     expect(gateway.execution_submit).toHaveBeenCalledTimes(1)
     expect(box.repo.tickets.get('t-pending')!.assignments[0]).toMatchObject({ state: 'running', executor: 'a2a' })
-    // The historical local Assignment was neither read, cancelled, interrupted, nor resubmitted.
+    const undated = box.repo.tickets.get('t-undated')!
+    expect(undated.assignments).toEqual([expect.objectContaining({ id: 'u1', state: 'pending' })])
+    expect(undated.assignments[0]!.executor).toBeUndefined()
+    // A historical local Assignment is never read or cancelled through the gateway, but a running one is interrupted so the
+    // Ticket is restarted as a new A2A Assignment with a recovery note instead of staying `working` forever.
     expect(gateway.execution_get).not.toHaveBeenCalledWith(expect.objectContaining({ jobId: 'job-dsh' }))
     expect(gateway.execution_cancel).not.toHaveBeenCalled()
-    expect(box.interrupted).not.toHaveBeenCalled()
-    expect(gateway.execution_submit).toHaveBeenCalledTimes(1)
-    expect(box.repo.tickets.get('t-dsh')!.assignments[0]).toMatchObject({ state: 'running', executor: 'dsh',
-      delegation: { job_id: 'job-dsh' } })
+    expect(box.interrupted).toHaveBeenCalledOnce()
+    expect(box.interrupted).toHaveBeenCalledWith('t-dsh', 'd1')
+    const unlocked = box.repo.tickets.get('t-dsh')!
+    expect(unlocked.assignments[0]).toMatchObject({ state: 'ended', endedReason: 'hostRestarted', executor: 'dsh' })
+    // The restarted Ticket queues a new Assignment with a recovery Input; the Runtime's launch effect submits it (this
+    // harness has a stand-in executor, so it stays queued here, and the runtime test covers the submission).
+    expect(unlocked.assignments).toHaveLength(2)
+    expect(unlocked.assignments[1]).toMatchObject({ state: 'pending' })
+    expect(unlocked.undelivered).toEqual([expect.any(String)])
   })
 
   it('renders an undelivered Input, and the origin trigger when none waits, with formatInput', async () => {

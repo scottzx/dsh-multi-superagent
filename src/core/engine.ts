@@ -273,10 +273,20 @@ export class Engine {
    * answer, or a question or answer that names a message that is not a person's or did not reach the ticket.
    */
   report(ticketId: string, report: WorkerReport): Ticket {
+    return this.reportDetailed(ticketId, report).ticket
+  }
+  /**
+   * {@link report}, and whether a team delegation actually notified an active member. `onDelegatedTicketReport` says nothing
+   * for a closed or paused team, or one whose delegator, assignee and owner are all inactive, and the executor relays the
+   * report to the main Session when that happens, so no Report is left without a reader.
+   */
+  reportDetailed(ticketId: string, report: WorkerReport): { ticket: Ticket; teamNotified: boolean } {
     return this.repo.atomic(() => {
       const updated = this.assignments.report(ticketId, report)
-      this.teams.onDelegatedTicketReport(updated, report)
-      return updated
+      const event = this.teams.onDelegatedTicketReport(updated, report)
+      // A replayed event was noticed before; otherwise the team message must have woken a member, which a paused team does not.
+      const teamNotified = !!event && (event.deduped ? (event.message.mentions?.length ?? 0) > 0 : event.woke.length > 0)
+      return { ticket: updated, teamNotified }
     })
   }
   /**
@@ -403,7 +413,8 @@ export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reeva
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
 export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'assignmentExecutor' | 'assignmentDelegation' | 'inputsDelivered'
-  | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback' | 'followForContext' | 'reply'>
+  | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'assignmentInterrupted' | 'report' | 'reportDetailed' | 'markUnrelated' | 'handback'
+  | 'followForContext' | 'reply'>
 /** What the SuperagentRunner reports back to the Engine about superagent turns. */
 export type EngineForSuperagentRunner = Pick<Engine, 'superagentStarted' | 'superagentDelivered' | 'superagentTurnEnded' | 'superagentFailed'
   | 'takeBatch' | 'deliverBatch' | 'inbox'>

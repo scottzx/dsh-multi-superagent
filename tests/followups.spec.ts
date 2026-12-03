@@ -11,9 +11,9 @@ const followup = (id: string, text: string, overrides: Record<string, unknown> =
   ...overrides })
 const notices = (host: Host) => host.relays(host.runtime.masterId).filter(item => item.kind === 'follow_up')
 /**
- * Wait a moment so a follow-up Input is stamped after the Assignment it reaches started. The executor treats an Input
- * stamped at or before its Assignment's start as one the launch already carried, and a fast test can record both in the
- * same millisecond.
+ * Wait a moment so the follow-up Input is recorded after the Assignment it reaches started. The executor marks exactly the
+ * Inputs its launch prompt rendered as delivered, so an Input recorded in the same millisecond is no longer misread as part
+ * of that prompt; the wait only keeps the case's sequence of events unambiguous.
  */
 const afterAssignmentStart = () => new Promise<void>(resolve => setTimeout(resolve, 5))
 

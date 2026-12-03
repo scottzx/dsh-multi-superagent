@@ -189,7 +189,6 @@ export class Runtime extends Service implements SourceHost {
         originSessionId: ticket => workerParentSessionId(ticket, runtime.masterId),
         relay: (ticketId, text) => sessions.relay(ticketId, text),
         formatInput: (ticket, inputId) => runtime.formatInput(ticket, inputId),
-        defaultDirectory: () => machine.stateDir,
         ...defaultTargetId ? { defaultTargetId } : {} })
       this.superagentRunner = new SuperagentRunnerImpl({ context: ctx, get engine() { return runtime.engine }, store, effects, sessions,
         machine, masterId, lifetime: this.lifetime, closing: () => this.closing(), paused: () => this.paused() })

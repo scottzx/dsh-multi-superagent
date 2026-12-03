@@ -1,6 +1,6 @@
 /** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
-import type { SessionId } from '@deepseek-ai/dsh-session'
-import { UserError, key, latestReport, reached, runningAssignment, threadKey, type Ticket, type Trigger } from '../core/index.ts'
+import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import { UserError, key, latestAssignment, latestReport, reached, runningAssignment, threadKey, type Ticket, type Trigger } from '../core/index.ts'
 import { batchOf, inputMessage, triggerMessage, workerSessionId } from '../executor/messages.ts'
 import { readGithub } from '../sources/github-read.ts'
 import { feishuReferences, feishuRead } from '../sources/feishu-read.ts'
@@ -35,8 +35,6 @@ export const RESOURCES: readonly { name: string; holds: string; executor?: true 
   { name: 'ticket/<id>/inputs', holds: 'its inputs, newest first', executor: true },
   { name: 'ticket/<id>/result', holds: 'its latest report', executor: true },
   { name: 'ticket/<id>/report/<id>', holds: 'the report of one of its assignments', executor: true },
-  { name: 'ticket/<id>/transcript', holds: 'its Executor Session\'s messages, newest first', executor: true },
-  { name: 'ticket/<id>/message/<n>', holds: 'one message of that transcript', executor: true },
   { name: 'ticket/<id>/input/<id>', holds: 'one input it was delivered', executor: true },
   { name: 'trigger/<id>', holds: 'a trigger\'s text, where it went, the message it replies to and the messages around it on its thread',
     executor: true },
@@ -111,8 +109,28 @@ async function sourcePage(read: Read, source: string, fetch: () => Promise<unkno
 const THREAD_DECISIONS = 5
 const triggerLine = (trigger: Trigger) => ({ trigger_id: trigger.id, actor: trigger.actor.id, human: trigger.human, at: trigger.at,
   preview: preview(trigger.text), chars: trigger.text.length, read: `trigger/${trigger.id}` })
-async function transcript(host: ResourceHost, ticketId: string) {
-  return (await host.context.sessionController.inspect(workerSessionId(ticketId) as SessionId)).events
+/**
+ * A Ticket has no local Executor Session any more: every Assignment runs as a remote A2A job, so a historical Session's
+ * transcript is not here. `ticket/<id>/transcript` and `ticket/<id>/message/<n>` stay readable for older references and say
+ * where the work actually is, naming the delegation ids a reader follows into the 1ACP workbench, instead of throwing.
+ */
+function remoteTranscriptNote(ticket: Ticket | undefined, ticketId: string): string {
+  const mirror = ticket ? latestAssignment(ticket)?.delegation : undefined
+  const ids = [mirror?.job_id ? `delegation.job_id ${mirror.job_id}` : '', mirror?.session_id ? `delegation.session_id ${mirror.session_id}` : '']
+    .filter(Boolean).join(', ')
+  return `This Ticket has no local Executor Session: every Assignment runs as a remote A2A job. `
+    + (ids ? `Its \`ticket/${ticketId}\` names ${ids}; open that job in the 1ACP workbench to read the worker's messages.`
+      : `Read \`ticket/${ticketId}\` for its delegation and open the job in the 1ACP workbench to read the worker's messages.`)
+}
+/** The Ticket's local Session events, which the retired local executor left; no note when it has none. */
+async function transcript(host: ResourceHost, ticketId: string): Promise<{ events: readonly SessionEvent[]; note?: string }> {
+  try {
+    const events = (await host.context.sessionController.inspect(workerSessionId(ticketId) as SessionId)).events
+    if (events.length) return { events }
+  } catch {
+    // No local Session was ever created for this Ticket, which is the normal case since the A2A cutover.
+  }
+  return { events: [], note: remoteTranscriptNote(host.store.tickets.get(ticketId), ticketId) }
 }
 
 const ROUTES: readonly Route[] = [
@@ -269,10 +287,11 @@ const ROUTES: readonly Route[] = [
       if (message === undefined) throw new Error('Unknown ticket input')
       body = message
     } else if (section === 'message' && part && /^\d+$/.test(part)) {
-      const event = (await transcript(host, id))[Number(part)]
-      const entry = event && transcriptEntry(event)
-      if (!entry) throw new Error('Unknown transcript entry')
-      body = JSON.stringify(entry)
+      const { events, note } = await transcript(host, id)
+      const entry = events[Number(part)] ? transcriptEntry(events[Number(part)]!) : undefined
+      if (entry) body = JSON.stringify(entry)
+      else if (note) body = note
+      else throw new Error('Unknown transcript entry')
     } else if (section === 'report' && part) {
       const report = ticket.assignments.find(item => item.id === part)?.report
       if (!report) throw new Error('Unknown assignment report')
@@ -281,7 +300,8 @@ const ROUTES: readonly Route[] = [
     else if (section === 'assignment') body = ticket.execution?.assignment ?? ''
     else if (section === 'result') body = latestReport(ticket)?.summary ?? ''
     else if (section === 'transcript') {
-      body = (await transcript(host, id)).flatMap((event, index) => {
+      const { events, note } = await transcript(host, id)
+      body = note ?? events.flatMap((event, index) => {
         const entry = transcriptEntry(event)
         const said = entry?.message.content.map(block => block.type === 'text' ? block.text : `[${block.type}]`).join(' ') ?? ''
         return entry ? [{ type: entry.type, preview: preview(said).slice(0, 80), chars: JSON.stringify(entry).length,
