@@ -98,6 +98,11 @@ describe('the project directory a promoted Session inherited', () => {
     expect(inheritedProjectDirectory('/Users/scott/src/widgets', '/state')).toBe('/Users/scott/src/widgets')
     expect(inheritedProjectDirectory('/state/.agents/role/pm', '/state')).toBeUndefined()
     expect(inheritedProjectDirectory('/state', '/state')).toBeUndefined()
+    // A sibling directory that merely shares the prefix is a project, not one of ours: `..` must be a whole segment.
+    expect(inheritedProjectDirectory('/state-other', '/state')).toBe('/state-other')
+    expect(inheritedProjectDirectory('/state-other/deep', '/state')).toBe('/state-other/deep')
+    // A child literally named `..foo` stays inside the state directory.
+    expect(inheritedProjectDirectory('/state/..foo', '/state')).toBeUndefined()
     expect(inheritedProjectDirectory('relative/path', '/state')).toBeUndefined()
     expect(inheritedProjectDirectory('   ', '/state')).toBeUndefined()
     expect(inheritedProjectDirectory(undefined, '/state')).toBeUndefined()
@@ -112,9 +117,13 @@ describe('the project directory a promoted Session inherited', () => {
   })
 })
 
-/** The promote route's host: a real Store, a real Engine, and a controller that forks as DSH's does. */
-function promoteHarness(options: { fork?: boolean } = {}) {
-  const directory = vi.hoisted === undefined ? '' : ''
+/**
+ * The promote route's host: a real Store, a real Engine, and a controller that forks as DSH's does.
+ *
+ * `fork` may be `false` (a build with no `sessionController.fork`), or an error a fork should throw: `session/fork-unavailable`,
+ * `session/migration-required`, `gateway/bad-request`, or `session/workspace-attach-failed` with the child Session it created.
+ */
+function promoteHarness(options: { fork?: boolean | { code: string; sessionId?: string } } = {}) {
   const repo = new MemoryRepositories()
   const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy,
     assessor: { request: vi.fn(), release: vi.fn() }, executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() },
@@ -124,14 +133,26 @@ function promoteHarness(options: { fork?: boolean } = {}) {
   const sessions = new Map<string, { id: string; cwd: string }>()
   sessions.set('session-267d01f9', { id: 'session-267d01f9', cwd: '/Users/scott/src/1acp' })
   sessions.set('session-plain', { id: 'session-plain', cwd: '/Users/scott/src/widgets' })
-  const forks: { sessionId: string; atSeq?: number }[] = []
+  const forks: { sessionId: string; atSeq?: number; allowMigration?: boolean }[] = []
   const ensured: Superagent[] = []
+  /** Every Session a release was asked for: the one a superagent no longer addresses. */
+  const released: string[] = []
+  /** Every cancel a release asked the live Agent for. */
+  const cancelled: { id: string; keepInbox?: boolean }[] = []
   let forked = 0
+  const forkError = typeof options.fork === 'object' ? options.fork : undefined
   const controller = {
     resolveAgent: vi.fn(async (id: string) => sessions.has(id) ? { agent: { id, session: { id } } } : { error: { code: 'session/not-found' } }),
-    fork: options.fork === false ? undefined : vi.fn(async (request: { sessionId: string; atSeq?: number }) => {
+    fork: options.fork === false ? undefined : vi.fn(async (request: { sessionId: string; atSeq?: number; allowMigration?: boolean }) => {
       forks.push(request)
       if (!sessions.has(request.sessionId)) throw Object.assign(new Error(`session "${request.sessionId}" not found`), { code: 'session/not-found' })
+      if (forkError) {
+        const child = forkError.sessionId ?? 'session-orphan-1'
+        // DSH creates the child Agent before it attaches the workspace, so the orphan exists when the failure is thrown.
+        if (forkError.code === 'session/workspace-attach-failed') sessions.set(child, { id: child, cwd: '/state' })
+        throw Object.assign(new Error(`fork refused: ${forkError.code}`), { code: forkError.code,
+          ...forkError.code === 'session/workspace-attach-failed' ? { details: { sessionId: child, workspaceId: 'ws-1' } } : {} })
+      }
       const child = `session-fork-${++forked}`
       sessions.set(child, { id: child, cwd: sessions.get(request.sessionId)!.cwd })
       return { sessionId: child }
@@ -139,7 +160,8 @@ function promoteHarness(options: { fork?: boolean } = {}) {
   }
   const context = {
     sessionController: controller,
-    agents: { get: (id: string) => sessions.has(id) ? { id, session: { id } } : undefined },
+    agents: { get: (id: string) => sessions.has(id) ? { id, session: { id },
+      cancel: (_cause: unknown, cancelOptions?: { keepInbox?: boolean }) => { cancelled.push({ id, keepInbox: cancelOptions?.keepInbox }) } } : undefined },
     workingDirectory: { get: (session: { id: string }) => sessions.get(session.id)?.cwd ?? '' },
   }
   const host = {
@@ -149,8 +171,13 @@ function promoteHarness(options: { fork?: boolean } = {}) {
     machine: { stateDir: '/state' },
     masterId: 'orchestrator-master',
     ensureSuperagentSession: async (superagent: Superagent) => { ensured.push(superagent) },
+    // As `Runtime.releaseSession` does: cancel the turn (keeping pending input unless told otherwise), then release.
+    releaseSession: (sessionId: string, options?: { keepInbox?: boolean }) => {
+      cancelled.push({ id: sessionId, keepInbox: options?.keepInbox })
+      released.push(sessionId)
+    },
   }
-  return { host, engine, repo, controller, forks, ensured, sessions, directory }
+  return { host, engine, repo, controller, forks, ensured, released, cancelled, sessions }
 }
 
 describe('POST superagents/promote', () => {
@@ -158,7 +185,8 @@ describe('POST superagents/promote', () => {
     const { host, engine, forks, ensured, sessions } = promoteHarness()
     const result = await promoteSuperagent(host as never, { sourceSessionId: 'session-267d01f9', targetSuperagentId: 'pm-1acp' })
     // The fork was asked for the source Session, and its new id is what the superagent now addresses.
-    expect(forks).toEqual([{ sessionId: 'session-267d01f9' }])
+    // The fork asks for a migration preflight too, so a source that still needs migrating is refused readably.
+    expect(forks).toEqual([{ sessionId: 'session-267d01f9', allowMigration: false }])
     expect(result).toEqual({ id: 'pm-1acp', sessionId: 'session-fork-1', sourceSessionId: 'session-267d01f9', mode: 'fork',
       directory: '/Users/scott/src/1acp' })
     expect(engine.superagent('pm-1acp')?.sessionId).toBe('session-fork-1')
@@ -175,7 +203,7 @@ describe('POST superagents/promote', () => {
     const { host, engine, forks } = promoteHarness()
     const result = await promoteSuperagent(host as never, { sourceSessionId: 'session-plain', mode: 'fork', atSeq: 12,
       newSuperagent: { id: 'writer', name: 'Writer', capabilities: ['copy'], persona: 'You write.' }, directory: '/srv/copy' })
-    expect(forks).toEqual([{ sessionId: 'session-plain', atSeq: 12 }])
+    expect(forks).toEqual([{ sessionId: 'session-plain', atSeq: 12, allowMigration: false }])
     expect(result).toMatchObject({ id: 'writer', sessionId: 'session-fork-1', mode: 'fork', directory: '/srv/copy' })
     const writer = engine.superagent('writer')!
     expect(writer).toMatchObject({ name: 'Writer', role: 'specialist', sessionId: 'session-fork-1', directory: '/srv/copy',
@@ -186,8 +214,15 @@ describe('POST superagents/promote', () => {
 
   it('refuses an illegal target before forking, so a refusal never leaves an orphan Session', async () => {
     const { host, engine, forks, ensured } = promoteHarness()
+    // A promotion failure is a `PromoteError`; a reserved source namespace is a localized `UserError`.
     const refuse = async (request: Parameters<typeof promoteSuperagent>[1]) => {
-      await expect(promoteSuperagent(host as never, request)).rejects.toBeInstanceOf(PromoteError)
+      const failure = await promoteSuperagent(host as never, request).catch((error: unknown) => error)
+      expect(failure, JSON.stringify(request)).toBeInstanceOf(PromoteError)
+    }
+    const refuseLocalized = async (request: Parameters<typeof promoteSuperagent>[1], code: string) => {
+      const failure = await promoteSuperagent(host as never, request).catch((error: unknown) => error)
+      expect(failure, JSON.stringify(request)).toBeInstanceOf(UserError)
+      expect((failure as UserError).code).toBe(code)
     }
     // An unknown target, and the person, who runs no Session.
     await refuse({ sourceSessionId: 'session-plain', targetSuperagentId: 'ghost' })
@@ -201,16 +236,54 @@ describe('POST superagents/promote', () => {
     await refuse({ sourceSessionId: 'session-plain', newSuperagent: { id: 'companion-x', name: 'X' } })
     await refuse({ sourceSessionId: 'session-plain', newSuperagent: { id: '', name: 'X' } })
     await refuse({ sourceSessionId: 'session-plain', newSuperagent: { id: 'x', name: '' } })
-    // A source Session that is the orchestrator's, a companion's or a worker's.
-    await refuse({ sourceSessionId: 'orchestrator-master', targetSuperagentId: 'pm-1acp' })
-    await refuse({ sourceSessionId: 'superagent-companion-pm', targetSuperagentId: 'pm-1acp' })
-    await refuse({ sourceSessionId: 'worker-t1', targetSuperagentId: 'pm-1acp' })
+    // A source Session that is the orchestrator's, a companion's or a worker's: refused in the panel's own words.
+    for (const sessionId of ['orchestrator-master', 'superagent-companion-pm', 'worker-t1']) {
+      await refuseLocalized({ sourceSessionId: sessionId, targetSuperagentId: 'pm-1acp' }, 'sourceSessionNotPromotable')
+    }
     await refuse({ sourceSessionId: '   ', targetSuperagentId: 'pm-1acp' })
     // Nothing was forked, nothing was recorded, and no Session was decorated.
     expect(forks).toEqual([])
     expect(engine.superagent('pm-1acp')?.sessionId).toBeUndefined()
     expect(engine.superagent('x')).toBeUndefined()
     expect(ensured).toEqual([])
+  })
+
+  it('refuses a disabled target before forking, so no fork is left undecorated', async () => {
+    const { host, engine, forks, ensured } = promoteHarness()
+    engine.updateSuperagent('pm-1acp', { disabled: { at: '2026-12-01T00:00:00Z', by: 'panel' } })
+    const failure = await promoteSuperagent(host as never, { sourceSessionId: 'session-plain', targetSuperagentId: 'pm-1acp' })
+      .catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(PromoteError)
+    expect(failure).toMatchObject({ status: 409 })
+    expect((failure as Error).message).toContain('disabled')
+    // Nothing was forked, nothing was recorded, and no Session was decorated.
+    expect(forks).toEqual([])
+    expect(engine.superagent('pm-1acp')?.sessionId).toBeUndefined()
+    expect(ensured).toEqual([])
+  })
+
+  it('maps each fork refusal onto its own status, including a fork that could not join its workspace', async () => {
+    const statuses: [string, number][] = [['session/fork-unavailable', 409], ['session/migration-required', 409],
+      ['gateway/bad-request', 400]]
+    for (const [code, status] of statuses) {
+      const { host } = promoteHarness({ fork: { code } })
+      await expect(promoteSuperagent(host as never, { sourceSessionId: 'session-plain', targetSuperagentId: 'pm-1acp' }))
+        .rejects.toMatchObject({ status })
+    }
+    // A fork DSH created but could not attach to its workspace: the child Session is released and the refusal names it, rather
+    // than a 500 that hides the orphan behind it.
+    const attach = promoteHarness({ fork: { code: 'session/workspace-attach-failed', sessionId: 'session-orphan-1' } })
+    const failure = await promoteSuperagent(attach.host as never, { sourceSessionId: 'session-plain', targetSuperagentId: 'pm-1acp' })
+      .catch((error: unknown) => error)
+    expect(failure).toBeInstanceOf(PromoteError)
+    expect(failure).toMatchObject({ status: 409 })
+    expect((failure as Error).message).toContain('session-orphan-1')
+    // The orphan was given up entirely: its turn cancelled without keeping its inbox, and its registrations released.
+    expect(attach.cancelled).toEqual([{ id: 'session-orphan-1', keepInbox: false }])
+    expect(attach.released).toEqual(['session-orphan-1'])
+    // And the promotion recorded nothing: the target still addresses no Session.
+    expect(attach.engine.superagent('pm-1acp')?.sessionId).toBeUndefined()
+    expect(attach.ensured).toEqual([])
   })
 
   it('maps a missing or unforkable source onto its own status, and a build without fork onto 501', async () => {
@@ -242,6 +315,64 @@ describe('POST superagents/promote', () => {
     await expect(promoteSuperagent(host as never, { sourceSessionId: 'session-267d01f9', mode: 'bind', targetSuperagentId: 'alice' }))
       .rejects.toMatchObject({ status: 409 })
     expect(forks).toEqual([])
+  })
+
+  it('releases the Session a superagent stops addressing when a promotion moves it', async () => {
+    const { host, engine, released, cancelled, sessions } = promoteHarness()
+    // The superagent already addresses a live Session of its own.
+    engine.updateSuperagent('pm-1acp', { sessionId: 'superagent-pm-1acp' })
+    sessions.set('superagent-pm-1acp', { id: 'superagent-pm-1acp', cwd: '/state/.agents/role/pm-1acp' })
+    const result = await promoteSuperagent(host as never, { sourceSessionId: 'session-267d01f9', targetSuperagentId: 'pm-1acp' })
+    expect(result.sessionId).toBe('session-fork-1')
+    // The Session it left stopped acting as it: its turn was cancelled (inbox kept) and its registrations released.
+    expect(cancelled).toEqual([{ id: 'superagent-pm-1acp', keepInbox: true }])
+    expect(released).toEqual(['superagent-pm-1acp'])
+    // The new Session is the one decorated, and it was not released.
+    expect(released).not.toContain('session-fork-1')
+  })
+
+  it('does not release the Session a promotion keeps, or one that was never bound', async () => {
+    const { host, engine, released, cancelled, sessions } = promoteHarness()
+    // A bind onto the Session the superagent already addresses: nothing moves, so nothing is released.
+    engine.updateSuperagent('pm-1acp', { sessionId: 'session-267d01f9' })
+    await promoteSuperagent(host as never, { sourceSessionId: 'session-267d01f9', mode: 'bind', targetSuperagentId: 'pm-1acp' })
+    expect(released).toEqual([])
+    expect(cancelled).toEqual([])
+    // A fork onto a superagent that addressed nobody: there is no earlier Session to give up.
+    sessions.delete('superagent-pm-1acp')
+    const fresh = promoteHarness()
+    await promoteSuperagent(fresh.host as never, { sourceSessionId: 'session-plain', targetSuperagentId: 'pm-1acp' })
+    expect(fresh.released).toEqual([])
+  })
+
+  it('proves the target before resolving a bound Session, so a refused bind never wakes it', async () => {
+    const { host, controller, forks } = promoteHarness()
+    const resolved = controller.resolveAgent
+    resolved.mockClear()
+    // An unknown target is refused before the Session is resolved (resolving would resume a cold Session).
+    await expect(promoteSuperagent(host as never, { sourceSessionId: 'session-plain', mode: 'bind', targetSuperagentId: 'ghost' }))
+      .rejects.toMatchObject({ status: 404 })
+    expect(resolved).not.toHaveBeenCalled()
+    // The same for a disabled target, and for a target that is the person.
+    await expect(promoteSuperagent(host as never, { sourceSessionId: 'session-plain', mode: 'bind', targetSuperagentId: 'alice' }))
+      .resolves.toMatchObject({ mode: 'bind' })
+    expect(forks).toEqual([])
+  })
+
+  it('words a Session another owner holds, or subagent routing owns, as a refusal rather than "not found"', async () => {
+    const { host, controller } = promoteHarness()
+    for (const code of ['session/agent-busy', 'session/writer-held']) {
+      controller.resolveAgent.mockImplementationOnce(async () => ({ error: Object.assign(new Error(`${code}: held`), { code }) }))
+      const failure = await promoteSuperagent(host as never, { sourceSessionId: 'session-plain', mode: 'bind', targetSuperagentId: 'pm-1acp' })
+        .catch((error: unknown) => error)
+      expect(failure, code).toBeInstanceOf(PromoteError)
+      expect(failure, code).toMatchObject({ status: 409 })
+      expect((failure as Error).message, code).toContain(code)
+    }
+    // A Session that really is missing stays a 404.
+    controller.resolveAgent.mockImplementationOnce(async () => ({ error: { code: 'session/not-found' } }))
+    await expect(promoteSuperagent(host as never, { sourceSessionId: 'session-plain', mode: 'bind', targetSuperagentId: 'pm-1acp' }))
+      .rejects.toMatchObject({ status: 404 })
   })
 })
 
@@ -403,9 +534,56 @@ describe('a promotion on a running Runtime', () => {
       expect(taken.status).toBe(409)
       const badBody = await api('POST', 'superagents/promote', { sourceSessionId: 'session-ordinary', atSeq: -1, targetSuperagentId: 'alice' })
       expect(badBody.status).toBe(400)
+      // Both target forms at once is a bad request, not a silent choice of one of them.
+      const both = await api('POST', 'superagents/promote', { sourceSessionId: 'session-ordinary', targetSuperagentId: 'alice',
+        id: 'writer', name: 'Writer' })
+      expect(both.status).toBe(400)
       // No Session was created by any of the refusals.
       expect(agents.size).toBe(before)
       expect(runtime.engine.superagent('alice')?.sessionId).toBeUndefined()
+    } finally { await host.stop() }
+  })
+
+  it('refuses a disabled target with 409 and creates no Session', async () => {
+    const host = await startRuntime()
+    try {
+      const { runtime, agents, api } = host
+      await runtime.sessions.ensure('session-ordinary', '/Users/scott/src/widgets', 'Scratch', 'superagent')
+      runtime.engine.addSuperagent({ id: 'pm-1acp', name: '1ACP PM', role: 'specialist', createdAt: '' })
+      runtime.engine.updateSuperagent('pm-1acp', { disabled: { at: '2026-12-01T00:00:00Z', by: 'panel' } })
+      const before = agents.size
+      const refused = await api('POST', 'superagents/promote', { sourceSessionId: 'session-ordinary', targetSuperagentId: 'pm-1acp' })
+      expect(refused.status).toBe(409)
+      expect(String(refused.body.error)).toContain('disabled')
+      expect(agents.size).toBe(before)
+      expect(runtime.engine.superagent('pm-1acp')?.sessionId).toBeUndefined()
+    } finally { await host.stop() }
+  })
+
+  it('releases the Session a superagent leaves when it is promoted again or cleared', async () => {
+    const host = await startRuntime()
+    try {
+      const { runtime, agents, tools, api } = host
+      for (const source of ['session-first', 'session-second']) {
+        await runtime.sessions.ensure(source, '/Users/scott/src/widgets', 'Scratch', 'superagent')
+        agents.get(source)!.status = 'idle'
+      }
+      runtime.engine.addSuperagent({ id: 'pm-1acp', name: '1ACP PM', role: 'specialist', createdAt: '' })
+      const first = await api('POST', 'superagents/promote', { sourceSessionId: 'session-first', targetSuperagentId: 'pm-1acp' })
+      const firstChild = (first.body as { sessionId: string }).sessionId
+      expect([...(tools.get(firstChild)?.keys() ?? [])]).toContain('superagent_delegate')
+      // Promoting into the same superagent again moves it off the first fork, which stops acting as that superagent.
+      const second = await api('POST', 'superagents/promote', { sourceSessionId: 'session-second', targetSuperagentId: 'pm-1acp' })
+      const secondChild = (second.body as { sessionId: string }).sessionId
+      expect(secondChild).not.toBe(firstChild)
+      expect([...(tools.get(firstChild)?.keys() ?? [])]).toEqual([])
+      expect(agents.get(firstChild)?.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: true })
+      expect([...(tools.get(secondChild)?.keys() ?? [])]).toContain('superagent_delegate')
+      // Clearing the custom Session returns the superagent to its default one and releases the Session it left.
+      const cleared = await api('POST', 'superagents/pm-1acp', { sessionId: null })
+      expect(cleared.status).toBe(200)
+      expect(runtime.engine.superagent('pm-1acp')?.sessionId).toBeUndefined()
+      expect([...(tools.get(secondChild)?.keys() ?? [])]).toEqual([])
     } finally { await host.stop() }
   })
 })

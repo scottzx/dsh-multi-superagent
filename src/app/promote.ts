@@ -4,8 +4,9 @@
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { isAbsolute, relative, resolve } from 'node:path'
-import { checkedSessionId, sessionIdOfSuperagent, type EngineForTeamPanel, type Superagent } from '../core/index.ts'
+import { isAbsolute, relative, resolve, sep } from 'node:path'
+import { checkedSessionId, sessionIdOfSuperagent, superagentActive, UserError, type EngineForTeamPanel, type Superagent }
+  from '../core/index.ts'
 import type { Store } from './store.ts'
 
 /** How a promoted Session becomes the superagent's: a new fork of it, or the Session itself. */
@@ -46,6 +47,8 @@ export interface PromoteResult {
   mode: PromoteMode
   directory?: string
 }
+/** How a host gives a Session up: cancel its running turn (keeping pending input unless told otherwise), then release it. */
+export type ReleaseSession = (sessionId: string, options?: { keepInbox?: boolean }) => void
 /** Host dependencies of a promotion. */
 export interface PromoteHost {
   readonly context: Context
@@ -55,6 +58,12 @@ export interface PromoteHost {
   /** The main Session: it cannot itself be promoted, since Bob is not a business superagent. */
   readonly masterId: string
   ensureSuperagentSession(superagent: Superagent): Promise<void>
+  /**
+   * Cancels a turn still running in a Session this plugin no longer owns, then releases whatever it registered there: the
+   * prompt section, the tools and the `superagentOnly` guard. Called when a promotion moves a superagent to a different
+   * Session, so the old one stops acting as that superagent.
+   */
+  releaseSession?: ReleaseSession
 }
 
 /** The Session namespaces a source Session may not come from: a companion's, and a historical worker's. */
@@ -63,16 +72,14 @@ const UNPROMOTABLE = ['superagent-companion-', 'worker-'] as const
 /**
  * Proves a source Session may be promoted: it is named, it is not the main Session, and it is not a companion's or a
  * historical worker's. Whether it is already another superagent's Session is the target's own check.
+ * @throws PromoteError when the id is blank; `UserError` `sourceSessionNotPromotable` for a reserved namespace, so the panel
+ * words the refusal in its own language.
  */
 export function checkSourceSession(sourceSessionId: string, masterId: string): string {
   const value = sourceSessionId.trim()
   if (!value) throw new PromoteError(400, 'sourceSessionId must not be empty')
-  if (value === masterId || value.startsWith('orchestrator-')) {
-    throw new PromoteError(400, `The orchestrator Session (${value}) cannot be promoted: it is the main Session, not a business superagent`)
-  }
-  if (UNPROMOTABLE.some(prefix => value.startsWith(prefix))) {
-    throw new PromoteError(400, `Session ${value} cannot be promoted: ${value.startsWith('worker-') ? 'worker Sessions are historical' : 'companion Sessions are read-only'}`)
-  }
+  if (value === masterId || value.startsWith('orchestrator-')) throw new UserError('sourceSessionNotPromotable', { sessionId: value })
+  if (UNPROMOTABLE.some(prefix => value.startsWith(prefix))) throw new UserError('sourceSessionNotPromotable', { sessionId: value })
   return value
 }
 /**
@@ -85,7 +92,10 @@ export function inheritedProjectDirectory(cwd: string | undefined, stateDir: str
   if (!value || !isAbsolute(value)) return undefined
   const root = resolve(stateDir), target = resolve(value)
   const inside = relative(root, target)
-  if (inside === '' || (!inside.startsWith('..') && !isAbsolute(inside))) return undefined
+  // `''` is the state directory itself; a `..` prefix is outside it. A child literally named `..foo` stays inside, and the
+  // separator is read from the platform so Windows paths are judged the same way.
+  const outside = inside === '..' || inside.startsWith(`..${sep}`) || isAbsolute(inside)
+  if (inside === '' || !outside) return undefined
   return target
 }
 /** The directory a promoted superagent records: the explicit one, then the one it already had, then the Session's own. */
@@ -117,6 +127,11 @@ export function resolveTarget(host: Pick<PromoteHost, 'store'>, request: Promote
     const existing = host.store.team.superagents.get(targetId)
     if (!existing) throw new PromoteError(404, `Unknown superagent ${targetId}`)
     if (existing.role === 'human') throw new PromoteError(400, `The person in the team chat (${targetId}) runs no Session and cannot be promoted into`)
+    // A disabled superagent runs no Session at all, so a fork into it would never be decorated: refuse before anything is
+    // created, rather than leaving an orphan fork behind.
+    if (!superagentActive(existing)) {
+      throw new PromoteError(409, `Superagent ${targetId} is disabled; enable it before promoting a Session into it`)
+    }
     // Prove the Session name is legal for this superagent, ignoring its own current one, before anything is created.
     if (sessionId) checkedSessionId(sessionId, { role: existing.role, selfId: existing.id, superagents })
     return existing
@@ -155,11 +170,47 @@ function remoteCode(error: unknown): string | undefined {
   const code = (error as { code?: unknown }).code
   return typeof code === 'string' ? code : undefined
 }
-/** Maps a fork failure onto a status the panel can show, keeping DSH's own wording. */
-function forkFailure(error: unknown, sourceSessionId: string): never {
+/** The `details` a DSH Remote failure carries, read the same way; `session/workspace-attach-failed` names its child there. */
+function remoteDetails(error: unknown): { sessionId?: string } | undefined {
+  if (!error || typeof error !== 'object') return undefined
+  const details = (error as { details?: unknown }).details
+  return details && typeof details === 'object' ? details as { sessionId?: string } : undefined
+}
+/**
+ * Stops a live Session from acting as the superagent that no longer addresses it: cancel a turn still running there, and
+ * release the prompt section, tools and guard this plugin registered on it. A Session that is not live has nothing to release.
+ * @param keepInbox - whether pending input survives the cancel. A Session a superagent merely moved off keeps its work; a fork
+ * that could not join its workspace is abandoned, so nothing should wait in it.
+ */
+export function releasePromotedSession(host: Pick<PromoteHost, 'context' | 'releaseSession'>, sessionId: string,
+  keepInbox = true): void {
+  // A Session that is not live has no turn to cancel and no registrations to release.
+  if (!host.context.agents.get(sessionId as SessionId)) return
+  // The host owns both halves: it knows what was registered on the Session and how to give it up.
+  if (host.releaseSession) {
+    try { host.releaseSession(sessionId, { keepInbox }) } catch { /* giving up a Session that is already gone is a no-op */ }
+    return
+  }
+  try { host.context.agents.get(sessionId as SessionId)?.cancel({ kind: 'user' }, { keepInbox }) } catch {
+    /* a Session already going away needs no cancel */
+  }
+}
+/**
+ * Maps a fork failure onto a status the panel can show, keeping DSH's own wording.
+ * A fork whose new Session could not join its workspace is reported as a refusal naming that Session, after it is released:
+ * DSH has already created it by then, so it must not become an orphan behind a misleading 500.
+ */
+function forkFailure(host: Pick<PromoteHost, 'context' | 'releaseSession'>, error: unknown, sourceSessionId: string): never {
   const code = remoteCode(error), message = error instanceof Error ? error.message : String(error)
   if (code === 'session/not-found') throw new PromoteError(404, `Session ${sourceSessionId} was not found: ${message}`)
-  if (code === 'session/fork-unavailable' || code === 'session/migration-required' || code === 'gateway/bad-request') {
+  if (code === 'session/workspace-attach-failed') {
+    const childId = remoteDetails(error)?.sessionId
+    // DSH created this child already: give it up entirely, inbox included, so no orphan fork survives the refusal.
+    if (childId) releasePromotedSession(host, childId, false)
+    throw new PromoteError(409, `The fork created Session ${childId ?? '(unknown)'} but it could not join its workspace; it was released, so try again: ${message}`)
+  }
+  if (code === 'gateway/bad-request') throw new PromoteError(400, `Session ${sourceSessionId} cannot be forked here: ${message}`)
+  if (code === 'session/fork-unavailable' || code === 'session/migration-required') {
     throw new PromoteError(409, `Session ${sourceSessionId} cannot be forked here: ${message}`)
   }
   throw new PromoteError(500, message)
@@ -171,6 +222,9 @@ function forkFailure(error: unknown, sourceSessionId: string): never {
  * `fork` validates the target first, forks the source Session through DSH, reads the project directory the fork inherited,
  * records the new Session on the superagent, and decorates it. `bind` proves the Session exists and is not another
  * superagent's, then does the same with the source Session itself. Both return the superagent, its Session and the mode.
+ *
+ * A superagent that moves from one Session to another releases the one it no longer addresses, so it stops acting as that
+ * superagent there.
  */
 export async function promoteSuperagent(host: PromoteHost, request: PromoteRequest): Promise<PromoteResult> {
   const mode: PromoteMode = request.mode ?? 'fork'
@@ -180,16 +234,31 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
   if (mode === 'fork' && typeof (controller as { fork?: unknown }).fork !== 'function') {
     throw new PromoteError(501, 'This DeepSeek Harness build cannot fork a Session (sessionController.fork is missing); bind the superagent to the Session instead')
   }
-  // 1. Every check that can fail without side effects, before anything is created.
+  // 1. Every check that can fail without side effects, before anything is created or woken.
+  // A `bind` addresses the source Session itself, so it must be free and must exist. Ownership is proved first, because it is
+  // the refusal a caller can act on; resolving a Session would resume it, which a refused bind must never do.
   if (mode === 'bind') {
+    // The target may already address this very Session: that is a no-op rebind, not a conflict with another superagent.
+    const targetId = request.targetSuperagentId?.trim()
     const owner = host.store.team.superagents.list()
-      .find(superagent => superagent.role !== 'human' && sessionIdOfSuperagent(superagent) === sourceSessionId)
+      .find(superagent => superagent.role !== 'human' && superagent.id !== targetId
+        && sessionIdOfSuperagent(superagent) === sourceSessionId)
     if (owner) throw new PromoteError(409, `Session ${sourceSessionId} already belongs to superagent ${owner.id}`)
-    const resolved = await controller.resolveAgent(sourceSessionId as SessionId)
-    if ('error' in resolved) throw new PromoteError(404, `Session ${sourceSessionId} was not found`)
   }
   const target = resolveTarget(host, request, mode === 'bind' ? sourceSessionId : undefined)
   const existing = 'createdAt' in target ? target : undefined
+  if (mode === 'bind') {
+    const resolved = await controller.resolveAgent(sourceSessionId as SessionId)
+    if ('error' in resolved) {
+      // DSH words these itself: one Session is owned by subagent routing, another is held by a writer. Neither is "missing".
+      const code = remoteCode(resolved.error)
+      if (code === 'session/agent-busy' || code === 'session/writer-held') {
+        const detail = resolved.error instanceof Error ? resolved.error.message : String(resolved.error)
+        throw new PromoteError(409, `Session ${sourceSessionId} cannot be bound to a superagent: ${detail}`)
+      }
+      throw new PromoteError(404, `Session ${sourceSessionId} was not found`)
+    }
+  }
   const inherited = liveDirectory(host, sourceSessionId)
 
   // 2. Fork now that the target is known to be legal: a refused target never leaves an orphan Session behind.
@@ -197,15 +266,21 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
   if (mode === 'fork') {
     let forked: { sessionId: string }
     try {
-      forked = await controller.fork({ sessionId: sourceSessionId as SessionId, ...(request.atSeq !== undefined ? { atSeq: request.atSeq } : {}) })
-    } catch (error) { forkFailure(error, sourceSessionId) }
+      // `allowMigration: false` asks DSH to preflight a source that still needs migrating, so the refusal is readable
+      // (`session/migration-required`) instead of a generic failure from inside the fork.
+      forked = await controller.fork({ sessionId: sourceSessionId as SessionId,
+        ...(request.atSeq !== undefined ? { atSeq: request.atSeq } : {}), allowMigration: false })
+    } catch (error) { forkFailure(host, error, sourceSessionId) }
     childId = String(forked.sessionId)
   }
 
   // 3. The project directory the fork inherited from the Session it was cut from, when it is a real project.
   const directory = effectiveDirectory(request.directory, existing, mode === 'fork' ? liveDirectory(host, childId) ?? inherited : inherited)
   // 4. Record the promotion, then 5. decorate the Session as a standard superagent: role directory, tools, guard, rename, bind.
+  // A rebind moves the superagent off the Session it addressed before; that Session stops acting as this superagent.
+  const previousSessionId = existing ? sessionIdOfSuperagent(existing) : undefined
   const updated = commitPromotion(host, request, target, childId, directory)
+  if (previousSessionId && previousSessionId !== childId) releasePromotedSession(host, previousSessionId)
   await host.ensureSuperagentSession(updated)
   return { id: updated.id, sessionId: childId, sourceSessionId, mode, ...(updated.directory ? { directory: updated.directory } : {}) }
 }

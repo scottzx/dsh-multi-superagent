@@ -19,7 +19,7 @@ import { PluginConfig, usePageForm } from './deployment.tsx'
 import { GroupChatPage } from './group-chat.tsx'
 import { en, zh } from './locales.ts'
 import { Roster } from './roster.tsx'
-import { useAction, usePanel, usePanelData, PanelProvider } from './provider.tsx'
+import { useAction, useEnclosingPanel, usePanel, usePanelData, PanelProvider } from './provider.tsx'
 import { usePoll, type Call, type StateView } from './api.ts'
 import { ConversationRightSidebar, liveSidebarOutcomes, liveSidebarTasks, sidebarStyles } from './right-sidebar.tsx'
 import { GROUP_OPEN, currentGroupChat, requestGroupChat, requestRoute, type Route } from './route.ts'
@@ -138,18 +138,21 @@ function specialistIdFromSession(id: string | undefined): string | undefined {
   return value && !value.startsWith('companion-') ? value : undefined
 }
 /**
- * Every superagent the panel knows about: the polled roster, and the state view before that settles. Polled only while a
- * Session is being looked at, so a body with no Session asks the host nothing.
+ * Every superagent the panel knows about, and whether that list has arrived: the polled roster, and the state view before that
+ * settles. Polled only while a Session is being looked at, so a body with no Session asks the host nothing.
+ *
+ * `settled` is what a caller must wait for before deciding a Session belongs to nobody: an empty list on the first frame means
+ * "not read yet", not "no superagents", and a `session-<uuid>` that is already a superagent's would otherwise look promotable.
  */
-function useSuperagents(call: Call, state: StateView | undefined, enabled: boolean): SuperagentRow[] {
+function useSuperagents(call: Call, state: StateView | undefined, enabled: boolean): { members: SuperagentRow[]; settled: boolean } {
   const roster = usePoll(() => enabled ? call('GET superagents') : Promise.resolve(undefined), [call, enabled])
-  return roster.data?.superagents ?? state?.superagents ?? []
+  return { members: roster.data?.superagents ?? state?.superagents ?? [], settled: roster.settled || state?.superagents !== undefined }
 }
 function SessionInspectorBody({ sessionId, sessions, status }: { sessionId?: string
   sessions?: Pick<ISessions, 'list'>; status?: StatusSource }) {
   const { t, call, navigate } = usePanel()
   const { state } = usePanelData()
-  const members = useSuperagents(call, state, !!sessionId)
+  const { members } = useSuperagents(call, state, !!sessionId)
   const member = superagentOfSession(sessionId, members)
   const presence = useSessionPresence(sessions, status, member ? member.sessionId || defaultSuperagentSessionId(member.id) : undefined)
   if (!member) return null
@@ -215,17 +218,19 @@ function GuideQuickButtons({ openTab, t, compact, getGuideEntries }: { openTab?:
  * The right column's offer to turn an ordinary Session into a business superagent: fork it into a new Session and hand that
  * to an existing superagent or to one created here. The source Session is never modified, and the new one is opened as soon
  * as the host confirms it.
+ *
+ * `members` is the same roster the caller decided promotability with, so the select never lists a different set than the one
+ * that proved this Session has no superagent yet.
  */
-function PromotePanel({ sessionId }: { sessionId: string }) {
+function PromotePanel({ sessionId, members }: { sessionId: string; members: readonly SuperagentRow[] }) {
   const { t, call, openSession, notify } = usePanel()
-  const { state } = usePanelData()
   const [target, setTarget] = useState<'existing' | 'new'>('existing')
   const [existingId, setExistingId] = useState('')
   const [fresh, setFresh] = useState({ id: '', name: '' })
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string>()
-  const members = (state?.superagents ?? []).filter(member => member.role !== 'human')
-  const chosen = existingId || members[0]?.id || ''
+  const choices = members.filter(member => member.role !== 'human')
+  const chosen = existingId || choices[0]?.id || ''
   const submit = async () => {
     if (busy) return
     setError(undefined)
@@ -234,13 +239,21 @@ function PromotePanel({ sessionId }: { sessionId: string }) {
       : { sourceSessionId: sessionId, mode: 'fork' as const, id: fresh.id.trim(), name: fresh.name.trim() }
     if (target === 'existing' ? !chosen : !body.id || !body.name) { setError(t('promoteNeedTarget')); return }
     setBusy(true)
+    let result: { id: string; sessionId: string }
     try {
-      const result = await call('POST superagents/promote', { body })
-      const promoted = [...members].find(member => member.id === result.id)
-      notify(t('promoteSucceeded', { name: promoted?.name ?? result.id }))
-      await openSession(result.sessionId)
+      result = await call('POST superagents/promote', { body })
     } catch (failure) {
       setError(textOfError(failure))
+      setBusy(false)
+      return
+    }
+    // The promotion succeeded; opening the new Session is a separate step, and failing to open it must not read as a failure.
+    const promoted = [...choices].find(member => member.id === result.id)
+    notify(t('promoteSucceeded', { name: promoted?.name ?? result.id }))
+    try {
+      await openSession(result.sessionId)
+    } catch {
+      notify(t('promoteOpenFailed', { name: promoted?.name ?? result.id }))
     } finally { setBusy(false) }
   }
   return <section className="dt-si-promote" aria-label={t('promoteTitle')}>
@@ -251,11 +264,11 @@ function PromotePanel({ sessionId }: { sessionId: string }) {
         className="dt-si-promote-mode" data-active={target === mode ? 'true' : undefined}
         onClick={() => setTarget(mode)}>{mode === 'existing' ? t('promoteTargetExisting') : t('promoteTargetNew')}</button>)}
     </div>
-    {target === 'existing' ? (members.length
+    {target === 'existing' ? (choices.length
       ? <label className="dt-si-promote-field">{t('promoteSelectSuperagent')}
         <select className="dt-input" aria-label={t('promoteSelectSuperagent')} value={chosen}
           onChange={event => setExistingId(event.target.value)}>
-          {members.map(member => <option key={member.id} value={member.id}>{member.name}</option>)}
+          {choices.map(member => <option key={member.id} value={member.id}>{member.name}</option>)}
         </select></label>
       : <p className="dt-si-promote-empty">{t('promoteNoTargets')}</p>)
       : <div className="dt-si-promote-fields">
@@ -285,16 +298,18 @@ function GuideInspectorBody({ t, sessionId, ctx, tabInfo, getGuideEntries }: Omi
 /** The guide body proper, which needs the panel: the roster that decides whether a Session is already a superagent's. */
 function BoundGuideInspector({ t: text, sessionId, ctx, openTab, getGuideEntries }: { t: T; sessionId?: string
   ctx?: ClientContext; openTab?: GuideTabActions['openTab']; getGuideEntries?: GetGuideEntries }) {
-  return <PanelProvider t={text}>
-    <GuideInspectorPanels t={text} sessionId={sessionId} ctx={ctx} openTab={openTab} getGuideEntries={getGuideEntries} />
-  </PanelProvider>
+  // Reuse the panel already around this body when there is one: a nested provider would poll `GET state` a second time, every
+  // interval, for a column that only needs the roster this body reads.
+  const enclosing = useEnclosingPanel()
+  const panels = <GuideInspectorPanels t={text} sessionId={sessionId} ctx={ctx} openTab={openTab} getGuideEntries={getGuideEntries} />
+  return enclosing ? panels : <PanelProvider t={text}>{panels}</PanelProvider>
 }
 /** The panel-aware body: our Sessions get the full inspector, ordinary ones the quick launches and the promote offer. */
 function GuideInspectorPanels({ t: text, sessionId, ctx, openTab, getGuideEntries }: { t: T; sessionId?: string
   ctx?: ClientContext; openTab?: GuideTabActions['openTab']; getGuideEntries?: GetGuideEntries }) {
   const { call } = usePanel()
   const { state } = usePanelData()
-  const members = useSuperagents(call, state, !!sessionId)
+  const { members, settled } = useSuperagents(call, state, !!sessionId)
   // A superagent promoted from an ordinary Session addresses a `session-<uuid>`, which no prefix reveals: the roster does.
   // The prefix still opens the inspector on its own, so a roster that has not arrived yet cannot take the column away.
   const promoted = superagentOfSession(sessionId, members) !== undefined
@@ -309,7 +324,8 @@ function GuideInspectorPanels({ t: text, sessionId, ctx, openTab, getGuideEntrie
     <h2 className="dt-si-launch-title">{text('sidebarQuickTitle')}</h2>
     <p className="dt-si-launch-hint">{openTab ? text('sidebarQuickHint') : text('sidebarQuickUnavailable')}</p>
     <div className="dt-si-launch-actions"><GuideQuickButtons openTab={openTab} t={text} getGuideEntries={getGuideEntries} /></div>
-    {sessionId && isPromotableSession(sessionId, members) && <PromotePanel sessionId={sessionId} />}
+    {/* Never offer the fork before the roster has arrived: on the first frame every Session looks like nobody's. */}
+    {sessionId && settled && isPromotableSession(sessionId, members) && <PromotePanel sessionId={sessionId} members={members} />}
   </div>
 }
 /** Split out so the injected hook is called unconditionally in exactly one component (React Rules of Hooks). */

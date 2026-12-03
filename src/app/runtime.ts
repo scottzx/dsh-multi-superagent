@@ -319,11 +319,25 @@ export class Runtime extends Service implements SourceHost {
   }
   /**
    * Promote an ordinary Session into a business superagent: fork it (the default) or bind it, record the Session on the
-   * superagent, and decorate it as a standard one. Validation runs before the fork, so a refused request creates nothing.
+   * superagent, and decorate it as a standard one. Validation runs before the fork, so a refused request creates nothing, and
+   * a superagent that moves off an earlier Session releases it.
    */
   promote(request: PromoteRequest): Promise<PromoteResult> {
     return promoteSuperagent({ context: this.ctx, store: this.store, engine: this.engine, machine: this.machine, masterId: this.masterId,
-      ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent) }, request)
+      ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
+      releaseSession: sessionId => this.releaseSession(sessionId) }, request)
+  }
+  /**
+   * Give up a Session this plugin no longer owns: cancel a turn still running there, then release the prompt section, the
+   * tools and the guard it registered. Called when a superagent moves to another Session, so the one it left stops acting as
+   * that superagent.
+   */
+  releaseSession(sessionId: string, options: { keepInbox?: boolean } = {}): void {
+    const agent = this.ctx.agents.get(sessionId as SessionId)
+    try { agent?.cancel({ kind: 'user' }, { keepInbox: options.keepInbox ?? true }) } catch {
+      // A Session already going away needs no cancel; releasing what was registered on it is still correct.
+    }
+    this.sessions.releaseById(sessionId)
   }
   /** Open the specialist's companion Session when one was configured. It is not added to the team. */
   async ensureCompanionSession(superagent: Superagent): Promise<void> {
@@ -394,6 +408,7 @@ export class Runtime extends Service implements SourceHost {
       checkSetup: () => { setup.check() }, restart: () => { setup.restart() }, requestPass: () => { passes.request() },
       ensureSuperagentSession: superagent => runtime.ensureSuperagentSession(superagent),
       ensureCompanionSession: superagent => runtime.ensureCompanionSession(superagent),
+      releaseSession: (sessionId, options) => runtime.releaseSession(sessionId, options),
       promote: request => runtime.promote(request),
       delivery: runtime.delivery,
       models: () => this.ctx.sessionController.modelCatalog() }

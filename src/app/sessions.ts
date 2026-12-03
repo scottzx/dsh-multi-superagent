@@ -524,6 +524,15 @@ export class Sessions {
       try { dispose() } catch (error) { this.ctx.logger.warn('dsh-superagent could not release what it registered for a Session: %s', String(error)) }
     }
   }
+  /**
+   * Releases the prompt section, tools and guard registered on the live Session `sessionId`, when this plugin decorated it.
+   * A superagent that moves to another Session calls this for the one it no longer addresses, so that Session stops acting as
+   * it. A Session that is not live, or that this plugin never decorated, needs nothing released.
+   */
+  releaseById(sessionId: string): void {
+    const agent = this.ctx.agents.get(sessionId as SessionId)
+    if (agent) this.release(agent)
+  }
   /** Releases prompt sections, skills, and tools registered by `Sessions` across all decorated agents. */
   dispose(): void {
     for (const agent of [...this.bindings.keys()]) this.release(agent)

@@ -38,6 +38,8 @@ export function usePanelData(): PanelData {
   if (!value) throw new Error('dsh-superagent page rendered outside its panel')
   return value
 }
+/** The panel already around this component, or undefined when it is mounted on its own: a body reuses it instead of nesting. */
+export function useEnclosingPanel(): PanelContext | undefined { return useContext(Panel) }
 /** Wrap an async action with re-entrancy protection, busy state, optional reload, and error toast reporting. */
 export function useAction<A extends unknown[]>(action: (...args: A) => Promise<unknown>,
   { reload }: { reload?: () => Promise<unknown> } = {}) {

@@ -36,7 +36,7 @@ import type { Profiles } from './profiles.ts'
 import { AgentsMdConflict } from './profiles.ts'
 import { superagentList, teamDetail, teamList, teamMessages } from './views/teams.ts'
 import { TeamMessageDelivery } from './delivery.ts'
-import { PromoteError, type PromoteRequest, type PromoteResult } from './promote.ts'
+import { PromoteError, type PromoteRequest, type PromoteResult, type ReleaseSession } from './promote.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -74,6 +74,8 @@ export interface HttpHost {
   readonly delivery?: TeamMessageDelivery
   /** Promote an ordinary Session into a business superagent, forking it or binding it. */
   promote?(request: PromoteRequest): Promise<PromoteResult>
+  /** Give up a Session this plugin no longer owns: cancel its turn, then release the prompt section, tools and guard. */
+  releaseSession?: ReleaseSession
   models(): Promise<ModelCatalog>
 }
 /**
@@ -412,6 +414,10 @@ function routes(runtime: HttpHost): Routes {
         atSeq: z.number().int().nonnegative().optional(),
       }).strict().parse(await body())
       if (!runtime.promote) throw new RouteError(501, 'This deployment cannot promote a Session')
+      // The two target forms are exclusive; `resolveTarget` refuses them together too, so refuse here instead of dropping one.
+      if (args.targetSuperagentId && (args.id !== undefined || args.name !== undefined)) {
+        throw new RouteError(400, 'Name either targetSuperagentId, or id and name for a new superagent, not both')
+      }
       try {
         return await runtime.promote({ sourceSessionId: args.sourceSessionId, ...args.mode ? { mode: args.mode } : {},
           ...args.targetSuperagentId ? { targetSuperagentId: args.targetSuperagentId } : {},
@@ -432,8 +438,11 @@ function routes(runtime: HttpHost): Routes {
         persona: z.string().trim().min(1).max(4000).nullable().optional(), directory: z.string().trim().min(1).max(1000).nullable().optional(),
         repository: z.string().trim().max(200).nullable().optional(), feishuCli: z.string().trim().max(1000).nullable().optional(),
         acpRoleId: z.string().trim().min(1).max(200).nullable().optional(), companionRoleId: z.string().trim().min(1).max(200).nullable().optional(),
-        disabled: z.boolean().optional() }).parse(await body())
-      const before = store.team.superagents.get(params.id)?.feishuCli
+        sessionId: z.string().trim().min(1).max(400).nullable().optional(), disabled: z.boolean().optional() }).parse(await body())
+      const previous = store.team.superagents.get(params.id)
+      const before = previous?.feishuCli
+      // The Session this superagent addressed before the change, when it already had one.
+      const previousSessionId = previous && previous.role !== 'human' ? sessionIdOfSuperagent(previous) : undefined
       const superagent = runtime.engine.updateSuperagent(params.id, { ...args.name !== undefined ? { name: args.name } : {},
         ...args.capabilities !== undefined ? { capabilities: args.capabilities } : {},
         ...args.persona !== undefined ? { persona: args.persona } : {},
@@ -442,7 +451,14 @@ function routes(runtime: HttpHost): Routes {
         ...args.feishuCli !== undefined ? { feishuCli: args.feishuCli || null } : {},
         ...args.acpRoleId !== undefined ? { acpRoleId: args.acpRoleId } : {},
         ...args.companionRoleId !== undefined ? { companionRoleId: args.companionRoleId } : {},
+        ...args.sessionId !== undefined ? { sessionId: args.sessionId || null } : {},
         ...args.disabled === undefined ? {} : { disabled: args.disabled ? { at: new Date().toISOString(), by: 'panel' } : null } })
+      // A changed (or cleared) Session leaves the old one acting as this superagent: give it up before decorating the new one.
+      // Disabling is deliberately not a release: the guard that refuses a disabled superagent's tools must stay in place.
+      const nextSessionId = superagent.role === 'human' ? undefined : sessionIdOfSuperagent(superagent)
+      if (args.sessionId !== undefined && previousSessionId && previousSessionId !== nextSessionId) {
+        runtime.releaseSession?.(previousSessionId)
+      }
       if (superagentActive(superagent)) await runtime.ensureSuperagentSession?.(superagent)
       if (superagent.companionRoleId) await runtime.ensureCompanionSession?.(superagent)
       if (args.feishuCli !== undefined && (args.feishuCli || undefined) !== before) runtime.restart()

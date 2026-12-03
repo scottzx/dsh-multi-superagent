@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 /**
  * PR 20, the panel half: the right column of an ordinary Session offers to fork it into a business superagent, and a
- * promoted `session-<uuid>` opens the full inspector (tasks, status, memory) instead of the quick-launch panel.
+ * promoted `session-<uuid>` opens the full inspector (tasks, status, memory) instead of the quick-launch panel. The offer
+ * waits for the roster, so a Session that is already a superagent's never flashes a fork entry it could be mis-clicked on.
  *
  * The host half — the `sessionId` domain rules, the promote route, and the delivery, runner, origin and roster lookups
  * that follow it — lives in `tests/promote-superagent.spec.ts`, which needs the node environment for SQLite.
@@ -84,6 +85,31 @@ describe('the right column of an ordinary Session', () => {
     } finally { view.dispose() }
   })
 
+  it('keeps the success when the promoted Session cannot be opened, with a gentle note instead of a red error', async () => {
+    server.superagents = { superagents: [{ id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'superagent-pm' }] }
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    // The fork succeeds, but the new Session is not in the list yet, so opening it fails.
+    const openSession = async () => { throw new Error('session-not-listed') }
+    await act(async () => { root.render(<PanelProvider t={t} openSession={openSession}>
+      <GuideInspector t={t} sessionId="session-plain" />
+    </PanelProvider>) })
+    await settle()
+    try {
+      const submit = [...host.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === zh.promoteSubmit)!
+      await act(async () => { submit.click() })
+      await settle()
+      // The promotion is reported as done; the failed navigation is a separate, gentler note rather than a red error, and the
+      // last note still says the upgrade itself succeeded.
+      expect(server.promoted).toHaveLength(1)
+      expect(host.querySelector('.dt-si-promote-error')).toBeNull()
+      const note = zh.promoteOpenFailed.replace('{name}', 'Mina')
+      expect(document.body.textContent).toContain(note)
+      expect(note).toContain('Mina')
+    } finally { act(() => { root.unmount() }); host.remove() }
+  })
+
   it('shows a readable failure and opens nothing when the host refuses the fork', async () => {
     server.superagents = { superagents: [{ id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
       { id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'superagent-pm' }] }
@@ -111,6 +137,59 @@ describe('the right column of an ordinary Session', () => {
       expect(promoted.host.querySelector('.dt-rsb-root')).not.toBeNull()
       expect(promoted.host.querySelector('.dt-si-promote')).toBeNull()
     } finally { promoted.dispose() }
+  })
+})
+
+describe('the roster arriving after the first frame', () => {
+  it('never offers a fork before the superagent list has settled', async () => {
+    // A promoted superagent addresses a plain `session-<uuid>`, which no prefix reveals: only the roster does. Until that list
+    // arrives, every Session would look like nobody's, so the offer must wait rather than flash a wrong entry.
+    server.superagents = { superagents: [{ id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'session-promoted' }] }
+    const held: (() => void)[] = []
+    let holds = 2
+    const fetcher = globalThis.fetch as unknown as (url: string, init?: RequestInit) => Promise<Response>
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      // Hold the first reads open, as a slow host does, so the body renders its true first frame; later polls answer at once.
+      if (holds-- > 0) await new Promise<void>(resolve => { held.push(resolve) })
+      return fetcher(url, init)
+    }))
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    await act(async () => { root.render(<PanelProvider t={t} openSession={async () => {}}>
+      <GuideInspector t={t} sessionId="session-promoted" />
+    </PanelProvider>) })
+    try {
+      // First frame: no roster yet, so neither the inspector nor the fork offer is shown.
+      expect(host.querySelector('.dt-si-promote')).toBeNull()
+      expect(host.querySelector('.dt-rsb-root')).toBeNull()
+      // Once the roster arrives, the Session is known to be a superagent's and gets the inspector instead of the offer.
+      await act(async () => { for (const release of held.splice(0)) release() })
+      await settle()
+      expect(host.querySelector('.dt-rsb-root')).not.toBeNull()
+      expect(host.querySelector('.dt-si-promote')).toBeNull()
+    } finally { act(() => { root.unmount() }); host.remove() }
+  })
+
+  it('reuses the panel it is rendered in, instead of polling the host a second time', async () => {
+    server.superagents = { superagents: [{ id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'session-promoted' }] }
+    const view = await renderPanel(<GuideInspector t={t} sessionId="session-plain" />)
+    try {
+      expect(view.host.querySelector('.dt-si-promote')).not.toBeNull()
+      // One `GET state` from the panel around it: a nested provider would add a second one every interval, for a column that
+      // only needs the roster.
+      expect(server.requests.filter(request => request.path === 'state' && request.method === 'GET')).toHaveLength(1)
+    } finally { view.dispose() }
+  })
+
+  it('offers the fork for an ordinary Session once the roster has settled', async () => {
+    server.superagents = { superagents: [{ id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'session-promoted' }] }
+    const view = await renderPanel(<GuideInspector t={t} sessionId="session-plain" />)
+    try {
+      expect(view.host.querySelector('.dt-si-promote')).not.toBeNull()
+      // The offer lists the same roster the promotability check used.
+      expect([...view.host.querySelectorAll<HTMLOptionElement>('.dt-si-promote option')].map(option => option.value)).toEqual(['pm'])
+    } finally { view.dispose() }
   })
 })
 

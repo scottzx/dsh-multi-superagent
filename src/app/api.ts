@@ -95,7 +95,7 @@ export interface Api {
     }
     response: { id: string; sessionId: string; sourceSessionId: string; mode: 'fork' | 'bind'; directory?: string }
   }
-  'POST superagents/:id': { body: { name?: string; capabilities?: string[] | null; persona?: string | null; directory?: string | null; repository?: string | null; feishuCli?: string | null; acpRoleId?: string | null; companionRoleId?: string | null; disabled?: boolean }; response: { id: string } }
+  'POST superagents/:id': { body: { name?: string; capabilities?: string[] | null; persona?: string | null; directory?: string | null; repository?: string | null; feishuCli?: string | null; acpRoleId?: string | null; companionRoleId?: string | null; sessionId?: string | null; disabled?: boolean }; response: { id: string } }
   'POST executor/pause': { body: { paused: boolean }; response: { paused: boolean } }
   'PUT settings/:block': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }
   'GET policy/history': { response: HistoryView }
