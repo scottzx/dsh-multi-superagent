@@ -5,7 +5,7 @@ import { EXECUTION_STATUSES, GOVERNANCE_PROPOSAL_KINDS, LIFECYCLE_MODES as PROTO
 import { Engine, MemoryRepositories, type A2ADelegationSpec, type Assignment, type Executor, type GovernanceActorRef as ExportedGovernanceActorRef, type Policy, type Ticket } from '../src/core/index.ts'
 import { A2AExecutor, A2A_GATEWAY_URL, HIGH_RISK, LIFECYCLE_MODES, continueClientRequestId, createLoopbackGateway, delegationOf, delegationPrompt, gatewayRun, isFixedRoleTarget, isGatewayTargetId, jobBoundary, mapExecutionToReport, mirrorFrom, submitClientRequestId, toL0ExecutionStatus,
   type A2AExecutorHost, type A2AGatewayClient, type ExecutionSnapshot, type ExecutionSubmitRequest, type GatewayRun } from '../src/executor/a2a.ts'
-import { CompositeExecutor, selectExecutor, type ManagedExecutor } from '../src/executor/composite.ts'
+import { mandateInstructions } from '../src/executor/messages.ts'
 
 const policy = (): Policy => ({ version: 'v1', paused: false, evalTimeoutMs: 60_000, gate: () => ({ admissible: false, reason: 'n/a' }),
   revalidate: () => true, admitsInferred: () => false })
@@ -30,7 +30,9 @@ function run(overrides: Partial<GatewayRun> & { jobId?: string } = {}): GatewayR
   return { jobId: 'job-1', attemptId: 'attempt-1', a2aTaskId: 'task-1', sessionId: 'sess-1', submissionUnknown: false, snapshot: { status: 'queued' }, ...overrides }
 }
 
-function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}, defaultTargetId?: string, options: { pollIntervalMs?: number; paused?: () => boolean; closing?: () => boolean; directories?: Record<string, string> } = {}) {
+function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}, defaultTargetId?: string,
+  options: { pollIntervalMs?: number; paused?: () => boolean; closing?: () => boolean; directories?: Record<string, string>;
+    formatInput?: A2AExecutorHost['formatInput']; defaultDirectory?: string } = {}) {
   const repo = new MemoryRepositories()
   const executor: Executor = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }
   const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy, assessor: { request: vi.fn() }, executor,
@@ -49,9 +51,11 @@ function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}, 
     originSessionId: current => current.mandate.basis.via === 'team' && current.mandate.basis.delegator ? `superagent-${current.mandate.basis.delegator}` : 'master',
     ...defaultTargetId ? { defaultTargetId } : {},
     ...options.pollIntervalMs !== undefined ? { pollIntervalMs: options.pollIntervalMs } : {},
+    ...options.formatInput ? { formatInput: options.formatInput } : {},
+    ...options.defaultDirectory !== undefined ? { defaultDirectory: () => options.defaultDirectory } : {},
   }
   const a2a = new A2AExecutor(host)
-  return { repo, engine, a2a, handlers, gateway, interrupted: vi.spyOn(engine, 'assignmentInterrupted') }
+  return { repo, engine, a2a, handlers, gateway, effects, interrupted: vi.spyOn(engine, 'assignmentInterrupted') }
 }
 async function launch(box: ReturnType<typeof harness>, value: Ticket = ticket()): Promise<Ticket> {
   box.repo.tickets.save(value)
@@ -515,7 +519,9 @@ describe('A2A executor', () => {
     }
     const box = harness(gateway)
     const value = ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a', delegation: mirror({ status: 'running' }) }],
-      inputs: [{ id: 'i1', kind: 'text', text: 'do the work', at }, { id: 'i2', kind: 'text', text: 'also this', at: '2026-02-01T00:00:00.000Z' }],
+      // `i1` was there before the Assignment started, so its launch prompt carried it; `i2` arrived after.
+      inputs: [{ id: 'i1', kind: 'text', text: 'do the work', at: '2025-12-31T00:00:00.000Z' },
+        { id: 'i2', kind: 'text', text: 'also this', at: '2026-02-01T00:00:00.000Z' }],
       undelivered: ['i1', 'i2'] })
     box.repo.tickets.save(value)
     await box.handlers.get('a2a-delivery')!({ ticketId: 't1', assignmentId: 'a1' })
@@ -643,54 +649,6 @@ describe('A2A executor', () => {
   })
 })
 
-describe('composite routing', () => {
-  function managed(directory?: string): ManagedExecutor {
-    const withDirectory = (value: Ticket) => directory ? { ...value, execution: { name: 'local', directory, assignment: '' } } : value
-    return { start: vi.fn(), deliver: vi.fn(), stop: vi.fn(), prepare: vi.fn(withDirectory), prepareDelegated: vi.fn(withDirectory),
-      install: vi.fn(), resume: vi.fn(), shutdown: vi.fn(async () => {}), dispose: vi.fn(), activeCount: vi.fn(() => 1) }
-  }
-  const roles: Record<string, string | undefined> = { alice: 'architect' }
-  function route(value: Ticket, available = true) {
-    const dsh = managed('/tmp/dsh')
-    const a2a = available ? managed() : undefined
-    const pin = vi.fn()
-    const composite = new CompositeExecutor(dsh, a2a, { superagent: id => roles[id] ? { acpRoleId: roles[id] } : undefined, pin })
-    return { composite, dsh, a2a, pin }
-  }
-  it('sends only an explicit team delegation, or a delegator with an ACP role, to A2A', () => {
-    const plain = ticket({ mandate: { ...ticket().mandate, basis: { via: 'addressed', addressed: 'mention' } } })
-    expect(selectExecutor(plain, () => ({ acpRoleId: 'architect' }), true)).toBe('dsh')
-    const teamOnly = ticket({ mandate: { strength: 'explicit', policyVersion: 'v', actor: { source: 'team', id: 'alice' }, scope: 'Build',
-      basis: { via: 'team', team: 'dev', task: 'task-1', lead: { source: 'team', id: 'alice' }, delegator: 'bob' } } })
-    expect(selectExecutor(teamOnly, () => undefined, true)).toBe('dsh')
-    expect(selectExecutor(ticket(), () => undefined, true)).toBe('a2a')
-    expect(selectExecutor(teamOnly, id => id === 'bob' ? { acpRoleId: 'architect' } : undefined, true)).toBe('a2a')
-    expect(selectExecutor(ticket(), () => ({ acpRoleId: 'architect' }), false)).toBe('dsh')
-  })
-  it('freezes the executor and does not prepare a local directory for A2A', () => {
-    const { composite, dsh, a2a, pin } = route(ticket())
-    const pending = ticket()
-    expect(composite.prepareDelegated(pending, { text: 'build', name: 'build', outputs: [] }).execution).toBeUndefined()
-    expect(dsh.prepareDelegated).not.toHaveBeenCalled()
-    composite.start(pending, pending.assignments[0]!)
-    expect(pin).toHaveBeenCalledWith('t1', 'a1', 'a2a')
-    expect(a2a!.start).toHaveBeenCalledOnce()
-    expect(dsh.start).not.toHaveBeenCalled()
-    const frozen = ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, executor: 'dsh' }] })
-    composite.start(frozen, frozen.assignments[0]!)
-    composite.deliver(frozen, frozen.assignments[0]!)
-    composite.stop(frozen, frozen.assignments[0]!, 'stop')
-    expect(dsh.start).toHaveBeenCalledOnce()
-    expect(dsh.deliver).toHaveBeenCalledOnce()
-    expect(dsh.stop).toHaveBeenCalledOnce()
-    expect(a2a!.deliver).not.toHaveBeenCalled()
-    const again = route(ticket(), false)
-    again.composite.start(ticket(), ticket().assignments[0]!)
-    expect(again.pin).toHaveBeenCalledWith('t1', 'a1', 'dsh')
-    expect(again.dsh.start).toHaveBeenCalledOnce()
-  })
-})
-
 describe('superagent roles', () => {
   it('stores ACP and companion roles and clears them with null', () => {
     const repo = new MemoryRepositories()
@@ -791,7 +749,10 @@ describe('L0 consumer obligations', () => {
     const missing: A2AGatewayClient = { execution_submit: vi.fn(async () => run()), execution_continue: vi.fn(), execution_get: vi.fn(), execution_cancel: vi.fn(async () => {}) }
     const bare = harness(missing)
     const failed = await launch(bare, ticket({ mandate: teamMandate({ mode: 'formal', roleId: 'architect' }) }))
+    // Fail closed: the operator is told how to name a target, and nothing was submitted.
     expect(missing.execution_submit).not.toHaveBeenCalled()
+    expect(missing.execution_continue).not.toHaveBeenCalled()
+    expect(failed.assignments.at(-1)?.report?.state).toBe('failed')
     expect(failed.assignments.at(-1)?.report?.summary).toMatch(/target_id/)
     expect(failed.assignments.at(-1)?.report?.summary).toMatch(/DSH_A2A_TARGET_ID/)
     const configured: A2AGatewayClient = { execution_submit: vi.fn(async () => run()), execution_continue: vi.fn(), execution_get: vi.fn(), execution_cancel: vi.fn(async () => {}) }
@@ -931,5 +892,145 @@ describe('fixed-role authority invariant', () => {
       const minimalInput = (minimalGateway.execution_submit as ReturnType<typeof vi.fn>).mock.calls[0]![0].input as Record<string, unknown>
       expect(minimalInput).toMatchObject({ cwd: '/srv/work', roleId: 'architect' })
     } finally { vi.useRealTimers() }
+  })
+})
+
+/**
+ * The guarantees the A2A-only cutover added: `A2AExecutor` is now the one place that freezes an Assignment on an executor,
+ * renders the prompt a remote worker reads, and reconciles after a restart.
+ */
+describe('A2A-only cutover', () => {
+  const plain = (): A2AGatewayClient => ({ execution_submit: vi.fn(async () => run()), execution_continue: vi.fn(),
+    execution_get: vi.fn(), execution_cancel: vi.fn(async () => {}) })
+  /** The request of the last execution_submit. */
+  const lastSubmit = (gateway: A2AGatewayClient) =>
+    (gateway.execution_submit as ReturnType<typeof vi.fn>).mock.calls.at(-1)![0] as ExecutionSubmitRequest
+  const lastPrompt = (gateway: A2AGatewayClient) => lastSubmit(gateway).input.prompt
+
+  it('pins the a2a executor on start exactly once and never moves a pinned Assignment', () => {
+    const gateway = plain()
+    const box = harness(gateway)
+    const claim = vi.spyOn(box.engine, 'assignmentExecutor')
+    const pending = ticket()
+    box.repo.tickets.save(pending)
+    box.a2a.start(pending, pending.assignments[0]!)
+    expect(claim).toHaveBeenCalledTimes(1)
+    expect(claim).toHaveBeenCalledWith('t1', 'a1', 'a2a')
+    expect(box.repo.tickets.get('t1')!.assignments[0]!.executor).toBe('a2a')
+    // Every start queues the launch, and one that finds the pin already recorded claims nothing again.
+    const stored = box.repo.tickets.get('t1')!
+    box.a2a.start(stored, stored.assignments[0]!)
+    expect(claim).toHaveBeenCalledTimes(1)
+    expect(box.effects.enqueue.mock.calls).toEqual([
+      ['a2a-launch', 'a1', { ticketId: 't1', assignmentId: 'a1' }],
+      ['a2a-launch', 'a1', { ticketId: 't1', assignmentId: 'a1' }],
+    ])
+    // A historical `dsh` Assignment is not moved onto the only executor: this executor never ran it.
+    const historical = ticket({ id: 't-dsh', assignments: [{ id: 'h1', state: 'running', createdAt: at, executor: 'dsh' }] })
+    box.repo.tickets.save(historical)
+    box.a2a.start(historical, historical.assignments[0]!)
+    expect(claim).toHaveBeenCalledTimes(1)
+    expect(box.repo.tickets.get('t-dsh')!.assignments[0]!.executor).toBe('dsh')
+    // Starting is launch bookkeeping only: nothing is submitted until the launch effect runs.
+    expect(gateway.execution_submit).not.toHaveBeenCalled()
+  })
+
+  it('resumes a running a2a job, relaunches a pending one, and leaves a historical dsh assignment untouched', async () => {
+    const gateway = plain()
+    gateway.execution_get = vi.fn(async request => run({ jobId: request.jobId, snapshot: { status: 'running' } }))
+    const box = harness(gateway)
+    box.repo.tickets.save(ticket({ id: 't-run', assignments: [{ id: 'r1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a',
+      delegation: mirror({ job_id: 'job-run', status: 'running' }) }] }))
+    box.repo.tickets.save(ticket({ id: 't-pending', undelivered: [], assignments: [{ id: 'p1', state: 'pending', createdAt: at }] }))
+    box.repo.tickets.save(ticket({ id: 't-dsh', undelivered: [], assignments: [{ id: 'd1', state: 'running', createdAt: at, startedAt: at,
+      executor: 'dsh', delegation: mirror({ job_id: 'job-dsh', status: 'running' }) }] }))
+    box.a2a.resume()
+    await box.a2a.settled()
+    // The running A2A job is read, not interrupted, and stays running while the gateway reports it working.
+    expect(gateway.execution_get).toHaveBeenCalledTimes(1)
+    expect(gateway.execution_get).toHaveBeenCalledWith({ originSessionId: 'superagent-alice', jobId: 'job-run' })
+    expect(box.repo.tickets.get('t-run')!.assignments[0]).toMatchObject({ state: 'running', executor: 'a2a' })
+    expect(box.repo.tickets.get('t-run')!.assignments[0]!.report).toBeUndefined()
+    // The pending Assignment is pinned and its launch queued; running that launch submits the job.
+    const launch = box.effects.enqueue.mock.calls.filter(([kind]) => kind === 'a2a-launch')
+    expect(launch).toEqual([['a2a-launch', 'p1', { ticketId: 't-pending', assignmentId: 'p1' }]])
+    expect(box.repo.tickets.get('t-pending')!.assignments[0]!.executor).toBe('a2a')
+    await box.handlers.get('a2a-launch')!({ ticketId: 't-pending', assignmentId: 'p1' })
+    expect(gateway.execution_submit).toHaveBeenCalledTimes(1)
+    expect(box.repo.tickets.get('t-pending')!.assignments[0]).toMatchObject({ state: 'running', executor: 'a2a' })
+    // The historical local Assignment was neither read, cancelled, interrupted, nor resubmitted.
+    expect(gateway.execution_get).not.toHaveBeenCalledWith(expect.objectContaining({ jobId: 'job-dsh' }))
+    expect(gateway.execution_cancel).not.toHaveBeenCalled()
+    expect(box.interrupted).not.toHaveBeenCalled()
+    expect(gateway.execution_submit).toHaveBeenCalledTimes(1)
+    expect(box.repo.tickets.get('t-dsh')!.assignments[0]).toMatchObject({ state: 'running', executor: 'dsh',
+      delegation: { job_id: 'job-dsh' } })
+  })
+
+  it('renders an undelivered Input, and the origin trigger when none waits, with formatInput', async () => {
+    const gateway = plain()
+    /** What the host renders: `undefined` for an id it knows nothing of, as a Ticket without an origin Trigger yields. */
+    const rendered: string[] = []
+    const box = harness(gateway, {}, 'legacy:dsh-host', { formatInput: async (current, inputId) => {
+      if (!inputId) return undefined
+      rendered.push(`${current.id}:${inputId}`)
+      return `Rendered ${inputId} of ${current.id}: full trigger text, its source link, and the message it replies to`
+    } })
+    // A trigger Input that has not been delivered yet reaches the worker rendered, not as its short note.
+    await launch(box, ticket({ id: 't-input', origin: { triggerId: 'tr-origin', triggerIds: ['tr-origin'] },
+      inputs: [{ id: 'i1', kind: 'trigger', triggerId: 'tr-1', at, note: 'the short input text' }], undelivered: ['i1'] }))
+    expect(rendered).toContain('t-input:i1')
+    expect(lastPrompt(gateway)).toContain('Rendered i1 of t-input: full trigger text, its source link, and the message it replies to')
+    expect(lastPrompt(gateway)).not.toContain('the short input text')
+    // An accepted Ticket's origin Trigger is not one of its Inputs, but it is the request the Ticket was made for.
+    await launch(box, ticket({ id: 't-origin', origin: { triggerId: 'tr-origin', triggerIds: ['tr-origin'] }, inputs: [], undelivered: [] }))
+    expect(rendered).toContain('t-origin:tr-origin')
+    expect(lastPrompt(gateway)).toContain('Rendered tr-origin of t-origin: full trigger text, its source link, and the message it replies to')
+    // Without a formatter the executor falls back to the short input text, then to the assignment or the title.
+    const bare = harness(plain())
+    await launch(bare, ticket({ id: 't-bare', inputs: [{ id: 'i1', kind: 'trigger', triggerId: 'tr-1', at, note: 'the short trigger note' }], undelivered: ['i1'] }))
+    expect(lastPrompt(bare.gateway)).toContain('the short trigger note')
+    expect(lastPrompt(bare.gateway)).not.toContain('Rendered')
+    await launch(bare, ticket({ id: 't-title', title: 'Build the settings page', inputs: [], undelivered: [] }))
+    expect(lastPrompt(bare.gateway)).toContain('Build the settings page')
+  })
+
+  it('appends the mandate instructions to a submit prompt only for a ticket accepted under a rule', async () => {
+    const gateway = plain()
+    const box = harness(gateway)
+    const inferred = ticket({ id: 't-inferred', mandate: { ...teamMandate(), strength: 'inferred' } })
+    await launch(box, inferred)
+    expect(lastPrompt(gateway)).toContain('do the work')
+    expect(lastPrompt(gateway)).toContain(mandateInstructions(inferred.mandate))
+    expect(lastPrompt(gateway)).toContain('report dropped')
+    // An explicit request is authorized as written: it carries no rule scope.
+    await launch(box, ticket({ id: 't-explicit' }))
+    expect(lastPrompt(gateway)).toContain('do the work')
+    expect(lastPrompt(gateway)).not.toContain(mandateInstructions({ strength: 'inferred' }))
+  })
+
+  it('sends an absolute default directory as cwd, never a relative owner/repo value, and omits cwd and roleId for a fixed-role target', async () => {
+    const gateway = plain()
+    const lastInput = () => lastSubmit(gateway).input as { cwd?: string; roleId?: string }
+    const box = harness(gateway, { alice: 'architect' }, 'host:general', { defaultDirectory: '/srv/default' })
+    // Nothing else names a directory: the host's absolute default is the one sent.
+    await launch(box, ticket({ id: 't-default', mandate: teamMandate({ targetId: 'host:general' }) }))
+    expect(lastInput()).toMatchObject({ cwd: '/srv/default', roleId: 'architect' })
+    // A GitHub slug names a repository, not a directory: it is skipped, and the absolute default still wins.
+    await launch(box, ticket({ id: 't-slug', mandate: teamMandate({ targetId: 'host:general', cwd: 'acme/widgets' }) }))
+    expect(lastInput()).toMatchObject({ cwd: '/srv/default', roleId: 'architect' })
+    // A relative default directory is never sent either, so cwd is left off rather than carrying `owner/repo`.
+    const slugOnly = harness(plain(), { alice: 'architect' }, 'host:general', { defaultDirectory: 'acme/widgets' })
+    await launch(slugOnly, ticket({ id: 't-slug-only', mandate: teamMandate({ targetId: 'host:general' }) }))
+    expect((slugOnly.gateway.execution_submit as ReturnType<typeof vi.fn>).mock.calls[0]![0].input).not.toHaveProperty('cwd')
+    expect((slugOnly.gateway.execution_submit as ReturnType<typeof vi.fn>).mock.calls[0]![0].input).toMatchObject({ roleId: 'architect' })
+    // A fixed-role target carries its own role and directory: the submit names neither.
+    const fixedGateway: A2AGatewayClient = { ...plain(), execution_target_get: vi.fn(async () => ({ kind: 'resident_agent', targetId: 'resident:writer' })) }
+    const fixed = harness(fixedGateway, { alice: 'architect' }, 'resident:writer', { defaultDirectory: '/srv/default' })
+    await launch(fixed, ticket({ id: 't-fixed', mandate: teamMandate({ targetId: 'resident:writer', roleId: 'architect', cwd: '/srv/spec' }),
+      execution: { name: 'remote', directory: '/ticket/dir', assignment: '' } }))
+    expect(lastSubmit(fixedGateway).targetId).toBe('resident:writer')
+    expect(lastSubmit(fixedGateway).input).not.toHaveProperty('cwd')
+    expect(lastSubmit(fixedGateway).input).not.toHaveProperty('roleId')
   })
 })

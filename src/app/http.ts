@@ -15,7 +15,7 @@ import { HUMAN_ID, UserError, superagentActive, type EngineForPeople, type Engin
 import { KV } from '../kv.ts'
 import { clashesWithCompanion } from './companion.ts'
 import type { Deployment, Machine } from '../deployment.ts'
-import type { DshExecutor } from '../executor/dsh.ts'
+import type { A2AExecutor } from '../executor/a2a.ts'
 import type { Health } from '../sources/host.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { Sessions } from './sessions.ts'
@@ -47,7 +47,7 @@ export interface HttpHost {
   readonly engine: EngineForPeople & EngineForTeamPanel
   /** A superagent's own files: its directory, its AGENTS.md and the skills it can read. */
   readonly profiles: Profiles
-  readonly executor: Pick<DshExecutor, 'activeCount'>
+  readonly executor: Pick<A2AExecutor, 'activeCount'>
   readonly health: Record<string, Health>
   readonly machine: Machine
   readonly masterId: string

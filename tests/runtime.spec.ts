@@ -8,10 +8,10 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'v
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
-import { jobRegistry } from './fixtures/host.ts'
+import { fakeA2AGateway, jobRegistry, type FakeA2AJob } from './fixtures/host.ts'
 import { workingDirectoryFake } from './fixtures/working-directory.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
-import { mandateInstructions } from '../src/executor/dsh.ts'
+import { mandateInstructions } from '../src/executor/messages.ts'
 import { masterPrompt } from '../src/app/context.ts'
 import { reference, testMachine } from './fixtures/deployment.ts'
 import type { Machine } from '../src/deployment.ts'
@@ -23,7 +23,7 @@ import { readFileSync, readdirSync, writeFileSync } from 'node:fs'
 import { feishuKind } from '../src/sources/feishu.ts'
 import { githubKind, pollRound } from '../src/sources/github.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
-import { UserError, key, runningAssignment, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
+import { UserError, key, said, threadKey, waitsForPerson, type Trigger } from '../src/core/index.ts'
 import { feishuTrigger } from '../src/sources/feishu.ts'
 import { feishuChannel } from '../src/sources/feishu-trigger.ts'
 import { commentTrigger, githubChannel } from '../src/sources/github-trigger.ts'
@@ -75,11 +75,32 @@ async function receive(trigger: Trigger, target = runtime) {
   await target.idle()
   return result
 }
+/** Change what the remote job reports (the newest by default) and let the Executor read that snapshot once. */
+async function remote(jobId?: string, patch: Partial<Omit<FakeA2AJob, 'jobId' | 'prompts'>> = {}) {
+  a2a.update(jobId, patch)
+  await runtime.executor.pollOnce()
+  await runtime.idle()
+}
+/** Complete the newest job, or `jobId`, with a frozen result accepted by review unless `accepted` is false. */
+async function complete(jobId?: string, accepted = true) {
+  a2a.finish(jobId, accepted)
+  await runtime.executor.pollOnce()
+  await runtime.idle()
+}
+/** The prompt of the first submit of a job, the newest by default. */
+const submitted = (jobId?: string) => a2a.job(jobId).prompts[0]!
+/**
+ * Let the clock pass the Assignment's start. The Executor treats an Input stamped at or before `startedAt` as already part
+ * of the launch prompt, so an Input created in the same millisecond as the Assignment would be marked delivered, never sent.
+ */
+const afterStart = () => new Promise<void>(resolve => setTimeout(resolve, 5))
 let services: Record<string, unknown>
 /** The working directory of each Session, and every change to it. */
 let workingDirectory: ReturnType<typeof workingDirectoryFake>
 /** DSH's job registry the Runtime's Executor reads its workers' shell jobs from. */
 let jobs: ReturnType<typeof jobRegistry>
+/** The in-memory a2a-gateway the Runtime's only Executor talks to; a restart keeps it, as the remote side would. */
+let a2a: ReturnType<typeof fakeA2AGateway>
 /** What worker commands of the startup checks print, by argv; an Error makes the command fail with its message. */
 let answers: Record<string, string | Error>
 /** Stand-in CLIs on disk, since setup finds executables before it runs them: the agent's, the merge account's and the Feishu bot's. */
@@ -110,7 +131,8 @@ async function restart(machine: Partial<Machine> = {}, accounts: Accounts = {}):
   const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store, accounts); store.close()
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
-  runtime = new Runtime(ctx, testMachine({ stateDir: directory, ...machine }), restarts)
+  runtime = new Runtime(ctx, testMachine({ stateDir: directory, ...machine }), restarts,
+    { a2aGateway: a2a.client, defaultA2ATargetId: 'test:a2a-target', a2aPollIntervalMs: 0 })
   return runtime
 }
 let deliveries: ReturnType<typeof vi.fn<(request: { sessionId: string; mode: 'queue' | 'steer'; id: string; text: string }) => void>>
@@ -135,7 +157,7 @@ async function acceptedTicket(trigger = feishu('1', '@bot 修一下回归')) {
   const result = await route({ kind: 'accept', trigger_id: trigger.id, title: '修复回归',
     worktree_name: worktreeName, acknowledgement: '收到，修复回归。' })
   const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
-  return { trigger, ticket, sessionId: `worker-${ticket.id}` }
+  return { trigger, ticket }
 }
 beforeEach(async () => {
   directory = mkdtempSync(join(tmpdir(), 'orchestrator-runtime-'))
@@ -208,12 +230,14 @@ beforeEach(async () => {
     inspect: vi.fn(async () => ({ events: [] })),
   }
   jobs = jobRegistry()
+  a2a = fakeA2AGateway()
   workingDirectory = workingDirectoryFake()
   services = { agents, llm: { resolveCallConfig: vi.fn(async value => value) }, sessionController: controller, sessionPersistence: { flush: vi.fn(async () => {}), open: vi.fn(async () => ({ read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} })) }, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, workingDirectory, permissionPresets: { set: () => {} }, subprocess, webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }, jobs: jobs.service }
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   for (const cli of [AGENT(), OTHER(), BOT()]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
   const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store); store.close()
-  runtime = new Runtime(ctx, testMachine({ stateDir: directory }), restarts)
+  runtime = new Runtime(ctx, testMachine({ stateDir: directory }), restarts,
+    { a2aGateway: a2a.client, defaultA2ATargetId: 'test:a2a-target', a2aPollIntervalMs: 0 })
   await runtime.ready
   // Source kinds are normally registered by plugins that are not loaded in unit tests.
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
@@ -222,49 +246,56 @@ beforeEach(async () => {
 })
 afterEach(async () => { expect(controller.prompt).not.toHaveBeenCalled(); await runtime?.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) })
 
-it('relays an explicit member mention as a candidate and creates the ticket, acknowledgement, subscription and worker on accept', async () => {
-  const { trigger, ticket, sessionId } = await acceptedTicket()
+it('relays an explicit member mention as a candidate and submits the ticket to the A2A executor on accept', async () => {
+  const { trigger, ticket } = await acceptedTicket()
   const candidate = relays(runtime.masterId).find(item => item.kind === 'candidate')!
   expect(candidate).toMatchObject({ strength: 'explicit', trigger_id: trigger.id, next_action: 'Route it with orchestrator_route as dispatch says: accept, attach, stop or ignore.' })
   expect(ticket).toMatchObject({ title: '修复回归', mandate: { strength: 'explicit', basis: expect.objectContaining({ via: 'addressed', source: 'feishu', sender: 'Alice', addressed: 'mention', scope: expect.objectContaining({ chatId: CHAT }) }) },
-    execution: expect.objectContaining({ name: expect.stringMatching(/^fix-regression-/) }), origin: expect.objectContaining({ triggerId: trigger.id }) })
+    origin: expect.objectContaining({ triggerId: trigger.id }) })
   expect(ticket).not.toHaveProperty('ended')
-  // The ticket's execution environment is fixed at accept time: its directory under the execution root, and the Sources' values from its Trigger.
-  expect(ticket.execution!.directory).toBe(join(directory, 'work', ticket.execution!.name))
-  expect(Object.fromEntries(runtime.ticketEnvironment(ticket).map(variable => [variable.key, variable.value]))).toMatchObject({ DSH_SUPERAGENT_DIR: ticket.execution!.directory, DSH_SUPERAGENT_NAME: ticket.execution!.name, DSH_SUPERAGENT_TICKET: ticket.id, DSH_SUPERAGENT_FEISHU_CHAT: CHAT, DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets', DSH_SUPERAGENT_GITHUB_ACCOUNT: 'agent-bot', DSH_SUPERAGENT_GITHUB_NUMBER: '' })
-  expect(ticket.assignments).toEqual([expect.objectContaining({ state: 'running', startedAt: expect.any(String) })])
-  expect(sessionId).toBe(`worker-${ticket.id}`)
+  // The Sources' values from its Trigger are the ticket's, for whoever runs it; the remote job gets the state directory as its cwd.
+  expect(Object.fromEntries(runtime.ticketEnvironment(ticket).map(variable => [variable.key, variable.value]))).toMatchObject({ DSH_SUPERAGENT_TICKET: ticket.id, DSH_SUPERAGENT_FEISHU_CHAT: CHAT, DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets', DSH_SUPERAGENT_GITHUB_ACCOUNT: 'agent-bot', DSH_SUPERAGENT_GITHUB_NUMBER: '' })
+  // The Assignment is pinned to the A2A executor and was submitted remotely: the gateway holds the job and its mirror names it.
+  expect(ticket.assignments).toEqual([expect.objectContaining({ state: 'running', startedAt: expect.any(String), executor: 'a2a',
+    delegation: expect.objectContaining({ job_id: a2a.latest().jobId, target_id: 'test:a2a-target', status: 'queued' }) })])
+  expect(a2a.submits).toHaveLength(1)
+  expect(a2a.latest()).toMatchObject({ targetId: 'test:a2a-target', originSessionId: runtime.masterId, title: '修复回归',
+    cwd: directory, status: 'queued' })
   expect(runtime.store.threads.get(`feishu:${CHAT}:om_1`)?.subscriptions).toEqual([ticket.id])
   expect(runtime.store.replyStatus(key('ack', trigger.id))).toBe('sent')
   const larkCalls = vi.mocked(Commands.prototype.lark).mock.calls.map(([args]) => args)
   expect(larkCalls.find(args => args[1] === '+messages-reply')).toEqual(expect.arrayContaining(['--message-id', 'om_1', '--markdown', '收到，修复回归。']))
-  // The first message holds the request itself: an explicit ticket has no assignment text beyond it, and nothing to read first.
-  const first = relays(sessionId)[0]!
-  expect(first).toEqual({ ticket_id: ticket.id, title: '修复回归', trigger: expect.objectContaining({ trigger_id: trigger.id, from: MEMBER,
-    thread: `feishu:${CHAT}:om_1`, text: trigger.text }) })
-  expect(first.trigger).not.toHaveProperty('read')
+  // The prompt holds the request itself, rendered with its thread: an explicit ticket carries no mandate text beyond it.
+  const prompt = submitted()
+  expect(JSON.parse(prompt)).toMatchObject({ trigger_id: trigger.id, from: MEMBER, thread: `feishu:${CHAT}:om_1`, text: trigger.text })
+  expect(prompt).not.toContain(mandateInstructions({ strength: 'inferred' }))
   expect(await route({ kind: 'accept', trigger_id: trigger.id, title: 'again', worktree_name: worktreeName, acknowledgement: 'x' })).toMatchObject({ ticket: { ticket_id: ticket.id } })
+  expect(a2a.submits).toHaveLength(1)
 })
 
-it('fans a person\'s later thread message out to the live worker as context and tells the orchestrator, without an Eval', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
+it('fans a person\'s later thread message out to the live A2A job as context and tells the orchestrator, without an Eval', async () => {
+  const { ticket } = await acceptedTicket()
+  await afterStart()
   deliveries.mockClear()
   const followup = feishu('2', '顺便看看日志', { mentions: [], root_id: 'om_1', sender_id: 'ou_guest' })
   await receive(followup)
-  const worker = relays(sessionId)
-  expect(worker).toHaveLength(1)
-  expect(worker[0]).toMatchObject({ trigger_id: followup.id, from: 'ou_guest', text: '顺便看看日志' })
-  expect(worker[0]).not.toHaveProperty('read')
+  // The follow-up becomes the ticket's Input and is continued on the same remote job, with its source and thread context.
+  expect(a2a.continues).toHaveLength(1)
+  expect(a2a.continues[0]).toMatchObject({ jobId: a2a.latest().jobId, originSessionId: runtime.masterId })
+  const card = JSON.parse(a2a.continues[0]!.input.prompt) as Record<string, unknown>
+  expect(card).toMatchObject({ trigger_id: followup.id, from: 'ou_guest', text: '顺便看看日志' })
+  expect(card).not.toHaveProperty('read')
+  expect(runtime.store.tickets.get(ticket.id)!.undelivered).toEqual([])
   // Its resource renders the same, from the ticket; no body of it is stored.
   const resource = `ticket/${ticket.id}/input/${key(runtime.store.tickets.get(ticket.id)!.inputs[0]!.id)}`
-  expect(JSON.parse(((await runTool(sessionId, 'orchestrator_read', { resource })) as { text: string }).text)).toEqual(worker[0])
+  expect(JSON.parse(((await runTool(runtime.masterId, 'orchestrator_read', { resource })) as { text: string }).text)).toEqual(card)
   expect(runtime.store.get(resource)).toBeUndefined()
   expect(runtime.store.tickets.get(ticket.id)!.inputs).toEqual([expect.objectContaining({ kind: 'trigger', triggerId: followup.id })])
   expect(relays(runtime.masterId)).toEqual([{ kind: 'follow_up', trigger_id: followup.id, from: 'ou_guest', thread: `feishu:${CHAT}:om_1`,
     at: followup.at, text: '顺便看看日志', delivered_to: [{ ticket_id: ticket.id, title: '修复回归', state: 'working' }],
       note: expect.stringContaining('worker has it and decides') }])
   expect(runtime.store.decisions.byThread(`feishu:${CHAT}:om_1`).map(decision => decision.triggerIds)).toEqual([[ticket.origin.triggerId]])
-  expect(await runTool(sessionId, 'orchestrator_read', { resource: `trigger/${followup.id}` }))
+  expect(await runTool(runtime.masterId, 'orchestrator_read', { resource: `trigger/${followup.id}` }))
     .toMatchObject({ trigger_id: followup.id, around: { before: expect.objectContaining({ read: `trigger/${key('feishu', 'om_1')}` }) } })
 })
 
@@ -295,10 +326,12 @@ it('assesses a proactive observation in the orchestrator Session and creates the
   const ticket = runtime.store.tickets.get((accepted.ticket as { ticket_id: string }).ticket_id)!
   expect(ticket.mandate).toMatchObject({ strength: 'inferred', basis: expect.objectContaining({ via: 'admission', rules: ['copy'], observation: { mode: 'auto' } }) })
   expect(runtime.store.replyStatus(key('ack', again.id))).toBeDefined()
-  expect(await runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `ticket/${ticket.id}/assignment` })).toMatchObject({ text: expect.stringContaining('Proactively accepted under copy') })
+  // The remote prompt carries the limits of an inferred Mandate beyond the request it was accepted for.
+  expect(submitted()).toContain('把副标题改成“浏览网页”')
+  expect(submitted()).toContain(mandateInstructions({ strength: 'inferred' }))
 })
 
-it('accepts silently under a rule that says so, gives the worker the rule procedure, and closes it as dropped when nothing is left for a human', async () => {
+it('accepts silently under a rule that says so, gives the remote role the rule limits, and closes it as dropped when nothing is left for a human', async () => {
   const policy = runtime.store.settings().policy
   await runtime.settings.save('policy', { ...policy, rules: [...policy.rules, { id: 'silent-bugfix', name: '沉默地复现和修复', enabled: true, instruction: 'Reproduce minimally first; accept silently.' }] }, runtime.store.blockRevision('policy'), 'panel')
   await runtime.settings.save('eval', { ...runtime.store.settings().eval, mode: 'auto' }, runtime.store.blockRevision('eval'), 'panel')
@@ -312,53 +345,23 @@ it('accepts silently under a rule that says so, gives the worker the rule proced
   const ticket = runtime.store.tickets.get((accepted.ticket as { ticket_id: string }).ticket_id)!
   expect(runtime.store.replyStatus(key('ack', trigger.id))).toBeUndefined()
   await runtime.idle()
-  expect(sections.get(`worker-${ticket.id}`)!.text({})).toContain(mandateInstructions({ strength: 'inferred' }))
-  expect(await runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `ticket/${ticket.id}/assignment` })).toMatchObject({ text: expect.stringContaining('沉默地复现和修复 (silent-bugfix): Reproduce minimally first; accept silently.') })
+  expect(ticket.assignments.at(-1)!.executor).toBe('a2a')
+  expect(submitted()).toContain(mandateInstructions({ strength: 'inferred' }))
   await expect(runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: 'x' })).rejects.toThrow('not ready')
-  await runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'blocked', summary: 'needs a decision' })
+  // The remote job asks for a decision: the ticket waits on a person, so no result may be sent yet.
+  await remote(undefined, { status: 'waiting_for_user', question: 'needs a decision' })
+  expect(runtime.store.tickets.get(ticket.id)!.attention).toMatchObject({ question: 'needs a decision' })
   await expect(runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: 'x' })).rejects.toThrow('not ready')
-  // Nothing left for a human: the ticket closes instead of waiting, and the rule's closing sentence can still be delivered.
-  await runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'dropped', summary: 'too complex; recorded in #123' })
+  // Nothing left for a human: the remote job is canceled, which closes the ticket as dropped, and its closing sentence can still be delivered.
+  await remote(undefined, { status: 'canceled', summary: 'too complex; recorded in #123' })
   expect(runtime.store.tickets.get(ticket.id)).toMatchObject({ ended: expect.objectContaining({ by: 'executor', outcome: 'dropped' }) })
   expect(await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: '看到这个问题我试了一下，能复现，修复需要较大改动，已记在 #123。' })).toEqual({ status: 'sent' })
 })
 
-it('records worker reports, binds the task PR, ends the ticket on ready without a PR, and relays attention', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
-  deliveries.mockClear()
-  expect(await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'started' })).toMatchObject({ notification: 'internal_only' })
-  expect(relays(runtime.masterId)).toEqual([])
-  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'need a decision', human_action: 'Desktop too?' })
-  expect(runtime.store.tickets.get(ticket.id)!.attention).toMatchObject({ question: 'Desktop too?' })
-  expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'worker_attention', ticket: { ticket_id: ticket.id, attention: { question: 'Desktop too?' } } })
-  await expect(runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'attention', human_action: 'other', text: 'x' })).rejects.toThrow('current attention question')
-  expect(await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'attention', human_action: 'Desktop too?', text: '要不要也改桌面端？' })).toEqual({ status: 'sent' })
-  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'pr open', pr_number: 42, human_action: null })
-  const bound = runtime.store.tickets.get(ticket.id)!
-  expect(pullOf(bound)).toBe(42)
-  expect(bound.attention).toBeUndefined()
-  expect(runtime.store.threads.get('github:42')?.subscriptions).toEqual([ticket.id])
-  await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'reviewed' })
-  expect(runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
-  expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'worker_report', state: 'ready' })
-  expect(await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: '已提交 PR #42，待 review。' })).toEqual({ status: 'sent' })
-  const mergedAt = new Date().toISOString()
-  const merged = { number: 42, state: 'closed', merged: true, merged_at: mergedAt, html_url: 'https://github.com/acme/widgets/pull/42',
-    user: { login: 'agent-bot' }, head: { sha: 'abc', ref: 'agent/x', repo: { full_name: 'acme/widgets' } } }
-  await observePull(runtime.context(githubKind), merged)
-  const ended = runtime.store.tickets.get(ticket.id)!
-  expect(ended).toMatchObject({ ended: expect.objectContaining({ by: 'executor', outcome: 'merged' }) })
-  // The ended ticket keeps its Subscription to the PR, so a later human comment there resumes it.
-  expect(runtime.store.threads.get('github:42')?.subscriptions).toEqual([ticket.id])
-  // Its worker's last word was its ready report, so its turn is not cancelled: it ends it itself.
-  expect(agents.get(sessionId)!.cancel).not.toHaveBeenCalled()
-  const notice = runtime.store.receipts.waiting().find(item => item.kind === 'notice')
-  expect(notice ?? runtime.store.replyStatus(key('pr-terminal', '42', 'feishu', JSON.stringify({ chatId: CHAT, messageId: 'om_1' }), 'merged'))).toBeTruthy()
-})
-
 it('lists each ticket with the Threads it subscribes to, as their Sources describe them', async () => {
-  const { sessionId, ticket } = await acceptedTicket()
-  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'pr open', pr_number: 42 })
+  const { ticket } = await acceptedTicket()
+  // The Source binds the pull request the ticket opened; the list reads the Thread as the Source describes it.
+  runtime.engine.bindThread(ticket.id, { source: 'github', id: '42' }, true)
   const line = () => ticketList(viewsOf(runtime), 'working', 0, 20).items.find(item => item.id === ticket.id)!
   runtime.store.threads.describe('github:42', { label: '#42 Fix the margin', facts: { number: { value: '#42' }, ci: { label: 'CI', value: { zh: '通过', en: 'passed' } } } })
   expect(line()).not.toHaveProperty('prNumber')
@@ -375,15 +378,20 @@ it('shows a message that carries JSON, with or without a label, as its label and
   expect(readable('label: {not json}')).toBe('label: {not json}')
 })
 
-it('ends a ticket on ready when no PR is bound', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
-  await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'done locally' })
-  expect(runtime.store.tickets.get(ticket.id)).toMatchObject({ ended: expect.objectContaining({ outcome: 'completed' }) })
-  await expect(runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'late' })).rejects.toThrow('Ticket ended')
+it('ends a ticket on a ready result from the remote job when no PR is bound', async () => {
+  const { ticket } = await acceptedTicket()
+  // The gateway reports the job completed with a frozen result its review accepted.
+  await complete()
+  expect(runtime.store.tickets.get(ticket.id)).toMatchObject({ ended: expect.objectContaining({ by: 'executor', outcome: 'completed' }) })
+  // A later snapshot for the ended ticket changes nothing.
+  const ended = runtime.store.tickets.get(ticket.id)!
+  await remote(undefined, { status: 'failed', summary: 'late' })
+  expect(runtime.store.tickets.get(ticket.id)).toEqual(ended)
 })
 
 it('stops a ticket on a person\'s instruction for good, and resumes an ended one on any person\'s message on its thread', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
+  const { ticket } = await acceptedTicket()
+  const jobId = a2a.latest().jobId
   const request = feishu('5', '@bot 停下，不用修了', { root_id: 'om_1' })
   await receive(request)
   expect(await route({ kind: 'stop', ticket_id: ticket.id, trigger_id: request.id }))
@@ -392,7 +400,8 @@ it('stops a ticket on a person\'s instruction for good, and resumes an ended one
   const stopped = runtime.store.tickets.get(ticket.id)!
   expect(stopped.ended).toEqual({ at: expect.any(String), by: 'human', outcome: 'stopped' })
   expect(stopped.assignments[0]).not.toHaveProperty('endedReason')
-  expect(agents.get(sessionId)!.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: false })
+  // Stopping cancels the remote job after the end commits, so no local Session is left to cancel.
+  expect(a2a.cancels).toEqual([{ originSessionId: runtime.masterId, jobId }])
   // A stop withdraws the mandate: later messages wait as context, and only new work restarts it.
   const guest = feishu('6', '继续吧', { mentions: [], root_id: 'om_1', sender_id: 'ou_guest' })
   await receive(guest)
@@ -401,7 +410,7 @@ it('stops a ticket on a person\'s instruction for good, and resumes an ended one
   await expect(route({ kind: 'attach', ticket_id: ticket.id, trigger_id: guest.id })).rejects.toThrow('stopped')
   // A ticket that ended by itself resumes on a person's message on its thread, whoever sent it.
   const other = await acceptedTicket(feishu('20', '@bot 修另一个'))
-  await runTool(other.sessionId, 'orchestrator_report', { state: 'dropped', summary: 'not reproduced' })
+  await remote(undefined, { status: 'canceled', summary: 'not reproduced' })
   expect(runtime.store.tickets.get(other.ticket.id)!.ended).toBeDefined()
   await receive(feishu('21', '我这边还能复现', { mentions: [], root_id: 'om_20', sender_id: 'ou_guest' }))
   await runtime.pump()
@@ -409,10 +418,15 @@ it('stops a ticket on a person\'s instruction for good, and resumes an ended one
   expect(resumed.ended).toBeUndefined()
   expect(resumed.assignments).toHaveLength(2)
   expect(resumed.inputs.map(input => input.kind)).toContain('resumed')
+  // The resumed Assignment is a new remote job, which names the canceled one it replaces instead of continuing it.
+  expect(a2a.submits).toHaveLength(3)
+  expect(resumed.assignments.at(-1)).toMatchObject({ executor: 'a2a', state: 'running',
+    delegation: expect.objectContaining({ job_id: a2a.latest().jobId }) })
+  expect(a2a.latest().replacesJobId).toBe('job-2')
 })
 
-it('tells live workers about policy changes instead of revoking them and restarts in-flight assessments', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
+it('tells a live remote job about policy changes instead of revoking it and restarts in-flight assessments', async () => {
+  const { ticket } = await acceptedTicket()
   const pending = feishu('8', '新观察', { mentions: [], sender_id: MEMBER, root_id: undefined })
   await receive(pending)
   expect(runtime.store.threads.get(`feishu:${CHAT}:om_8`)?.evaluating).toBeDefined()
@@ -421,9 +435,9 @@ it('tells live workers about policy changes instead of revoking them and restart
   const result = await runtime.settings.save('policy', { ...settings.policy, rules: settings.policy.rules.map(rule => ({ ...rule, enabled: rule.id === 'copy' })) }, runtime.store.blockRevision('policy'), 'panel')
   await runtime.idle()
   expect(result).toMatchObject({ saved: true, policy_changed: true })
-  // The rules changed, but not as they bear on this explicit ticket, whose requester is still allowed: its worker is not woken.
+  // The rules changed, but not as they bear on this explicit ticket, whose requester is still allowed: its job is not continued.
   expect(runtime.store.tickets.get(ticket.id)!.inputs).toEqual([])
-  expect(relays(sessionId)).toEqual([])
+  expect(a2a.continues).toEqual([])
   // Its requester comes off the allowed list: the worker is told so, inline, and the ticket goes on.
   const current = runtime.store.settings().policy
   await runtime.settings.save('policy', { ...current, sources: { ...current.sources, feishu: { ...current.sources.feishu!, allowed: [] } } },
@@ -432,32 +446,24 @@ it('tells live workers about policy changes instead of revoking them and restart
   expect(runtime.store.tickets.get(ticket.id)!.inputs).toEqual([expect.objectContaining({ kind: 'policy-changed',
     effect: { requesterAllowed: false, requester: { source: 'feishu', id: MEMBER } } })])
   expect(runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
-  expect(relays(sessionId)).toEqual([{ text: expect.stringContaining('may no longer start work') }])
+  // The notice is continued on the same remote job, inline, so the role knows its requester may ask for no more.
+  expect(a2a.continues).toHaveLength(1)
+  expect(a2a.continues[0]!.input.prompt).toContain('may no longer start work')
   expect(runtime.store.decisions.byThread(`feishu:${CHAT}:om_8`)[0]).toMatchObject({ kind: 'unavailable', reason: [{ code: 'policyChanged' }] })
   expect(relays(runtime.masterId).filter(item => item.kind === 'candidate' && item.trigger_id === pending.id)).toHaveLength(1)
 })
 
 it('attaches an event to an existing open task through orchestrator_route', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
+  const { ticket } = await acceptedTicket()
+  await afterStart()
   const other = feishu('9', '@bot 顺手把这里也改了', { root_id: undefined })
   await receive(other)
-  deliveries.mockClear()
   expect(await route({ kind: 'attach', ticket_id: ticket.id, trigger_id: other.id, note: '同一个页面' })).toMatchObject({ ticket: { ticket_id: ticket.id } })
   expect(runtime.store.threads.get(`feishu:${CHAT}:om_9`)?.subscriptions).toEqual([ticket.id])
   expect(runtime.store.decisions.byThread(`feishu:${CHAT}:om_9`)).toEqual([expect.objectContaining({ kind: 'ignore', reason: [{ code: 'routed', values: { ticket: ticket.id } }] })])
-  expect(relays(sessionId)[0]).toMatchObject({ trigger_id: other.id, text: '@bot 顺手把这里也改了', routing_note: '同一个页面' })
-})
-
-it('acknowledges a follow-up from the worker once and rejects events outside the task', async () => {
-  const { sessionId, ticket } = await acceptedTicket()
-  const followup = feishu('10', '还有这个', { mentions: [], root_id: 'om_1' })
-  await receive(followup)
-  expect(await runTool(sessionId, 'orchestrator_ack', { trigger_id: followup.id, text: '收到，也处理这个。' })).toMatchObject({ acknowledgement: 'sent', reused: false })
-  expect(await runTool(sessionId, 'orchestrator_ack', { trigger_id: followup.id, text: '不同措辞' })).toMatchObject({ reused: true })
-  const stranger = feishu('11', '无关', { mentions: [], root_id: undefined })
-  await receive(stranger)
-  await expect(runTool(sessionId, 'orchestrator_ack', { trigger_id: stranger.id, text: 'x' })).rejects.toThrow('does not belong')
-  expect(runtime.store.tickets.get(ticket.id)!.inputs.map(input => input.kind)).toEqual(['trigger'])
+  // The routing note travels in the prompt continued on the running remote job.
+  expect(a2a.continues).toHaveLength(1)
+  expect(JSON.parse(a2a.continues[0]!.input.prompt)).toMatchObject({ trigger_id: other.id, text: '@bot 顺手把这里也改了', routing_note: '同一个页面' })
 })
 
 it('treats GitHub comments through the same gate: mentions by members are explicit, others need an existing task', async () => {
@@ -526,27 +532,40 @@ it('keeps Issue Triggers stored before Issues arrived through notifications read
   expect(thread).toMatchObject({ timeline: [expect.objectContaining({ id: stored.id, source: 'github-issue' })] })
 })
 
-it('relaunches running assignments after a restart with a recovery note', async () => {
+it('reconciles a running remote job after a restart with execution_get instead of interrupting it', async () => {
   const { ticket } = await acceptedTicket()
-  runtime.executor.resume()
-  const recovered = runtime.store.tickets.get(ticket.id)!
-  expect(recovered.assignments.map(item => item.state)).toEqual(['ended', 'pending'])
-  expect(recovered.inputs).toEqual([expect.objectContaining({ kind: 'text', text: expect.stringContaining('host restarted') })])
-  deliveries.mockClear()
-  await runtime.pump()
-  await runtime.idle()
-  expect(runtime.store.tickets.get(ticket.id)!.assignments[1]).toMatchObject({ state: 'running' })
-  // The new Assignment's message says only what is new, as the Session holds the first; the launch's own pass delivers the
-  // recovery note as it reads.
-  expect(relays(`worker-${ticket.id}`)).toEqual([{ ticket_id: ticket.id, assignment: 2 }, { text: expect.stringContaining('host restarted') }])
+  const jobId = a2a.latest().jobId
+  a2a.gets.length = 0
+  const next = await restart()
+  await next.ready
+  await next.executor.settled()
+  await next.idle()
+  const recovered = next.store.tickets.get(ticket.id)!
+  // The one Assignment goes on: no second Assignment, no recovery note, and nothing interrupted or cancelled.
+  expect(recovered.assignments.map(item => item.state)).toEqual(['running'])
+  expect(recovered.inputs).toEqual([])
+  expect(recovered.assignments[0]!.delegation).toMatchObject({ job_id: jobId })
+  expect(a2a.cancels).toEqual([])
+  expect(a2a.submits).toHaveLength(1)
+  expect(next.executor.activeCount()).toBe(1)
+  // The Restart read the job with execution_get, rather than assuming the old host stopped it.
+  expect(a2a.gets.map(call => call.jobId)).toEqual([jobId])
+  expect(a2a.gets[0]!.originSessionId).toBe(next.masterId)
+  // And a snapshot it already finished before the restart is reported on the same read.
+  await complete(jobId)
+  expect(next.store.tickets.get(ticket.id)).toMatchObject({ ended: expect.objectContaining({ outcome: 'completed' }) })
 })
 
 it('projects read models for the management page and removes thread subscriptions from the Web surface', async () => {
   const { ticket, trigger } = await acceptedTicket()
   const threadKeyValue = `feishu:${CHAT}:om_1`
-  expect(overviewOf(runtime)).toMatchObject({ person: [], executor: { queued: 0, maxWorkers: 3, idle: 0 }, flow: { received: 0, accepted: 0, judged: 0 } })
+  expect(overviewOf(runtime)).toMatchObject({ person: [], executor: { running: 1, queued: 0, a2aRunning: 1, maxWorkers: 3, idle: 0 }, flow: { received: 0, accepted: 0, judged: 0 } })
   expect(ticketList(viewsOf(runtime), 'working', 0, 20).items).toEqual([expect.objectContaining({ id: ticket.id, stage: 'working' })])
-  expect(ticketList(viewsOf(runtime), 'open', 0, 20).items).toEqual([expect.objectContaining({ id: ticket.id, stage: 'working', sessionId: `worker-${ticket.id}`, strength: 'explicit' })])
+  // The row names the remote job and its session, and the executor it is pinned to.
+  expect(ticketList(viewsOf(runtime), 'open', 0, 20).items).toEqual([expect.objectContaining({ id: ticket.id, stage: 'working', strength: 'explicit',
+    delegation: expect.objectContaining({ executor: 'a2a', jobId: a2a.latest().jobId, sessionId: `remote-${a2a.latest().jobId}`, status: 'queued', targetId: 'test:a2a-target' }) })])
+  expect(ticketList(viewsOf(runtime), 'open', 0, 20, { executor: 'a2a' }).items.map(item => item.id)).toEqual([ticket.id])
+  expect(ticketList(viewsOf(runtime), 'open', 0, 20, { executor: 'dsh' }).items).toEqual([])
   expect(ticketDetail(viewsOf(runtime), ticket.id)).toMatchObject({ mandate: { strength: 'explicit' }, decision: { kind: 'accept' }, threads: [expect.objectContaining({ key: threadKeyValue, title: '@bot 修一下回归' })], channels: [expect.objectContaining({ source: 'feishu' })] })
   const follow = feishu('20', '补充：日志在这里', { mentions: [], root_id: 'om_1', sender_id: 'ou_guest' })
   await receive(follow)
@@ -568,25 +587,6 @@ it('projects read models for the management page and removes thread subscription
   expect((await api('POST', `threads/${encodeURIComponent(threadKeyValue)}/unsubscribe`)).body).toMatchObject({ removed: true })
   expect(threadList(viewsOf(runtime), 'subscribed', 0, 20).items).toEqual([])
   expect(agents.get(runtime.masterId)!.inject).toHaveBeenCalled()
-})
-
-it('lets an Executor drop only its own ticket from a thread it finds unrelated, but not the thread it started on or its pull request\'s', async () => {
-  const { ticket, trigger, sessionId } = await acceptedTicket()
-  const other = await acceptedTicket(feishu('5', '@bot 另一件事'))
-  // An attached thread that turns out to be about something else, which another ticket also follows.
-  const attached = { source: 'feishu', id: 'oc_side:om_side' }
-  subscribe(ticket.id, attached); subscribe(other.ticket.id, attached)
-  const inject = agents.get(runtime.masterId)!.inject
-  vi.mocked(inject).mockClear()
-  expect(await runTool(sessionId, 'orchestrator_thread_unrelated', { thread: 'feishu:oc_side:om_side', reason: 'It discusses the login page, not this regression.' })).toEqual({ removed: true, thread: 'feishu:oc_side:om_side' })
-  expect(runtime.store.threads.get('feishu:oc_side:om_side')!.subscriptions).toEqual([other.ticket.id])
-  await vi.waitFor(() => expect(JSON.stringify(vi.mocked(inject).mock.calls)).toContain('thread_unrelated'))
-  await expect(runTool(sessionId, 'orchestrator_thread_unrelated', { thread: 'feishu:oc_side:om_side', reason: 'again' })).rejects.toThrow('does not follow that thread')
-  await expect(runTool(sessionId, 'orchestrator_thread_unrelated', { thread: threadKey(trigger.threads[0]!), reason: 'no' })).rejects.toThrow('the ticket started on')
-  runtime.engine.bindThread(ticket.id, { source: 'github', id: '7' }, true)
-  await expect(runTool(sessionId, 'orchestrator_thread_unrelated', { thread: 'github:7', reason: 'no' })).rejects.toThrow('pull request')
-  // A worker drops only its own ticket: the other ticket's thread is not one this ticket follows.
-  await expect(runTool(sessionId, 'orchestrator_thread_unrelated', { thread: threadKey(other.trigger.threads[0]!), reason: 'no' })).rejects.toThrow('does not follow that thread')
 })
 
 it('reports a Source that was switched on as starting until its next pass reports its health', async () => {
@@ -677,24 +677,15 @@ it('retries only a failed, blocked or undelivered ticket with a new assignment, 
   const { ticket } = await acceptedTicket()
   expect(() => runtime.engine.retryTicket(ticket.id)).toThrow(new UserError('notRetryable'))
   const current = runtime.store.tickets.get(ticket.id)!
-  await runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'failed', summary: 'LlmError: offline' })
+  // The gateway reports the remote job failed, which the ticket shows as waiting on a person.
+  await remote(undefined, { status: 'failed', summary: 'LlmError: offline' })
   expect(waitsForPerson(runtime.store.tickets.get(ticket.id)!)).toBe(true)
-  // A person may continue a failed worker in its Session; only an ended Ticket locks its tools.
-  expect(guards.get(`worker-${ticket.id}`)!()).toBeUndefined()
-  const retried = await runtime.engine.retryTicket(ticket.id)
-  await runtime.idle()
-  expect(waitsForPerson(runtime.store.tickets.get(ticket.id)!)).toBe(false)
-  expect(runtime.store.tickets.get(ticket.id)!.assignments.map(item => item.state)).toEqual(['ended', 'running'])
+  // A retry ends the stalled Assignment as retried and pins a new one to the A2A executor, whose launch waits for the next pass.
+  const retried = runtime.engine.retryTicket(ticket.id)
   expect(retried.assignments.length).toBeGreaterThan(current.assignments.length)
+  expect(retried.assignments.map(item => item.state)).toEqual(['ended', 'pending'])
   expect(retried.assignments.at(-2)!.endedReason).toBe('retried')
-  // The worker's Session holds the assignment, so the new one says only that a person retried it.
-  expect(relays(`worker-${ticket.id}`).at(-1)).toEqual({ ticket_id: ticket.id, assignment: 2, note: expect.stringContaining('A person retried this ticket') })
-  // A Session someone deleted gets the whole first message again with the next Assignment.
-  runtime.store.atomic(() => { runtime.engine.report(ticket.id, { state: 'failed', summary: 'LlmError: offline' }) })
-  agents.delete(`worker-${ticket.id}`)
-  runtime.engine.retryTicket(ticket.id)
-  await runtime.idle()
-  expect(relays(`worker-${ticket.id}`).at(-1)).toMatchObject({ ticket_id: ticket.id, title: '修复回归', trigger: expect.objectContaining({ text: '@bot 修一下回归' }) })
+  expect(runtime.effects.pending('a2a-launch', retried.assignments.at(-1)!.id)).toBe(true)
   expect(search(viewsOf(runtime), '修复', new TextCache(0)).tickets).toEqual([expect.objectContaining({ id: ticket.id })])
   expect(decisionList(viewsOf(runtime), [], 0, 10, '2999-01-01T00:00:00Z').items).toEqual([])
   const accepted = runtime.store.read.recentDecisions(0, 1)[0]!
@@ -757,23 +748,6 @@ it('queues a requeued trigger visibly and tells the orchestrator', async () => {
   await vi.waitFor(() => expect(agents.get(runtime.masterId)!.inject).toHaveBeenCalled())
 })
 
-it('asks a question where the human message that raised it was written, not in the ticket\'s original conversation', async () => {
-  const { ticket, trigger, sessionId } = await acceptedTicket()
-  subscribe(ticket.id, { source: 'github', id: '42' })
-  const review = commentTrigger({ id: 5, body: 'Can you add the reason?', user: { login: 'alice' }, html_url: 'https://github.com/acme/widgets/pull/42#pullrequestreview-5', created_at: '2026-09-09T00:02:00Z' }, { number: 42, isPr: true }, 'review', 'agent-bot')
-  await receive(review)
-  await expect(runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'x', question_for_trigger_id: review.id })).rejects.toThrow('needs the question it raised')
-  await expect(runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'x', human_action: 'Keep it?', question_for_trigger_id: 'unknown' })).rejects.toThrow('the person\'s message that raised it')
-  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'no stop reason is recorded', human_action: 'Keep the PR and record the reason in a follow-up?', question_for_trigger_id: review.id })
-  const queued = vi.spyOn(runtime.outbox, 'send')
-  await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'attention', human_action: 'Keep the PR and record the reason in a follow-up?', text: 'Keep the PR and record the reason in a follow-up?' })
-  expect(queued.mock.calls.at(-1)![0].channel).toEqual(review.channel)
-  // A question about the ticket as a whole still goes to where the ticket started.
-  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'y', human_action: 'Desktop too?' })
-  await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'attention', human_action: 'Desktop too?', text: '要不要也改桌面端？' })
-  expect(queued.mock.calls.at(-1)![0].channel).toEqual(trigger.channel)
-})
-
 it('finds triggers by #PR number, GitHub link prefix and Feishu message id', async () => {
   const comment = commentTrigger({ id: 4, body: 'please check', user: { login: 'alice' }, html_url: 'https://github.com/acme/widgets/pull/9#issuecomment-4', created_at: '2026-09-09T00:00:00Z' }, { number: 9, isPr: true }, 'conversation', 'agent-bot')
   await receive(comment)
@@ -799,27 +773,38 @@ it('keeps pages of Source reads, prompt previews and Feishu message links in mem
 })
 
 it('reads resources recorded under the pre-vocabulary names', async () => {
-  const { ticket, trigger, sessionId } = await acceptedTicket()
-  expect(await runTool(sessionId, 'orchestrator_read', { resource: `event/${trigger.id}` })).toMatchObject({ trigger_id: trigger.id })
-  expect(await runTool(sessionId, 'orchestrator_read', { resource: `task/${ticket.id}/assignment` })).toMatchObject({ resource: `ticket/${ticket.id}/assignment` })
+  const { ticket, trigger } = await acceptedTicket()
+  expect(await runTool(runtime.masterId, 'orchestrator_read', { resource: `event/${trigger.id}` })).toMatchObject({ trigger_id: trigger.id })
+  expect(await runTool(runtime.masterId, 'orchestrator_read', { resource: `task/${ticket.id}/assignment` })).toMatchObject({ resource: `ticket/${ticket.id}/assignment` })
 })
 
-it('leaves waiting and blocked assignments alone after a restart and keeps blocked workers paused', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
-  await runTool(sessionId, 'orchestrator_report', { state: 'blocked', summary: 'need credentials' })
-  runtime.executor.resume()
-  expect(runtime.store.tickets.get(ticket.id)!.assignments).toHaveLength(1)
-  expect(waitsForPerson(runtime.store.tickets.get(ticket.id)!)).toBe(true)
-  const other = await acceptedTicket(feishu('12', '@bot 另一个', { root_id: undefined }))
-  await runTool(other.sessionId, 'orchestrator_report', { state: 'progress', summary: 'midway' })
-  runtime.executor.resume()
-  expect(runtime.store.tickets.get(other.ticket.id)!.assignments.map(item => item.state)).toEqual(['ended', 'pending'])
+it('leaves waiting and failed assignments alone after a restart and keeps the paused job paused', async () => {
+  const waiting = await acceptedTicket()
+  await remote(undefined, { status: 'waiting_for_user', question: 'need credentials' })
+  expect(runtime.store.tickets.get(waiting.ticket.id)!.attention).toMatchObject({ question: 'need credentials' })
+  const stalled = await acceptedTicket(feishu('12', '@bot 另一个', { root_id: undefined }))
+  await remote(undefined, { status: 'failed', summary: 'needs a person' })
+  expect(waitsForPerson(runtime.store.tickets.get(stalled.ticket.id)!)).toBe(true)
+  a2a.gets.length = 0
+  const next = await restart()
+  await next.ready
+  await next.executor.settled()
+  await next.idle()
+  // Neither Assignment restarts: each keeps the one it had, and its remote job is read, not canceled or submitted again.
+  expect(next.store.tickets.get(waiting.ticket.id)!.assignments).toHaveLength(1)
+  expect(next.store.tickets.get(waiting.ticket.id)!.attention).toMatchObject({ question: 'need credentials' })
+  expect(next.store.tickets.get(stalled.ticket.id)!.assignments).toHaveLength(1)
+  expect(waitsForPerson(next.store.tickets.get(stalled.ticket.id)!)).toBe(true)
+  expect(a2a.submits).toHaveLength(2)
+  expect(a2a.cancels).toEqual([])
+  expect(a2a.gets.map(call => call.jobId)).toEqual(['job-1', 'job-2'])
 })
 
 it('waits for setup without the agent\'s GitHub CLI: the panel works, and nothing is polled, assessed or dispatched', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
-  await runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'crashed' })
+  const { ticket } = await acceptedTicket()
+  await remote(undefined, { status: 'failed', summary: 'crashed' })
   expect(() => runtime.checkSetup()).toThrow('Setup is complete')
+  const submitted = a2a.submits.length
   controller.create.mockClear(); deliveries.mockClear()
   const next = await restart({}, { github: { cli: '' } })
   await next.ready
@@ -830,11 +815,13 @@ it('waits for setup without the agent\'s GitHub CLI: the panel works, and nothin
   expect((await api('GET', 'state')).body).toMatchObject({ setup: { problem: { place: 'github' }, accounts: null, machine: { stateDir: directory } } })
   expect(overviewOf(next).problems[0]).toEqual({ kind: 'setup', ...next.setupProblem })
   await receive(feishu('30', '@bot 修一下'), next)
-  // A retry waits for setup instead of launching a worker that cannot run, and no report reaches the orchestrator.
+  // A retry waits for setup instead of submitting work that cannot run, and no report reaches the orchestrator.
   await next.engine.retryTicket(ticket.id)
   expect(next.store.tickets.get(ticket.id)!.assignments.map(item => item.state)).toEqual(['ended', 'pending'])
   expect(controller.create).not.toHaveBeenCalled()
   expect(deliveries).not.toHaveBeenCalled()
+  expect(a2a.submits).toHaveLength(submitted)
+  expect(next.executor.activeCount()).toBe(0)
   // A save that changes nothing records nothing; any other save runs setup again, since it may be the fix, and so does a
   // check after a fix outside dsh-superagent.
   const revision = next.store.get<number>('settings-revision')
@@ -946,9 +933,10 @@ it('checks a changed account CLI before saving it, restarts after the save, and 
 })
 
 it('lists Tickets that wait on a person with where to answer them, as the overview does', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
-  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'need a decision', human_action: '按钮用哪种颜色？' })
+  const { ticket } = await acceptedTicket()
+  await remote(undefined, { status: 'waiting_for_user', question: '按钮用哪种颜色？' })
   expect(ticketList(viewsOf(runtime), 'person', 0, 20).items).toEqual([expect.objectContaining({ id: ticket.id, stage: 'person', reply: expect.objectContaining({ source: 'feishu' }) })])
+  expect(overviewOf(runtime).person).toContainEqual(expect.objectContaining({ id: ticket.id, stage: 'person' }))
 })
 
 it('pauses and resumes processing as its own action, a setting outside every block, which keeps an Executor settings draft valid', async () => {
@@ -1024,7 +1012,7 @@ it('rewrites the blocked-command shims when the Executor settings change them, w
   expect(restarts).not.toHaveBeenCalled()
 })
 
-it('tells both roles the execution environment through a generated prompt section, and each worker its own ticket\'s', async () => {
+it('tells each role the execution environment through a generated prompt section, with no ticket directory outside a ticket', async () => {
   const preview = runtime.prompts.preview(runtime.prompts.current().config)
   const section = preview.parts.worker.at(-1)!
   expect(section.name).toBe('runtime/environment')
@@ -1034,42 +1022,21 @@ it('tells both roles the execution environment through a generated prompt sectio
   expect(section.text).not.toContain('DSH_SUPERAGENT_DIR')
   // The main Session's Policy section follows it.
   expect(preview.orchestrator).toContain(`${section.text}\n\n## Policy`)
-  const { ticket, sessionId } = await acceptedTicket()
-  expect(sections.get(sessionId)!.text({})).toContain(`- DSH_SUPERAGENT_DIR = ${JSON.stringify(ticket.execution!.directory)}`)
+  // Accepting a ticket opens no local Session, so no Session's section gains a ticket directory: its values travel in the remote prompt.
+  const { ticket } = await acceptedTicket()
   expect(sections.get(runtime.masterId)!.text({})).not.toContain('DSH_SUPERAGENT_DIR')
+  expect(Object.fromEntries(runtime.ticketEnvironment(ticket).map(variable => [variable.key, variable.value]))).toMatchObject({ DSH_SUPERAGENT_TICKET: ticket.id })
   const next = await restart({}, { feishu: null })
   await next.ready
   expect(Object.keys(next.prompts.preview(next.prompts.current().config).skills)).not.toContain('feishu')
-})
-
-it('lets a worker read the prompt version it works under and the ones it worked under before, also after a restart, and no other', async () => {
-  const { sessionId } = await acceptedTicket()
-  const save = () => { const { config, revision } = runtime.prompts.current(); return runtime.prompts.save({ ...config, delivery: `${config.delivery}.` }, revision, 'panel').revision }
-  // A model request reads the system prompt, which binds the Session to the version current then.
-  const request = () => sections.get(sessionId)!.text({ signal: new AbortController().signal })
-  const read = (resource: string) => runTool(sessionId, 'orchestrator_read', { resource })
-  const first = save(), second = save()
-  request()
-  await expect(read(`prompts/${first}`)).rejects.toThrow('inaccessible prompt version')
-  const third = save()
-  // Until its next request it works under the version it read; after it, it may still read that one.
-  expect(await read('prompts/current')).toMatchObject({ resource: `prompts/${second}` })
-  request()
-  expect(await read('prompts/current')).toMatchObject({ resource: `prompts/${third}` })
-  expect(await read(`prompts/${second}`)).toMatchObject({ resource: `prompts/${second}` })
-  expect(runtime.sessions.status().sessions).toContainEqual({ sessionId, revision: third })
-  const next = await restart()
-  await next.ready
-  expect([next.sessions.promptVersion(sessionId).revision, next.sessions.mayRead(sessionId, second), next.sessions.mayRead(sessionId, first)])
-    .toEqual([third, true, false])
 })
 
 it('passes team text with template braces to every Session literally, without reading them as prompt variables', async () => {
   const delivery = 'Pin the build to ${{ github.sha }}; keep {{x}} as written.'
   const current = runtime.prompts.current()
   runtime.prompts.save({ ...current.config, delivery }, current.revision, 'panel')
-  const { sessionId } = await acceptedTicket()
-  for (const id of [runtime.masterId, sessionId]) {
+  await acceptedTicket()
+  for (const id of [runtime.masterId, 'superagent-alice']) {
     const section = sections.get(id)!
     const text = renderPrompt({ sections: [{ name: section.name, text: section.text({}), interpolate: section.interpolate }], contexts: [], tools: [], variables: {} })
     expect(text).toContain(delivery)
@@ -1086,40 +1053,6 @@ it('leaves auto-merge to the delivery requirements, with the agent\'s own gh and
   expect(delivery).toContain('Never enable auto-merge as the agent account')
   expect(delivery).toContain('<merge CLI> pr merge <number> --auto --merge --match-head-commit <sha>')
   expect(runtime.prompts.preview(runtime.prompts.current().config).worker).not.toContain('gh-merge')
-})
-
-it('runs the prepare command once for a new ticket, under the execution root with the ticket\'s environment, and fails the ticket with its output', async () => {
-  const prepare = (command: string) => runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, prepare: command } })
-  const runs = () => subprocess.spawn.mock.calls.map(([spec]) => spec as { argv: string[]; cwd: string; env?: Record<string, string> }).filter(spec => spec.argv[0] === 'sh')
-  prepare('git -C /srv/widgets worktree add "$DSH_SUPERAGENT_DIR" -b "agent/$DSH_SUPERAGENT_NAME"')
-  const { ticket } = await acceptedTicket()
-  expect(runs()).toEqual([expect.objectContaining({ argv: ['sh', '-c', 'git -C /srv/widgets worktree add "$DSH_SUPERAGENT_DIR" -b "agent/$DSH_SUPERAGENT_NAME"'], cwd: join(directory, 'work'),
-    env: expect.objectContaining({ DSH_SUPERAGENT_DIR: ticket.execution!.directory, DSH_SUPERAGENT_NAME: ticket.execution!.name, DSH_SUPERAGENT_GITHUB_REPOSITORY: 'acme/widgets', DSH_SUPERAGENT_FEISHU_CHAT: CHAT }) })])
-  // A retry reuses the prepared directory.
-  await runTool(`worker-${ticket.id}`, 'orchestrator_report', { state: 'failed', summary: 'offline' })
-  await runtime.engine.retryTicket(ticket.id)
-  await runtime.idle()
-  expect(runs()).toHaveLength(1)
-  answers['sh -c exit 3'] = new Error('fatal: no such clone')
-  prepare('exit 3')
-  const failed = await acceptedTicket(feishu('9', '@bot 修一下标题'))
-  await runtime.idle()
-  expect(runtime.store.tickets.get(failed.ticket.id)!.assignments.at(-1)).toMatchObject({ report: expect.objectContaining({ state: 'failed', summary: expect.stringContaining('The prepare command failed: fatal: no such clone') }) })
-  expect(waitsForPerson(runtime.store.tickets.get(failed.ticket.id)!)).toBe(true)
-})
-
-it('counts a ticket whose directory the host prepared before prepare commands existed as prepared', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
-  await runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'offline' })
-  // A ticket from before prepare commands has its worktree.
-  const stored = runtime.store.tickets.get(ticket.id)!
-  runtime.store.tickets.save({ ...stored, execution: { ...stored.execution!, directory } })
-  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, prepare: 'exit 1' } })
-  subprocess.spawn.mockClear()
-  await runtime.engine.retryTicket(ticket.id)
-  await runtime.idle()
-  expect(subprocess.spawn.mock.calls.some(([spec]) => spec.argv[0] === 'sh')).toBe(false)
-  expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.state).toBe('running')
 })
 
 it('runs a GitHub-only deployment: the GitHub part of the Policy decides alone, and the Feishu part has nothing to sync', async () => {
@@ -1230,28 +1163,37 @@ it('keeps the receipt of a message withdrawn while it went out, so its id is not
 
 it('resumes several ended tickets on one thread from one message without the launch waiting on itself', async () => {
   const first = await acceptedTicket()
-  const other = feishu('30', '@bot 顺手把这里也改了', { root_id: undefined })
-  await receive(other)
-  await route({ kind: 'attach', ticket_id: first.ticket.id, trigger_id: other.id })
-  // A request on the first ticket's thread becomes a second ticket there once the first's worker hands it back.
-  const another = feishu('31', '@bot 另一件事', { root_id: 'om_1' })
-  await receive(another)
-  await runTool(first.sessionId, 'orchestrator_trigger_handback', { trigger_id: another.id, reason: 'Another change.' })
-  const second = await acceptedTicket(another)
-  for (const ticket of [first, second]) await runTool(ticket.sessionId, 'orchestrator_report', { state: 'dropped', summary: 'nothing to do' })
+  const firstJob = a2a.latest().jobId
+  // Another ticket from another request that follows the first one's thread.
+  const second = await acceptedTicket(feishu('31', '@bot 另一件事', { root_id: undefined }))
+  const secondJob = a2a.latest().jobId
+  subscribe(second.ticket.id, first.trigger.threads[0]!)
+  for (const jobId of [firstJob, secondJob]) await remote(jobId, { status: 'canceled', summary: 'nothing to do' })
+  expect([first, second].map(ticket => runtime.store.tickets.get(ticket.ticket.id)!.ended)).toEqual([expect.anything(), expect.anything()])
   await receive(feishu('32', '还有问题', { mentions: [], root_id: 'om_1', sender_id: 'ou_guest' }))
   await vi.waitFor(() => expect([first, second].map(ticket => runtime.store.tickets.get(ticket.ticket.id)!.ended)).toEqual([undefined, undefined]), { timeout: 3000 })
   await vi.waitFor(() => expect([first, second].map(ticket => runtime.store.tickets.get(ticket.ticket.id)!.assignments.at(-1)!.state)).toEqual(['running', 'running']), { timeout: 3000 })
+  // Each resumed ticket submitted its own new job: one launch of one ticket never waits on the other's.
+  expect(a2a.submits).toHaveLength(4)
+  expect([first, second].map(ticket => runtime.store.tickets.get(ticket.ticket.id)!.assignments.at(-1)!.executor)).toEqual(['a2a', 'a2a'])
 })
 
 it('attaches a message to an ended ticket and so resumes it', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
-  await runTool(sessionId, 'orchestrator_report', { state: 'dropped', summary: 'nothing to do' })
+  const { ticket } = await acceptedTicket()
+  await remote(undefined, { status: 'canceled', summary: 'nothing to do' })
+  const jobId = a2a.latest().jobId
   const other = feishu('40', '@bot 上次那个改动还要改一下', { root_id: undefined })
   await receive(other)
   await route({ kind: 'attach', ticket_id: ticket.id, trigger_id: other.id })
   await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined())
   expect(runtime.store.tickets.get(ticket.id)!.assignments).toHaveLength(2)
+  // The resumed Assignment replaces the canceled job with a new one, and carries the message that resumed it.
+  await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.state).toBe('running'))
+  expect(a2a.submits).toHaveLength(2)
+  expect(a2a.submits[1]!.replacesJobRef).toEqual({ sourceId: ticket.id, jobId })
+  // Its prompt carries the resume note and the message that resumed it.
+  expect(submitted(a2a.latest().jobId)).toContain('This ticket ended earlier')
+  expect(submitted(a2a.latest().jobId)).toContain('上次那个改动还要改一下')
 })
 
 it('rereads a Source\'s display names on request, reports the new ones and keeps the list when the read fails', async () => {
@@ -1298,18 +1240,6 @@ it('drops a message only when its conversation is gone or not listened to, newes
   expect(dropped).toMatchObject([{ id: 'ignored-reply', dropped: { reason: 'channelIgnored' } }, { id: 'gone-reply', dropped: { reason: 'channelGone' } }])
 })
 
-it('reports a dropped acknowledgement as dropped, with its Ticket on the Source status and in the last day\'s flow', async () => {
-  const { sessionId, ticket } = await acceptedTicket()
-  const followup = feishu('10', '还有这个', { mentions: [], root_id: 'om_1' })
-  await receive(followup)
-  vi.mocked(Commands.prototype.lark).mockRejectedValue(new CliError('the message was withdrawn', 230011))
-  expect(await runTool(sessionId, 'orchestrator_ack', { trigger_id: followup.id, text: '收到，也处理这个。' })).toMatchObject({ acknowledgement: 'dropped' })
-  expect(await runTool(runtime.masterId, 'orchestrator_read', { resource: `trigger/${followup.id}` })).toMatchObject({ acknowledgement: 'dropped' })
-  const dropped = ((await api('GET', 'sources')).body as unknown as { dropped: unknown[] }[]).flatMap(source => source.dropped)
-  expect(dropped).toMatchObject([{ id: key('ack', followup.id), ticket: { id: ticket.id, title: ticket.title } }])
-  expect(overviewOf(runtime).flow.dropped).toBe(1)
-})
-
 it('refuses a settings save with an unknown model or a Source kind that is not installed, an oversized prompt, an unknown revision and a malformed path with 4xx', async () => {
   const request = async (method: string, path: string, body?: unknown) => {
     let status = 0, text = ''
@@ -1336,25 +1266,6 @@ it('refuses a settings save with an unknown model or a Source kind that is not i
   expect(await request('GET', 'threads/%E0%A4%A')).toEqual({ status: 400, body: { error: 'A path segment has a malformed escape' } })
 })
 
-it('records a report, the PR it binds and its relay together, or none of them', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
-  deliveries.mockClear()
-  const before = runtime.store.tickets.get(ticket.id)!
-  // A report the Engine refuses binds no PR, though the PR itself could be bound.
-  await expect(runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'done', pr_number: 42, human_action: 'Ship it?' })).rejects.toThrow()
-  // A PR the pull request rules refuse records no report.
-  vi.mocked(Commands.prototype.gh).mockImplementation(async args => args[1]?.includes('/pulls/')
-    ? { state: 'open', user: { login: 'someone' }, html_url: 'https://github.com/acme/widgets/pull/7', head: { ref: 'feature/other', sha: 'h', repo: { full_name: 'acme/widgets' } } }
-    : { default_branch: 'master', permissions: { push: true } })
-  await expect(runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'pr open', pr_number: 7, human_action: 'Desktop too?' })).rejects.toThrow()
-  const after = runtime.store.tickets.get(ticket.id)!
-  expect(after).not.toHaveProperty('follows')
-  expect(after).not.toHaveProperty('attention')
-  expect(after.assignments).toEqual(before.assignments)
-  await runtime.idle()
-  expect(relays(runtime.masterId)).toEqual([])
-})
-
 it('tells the main Session of each requeue of the same Trigger', async () => {
   const stranger = commentTrigger({ id: 4, body: 'still wrong', user: { login: 'someone' }, html_url: 'https://github.com/acme/widgets/pull/8#issuecomment-4', created_at: '2026-09-09T00:00:00Z' },
     { number: 8, isPr: true, url: 'https://github.com/acme/widgets/pull/8' }, 'conversation', 'agent-bot')
@@ -1368,13 +1279,15 @@ it('tells the main Session of each requeue of the same Trigger', async () => {
 })
 
 it('keeps replies and acknowledgements to an IM conversation within the IM limit', async () => {
-  const { ticket, trigger, sessionId } = await acceptedTicket()
+  const { ticket } = await acceptedTicket()
   const long = Array.from({ length: IM_WORDS + 1 }, () => 'word').join(' ')
-  await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'reviewed' })
+  await complete()
   await expect(runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: long })).rejects.toThrow(`maximum is ${IM_WORDS}`)
-  const follow = feishu('3', '还有一个问题', { mentions: [], root_id: trigger.meta.messageId as string, sender_id: MEMBER })
-  await receive(follow)
-  await expect(runTool(sessionId, 'orchestrator_ack', { trigger_id: follow.id, text: long })).rejects.toThrow(`at most ${IM_WORDS} words`)
+  // An acknowledgement over the limit is refused when it is accepted, so none is queued.
+  const extra = feishu('3', '@bot 还有一个问题', { root_id: undefined, sender_id: MEMBER })
+  await receive(extra)
+  await expect(route({ kind: 'accept', trigger_id: extra.id, title: '另一个问题', worktree_name: worktreeName, acknowledgement: long })).rejects.toThrow(`at most ${IM_WORDS} words`)
+  expect(runtime.store.replyStatus(key('ack', extra.id))).toBeUndefined()
 })
 
 it('refuses a second process on the same state directory before it opens the database, so it migrates nothing', () => {
@@ -1430,77 +1343,28 @@ it('releases the database and the state directory lock when it fails to start, s
 })
 
 it('tells the conversation that the PR merged when work a restart recovered ends with it later', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
-  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'pr open', pr_number: 42 })
-  // The host restarted with the worker mid-work: its Assignment starts again with a recovery note.
-  const before = runtime.store.tickets.get(ticket.id)!
-  runtime.engine.assignmentInterrupted(ticket.id, runningAssignment(before)!.id)
-  await runtime.idle()
-  expect(runtime.store.tickets.get(ticket.id)!.assignments).toHaveLength(2)
-  // The PR merged before the restart; the recovered work goes on, and nothing is said yet.
-  const merged = { number: 42, state: 'closed', merged: true, merged_at: before.assignments[0]!.createdAt, html_url: 'https://github.com/acme/widgets/pull/42',
-    user: { login: 'agent-bot' }, head: { sha: 'abc', ref: 'agent/x', repo: { full_name: 'acme/widgets' } } }
-  await observePull(runtime.context(githubKind), merged)
-  expect(runtime.store.tickets.get(ticket.id)).not.toHaveProperty('ended')
-  const id = key('pr-terminal', '42', 'feishu', JSON.stringify({ chatId: CHAT, messageId: 'om_1' }), 'merged')
-  expect(runtime.store.replyStatus(id)).toBeUndefined()
-  // Its ready report ends the ticket with the PR, and the conversation hears of the merge once.
-  await runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Recovered and verified' })
-  expect(runtime.store.tickets.get(ticket.id)!.ended).toMatchObject({ outcome: 'merged' })
-  expect(runtime.store.replyStatus(id)).toBeDefined()
-  // The report that ended the ticket was the worker's own: its turn is not cancelled inside that tool call.
-  expect(agents.get(sessionId)!.cancel).not.toHaveBeenCalled()
-})
-
-it('restarts a worker that was mid-work when the host stopped with the recovery note, and records no end of its turn', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
-  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'halfway' })
-  // Stopping cancels the worker's turn: it goes idle and reports the abort as an error, which a stopping host takes as no end.
-  const agent = agents.get(sessionId)! as { status: string; cancel: ReturnType<typeof vi.fn> }
-  const stopping = (runtime as unknown as { ctx: Context }).ctx
-  agent.cancel.mockImplementation(() => {
-    agent.status = 'idle'
-    stopping.emit('agent/status', { agent, status: 'idle' } as never)
-    stopping.emit('agent/error', { agent, turn: 1, step: 1, error: Object.assign(new Error('The operation was aborted'), { name: 'AbortError' }) } as never)
-  })
+  const { ticket } = await acceptedTicket()
+  runtime.engine.bindThread(ticket.id, { source: 'github', id: '42' }, true)
+  expect(pullOf(runtime.store.tickets.get(ticket.id)!)).toBe(42)
+  // The host restarts while the remote job runs: resume reads it with execution_get and never interrupts it.
+  a2a.gets.length = 0
   const next = await restart()
   await next.ready
-  const recovered = next.store.tickets.get(ticket.id)!
-  expect(recovered.assignments.map(item => item.state)).toEqual(['ended', expect.stringMatching(/^(pending|running)$/)])
-  expect(recovered.assignments[0]!.report).toMatchObject({ state: 'progress', summary: 'halfway' })
-  expect(recovered.assignments.flatMap(item => item.report ? [item.report.state] : [])).toEqual(['progress'])
-  expect(recovered.inputs).toEqual([expect.objectContaining({ kind: 'text', text: expect.stringContaining('host restarted') })])
-})
-
-it('keeps the report of a blocked, failed or ready worker whose turn ends, and relays nothing more', async () => {
-  for (const state of ['blocked', 'failed', 'ready'] as const) {
-    const { ticket, sessionId } = await acceptedTicket(feishu(String(20 + ['blocked', 'failed', 'ready'].indexOf(state)), `@bot 修 ${state}`, { root_id: undefined }))
-    await runTool(sessionId, 'orchestrator_report', { state, summary: `${state} report` })
-    const relayed = relays(runtime.masterId).length
-    const agent = agents.get(sessionId)! as { status: string }
-    agent.status = 'idle'
-    ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/status', { agent, status: 'idle' } as never)
-    await runtime.idle()
-    expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state, summary: `${state} report` })
-    expect(relays(runtime.masterId)).toHaveLength(relayed)
-  }
-})
-
-it('relays the status-request hint when a worker\'s turn ends with no text and no report', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
-  const agent = agents.get(sessionId)! as { status: string }
-  agent.status = 'idle'
-  ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/status', { agent, status: 'idle' } as never)
-  await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'waiting' }))
-  expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'worker_report', ticket: { ticket_id: ticket.id }, state: 'waiting',
-    summary: expect.stringContaining('orchestrator_ticket_request_status') })
-})
-
-it('fails a ticket at once on a worker error that is not passing, and relays it', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
-  ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/error', { agent: agents.get(sessionId), turn: 1, step: 1, error: new Error('Invalid tool schema') } as never)
-  await vi.waitFor(() => expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'failed', summary: expect.stringContaining('Invalid tool schema') }))
-  expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'worker_report', ticket: { ticket_id: ticket.id }, state: 'failed' })
+  await next.executor.settled()
+  await next.idle()
+  expect(next.store.tickets.get(ticket.id)!.assignments).toHaveLength(1)
+  expect(a2a.cancels).toEqual([])
+  const id = key('pr-terminal', '42', 'feishu', JSON.stringify({ chatId: CHAT, messageId: 'om_1' }), 'merged')
+  // The recovered work reports its accepted result while the PR is still open: the ticket waits for the PR.
+  await complete()
+  expect(next.store.tickets.get(ticket.id)).not.toHaveProperty('ended')
+  expect(next.store.replyStatus(id)).toBeUndefined()
+  // The PR merges later, which ends the ticket with it, and the conversation hears of the merge once.
+  const merged = { number: 42, state: 'closed', merged: true, merged_at: new Date().toISOString(), html_url: 'https://github.com/acme/widgets/pull/42',
+    user: { login: 'agent-bot' }, head: { sha: 'abc', ref: 'agent/x', repo: { full_name: 'acme/widgets' } } }
+  await observePull(next.context(githubKind), merged)
+  expect(next.store.tickets.get(ticket.id)!.ended).toMatchObject({ by: 'executor', outcome: 'merged' })
+  expect(next.store.replyStatus(id)).toBeDefined()
 })
 
 it('refuses the main Session every local execution tool regardless of preset, while allowing orchestration and team dispatch tools', async () => {
@@ -1511,96 +1375,26 @@ it('refuses the main Session every local execution tool regardless of preset, wh
   for (const name of ['orchestrator_route', 'orchestrator_read', 'orchestrator_reply', 'orchestrator_eval', 'lead_team_create', 'lead_team_create_superagent', 'lead_team_set_owner']) {
     expect(main({ name, arguments: {} }), name).toBeUndefined()
   }
-  // A worker keeps full execution tools and can run bash as needed.
-  const { sessionId } = await acceptedTicket()
-  expect(guards.get(sessionId)!({ name: 'bash', arguments: { command: 'uname -a', description: 'x' } })).toBeUndefined()
-  // The main Session's role says so.
+  // The main Session's role says so; the A2A executor needs no local Session to run the work.
   expect(masterPrompt).toContain('You have no execution tools (no shell, files, or skills); dispatch all work via tickets or superagents.')
+  const { ticket } = await acceptedTicket()
+  expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.executor).toBe('a2a')
 })
 
-it('refuses an ended ticket\'s worker its tools, masks every inherited tool on the main Session, and keeps worker work tools', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
-  expect(guards.get(sessionId)!()).toBeUndefined()
-  runtime.engine.stopTicket(ticket.id)
-  expect(guards.get(sessionId)!()).toBe('Ticket ended; new work needs a new authorized ticket')
+it('masks every inherited tool on the main Session, so only its own orchestration and team tools remain', async () => {
   // Bob (main Session) masks all inherited/preset execution tools; only his own registered orchestration and team tools remain.
+  // Accepting a ticket adds no Session to mask: the remote job runs outside this host.
+  const { ticket } = await acceptedTicket()
   expect(restricts.get(runtime.masterId)).toEqual([{ allow: [] }])
-  // A worker keeps only the profile's work tools: none that ask a person, change the profile, schedule or start work outside
-  // the worker slots, reach other Sessions or edit documents, whenever they were registered.
-  expect(restricts.get(sessionId)).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
+  expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.executor).toBe('a2a')
+  expect(agents.has(`worker-${ticket.id}`)).toBe(false)
 })
 
-it('gives an explicit ticket\'s worker a prompt without the limits of an inferred Mandate', async () => {
-  const { sessionId } = await acceptedTicket()
-  await runtime.idle()
-  expect(sections.get(sessionId)!.text({})).not.toContain(mandateInstructions({ strength: 'inferred' }))
-})
-
-it('runs a launch that fails for a passing reason again on the launch backoff three times, then fails its ticket; a failed prepare fails at once', async () => {
-  const original = controller.resolveAgent.getMockImplementation()! as (id: string) => Promise<unknown>
-  const later = async (now: number) => {
-    vi.useFakeTimers({ toFake: ['Date'], now })
-    try { await runtime.pump(); await runtime.idle() } finally { vi.useRealTimers() }
-  }
-  for (const [index, error] of [Object.assign(new Error('Service Unavailable'), { status: 503 }), Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET' })].entries()) {
-    let tries = 0
-    controller.resolveAgent.mockImplementation(async (id: string) => {
-      if (String(id).startsWith('worker-')) { tries++; throw error }
-      return original(id)
-    })
-    const { ticket } = await acceptedTicket(feishu(String(30 + index), `@bot 修 ${index}`, { root_id: undefined }))
-    await runtime.idle()
-    let now = Date.now()
-    for (let attempt = 0; attempt < 3; attempt++) {
-      expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toBeUndefined()
-      now += 5000 * 2 ** attempt + 1000
-      await later(now)
-    }
-    expect(tries).toBe(4)
-    expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'failed' })
-    controller.resolveAgent.mockImplementation(original)
-  }
-  // A prepare command whose output names a passing failure is not run again on its own.
-  const runs = () => subprocess.spawn.mock.calls.filter(([spec]) => (spec as { argv: string[] }).argv[0] === 'sh').length
-  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, prepare: 'exit 3' } })
-  answers['sh -c exit 3'] = new Error('fatal: unable to access: The requested URL returned error: 503')
-  const before = runs()
-  const prepared = await acceptedTicket(feishu('40', '@bot 修 prepare', { root_id: undefined }))
-  await runtime.idle()
-  expect(runtime.store.tickets.get(prepared.ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'failed', summary: expect.stringContaining('503') })
-  expect(runs()).toBe(before + 1)
-  // A retry runs the prepare command again, for the directory it left empty was removed; resuming relaunches no failed launch.
-  delete answers['sh -c exit 3']
-  runtime.executor.resume()
-  await runtime.idle()
-  expect(runs()).toBe(before + 1)
-  runtime.engine.retryTicket(prepared.ticket.id)
-  await runtime.idle()
-  expect(runs()).toBe(before + 2)
-  expect(runtime.store.tickets.get(prepared.ticket.id)!.assignments.at(-1)).toMatchObject({ state: 'running' })
-})
-
-it('launches a queued Assignment once when the host resumes, and gives a failed launch\'s slot back', async () => {
-  runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, maxWorkers: 1, prepare: 'exit 3' } })
-  answers['sh -c exit 3'] = new Error('fatal: no such clone')
-  const failed = await acceptedTicket(feishu('50', '@bot 修 一', { root_id: undefined }))
-  await runtime.idle()
-  expect(runtime.store.tickets.get(failed.ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'failed' })
-  // The failed launch holds no slot: the next ticket launches in the only one.
-  delete answers['sh -c exit 3']
-  const next = await acceptedTicket(feishu('51', '@bot 修 二', { root_id: undefined }))
-  await runtime.idle()
-  expect(runtime.store.tickets.get(next.ticket.id)!.assignments.at(-1)).toMatchObject({ state: 'running' })
-  // A third waits for the slot; resuming queues its launch again, which runs once the slot frees.
-  const queued = await acceptedTicket(feishu('52', '@bot 修 三', { root_id: undefined }))
-  await runtime.idle()
-  expect(runtime.store.tickets.get(queued.ticket.id)!.assignments.at(-1)).toMatchObject({ state: 'pending' })
-  runtime.executor.resume(); runtime.executor.resume()
-  const launches = () => deliveries.mock.calls.filter(([call]) => call.sessionId === queued.sessionId).length
-  ;(agents.get(next.sessionId)! as { status: string }).status = 'idle'
-  await runtime.pump(); await runtime.idle()
-  await vi.waitFor(() => expect(runtime.store.tickets.get(queued.ticket.id)!.assignments.at(-1)).toMatchObject({ state: 'running' }))
-  expect(launches()).toBe(1)
+it('gives an explicit ticket\'s remote prompt without the limits of an inferred Mandate', async () => {
+  const { ticket } = await acceptedTicket()
+  expect(ticket.mandate.strength).toBe('explicit')
+  expect(submitted()).not.toContain(mandateInstructions({ strength: 'inferred' }))
+  expect(submitted()).not.toContain('limited proactive authorization')
 })
 
 it('shows the settings history when one revision holds values its Source kind no longer accepts, without that revision\'s changes', async () => {
@@ -1617,34 +1411,8 @@ it('shows the settings history when one revision holds values its Source kind no
   expect(history.items[2]).toMatchObject({ revision: revision - 2 })
 })
 
-it('restarts a worker whose shell job the host stop ended with the recovery note, as a worker mid-work', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
-  await runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'running the tests' })
-  // Its turn ended with a test run in the background, so it is busy, not waiting.
-  jobs.run(sessionId)
-  const agent = agents.get(sessionId)! as { status: string }
-  agent.status = 'idle'
-  ;(runtime as unknown as { ctx: Context }).ctx.emit('agent/status', { agent, status: 'idle' } as never)
-  await runtime.idle()
-  expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.report).toMatchObject({ state: 'progress' })
-  // The host stops, and its jobs end with it.
-  jobs = jobRegistry(); services.jobs = jobs.service
-  const next = await restart()
-  await next.ready
-  const recovered = next.store.tickets.get(ticket.id)!
-  expect(recovered.assignments.map(item => item.state)).toEqual(['ended', expect.stringMatching(/^(pending|running)$/)])
-  expect(recovered.inputs).toEqual([expect.objectContaining({ kind: 'text', text: expect.stringContaining('host restarted') })])
-})
-
-it('creates an Executor Session under the bundle\'s worker preset, and the main Session under its router preset', async () => {
-  const { sessionId } = await acceptedTicket()
-  const created = controller.create.mock.calls.map(([options]) => options as { sessionId: string; agentPreset: string })
-  expect(created.find(options => options.sessionId === sessionId)).toMatchObject({ agentPreset: 'dsh-superagent-worker' })
-  expect(created.find(options => options.sessionId === runtime.masterId)).toMatchObject({ agentPreset: 'dsh-superagent-router' })
-})
-
-it('selects its own preset again for a main Session or worker a person switched before its first turn, and not after it', async () => {
-  const { sessionId } = await acceptedTicket()
+it('selects its own preset again for a main Session or specialist a person switched before its first turn, and not after it', async () => {
+  const specialist = 'superagent-alice'
   // DSH's preset registry, which takes a selection only before a Session's first turn.
   const started = new Set<string>()
   const presets = { select: vi.fn(async (agent: { id: string }, preset: string) => {
@@ -1661,8 +1429,8 @@ it('selects its own preset again for a main Session or worker a person switched 
   presets.select.mockClear()
   emit(runtime.masterId, 'dsh-superagent-router'); await Promise.resolve()
   expect(presets.select).not.toHaveBeenCalled()
-  emit(sessionId, 'standard')
-  await vi.waitFor(() => expect(presets.select).toHaveBeenCalledWith(agents.get(sessionId), 'dsh-superagent-worker'))
+  emit(specialist, 'standard')
+  await vi.waitFor(() => expect(presets.select).toHaveBeenCalledWith(agents.get(specialist), 'dsh-superagent-superagent'))
   // Another Session is not one of dsh-superagent's.
   presets.select.mockClear()
   emit('someone-else', 'standard'); emit('worker-nothing', 'standard'); await Promise.resolve()
@@ -1672,55 +1440,6 @@ it('selects its own preset again for a main Session or worker a person switched 
   emit(runtime.masterId, 'standard')
   await vi.waitFor(() => expect(presets.select).toHaveBeenCalledTimes(1))
   await expect(presets.select.mock.results[0]!.value).rejects.toMatchObject({ code: 'agent-preset/locked' })
-})
-
-it('gives a subagent of a worker only the worker\'s work tools, and none once the ticket ended', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
-  // DSH creates the subagent under the standard preset, with the worker's Session as its parent.
-  await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: 'child-1' })
-  const child = agents.get('child-1')! as unknown as { session: { header: { parentSession?: string } } }
-  child.session.header = { parentSession: sessionId }
-  await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: child } as never)
-  expect(restricts.get('child-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
-  expect(guards.get('child-1')!()).toBeUndefined()
-  runtime.engine.stopTicket(ticket.id)
-  expect(guards.get('child-1')!()).toBe('Ticket ended; new work needs a new authorized ticket')
-  // Another Session's subagent is left as it is.
-  await (controller.create as (options: { sessionId: string }) => Promise<void>)({ sessionId: 'child-2' })
-  const other = agents.get('child-2')! as unknown as { session: { header: { parentSession?: string } } }
-  other.session.header = { parentSession: 'someone-else' }
-  await (runtime as unknown as { ctx: Context }).ctx.parallel('agent/created', { agent: other } as never)
-  expect(restricts.get('child-2')).toBeUndefined()
-})
-
-it('gives a subagent of a worker\'s subagent the same work tools and guard', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
-  const create = controller.create as (options: { sessionId: string }) => Promise<void>
-  const created = (runtime as unknown as { ctx: Context }).ctx
-  for (const [id, parent] of [['child-1', sessionId], ['grandchild-1', 'child-1']] as const) {
-    await create({ sessionId: id })
-    const agent = agents.get(id)! as unknown as { session: { header: { parentSession?: string } } }
-    agent.session.header = { parentSession: parent }
-    await created.parallel('agent/created', { agent } as never)
-  }
-  expect(restricts.get('grandchild-1')).toEqual([{ allow: ['read', 'read_image', 'grep', 'bash', 'job_output', 'job_list', 'job_kill', 'web_search', 'skill'] }])
-  runtime.engine.stopTicket(ticket.id)
-  expect(guards.get('grandchild-1')!()).toBe('Ticket ended; new work needs a new authorized ticket')
-})
-
-it('gives the Assignment a restart starts the messages the replaced one had delivered but no step took, once', async () => {
-  const { ticket, sessionId } = await acceptedTicket()
-  // A follow-up reaches the worker mid-turn, and the process stops before a step took it: DSH disposes the worker's agent
-  // with its inbox.
-  await receive(feishu('2', '另外改一下按钮', { root_id: 'om_1' }))
-  const sent = () => deliveries.mock.calls.filter(([call]) => call.sessionId === sessionId && call.text.includes('另外改一下按钮')).length
-  expect(sent()).toBe(1)
-  const inbox = (agents.get(sessionId)! as unknown as { inbox: { nextTurn: unknown[]; nextStep: unknown[] } }).inbox
-  inbox.nextTurn.length = 0; inbox.nextStep.length = 0
-  const next = await restart()
-  await next.ready; await next.idle()
-  expect(next.store.tickets.get(ticket.id)!.assignments.map(item => item.state)).toEqual(['ended', 'running'])
-  expect(sent()).toBe(2)
 })
 
 it('ends the main Session\'s prompt with its Policy section, each rule on one line, and says orchestrator_eval holds no rules', async () => {
@@ -1739,7 +1458,8 @@ it('ends the main Session\'s prompt with its Policy section, each rule on one li
 
 it('keeps the Policy the main Session judges by in its prompt, after admission and the rest, as the latest save left it', async () => {
   const prompt = () => (sections.get(runtime.masterId)!.text as (context: object) => string)({})
-  const policy = () => { const text = prompt(), at = text.indexOf('## Policy'); return text.slice(at, text.indexOf('\n\n', at)) }
+  // The Policy is the last section of the prompt, so it runs to the end when no blank line follows it.
+  const policy = () => { const text = prompt(), at = text.indexOf('## Policy'), end = text.indexOf('\n\n', at); return text.slice(at, end < 0 ? undefined : end) }
   const settings = runtime.store.settings()
   const line = (rule: { id: string; name: string; instruction: string }) => `- ${rule.name} (${rule.id}): ${rule.instruction}`
   expect(prompt().indexOf('## Policy')).toBeGreaterThan(prompt().indexOf('Assess proactive candidates yourself'))

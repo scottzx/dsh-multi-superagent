@@ -1,7 +1,7 @@
 /** Ticket list, ticket detail, mandate basis formatting, and executor load views. */
 import { latestAssignment, liveTicket, reasonText, threadKey, ticketStage, type AcceptMode, type AdmissionCell, type MandateBasis, type Ticket,
   type TicketStage } from '../../core/index.ts'
-import { workerSessionId } from '../../executor/dsh.ts'
+import { workerSessionId } from '../../executor/messages.ts'
 import type { Store } from '../store.ts'
 import { channelLink, decisionView, latestA2AAssignment, newestFirst, page, snapshot, threadSummary, ticketExecutor, ticketLine, type Snapshot,
   type ViewHost } from './records.ts'
@@ -59,8 +59,8 @@ export function ticketRow(view: Snapshot, ticket: Ticket) {
   return { ...line, ...reply ? { reply } : {} }
 }
 /**
- * Executor slot utilization: `running` worker Sessions in an active turn (which occupy slots and are interrupted by a restart),
- * tickets `queued` for a slot, and `a2aRunning` tickets whose latest assignment is an unfinished remote A2A delegation.
+ * Executor load: `running` A2A Assignments the executor counts as active, `queued` tickets whose Assignment is not started yet,
+ * and `a2aRunning` tickets whose latest Assignment is an unfinished remote A2A delegation.
  * The last one is optional in the type so older callers that only pass local load keep compiling; `executorLoad` always sets it.
  */
 export interface ExecutorLoad { running: number; queued: number; a2aRunning?: number }

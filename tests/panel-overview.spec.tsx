@@ -131,9 +131,9 @@ it('counts the messages not sent in the last day, linking to the Source status, 
 })
 
 it('names a failing part of dsh-superagent itself by its label', async () => {
-  server.health = { launch: { state: 'error', detail: 'spawn failed' }, relay: { state: 'ready', detail: 'Nothing waiting' } }
+  server.health = { 'a2a-launch': { state: 'error', detail: 'spawn failed' }, relay: { state: 'ready', detail: 'Nothing waiting' } }
   await mount()
-  expect(all('.dt-cards .dt-att-what').map(item => item.textContent)).toContain(zh.problemRuntime.replace('{name}', zh['health.launch']))
+  expect(all('.dt-cards .dt-att-what').map(item => item.textContent)).toContain(zh.problemRuntime.replace('{name}', zh['health.a2a-launch']))
   expect(text()).toContain('spawn failed')
 })
 

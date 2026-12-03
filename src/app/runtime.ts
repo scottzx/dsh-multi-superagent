@@ -21,9 +21,9 @@ import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
-import { DshExecutor, SuperagentRunnerImpl, sourceTrigger, superagentSessionId, triggerMessage, workerParentSessionId, workerSessionId } from '../executor/dsh.ts'
-import { A2AExecutor, createLoopbackGateway } from '../executor/a2a.ts'
-import { CompositeExecutor } from '../executor/composite.ts'
+import { SuperagentRunnerImpl, superagentSessionId } from '../executor/superagent.ts'
+import { A2AExecutor, createLoopbackGateway, type A2AGatewayClient } from '../executor/a2a.ts'
+import { inputMessage, sourceTrigger, triggerMessage, workerParentSessionId } from '../executor/messages.ts'
 import { ticketCard } from './cards.ts'
 import { MasterAssessor } from './assessment.ts'
 import { KV } from '../kv.ts'
@@ -49,7 +49,6 @@ import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
 import { mainTools, type MainToolsHost } from './tools/main.ts'
-import { executorTools, type ExecutorToolsHost } from './tools/executor.ts'
 import { Profiles } from './profiles.ts'
 import { superagentTools } from './tools/superagent.ts'
 import { companionSessionId, ensureCompanionSession } from './companion.ts'
@@ -61,7 +60,20 @@ declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceH
 const now = (): string => new Date().toISOString()
 
 /**
- * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `DshExecutor`, and `MasterAssessor`.
+ * Test seams for the A2A executor. Production reads the loopback gateway and `DSH_A2A_TARGET_ID` from the environment; a
+ * fixture can inject an in-memory gateway and switch the polling timer off instead of pretending to be a network peer.
+ */
+export interface RuntimeOptions {
+  /** Gateway client used for A2A execution. Defaults to the loopback gateway at `DSH_A2A_GATEWAY_URL`. */
+  a2aGateway?: A2AGatewayClient
+  /** Registered gateway target used when a delegation names none. Defaults to `DSH_A2A_TARGET_ID`. */
+  defaultA2ATargetId?: string
+  /** How often running A2A jobs are re-read; 0 disables the timer. Defaults to 5000. */
+  a2aPollIntervalMs?: number
+}
+
+/**
+ * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `A2AExecutor`, `SuperagentRunnerImpl`, and `MasterAssessor`.
  * Exposes the `SourceHost` service on the Cordis context for source plugins and coordinates startup, setup checks, HTTP route registration, and graceful shutdown.
  * Locks the state directory before opening SQLite so concurrent processes cannot corrupt or double-migrate state.
  */
@@ -74,7 +86,8 @@ export class Runtime extends Service implements SourceHost {
   readonly commands: Commands
   readonly sessions: Sessions
   readonly settings: Settings
-  readonly executor: CompositeExecutor
+  /** The one executor of every Ticket: A2A execution on the loopback gateway. */
+  readonly executor: A2AExecutor
   readonly superagentRunner: SuperagentRunnerImpl
   /** Each superagent's own files: its directory, its AGENTS.md, and the skills it can read. */
   readonly profiles: Profiles
@@ -94,14 +107,16 @@ export class Runtime extends Service implements SourceHost {
   private closingFlag = false
   private stopping?: Promise<void>
   private readonly sourceDeps: SourceContextDeps
-  private readonly toolHost: MainToolsHost & ExecutorToolsHost
+  private readonly toolHost: MainToolsHost
   /** Coach and `session_bind` share this client. A2A execution uses the loopback gateway beside it. */
   private readonly coachGateway: HttpCoachGateway
   /** Specialist sessions already accepted by `session_bind`. A failed bind is left out so the next ensure can retry. */
   private readonly boundSessions = new Set<string>()
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
-  constructor(ctx: Context, readonly machine: Machine, restart: () => void) {
+  /** Renders a Trigger with its source link, for an A2A prompt or a candidate card. */
+  private readonly linkTrigger: (trigger: Trigger, signal?: AbortSignal) => Promise<{ source_url?: string; source_url_read?: string }>
+  constructor(ctx: Context, readonly machine: Machine, restart: () => void, options: RuntimeOptions = {}) {
     super(ctx, 'orchestrator')
     const runtime = this
     // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
@@ -131,7 +146,7 @@ export class Runtime extends Service implements SourceHost {
       })
       const links: LinkHost = { store, links: this.sourceLinks, commands, sources, lifetime: this.lifetime }
       const link = (trigger: Trigger, signal?: AbortSignal) => sourceLink(links, trigger, signal)
-      const environment = (ticket: Ticket) => this.ticketEnvironment(ticket)
+      this.linkTrigger = link
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
@@ -147,7 +162,7 @@ export class Runtime extends Service implements SourceHost {
       })
       const sessions = this.sessions = new Sessions({ context: ctx, workingDirectory: ctx.workingDirectory, store, prompts, effects, health: board.claim('models'), masterId,
         lifetime: this.lifetime,
-        closing: () => this.closing(), environment,
+        closing: () => this.closing(),
         tools: (agent, target) => target.superagent
           ? [...superagentTools({
               engine: this.toolHost.engine as unknown as Parameters<typeof superagentTools>[0]['engine'],
@@ -161,23 +176,21 @@ export class Runtime extends Service implements SourceHost {
               gateway,
               deliver: { prompt: (sessionId, requestId, text, mode) => this.sessions.prompt(sessionId, requestId, text, mode) },
             })]
-          : target.ticket ? executorTools(this.toolHost, target.ticket) : mainTools(this.toolHost, agent) })
+          : mainTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
-      const dsh = new DshExecutor({ context: ctx, get engine() { return runtime.engine }, store, effects, health: board.claim('worker'), machine, masterId,
-        lifetime: this.lifetime, sessions, closing: () => this.closing(), paused: () => this.paused(), environment, sourceLink: link,
-        repliedTo: trigger => repliedTo({ store, sources }, trigger) })
-      const a2a = new A2AExecutor({ get engine() { return runtime.engine }, store, effects,
-        gateway: createLoopbackGateway({ ...configuredGateway ? { baseUrl: configuredGateway } : {}, signal: () => runtime.lifetime }),
-        pollIntervalMs: 5000,
+      // The gateway target is a configured one first, then the environment; a delegation may still name its own.
+      const defaultTargetId = options.defaultA2ATargetId?.trim() || process.env.DSH_A2A_TARGET_ID?.trim() || undefined
+      this.executor = new A2AExecutor({ get engine() { return runtime.engine }, store, effects,
+        gateway: options.a2aGateway ?? createLoopbackGateway({ ...configuredGateway ? { baseUrl: configuredGateway } : {}, signal: () => runtime.lifetime }),
+        pollIntervalMs: options.a2aPollIntervalMs ?? 5000,
         paused: () => runtime.paused(), closing: () => runtime.closing(), superagent: id => runtime.engine.superagent(id),
         originSessionId: ticket => workerParentSessionId(ticket, runtime.masterId),
-        ...process.env.DSH_A2A_TARGET_ID?.trim() ? { defaultTargetId: process.env.DSH_A2A_TARGET_ID.trim() } : {} })
-      this.executor = new CompositeExecutor(dsh, a2a, {
-        superagent: id => runtime.engine.superagent(id),
-        pin: (ticketId, assignmentId, executor) => runtime.engine.assignmentExecutor(ticketId, assignmentId, executor),
-      })
+        relay: (ticketId, text) => sessions.relay(ticketId, text),
+        formatInput: (ticket, inputId) => runtime.formatInput(ticket, inputId),
+        defaultDirectory: () => machine.stateDir,
+        ...defaultTargetId ? { defaultTargetId } : {} })
       this.superagentRunner = new SuperagentRunnerImpl({ context: ctx, get engine() { return runtime.engine }, store, effects, sessions,
         machine, masterId, lifetime: this.lifetime, closing: () => this.closing(), paused: () => this.paused() })
       // A superagent's own files live in the directory its Session runs in, which is where DSH reads AGENTS.md from.
@@ -232,7 +245,6 @@ export class Runtime extends Service implements SourceHost {
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
       this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources, leadId: masterId,
-        get github() { return runtime.context({ kind: 'github', health: ['github'] }) },
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
@@ -257,6 +269,25 @@ export class Runtime extends Service implements SourceHost {
     const resolved = this.setup.configured() ? this.setup.deployment : undefined
     const links = resolved ? { repository: resolved.repository, ...(resolved.feishu ? { feishu: resolved.feishu } : {}) } : {}
     return channel => this.sources.link(channel, links)
+  }
+  /**
+   * Render a Ticket Input for an A2A prompt: the full trigger text, its source link, the routing note, and the message it
+   * replies to when the Ticket has not seen that message. `inputId` may also be the Ticket's origin `triggerId`, which is not
+   * an Input but is the request the Ticket was accepted for.
+   */
+  private async formatInput(ticket: Ticket, inputId: string): Promise<string | undefined> {
+    const input = ticket.inputs.find(item => item.id === inputId)
+    // An Input that is not a Trigger, or an origin Trigger id, has no Trigger of its own to render.
+    const triggerId = input?.kind === 'trigger' ? input.triggerId : input ? undefined : inputId
+    if (triggerId === undefined) return input ? inputMessage(input) : undefined
+    const trigger = this.store.triggers.get(triggerId)
+    if (!trigger) return input ? inputMessage(input) : undefined
+    const parent = repliedTo({ store: this.store, sources: this.sources }, trigger)
+    const seen = !!parent && (parent.id === ticket.origin.triggerId
+      || ticket.inputs.some(item => item.kind === 'trigger' && item.triggerId === parent.id))
+    const card = triggerMessage(trigger, await this.linkTrigger(trigger), input?.kind === 'trigger' ? input.note : undefined,
+      seen ? undefined : parent)
+    return inputMessage(input ?? { id: inputId, kind: 'trigger', triggerId, at: trigger.at }, card)
   }
   ticketEnvironment(ticket: Ticket): Variable[] {
     const trigger = sourceTrigger(this, ticket)
@@ -366,11 +397,10 @@ export class Runtime extends Service implements SourceHost {
       this.assessor.stop()
       const superagentIds = this.store.team.teams.list().flatMap(team => this.store.team.tasks.list(team.id).map(task => superagentSessionId(task.assigneeId)))
       const companionIds = this.store.team.superagents.list().flatMap(superagent => superagent.companionRoleId ? [companionSessionId(superagent.id)] : [])
-      const ids = [this.masterId, ...this.store.tickets.list().map(ticket => workerSessionId(ticket.id)), ...superagentIds, ...companionIds]
+      const ids = [this.masterId, ...superagentIds, ...companionIds]
       const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
       for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
       await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])
-      // The workers' jobs and subagents stop too: their ends would start worker turns without the tool limits released below.
       await this.executor.shutdown()
       this.executor.dispose()
       await this.superagentRunner.shutdown()

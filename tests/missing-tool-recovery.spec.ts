@@ -98,7 +98,6 @@ async function open() {
   await h.sessions.ensure('master', '/state', 'Bob', 'orchestrator')
   await h.sessions.ensure('superagent-pm', '/srv/pm', 'PM', 'superagent')
   await h.sessions.ensure('superagent-companion-pm', '/srv/pm', 'PM companion', 'companion')
-  await h.sessions.ensure('worker-t1', '/srv/work', 'Worker', 'worker')
   h.prompt.mockClear()
   h.warn.mockClear()
   return h
@@ -202,8 +201,6 @@ describe('missing-tool recovery', () => {
       h.end('master', turn, { kind })
     }
     h.end('master', 10, { kind: 'completed' })
-    expect(h.guards.has('worker-t1')).toBe(true)
-    h.recover('worker-t1', 1)
     h.setClosing(true)
     h.recover('superagent-companion-pm', 1)
     h.setClosing(false)

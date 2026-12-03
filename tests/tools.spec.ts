@@ -4,10 +4,10 @@ import { TICKET_STATES } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
 import { UserError } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
-import { RESOURCES } from '../src/app/resources.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
 import { IM_WORDS, NOTE_WORDS } from '../src/infra/text.ts'
 import { CHAT, feishu, startRuntime, type Host } from './fixtures/host.ts'
+import { superagentSessionId } from '../src/executor/superagent.ts'
 
 let h: Host
 beforeEach(async () => { h = await startRuntime() })
@@ -29,8 +29,11 @@ it('reads the lists, a ticket, a decision, the settings, the prompts and the mod
   const accepted = expect.objectContaining({ kind: 'accept', ticket_id: ticket.id, trigger_ids: [trigger.id], read: expect.stringMatching(/^decision\//) })
   expect(decisions.items).toContainEqual(accepted)
   expect(await read(decisions.items.at(-1)!.read)).toMatchObject({ kind: 'accept', ticket_id: ticket.id, mandate: { strength: 'explicit' } })
-  expect(await read(`ticket/${ticket.id}`)).toMatchObject({ ticket_id: ticket.id, state: 'working', directory: ticket.execution!.directory,
-    trigger_id: trigger.id, assignments: { items: [expect.objectContaining({ state: 'running' })] }, assignment: `ticket/${ticket.id}/assignment` })
+  const details = await read(`ticket/${ticket.id}`) as { directory?: string }
+  expect(details).toMatchObject({ ticket_id: ticket.id, state: 'working', trigger_id: trigger.id,
+    assignments: { items: [expect.objectContaining({ state: 'running' })] }, assignment: `ticket/${ticket.id}/assignment` })
+  // The work runs remotely: no local execution directory is recorded for the ticket.
+  expect(details.directory).toBeUndefined()
   // The settings name each block's revision and hold the small blocks; a block reads whole by the name a save takes.
   const settings = await read('settings')
   expect(settings).toMatchObject({ eval: { value: { mode: 'auto' } }, policy: { revision: expect.any(Number), allowed: { feishu: 1, github: 1 }, read: 'settings/policy' },
@@ -91,21 +94,8 @@ it('saves with the prompt save tool an override without its base, refuses a part
   expect(tool.description).not.toContain('overrides')
 })
 
-it('keeps the main Session\'s resources from an Executor Session, which lists only its own', async () => {
-  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
-  for (const resource of ['tickets', 'triggers', 'threads', 'decisions', 'settings', 'prompts', 'models']) {
-    await expect(h.runTool(sessionId, 'orchestrator_read', { resource })).rejects.toThrow('belongs to the main Session')
-  }
-  expect(await h.runTool(sessionId, 'orchestrator_read', { resource: `ticket/${ticket.id}` })).toMatchObject({ ticket_id: ticket.id })
-  type Registered = { description: string; parameters: { properties: { resource: { description: string } } } }
-  const registered = h.tools.get(sessionId)!.get('orchestrator_read') as unknown as Registered
-  const offered = registered.description + registered.parameters.properties.resource.description
-  for (const { name, executor } of RESOURCES) expect(offered.includes(`${name}:`), name).toBe(!!executor)
-  expect(offered).not.toMatch(/preview/i)
-})
-
 it('answers every routing tool in one shape: the decision it recorded, why, and the ticket card', async () => {
-  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const card = expect.objectContaining({ ticket_id: ticket.id })
   const run = (name: string, args: unknown) => h.runTool(h.runtime.masterId, name, args)
   const route = async (item: Record<string, unknown>) => ((await run('orchestrator_route', { decisions: [item] })).results as unknown[])[0]
@@ -115,8 +105,6 @@ it('answers every routing tool in one shape: the decision it recorded, why, and 
     reason: expect.any(String), ticket: card })
   const status = await run('orchestrator_ticket_request_status', { ticket_id: ticket.id })
   expect(status).toEqual({ reason: 'The worker is not waiting; nothing was sent', ticket: card })
-  await h.runTool(sessionId, 'orchestrator_report', { state: 'failed', summary: 'The build broke.' })
-  expect(await run('orchestrator_ticket_retry', { ticket_id: ticket.id })).toEqual({ reason: 'Started a new assignment', ticket: card })
   const chatter = feishu('4', '@bot 谢谢')
   h.runtime.receive(chatter); await h.runtime.idle()
   expect(await route({ kind: 'ignore', trigger_id: chatter.id, reason: 'thanks' })).toEqual({ trigger_id: chatter.id, kind: 'ignore', decision: 'ignore',
@@ -131,6 +119,12 @@ it('answers every routing tool in one shape: the decision it recorded, why, and 
   expect(stopped).toEqual({ trigger_id: request.id, kind: 'stop', decision: 'stop', reason: 'Not needed after all',
     ticket: expect.objectContaining({ ticket_id: ticket.id, state: 'stopped', ended }) })
   expect(TICKET_STATES).toContain(stopped.ticket.state)
+  // A failed remote job makes its own ticket retryable; the retry answers with that ticket's card.
+  const again = await h.acceptedTicket(feishu('6', '@bot 再修一个'))
+  h.a2a.fail(undefined, 'The build broke.')
+  await h.runtime.executor.pollOnce(); await h.runtime.idle()
+  expect(await run('orchestrator_ticket_retry', { ticket_id: again.ticket.id }))
+    .toEqual({ reason: 'Started a new assignment', ticket: expect.objectContaining({ ticket_id: again.ticket.id }) })
 })
 
 it('routes several triggers in one call, in order, and answers a refused or failed item without undoing the others', async () => {
@@ -247,8 +241,9 @@ it('ignores a proactive candidate from its card beside other decisions, marked s
 })
 
 it('returns where a reply stands: sent, or dropped when its conversation can no longer receive it', async () => {
-  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
-  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done.' })
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  // The remote job's accepted result is the ready report a result reply answers.
+  await h.complete()
   const reply = (text: string) => h.runTool(h.runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text })
   expect(await reply('修好了。')).toEqual({ status: 'sent' })
   vi.mocked(Commands.prototype.lark).mockRejectedValue(new CliError('the message was withdrawn', 230011))
@@ -291,18 +286,20 @@ it('previews a prompt configuration without saving it, and saves one only agains
 })
 
 it('releases the tools it registered for a Session once its agent is disposed, and leaves the other Sessions\' tools', async () => {
-  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
-  const worker = `worker-${ticket.id}`
-  expect(h.tools.get(worker)!.size).toBeGreaterThan(0)
-  h.ctx.emit('agent/disposed', { agent: h.agents.get(worker) } as never)
-  expect([h.tools.get(worker)!.size, h.tools.get(h.runtime.masterId)!.size > 0]).toEqual([0, true])
+  // A specialist keeps its own Session with its own tools, as the main Session does; the ticket's worker is remote.
+  const member = h.runtime.engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' })
+  await h.runtime.ensureSuperagentSession(member)
+  const specialist = superagentSessionId('pm')
+  expect(h.tools.get(specialist)!.size).toBeGreaterThan(0)
+  h.ctx.emit('agent/disposed', { agent: h.agents.get(specialist) } as never)
+  expect([h.tools.get(specialist)!.size, h.tools.get(h.runtime.masterId)!.size > 0]).toEqual([0, true])
   // Releasing again, as at shutdown, finds nothing left of it.
-  h.ctx.emit('agent/disposed', { agent: h.agents.get(worker) } as never)
-  expect(h.tools.get(worker)!.size).toBe(0)
+  h.ctx.emit('agent/disposed', { agent: h.agents.get(specialist) } as never)
+  expect(h.tools.get(specialist)!.size).toBe(0)
 })
 
-it('reads a thread by the key cards show: its label, tickets, latest decisions and triggers, newest first, also for its own worker', async () => {
-  const { ticket, trigger, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+it('reads a thread by the key cards show: its label, tickets, latest decisions and triggers, newest first', async () => {
+  const { ticket, trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const key = `feishu:${CHAT}:om_1`
   const threads = await read('threads') as { items: { thread: string; label: string; read: string }[] }
   expect(threads.items[0]).toMatchObject({ thread: key, label: '@bot 修一下回归', read: `thread/${key}` })
@@ -310,15 +307,10 @@ it('reads a thread by the key cards show: its label, tickets, latest decisions a
   expect(thread).toMatchObject({ thread: key, label: '@bot 修一下回归', tickets: [expect.objectContaining({ ticket_id: ticket.id })],
     decisions: [expect.objectContaining({ kind: 'accept', ticket_id: ticket.id })], items: [expect.objectContaining({ trigger_id: trigger.id, read: `trigger/${trigger.id}` })],
     next_offset: null })
-  expect(await h.runTool(sessionId, 'orchestrator_read', { resource: `thread/${key}` })).toMatchObject({ thread: key })
-  const elsewhere = feishu('5', '@bot 别的事', { chat_id: 'oc_other' })
-  h.runtime.store.triggers.save(elsewhere)
-  h.runtime.store.threads.save({ key: `feishu:oc_other:om_5`, ref: { source: 'feishu', id: 'oc_other:om_5' }, createdAt: '', subscriptions: [], correlated: [], pending: [], meta: {} })
-  await expect(h.runTool(sessionId, 'orchestrator_read', { resource: 'thread/feishu:oc_other:om_5' })).rejects.toThrow('Unknown or inaccessible thread')
 })
 
 it('reads a ticket with the ids it is tied to, its reports by assignment, and its assignments and inputs a page at a time, each by the name its line gives or by its id', async () => {
-  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const stored = h.runtime.store.tickets.get(ticket.id)!
   const at = (n: number) => `2026-10-05T00:${String(n).padStart(2, '0')}:00.000Z`
   const report = (n: number) => ({ state: 'progress' as const, summary: `Report ${n}: ${'checked the config and the build. '.repeat(46)}`.slice(0, 1500), at: at(n) })
@@ -337,7 +329,7 @@ it('reads a ticket with the ids it is tied to, its reports by assignment, and it
   expect([earlier.items.map(item => (item as { id?: string }).id), earlier.next_offset]).toEqual([['a4', 'a3', 'a2'], 6])
   expect(await read(details.assignments.next_resource!, { offset: 6 })).toEqual({ next_offset: null,
     items: [expect.objectContaining({ id: 'a1', report: expect.objectContaining({ read: `ticket/${ticket.id}/report/a1` }) })] })
-  expect(await h.runTool(sessionId, 'orchestrator_read', { resource: `ticket/${ticket.id}/report/a1` })).toMatchObject({ text: report(1).summary })
+  expect(await read(`ticket/${ticket.id}/report/a1`)).toMatchObject({ text: report(1).summary })
   expect(JSON.stringify(details).length).toBeLessThan(3000)
   const page = await read(details.inputs.items[0]!.read!) as { text: string }
   expect(page.text).toContain('check the margin on mobile as well.')
@@ -373,21 +365,21 @@ const notices = () => h.agents.get(h.runtime.masterId)!.inject.mock.calls
 it('shows a candidate with its thread\'s tickets open first, the tickets it reached, those its text names, and a short next step', async () => {
   const first = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const a = first.ticket
-  // Requests on its thread reach its worker, which hands back what is not its own; the main Session then routes them.
-  const handBack = async (id: string) => {
-    await h.runTool(first.sessionId, 'orchestrator_trigger_handback', { trigger_id: id, reason: 'Another change.' })
+  // Requests on its thread reach its remote job; a person who sends one to Eval from the panel makes it the main Session's to route.
+  const requeue = async (id: string) => {
+    expect(await h.api('POST', `triggers/${encodeURIComponent(id)}/requeue`)).toMatchObject({ status: 200, body: { queued: true } })
     await h.runtime.pump(); await h.runtime.idle()
   }
   const second = feishu('2', '@bot 另一个问题', { root_id: 'om_1' })
   h.runtime.receive(second); await h.runtime.idle()
-  await handBack(second.id)
+  await requeue(second.id)
   const b = (await h.route({ kind: 'accept', trigger_id: second.id, title: 'Other', worktree_name: 'fix-other', acknowledgement: '收到。' })).ticket as
     { ticket_id: string }
   h.runtime.engine.stopTicket(b.ticket_id)
-  // A follow-up reaches the live ticket without an Eval; handed back, its candidate shows where it went.
+  // A follow-up reaches the live ticket without an Eval; once a person sends it to Eval, its candidate shows where it went.
   const more = feishu('3', '@bot 还有按钮', { root_id: 'om_1' })
   h.runtime.receive(more); await h.runtime.idle()
-  await handBack(more.id)
+  await requeue(more.id)
   const followup = relaysOf('candidate').at(-1)!
   expect((followup.related_tickets as { ticket_id: string }[]).map(card => card.ticket_id)).toEqual([a.id, b.ticket_id])
   expect(followup).toMatchObject({ tickets_total: 2, delivered_to: [a.id], thread: `feishu:${CHAT}:om_1` })
@@ -399,21 +391,18 @@ it('shows a candidate with its thread\'s tickets open first, the tickets it reac
   expect(relaysOf('candidate').at(-1)).toMatchObject({ related_tickets: [], tickets_total: 0, referenced_tickets: [{ ticket_id: a.id }] })
 })
 
-it('relays a worker\'s report with its ticket card and the start of its summary, and a question with the card alone', async () => {
-  const { ticket, trigger, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
-  await h.runTool(sessionId, 'orchestrator_report', { state: 'progress', summary: 'Needs a decision.', human_action: 'Desktop too?' })
-  await h.runtime.idle()
-  expect(relaysOf('worker_attention').at(-1)).toEqual({ kind: 'worker_attention', state: 'progress', read: `ticket/${ticket.id}/result`,
-    ticket: expect.objectContaining({ ticket_id: ticket.id, state: 'person/answer', attention: expect.objectContaining({ question: 'Desktop too?' }) }) })
+it('records a remote job\'s question on the ticket and ends it with the ready result\'s card', async () => {
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  // The job waits for a person: its question is the ticket's attention, which its card carries.
+  await h.remote(undefined, { status: 'waiting_for_user', summary: 'Needs a decision.', question: 'Desktop too?' })
+  expect(await read(`ticket/${ticket.id}`)).toMatchObject({ state: 'person/answer', attention: { question: 'Desktop too?' } })
+  expect(await read(`ticket/${ticket.id}/result`)).toMatchObject({ text: 'Needs a decision.' })
+  // An accepted, frozen result is a ready report: it ends the ticket, whose card the main Session hears of.
   const summary = 'Done. ' + 'Evidence. '.repeat(100)
-  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary, human_action: null })
-  await h.runtime.idle()
-  const report = relaysOf('worker_report').at(-1)!
-  expect(report).toMatchObject({ ticket: { ticket_id: ticket.id, title: ticket.title }, trigger_id: trigger.id, state: 'ready', chars: summary.length,
-    read: `ticket/${ticket.id}/result` })
-  expect(String(report.summary)).toBe(summary.slice(0, 600))
-  expect(report.ticket).not.toHaveProperty('preview')
-  // The end of the ticket, which the ready report brought, comes with its card.
+  await h.remote(undefined, { status: 'completed', reviewStatus: 'accepted', revision: 'rev-1', digest: 'digest-1', summary })
+  expect(await read(`ticket/${ticket.id}`)).toMatchObject({ state: 'completed' })
+  // The report keeps the snapshot's summary, trimmed.
+  expect(await read(`ticket/${ticket.id}/result`)).toMatchObject({ text: summary.trim() })
   expect(notices().at(-1)).toMatchObject({ ticket_ended: { ticket_id: ticket.id, state: 'completed' } })
 })
 
@@ -442,36 +431,7 @@ it('answers a policy sync with the counts and what changed, not the whole list',
   expect(await h.runTool(h.runtime.masterId, 'orchestrator_policy_sync', { source: 'feishu' })).toEqual({ source: 'feishu', allowed: 2, added: ['Bob'], removed: [] })
 })
 
-it('shows an Executor Session no id it cannot read: no Decision, no other ticket, no Trigger its ticket did not reach', async () => {
-  const { ticket, trigger, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
-  const another = feishu('2', '@bot 再修一个', { root_id: 'om_1' })
-  h.runtime.receive(another); await h.runtime.idle()
-  await h.runTool(sessionId, 'orchestrator_trigger_handback', { trigger_id: another.id, reason: 'Another fix.' })
-  const other = await h.acceptedTicket(another)
-  const worker = (resource: string) => h.runTool(sessionId, 'orchestrator_read', { resource })
-  const thread = await worker(`thread/feishu:${CHAT}:om_1`)
-  expect(thread).not.toHaveProperty('tickets')
-  expect(thread).not.toHaveProperty('decisions')
-  for (const page of [thread, await worker(`ticket/${ticket.id}`), await worker(`trigger/${trigger.id}`)]) {
-    const shown = JSON.stringify(page)
-    expect(shown).not.toContain(ticket.decisionId)
-    expect(shown).not.toContain(other.ticket.id)
-  }
-  expect(await read(`thread/feishu:${CHAT}:om_1`)).toMatchObject({ tickets: expect.arrayContaining([expect.objectContaining({ ticket_id: other.ticket.id })]),
-    decisions: expect.arrayContaining([expect.objectContaining({ decision_id: ticket.decisionId })]) })
-  expect(await read(`ticket/${ticket.id}`)).toMatchObject({ decision_id: ticket.decisionId })
-})
-
-it('marks the threads a worker follows for context apart from those a Source bound its ticket to', async () => {
-  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
-  h.runtime.engine.bindThread(ticket.id, { source: 'github', id: '12' }, true)
-  await h.runTool(sessionId, 'orchestrator_thread_follow', { thread: 'github:9', reason: 'The Issue it fixes.' })
-  const { threads } = await read(`ticket/${ticket.id}`) as { threads: { thread: string }[] }
-  expect(threads).toEqual(expect.arrayContaining([{ thread: `feishu:${CHAT}:om_1` }, { thread: 'github:12', bound: true }, { thread: 'github:9', context: true }]))
-  expect(threads).toHaveLength(3)
-})
-
-it('gives a worker the other messages of the request its ticket was accepted from, in its first message and on its ticket', async () => {
+it('keeps the other messages of the request its ticket was accepted from on its ticket', async () => {
   // Pause while receiving two messages so they are evaluated as a single batch.
   await h.runtime.settings.pause(true, 'panel')
   const first = feishu('1', '@bot 首页的标题'), second = feishu('2', '@bot 改成“浏览网页”', { root_id: 'om_1' })
@@ -483,9 +443,9 @@ it('gives a worker the other messages of the request its ticket was accepted fro
   const ticket = h.runtime.store.tickets.get((accepted.ticket as { ticket_id: string }).ticket_id)!
   const other = ticket.origin.triggerIds.find(id => id !== ticket.origin.triggerId)!
   expect(ticket.origin.triggerIds).toHaveLength(2)
-  const message = h.relays(`worker-${ticket.id}`)[0]!
-  expect(message.batch).toEqual([expect.objectContaining({ trigger_id: other, preview: expect.any(String), read: `trigger/${other}` })])
-  const page = await h.runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `ticket/${ticket.id}` })
-  expect(page).toMatchObject({ batch: [{ trigger_id: other, read: `trigger/${other}` }] })
-  expect(await h.runTool(`worker-${ticket.id}`, 'orchestrator_read', { resource: `trigger/${other}` })).toMatchObject({ trigger_id: other })
+  // The remote job's prompt is the request it was accepted for; the rest of its batch stays on the ticket the main Session reads.
+  expect(h.a2a.submits.at(-1)!.input.prompt).toContain('改成“浏览网页”')
+  const page = await read(`ticket/${ticket.id}`) as { batch: { trigger_id: string; read: string }[] }
+  expect(page.batch).toEqual([expect.objectContaining({ trigger_id: other, preview: expect.any(String), read: `trigger/${other}` })])
+  expect(await read(`trigger/${other}`)).toMatchObject({ trigger_id: other })
 })

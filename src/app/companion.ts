@@ -20,7 +20,7 @@ export function pmOfCompanionSession(sessionId: string): string | undefined {
 
 /** What `ensureCompanionSession` asks the host to open. `companion` uses the superagent preset and stays out of the team table. */
 export interface CompanionSessions {
-  ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'worker' | 'superagent' | 'companion'): Promise<unknown>
+  ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'superagent' | 'companion'): Promise<unknown>
 }
 
 /**

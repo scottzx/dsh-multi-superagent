@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 import { Engine, ALL_HANDS_ID, HUMAN_ID, MemoryRepositories, TEAM_BOT_LIMIT, TEAM_HOP_LIMIT, UserError, inCycle, superagentRoleDirectory,
   type Assessor, type EngineOptions, type Executor, type OutboundMessage, type Policy, type SuperagentRunner, type Team, type TeamTask } from '../src/core/index.ts'
-import { SuperagentRunnerImpl, type SuperagentRunnerHost } from '../src/executor/dsh.ts'
+import { SuperagentRunnerImpl, type SuperagentRunnerHost } from '../src/executor/superagent.ts'
 
 /** A minimal Policy: the team's delegation only reads its version. */
 const policy = (): Policy => ({ version: 'v1', paused: false, evalTimeoutMs: 60_000, gate: () => ({ admissible: false, reason: 'n/a' }),

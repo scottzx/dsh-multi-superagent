@@ -200,9 +200,8 @@ describe('companion session guard', () => {
     expect(identity).not.toContain('read with the skill tool')
     // A pure orchestrator has no skill tool to load skills with, so no skill scope is created or bound for it.
     expect(registrations).toBe(0)
-    await sessions.ensure('worker-t1', '/srv/work', 'Worker', 'worker')
-    expect(registrations).toBe(1)
-    expect(presets).toEqual([{ id: 'worker-t1', preset: 'danger-full-access' }])
+    // Only the orchestrator Session takes the elevated preset; a specialist keeps the preset's own.
+    expect(presets).toEqual([])
     sessions.dispose()
   })
 })

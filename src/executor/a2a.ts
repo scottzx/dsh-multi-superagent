@@ -1,12 +1,14 @@
 /**
- * Remote A2A executor. It never creates a local worktree. The Engine is the only writer of the Assignment mirror, and
- * that mirror's `status` is only an L0 `ExecutionStatus`.
+ * The only Executor: every Ticket runs as a remote A2A job. It never creates a local worktree. The Engine is the only writer
+ * of the Assignment mirror, and that mirror's `status` is only an L0 `ExecutionStatus`.
  */
 import { EXECUTION_STATUSES, GOVERNANCE_PROPOSAL_KINDS, LIFECYCLE_MODES, REVIEW_STATUSES } from '@1agents/dreammate-network'
 import type { DelegationMirror, ExecutionStatus, LifecycleMode, ReviewStatus } from '@1agents/dreammate-network'
 import { latestAssignment, liveTicket, runningAssignment, waitsForPerson, type Assignment, type Superagent, type Ticket } from '../core/index.ts'
-import type { EngineForExecutor } from '../core/index.ts'
+import type { EngineForExecutor, WorkerReport } from '../core/index.ts'
 import { Later, type Effects } from '../app/effects.ts'
+import { reportRelay } from '../app/notices.ts'
+import { mandateInstructions } from './messages.ts'
 
 /** Loopback a2a-gateway. Tests inject {@link A2AGatewayClient}. */
 export const A2A_GATEWAY_URL = 'http://127.0.0.1:36814'
@@ -241,7 +243,7 @@ export interface A2AGatewayClient {
   execution_target_get?(request: ExecutionTargetGetRequest): Promise<unknown>
 }
 export interface A2AExecutorHost {
-  readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'assignmentDelegation' | 'report' | 'inputsDelivered'>
+  readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'assignmentExecutor' | 'assignmentDelegation' | 'report' | 'inputsDelivered'>
   readonly store: {
     tickets: { get(id: string): Ticket | undefined; open(): Ticket[] }
     afterCommit(action: () => void): void
@@ -253,6 +255,19 @@ export interface A2AExecutorHost {
   superagent(id: string): Pick<Superagent, 'acpRoleId' | 'directory'> | undefined
   /** `superagent-${delegator}`, or the deployment's main Session id when the ticket has no delegator. */
   originSessionId(ticket: Ticket): string
+  /**
+   * Steers a Report to the main Session, which is what a person talks to. A team Ticket reports inside its team instead, so
+   * this executor relays only the Tickets that are not team delegations.
+   */
+  relay?(ticketId: string, text: string): void
+  /**
+   * Renders a ticket Input for a remote prompt: its full trigger text, source link, routing note and the message it replies to.
+   * `inputId` may also be the ticket's origin `triggerId`, which is not an Input but is the request an accepted ticket was made for.
+   * Omitted by hosts that have no Trigger store; the executor then falls back to the short input text.
+   */
+  formatInput?: (ticket: Ticket, inputId: string) => Promise<string | undefined>
+  /** Absolute fallback directory when neither the delegation, the ticket, nor the delegating specialist names one. */
+  defaultDirectory?: () => string | undefined
   /** Registered gateway target used when the mandate does not name `targetId`. From `DSH_A2A_TARGET_ID` at runtime. */
   defaultTargetId?: string
   /**
@@ -446,13 +461,6 @@ function inputText(ticket: Ticket, inputId: string): string | undefined {
   if (input.kind === 'trigger') return input.note
   return input.kind
 }
-function pendingText(ticket: Ticket): string {
-  const parts = ticket.undelivered.flatMap(id => {
-    const text = inputText(ticket, id)
-    return text ? [text] : []
-  })
-  return parts.length ? parts.join('\n\n') : workText(ticket)
-}
 /** A trimmed `acpRoleId` that names a gateway target instead of a plain ACP role: any value containing `:`. */
 export const isGatewayTargetId = (value: string | undefined): boolean => !!value?.trim().includes(':')
 /**
@@ -552,7 +560,7 @@ function mirrorUnchanged(previous: DelegationMirror | undefined, next: Delegatio
 const TARGET_CACHE_TTL_MS = 60_000
 
 /**
- * Runs team delegations on the a2a-gateway. Launch and delivery are effects; `stop` cancels after commit.
+ * Runs every Ticket's Assignment on the a2a-gateway. Launch and delivery are effects; `stop` cancels after commit.
  * `resume` reads `execution_get` and never calls `assignmentInterrupted`.
  */
 export class A2AExecutor {
@@ -571,12 +579,22 @@ export class A2AExecutor {
   prepare(ticket: Ticket, _outcome?: unknown): Ticket { return ticket }
   /** A remote delegation has no local directory. */
   prepareDelegated(ticket: Ticket, _delegation?: unknown): Ticket { return ticket }
+  /**
+   * Freeze a new Assignment onto the A2A executor and queue its launch. A pinned executor is never moved again, so a
+   * reconciliation after a restart and every view agree on who runs the Assignment.
+   */
   start(ticket: Ticket, assignment: Assignment): void {
+    if (!assignment.executor) this.host.engine.assignmentExecutor(ticket.id, assignment.id, 'a2a')
     this.host.effects.enqueue('a2a-launch', assignment.id, { ticketId: ticket.id, assignmentId: assignment.id })
   }
   deliver(ticket: Ticket, _assignment?: Assignment): void { this.host.effects.enqueue('a2a-delivery', ticket.id, { ticketId: ticket.id }) }
-  /** After the ending transaction commits, cancel the remote job. A rolled-back end does not cancel it. */
-  stop(ticket: Ticket, assignment: Assignment, _reason: string): void {
+  /**
+   * After the ending transaction commits, cancel the remote job. A rolled-back end does not cancel it.
+   * A retry is the exception: the Assignment that replaces the stalled one continues the same job, so canceling it here would
+   * kill the work the retry asks for.
+   */
+  stop(ticket: Ticket, assignment: Assignment, reason: string): void {
+    if (reason === 'retried') return
     const jobId = assignment.delegation?.job_id
     if (!jobId) return
     const originSessionId = this.host.originSessionId(ticket)
@@ -585,14 +603,16 @@ export class A2AExecutor {
   install(): void {}
   /**
    * Reconcile open A2A assignments after a restart. A running job is read with `execution_get`; it is not interrupted.
-   * A pending job is launched again.
+   * A pending job is launched again, unless it was pinned to the retired local executor.
+   * A historical `dsh` Assignment is skipped untouched: this executor never ran it, and reconciling it would interrupt work
+   * it does not own. Its Ticket stays readable as history.
    */
   resume(): void {
     for (const ticket of this.host.store.tickets.open().slice().sort((a, b) => a.createdAt.localeCompare(b.createdAt))) {
       const running = runningAssignment(ticket)
       const latest = latestAssignment(ticket)
       if (running?.executor === 'a2a') this.track(this.reconcile(ticket, running))
-      else if (latest?.executor === 'a2a' && latest.state === 'pending' && !waitsForPerson(ticket)) this.start(ticket, latest)
+      else if (latest?.state === 'pending' && (latest.executor ?? 'a2a') === 'a2a' && !waitsForPerson(ticket)) this.start(ticket, latest)
     }
     this.armPolling()
   }
@@ -695,7 +715,7 @@ export class A2AExecutor {
       const spec = this.spec(ticket)
       const previous = previousAssignment(ticket, assignment.id)
       const boundary = this.boundaryFor(ticket, assignment, previous)
-      const text = pendingText(ticket)
+      const text = await this.launchText(ticket)
       const run = boundary.kind === 'continue'
         ? await this.continueJob(ticket, assignment, boundary.jobId, text, 'launch')
         : await this.submitJob(ticket, assignment, spec, text, boundary)
@@ -707,19 +727,50 @@ export class A2AExecutor {
   }
   /**
    * Absolute `input.cwd`, or undefined when none of the candidates is absolute.
-   * `spec.cwd` wins, then the ticket directory, then the delegating superagent's project directory: the project it is
-   * responsible for, never its own Session directory.
+   * `spec.cwd` wins, then the ticket directory, then the delegating superagent's project directory (the project it is
+   * responsible for, never its own Session directory), then the host's default directory.
+   * Only an absolute path is accepted, so a GitHub `owner/repo` slug can never travel as `cwd`.
    */
   private directoryOf(ticket: Ticket, spec: ResolvedDelegation): string | undefined {
     const basis = ticket.mandate.basis
     const delegator = basis.via === 'team' ? basis.delegator : undefined
     const inherited = delegator ? this.host.superagent(delegator)?.directory : undefined
-    return [spec.cwd, ticket.execution?.directory, inherited].find(value => !!value?.startsWith('/'))
+    const candidates: (string | undefined)[] = [spec.cwd, ticket.execution?.directory, inherited, this.host.defaultDirectory?.()]
+    return candidates.find((value): value is string => typeof value === 'string' && value.startsWith('/'))
+  }
+  /**
+   * The text a launch sends: the request the Ticket was accepted for, then every Input waiting for it. The origin Trigger is
+   * not one of the Ticket's Inputs, so it has to be rendered here; otherwise a follow-up that arrives while the launch is
+   * queued would replace the original request instead of joining it.
+   */
+  private async launchText(ticket: Ticket): Promise<string> {
+    const origin = await this.render(ticket, ticket.origin.triggerId)
+    const waiting = await this.renderInputs(ticket, ticket.undelivered)
+    const parts = [...origin ? [origin] : [], ...waiting]
+    return parts.length ? parts.join('\n\n') : workText(ticket)
+  }
+  /** Renders each of `ids` that yields text, in order. */
+  private async renderInputs(ticket: Ticket, ids: readonly string[]): Promise<string[]> {
+    const texts: string[] = []
+    for (const id of ids) {
+      const text = await this.render(ticket, id)
+      if (text) texts.push(text)
+    }
+    return texts
+  }
+  /** One Input or origin Trigger rendered by the host with its source link and reply context, or its short text without one. */
+  private async render(ticket: Ticket, inputId: string): Promise<string | undefined> {
+    return this.host.formatInput ? await this.host.formatInput(ticket, inputId) : inputText(ticket, inputId)
+  }
+  /** The prompt plus the mandate's limits: an inferred Ticket carries its rule scope into the delegation. */
+  private withMandate(ticket: Ticket, text: string): string {
+    const mandate = mandateInstructions(ticket.mandate)
+    return mandate ? `${text}\n\n${mandate}` : text
   }
   private async submitJob(ticket: Ticket, assignment: Assignment, spec: ResolvedDelegation, text: string, boundary: JobBoundary, inputId?: string): Promise<GatewayRun> {
     const targetId = this.target(ticket, spec)
     const fixedRole = await this.isFixedRole(targetId)
-    return this.host.gateway.execution_submit(this.submitBody(ticket, assignment, spec, text, boundary, inputId, fixedRole))
+    return this.host.gateway.execution_submit(this.submitBody(ticket, assignment, spec, this.withMandate(ticket, text), boundary, inputId, fixedRole))
   }
   private submitBody(ticket: Ticket, assignment: Assignment, spec: ResolvedDelegation, text: string, boundary: JobBoundary, inputId?: string, fixedRole = false): ExecutionSubmitRequest {
     const directory = fixedRole ? undefined : this.directoryOf(ticket, spec)
@@ -764,6 +815,16 @@ export class A2AExecutor {
     this.apply(ticket.id, assignment.id, run.snapshot, previous)
   }
   /**
+   * Record a Report and steer it to the main Session when the Ticket is not a team delegation: a person talks to the main
+   * Session, so a question, a result or a failure of an external Ticket has to reach it. A team Ticket reports in its team,
+   * which wakes the delegating specialist, so relaying it too would say it twice.
+   */
+  private report(ticketId: string, report: WorkerReport): void {
+    const updated = this.host.engine.report(ticketId, report)
+    const relay = updated.mandate.basis.via === 'team' || !this.host.relay ? undefined : reportRelay(updated, report)
+    if (relay) this.host.relay!(relay.id, relay.text)
+  }
+  /**
    * Turn a snapshot into a team report. `previous` is the delegation from before `writeMirror`: that write has already
    * copied this snapshot onto `assignment.delegation`, so reading the stored mirror would compare the result with itself.
    */
@@ -777,28 +838,28 @@ export class A2AExecutor {
       const same = assignment.report?.state === 'ready' && previous?.result_revision === snapshot.result_revision
         && previous?.result_digest === snapshot.result_digest
       if (same) return
-      this.host.engine.report(ticketId, { state: 'ready', summary: snapshot.summary?.trim() || 'The remote result was accepted.' })
+      this.report(ticketId, { state: 'ready', summary: snapshot.summary?.trim() || 'The remote result was accepted.' })
       return
     }
     if (mapped.state === 'blocked') {
       if (assignment.report?.state === 'blocked' && ticket.attention?.question === mapped.question) return
-      this.host.engine.report(ticketId, { state: 'blocked', summary: snapshot.summary?.trim() || mapped.question || 'A person must decide.', question: mapped.question })
+      this.report(ticketId, { state: 'blocked', summary: snapshot.summary?.trim() || mapped.question || 'A person must decide.', question: mapped.question })
       return
     }
     if (mapped.state === 'waiting') {
       const newResult = !!snapshot.result_revision && !!snapshot.result_digest
         && (previous?.result_revision !== snapshot.result_revision || previous?.result_digest !== snapshot.result_digest)
       if (assignment.report?.state === 'waiting' && (!mapped.question || ticket.attention?.question === mapped.question) && !newResult) return
-      this.host.engine.report(ticketId, { state: 'waiting', summary: snapshot.summary?.trim() || mapped.question || 'The remote execution is waiting.',
+      this.report(ticketId, { state: 'waiting', summary: snapshot.summary?.trim() || mapped.question || 'The remote execution is waiting.',
         ...(mapped.question ? { question: mapped.question } : {}) })
       return
     }
     if (assignment.report?.state === mapped.state) return
     if (mapped.state === 'failed') {
-      this.host.engine.report(ticketId, { state: 'failed', summary: snapshot.summary?.trim() || 'The remote execution failed.' })
+      this.report(ticketId, { state: 'failed', summary: snapshot.summary?.trim() || 'The remote execution failed.' })
       return
     }
-    if (mapped.state === 'dropped') this.host.engine.report(ticketId, { state: 'dropped', summary: snapshot.summary?.trim() || 'The remote execution was canceled.' })
+    if (mapped.state === 'dropped') this.report(ticketId, { state: 'dropped', summary: snapshot.summary?.trim() || 'The remote execution was canceled.' })
   }
   private async deliverQueued(ticketId: string): Promise<void> {
     if (this.host.paused()) throw new Later('Processing is paused')
@@ -814,16 +875,18 @@ export class A2AExecutor {
         const spec = this.spec(ticket)
         const mirror = assignment.delegation
         if (!mirror?.job_id) return
+        // Inputs recorded before the Assignment started were already in its launch prompt. One recorded in the same
+        // millisecond may not have been, so it is continued rather than counted as delivered and silently dropped.
         const prior = ticket.undelivered.filter(id => {
           const input = ticket.inputs.find(item => item.id === id)
-          return !!input && !!assignment.startedAt && input.at <= assignment.startedAt
+          return !!input && !!assignment.startedAt && input.at < assignment.startedAt
         })
         if (prior.length) {
           this.host.engine.inputsDelivered(ticketId, assignment.id, prior)
           continue
         }
         const boundary = jobBoundary({ ticketId, live: true, next: spec, previous: mirror, replacesJobId: spec.replacesJobId, submissionUnknown: assignment.a2aSubmissionUnknown === true })
-        const text = inputText(ticket, inputId)
+        const text = await this.render(ticket, inputId)
         const run = boundary.kind === 'continue'
           ? await this.continueJob(ticket, assignment, boundary.jobId, text, inputId)
           : await this.submitJob(ticket, assignment, spec, text || workText(ticket), boundary, inputId)
@@ -861,6 +924,6 @@ export class A2AExecutor {
     const ticket = this.host.store.tickets.get(ticketId)
     const assignment = ticket?.assignments.find(item => item.id === assignmentId)
     if (!ticket || !liveTicket(ticket) || !assignment || assignment.state === 'ended' || assignment.report?.state === 'failed') return
-    this.host.engine.report(ticketId, { state: 'failed', summary: error instanceof Error ? error.message : String(error) })
+    this.report(ticketId, { state: 'failed', summary: error instanceof Error ? error.message : String(error) })
   }
 }

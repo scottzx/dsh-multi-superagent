@@ -104,17 +104,4 @@ describe('cross-store memory search tools', () => {
     for (const name of ['bash', 'pwsh', 'read', 'write', 'edit', 'web_search', 'skill']) expect(guard({ name }), name).toMatch(/^Bob has no execution tools/)
     sessions.dispose()
   })
-
-  it('keeps both memory tools away from a worker', async () => {
-    const { sessions, allows, guards } = harness()
-    await sessions.ensure('worker-t1', '/srv/work', 'Worker', 'worker')
-
-    const allow = allows.get('worker-t1')!
-    for (const name of MEMORY_TOOLS) expect(allow, name).not.toContain(name)
-    // The worker keeps its real work tools.
-    expect(allow).toEqual(expect.arrayContaining(['bash', 'read', 'write', 'edit', 'web_search']))
-    // Its guard is about the ticket, not the tool: a live ticket leaves `bash` runnable.
-    expect(guards.get('worker-t1')!({ name: 'bash' })).toBeUndefined()
-    sessions.dispose()
-  })
 })

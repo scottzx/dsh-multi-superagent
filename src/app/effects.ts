@@ -1,6 +1,7 @@
 /**
- * Signals that an effect cannot run right now, such as when processing is paused or all worker slots are full.
- * Effects reschedules the row after the initial retry delay without incrementing its failure count, and DshExecutor throws it from launch and delivery handlers.
+ * Signals that an effect cannot run right now, such as when processing is paused or a concurrency limit is reached.
+ * Effects reschedules the row after the initial retry delay without incrementing its failure count; `A2AExecutor` and
+ * `SuperagentRunnerImpl` throw it from their launch and delivery handlers.
  */
 export class Later extends Error {}
 /** Consecutive failures before an effect kind reports an error, matching the Sources poll failure threshold. */
@@ -11,10 +12,6 @@ import type { Store } from './store.ts'
 export interface EffectPayloads {
   /** Build an Eval's candidate card and relay it to the main Session; the key is the Eval ID. */
   assessment: { triggerId: string }
-  /** Launch a pending Assignment; the key is the Assignment ID. */
-  launch: { ticketId: string; assignmentId: string }
-  /** Hand a ticket's waiting Inputs to its running Assignment; the key is the Ticket ID. */
-  delivery: { ticketId: string }
   /** Submit or continue a remote A2A job for a pending Assignment; the key is the Assignment ID. */
   'a2a-launch': { ticketId: string; assignmentId: string }
   /** Continue a running A2A job with a ticket's waiting Inputs; the key is the Ticket ID. */
@@ -51,7 +48,8 @@ type Task = { kind: EffectKind; key: string; done: Promise<void> }
 
 /**
  * Durable SQLite-backed queue that persists side effects inside command transactions and dispatches them after commit.
- * Coordinates per-kind handlers, concurrency limits, exponential backoff, and health reporting for MasterAssessor, DshExecutor, Sessions, and Outbox.
+ * Coordinates per-kind handlers, concurrency limits, exponential backoff, and health reporting for MasterAssessor, A2AExecutor,
+ * SuperagentRunnerImpl, Sessions, and Outbox.
  */
 export class Effects {
   private readonly handlers = new Map<EffectKind, Handler<never>>()

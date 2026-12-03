@@ -2,7 +2,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import { CHAT, feishu, startRuntime, type Host } from './fixtures/host.ts'
 import { repliedTo } from '../src/app/links.ts'
-import { inputMessage } from '../src/executor/dsh.ts'
+import { inputMessage } from '../src/executor/messages.ts'
 
 let h: Host | undefined
 afterEach(async () => { await h?.stop(); h = undefined })
@@ -10,15 +10,27 @@ const THREAD = `feishu:${CHAT}:om_1`
 const followup = (id: string, text: string, overrides: Record<string, unknown> = {}) => feishu(id, text, { mentions: [], root_id: 'om_1',
   ...overrides })
 const notices = (host: Host) => host.relays(host.runtime.masterId).filter(item => item.kind === 'follow_up')
+/**
+ * Wait a moment so a follow-up Input is stamped after the Assignment it reaches started. The executor treats an Input
+ * stamped at or before its Assignment's start as one the launch already carried, and a fast test can record both in the
+ * same millisecond.
+ */
+const afterAssignmentStart = () => new Promise<void>(resolve => setTimeout(resolve, 5))
 
-it('delivers a follow-up to the worker and tells the main Session with a card, without an Eval', async () => {
+it('delivers a follow-up to the remote job and tells the main Session with a card, without an Eval', async () => {
   h = await startRuntime()
-  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   h.deliveries.mockClear()
   const message = followup('2', '顺便把标题也改了', { parent_id: 'om_1' })
+  await afterAssignmentStart()
   h.runtime.receive(message)
   await h.runtime.idle()
-  expect(h.relays(sessionId)).toEqual([expect.objectContaining({ trigger_id: message.id, text: '顺便把标题也改了' })])
+  // The executor continues the running job with the message rendered as the remote worker reads it; it submits no new job.
+  expect(h.a2a.submits).toHaveLength(1)
+  const continued = h.a2a.continues.at(-1)!
+  expect(continued).toMatchObject({ jobId: h.a2a.latest().jobId })
+  expect(JSON.parse(continued.input.prompt)).toEqual(expect.objectContaining({ trigger_id: message.id, from: 'ou_alice',
+    thread: THREAD, text: '顺便把标题也改了' }))
   expect(notices(h)).toEqual([{ kind: 'follow_up', trigger_id: message.id, from: 'ou_alice', thread: THREAD, at: message.at,
     text: '顺便把标题也改了',
     replies_to: { trigger_id: ticket.origin.triggerId, preview: '@bot 修一下回归' },
@@ -44,48 +56,71 @@ it('sends a person\'s message that reaches no ticket, such as only one a person 
   expect(h.candidates()).toEqual([message.id])
 })
 
-it('leaves a delivered follow-up to its ticket\'s worker: the main Session may stop the ticket on it, and route it only once handed back',
+it('leaves a delivered follow-up to its ticket\'s remote job: the main Session may stop the ticket on it, and route it only once a person sends it to Eval',
   async () => {
   h = await startRuntime()
-  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const other = await h.acceptedTicket(feishu('3', '@bot 另一件事'))
   const settle = async (id: string, text: string, sender?: string) => {
     const message = followup(id, text, sender ? { sender_id: sender } : {})
+    await afterAssignmentStart()
     h!.runtime.receive(message); await h!.runtime.idle()
     return message.id
   }
   const master = (name: string, args: Record<string, unknown>) => h!.runTool(h!.runtime.masterId, name, args)
   const decides = /its worker decides whether it belongs there/
-  // A guest's follow-up stays inferred, so its stop does not stop the work; the main Session cannot route or requeue it.
+  /** The remote job an open ticket runs now. */
+  const jobOf = (ticketId: string) => h!.runtime.store.tickets.get(ticketId)!.assignments.at(-1)!.delegation!.job_id
+  /** The prompt the ticket's job last received. */
+  const lastPrompt = (ticketId: string) => h!.a2a.job(jobOf(ticketId)).prompts.at(-1)!
+  /** A person sends the trigger to Eval from the panel, which takes it away from the tickets that decided it. */
+  const requeue = async (id: string) => {
+    expect(await h!.api('POST', `triggers/${encodeURIComponent(id)}/requeue`)).toMatchObject({ status: 200, body: { queued: true } })
+    await h!.runtime.pump(); await h!.runtime.idle()
+  }
+  // A guest's follow-up reaches the remote job but stays inferred, so its stop does not stop the work; the main Session
+  // cannot route or requeue it while the ticket decides it.
   const guest = await settle('4', '别做了', 'ou_guest')
+  expect(lastPrompt(ticket.id)).toContain('别做了')
   expect(await h!.route({ kind: 'stop', ticket_id: ticket.id, trigger_id: guest })).toMatchObject({ decision: 'ignore' })
   await expect(h!.route({ kind: 'accept', trigger_id: guest, title: 'More', worktree_name: 'more', acknowledgement: 'ok' }))
     .rejects.toThrow(decides)
   await expect(master('orchestrator_trigger_requeue', { trigger_id: guest })).rejects.toThrow(decides)
   // A person may still send it to Eval from the panel.
-  expect(await h.api('POST', `triggers/${encodeURIComponent(guest)}/requeue`)).toMatchObject({ status: 200, body: { queued: true } })
-  await h.runtime.pump(); await h.runtime.idle()
+  await requeue(guest)
   expect(h.candidates()).toContain(guest)
-  // Alice's follow-ups carry her authority once the worker hands them back: one goes to the other ticket, one becomes new work.
+  // Alice's follow-ups carry her authority once a person sends them to Eval: one goes to the other ticket, one becomes new work.
   const attach = await settle('5', '这个其实是另一件事的')
+  expect(lastPrompt(ticket.id)).toContain('这个其实是另一件事的')
   await expect(h!.route({ kind: 'attach', ticket_id: other.ticket.id, trigger_id: attach })).rejects.toThrow(decides)
-  await h.runTool(sessionId, 'orchestrator_trigger_handback', { trigger_id: attach, reason: 'It is about the other request.' })
+  await requeue(attach)
   expect(await h!.route({ kind: 'attach', ticket_id: other.ticket.id, trigger_id: attach }))
     .toMatchObject({ ticket: expect.objectContaining({ ticket_id: other.ticket.id }) })
+  // The attach subscribed the other ticket to this thread, so its job receives the next message too; it is new work once a
+  // person sends it to Eval.
   const work = await settle('6', '另外把导出按钮也加上')
+  expect([lastPrompt(ticket.id), lastPrompt(other.ticket.id)]).toEqual([expect.stringContaining('另外把导出按钮也加上'),
+    expect.stringContaining('另外把导出按钮也加上')])
   const request = { trigger_id: work, title: '导出按钮', worktree_name: 'export', acknowledgement: '收到，加导出按钮。' }
   await expect(h!.route({ kind: 'accept', ...request })).rejects.toThrow(decides)
-  // The attach subscribed the other ticket to this thread, so its worker decides the message too; it is new work once both
-  // hand it back.
-  await h.runTool(sessionId, 'orchestrator_trigger_handback', { trigger_id: work, reason: 'It asks for an export button.' })
-  await expect(h!.route({ kind: 'accept', ...request })).rejects.toThrow(decides)
-  await h.runTool(other.sessionId, 'orchestrator_trigger_handback', { trigger_id: work, reason: 'Not this ticket either.' })
+  await requeue(work)
   const accepted = await h!.route({ kind: 'accept', ...request })
   expect(h.runtime.store.tickets.get((accepted.ticket as { ticket_id: string }).ticket_id)!.mandate).toMatchObject({ strength: 'explicit' })
-  // A stop on a person's request needs no hand-back.
+  // A stop on a person's request needs no hand-back: it ends the ticket and cancels its remote job.
   const stop = await settle('7', '先停一下')
   expect(await h!.route({ kind: 'stop', ticket_id: ticket.id, trigger_id: stop })).toMatchObject({ decision: 'stop' })
   expect(h.runtime.store.tickets.get(ticket.id)!.ended).toMatchObject({ by: 'human', outcome: 'stopped' })
+  expect(h.a2a.cancels.at(-1)).toMatchObject({ jobId: jobOf(ticket.id) })
+  // A stopped ticket takes no new work: a later message on the thread reaches only the tickets still open there.
+  const oneJob = h.a2a.job(jobOf(ticket.id))
+  const prompts = oneJob.prompts.length
+  const resumes = h.a2a.continues.length
+  const workTicket = (accepted.ticket as { ticket_id: string }).ticket_id
+  await settle('8', '再补一句')
+  expect(oneJob.prompts).toHaveLength(prompts)
+  expect(h.a2a.continues.slice(resumes).map(item => item.jobId)).toHaveLength(2)
+  expect(h.a2a.continues.slice(resumes).map(item => item.jobId))
+    .toEqual(expect.arrayContaining([jobOf(other.ticket.id), jobOf(workTicket)]))
 })
 
 /**
@@ -132,48 +167,17 @@ it('keeps a follow-up\'s notice in the effect queue until the main Session takes
   expect(h.runtime.effects.pending('relay')).toBe(false)
 })
 
-it('relays a message a worker handed back as a candidate with the worker\'s reason', async () => {
+it('notes a ticket for its remote job, which the executor continues with the note', async () => {
   h = await startRuntime()
-  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
-  const message = followup('2', '另外把导出按钮也加上')
-  h.runtime.receive(message)
-  await h.runtime.idle()
-  expect(await h.runTool(sessionId, 'orchestrator_trigger_handback', { trigger_id: message.id, reason: 'It asks for an export button.' }))
-    .toEqual({ trigger_id: message.id, queued: true })
-  await h.runtime.pump(); await h.runtime.idle()
-  // The candidate tells the main Session; no requeue notice comes before it.
-  const injected = h.agents.get(h.runtime.masterId)!.inject.mock.calls.map(([notice]) => JSON.stringify(notice))
-  expect(injected.filter(notice => notice.includes('trigger_requeued'))).toEqual([])
-  expect(h.relays(h.runtime.masterId).find(item => item.kind === 'candidate'
-    && item.trigger_id === message.id)).toMatchObject({ strength: 'explicit',
-    handed_back: [{ trigger_id: message.id, ticket_id: ticket.id, reason: 'It asks for an export button.' }] })
-  await expect(h.runTool(sessionId, 'orchestrator_trigger_handback', { trigger_id: message.id,
-    reason: 'Again' })).rejects.toThrow(/handed that trigger back/)
-  // Attaching it back to the ticket that returned it is refused.
-  await expect(h.route({ kind: 'attach', ticket_id: ticket.id, trigger_id: message.id }))
-    .rejects.toThrow(/handed that trigger back as beyond it/)
-})
-
-it('lets a worker follow a related thread for context, which the main Session hears of without waking, and notes a ticket', async () => {
-  h = await startRuntime()
-  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
-  const master = h.agents.get(h.runtime.masterId)!
-  master.inject.mockClear(); h.deliveries.mockClear()
-  expect(await h.runTool(sessionId, 'orchestrator_thread_follow', { thread: 'github:7',
-    reason: 'The issue it fixes.' })).toEqual({ followed: true, thread: 'github:7' })
-  await h.runtime.idle()
-  expect(h.runtime.store.threads.get('github:7')).toMatchObject({ subscriptions: [ticket.id], context: [ticket.id] })
-  const text = (message: unknown) => (message as { content: { text: string }[] }).content[0]!.text
-  const injected = master.inject.mock.calls.map(([message]) => JSON.parse(text(message)) as Record<string, unknown>)
-  expect(injected).toEqual([expect.objectContaining({ thread_followed: { ticket_id: ticket.id, thread: 'github:7',
-    reason: 'The issue it fixes.' } })])
-  expect(h.relays(h.runtime.masterId)).toEqual([])
-  await expect(h.runTool(sessionId, 'orchestrator_thread_follow', { thread: 'github', reason: 'x' })).rejects.toThrow(/<source>:<id>/)
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  h.deliveries.mockClear()
+  await afterAssignmentStart()
   expect(await h.runTool(h.runtime.masterId, 'orchestrator_ticket_note', { ticket_id: ticket.id, text: 'Ticket B renamed the setting.' }))
     .toMatchObject({ reason: 'Noted for the worker' })
   await h.runtime.idle()
-  expect(h.deliveries.mock.calls.map(([call]) => call).filter(call => call.sessionId === sessionId).map(call => call.text))
-    .toEqual([expect.stringContaining('Note from the orchestrator, for context only: Ticket B renamed the setting.')])
+  // A note is context for the ticket's job alone, so it wakes nobody and steers no notice into the main Session.
+  expect(h.a2a.continues.at(-1)!.input.prompt).toContain('Note from the orchestrator, for context only: Ticket B renamed the setting.')
+  expect(h.relays(h.runtime.masterId)).toEqual([])
 })
 
 it('takes the message a follow-up answers from its Source kind, whichever kind it is', async () => {
@@ -189,8 +193,10 @@ it('takes the message a follow-up answers from its Source kind, whichever kind i
 
 it('tells the main Session of a follow-up to an ended ticket once the ticket resumes, and not when it cannot', async () => {
   h = await startRuntime()
-  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
-  await h.runTool(sessionId, 'orchestrator_report', { state: 'ready', summary: 'Done' })
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const job = h.a2a.latest().jobId
+  // An accepted result ends the ticket.
+  await h.complete()
   expect(h.runtime.store.tickets.get(ticket.id)!.ended).toBeDefined()
   // While processing is paused the message waits for the ticket, which has not resumed: the main Session hears nothing yet.
   await h.runtime.settings.pause(true, 'panel')
@@ -198,21 +204,36 @@ it('tells the main Session of a follow-up to an ended ticket once the ticket res
   const message = followup('2', '再改一下标题')
   h.runtime.receive(message); await h.runtime.idle()
   expect(notices(h)).toEqual([])
+  expect(h.runtime.store.tickets.get(ticket.id)!.ended).toBeDefined()
+  expect(h.a2a.submits).toHaveLength(1)
   await h.runtime.settings.pause(false, 'panel')
   await h.runtime.pump(); await h.runtime.idle()
   expect(h.runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
+  // The resumed ticket opens a new job that names the completed one it replaces, with the resumed marker and the message.
+  expect(h.a2a.continues).toHaveLength(0)
+  const submit = h.a2a.submits.at(-1)!
+  expect(submit.replacesJobRef).toEqual({ sourceId: ticket.id, jobId: job })
+  expect(submit.input.prompt).toContain('再改一下标题')
+  expect(submit.input.prompt).toContain(inputMessage({ id: 'r', kind: 'resumed', triggerId: message.id, at: message.at })!)
+  expect(h.runtime.store.tickets.get(ticket.id)!.assignments.at(-1)).toMatchObject({ state: 'running', executor: 'a2a',
+    delegation: expect.objectContaining({ job_id: h.a2a.latest().jobId }) })
   expect(notices(h)).toEqual([expect.objectContaining({ trigger_id: message.id, delivered_to: [expect.objectContaining({ ticket_id: ticket.id })] })])
 })
 
 it('tells the main Session nothing of a message it attached to an ended ticket, which resumes for it', async () => {
   h = await startRuntime()
-  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
-  await h.runTool(sessionId, 'orchestrator_report', { state: 'dropped', summary: 'nothing to do' })
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const job = h.a2a.latest().jobId
+  // A canceled job is a dropped report, which ends the ticket.
+  await h.remote(undefined, { status: 'canceled' })
+  expect(h.runtime.store.tickets.get(ticket.id)!.ended).toMatchObject({ outcome: 'dropped' })
   const request = feishu('40', '@bot 上次那个改动还要改一下', { root_id: undefined })
   h.runtime.receive(request); await h.runtime.idle()
   await h.route({ kind: 'attach', ticket_id: ticket.id, trigger_id: request.id })
   await h.runtime.idle()
   expect(h.runtime.store.tickets.get(ticket.id)!.ended).toBeUndefined()
+  // A canceled job is never continued: the resumed ticket opens a job that names the one it replaces.
+  expect(h.a2a.submits.at(-1)!.replacesJobRef).toEqual({ sourceId: ticket.id, jobId: job })
   expect(notices(h)).toEqual([])
 })
 
@@ -232,28 +253,14 @@ it('tells the main Session of a follow-up an earlier version queued for Eval, wh
   expect(notices(h)).toEqual([expect.objectContaining({ trigger_id: message.id, delivered_to: [expect.objectContaining({ ticket_id: ticket.id })] })])
 })
 
-it('sends a request on a thread a worker follows only for context to Eval, and marks the worker\'s copy as context', async () => {
-  h = await startRuntime()
-  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
-  await h.runTool(sessionId, 'orchestrator_thread_follow', { thread: `feishu:${CHAT}:om_9`, reason: 'The same page.' })
-  h.deliveries.mockClear()
-  const request = feishu('10', '@bot 把这里的按钮也改了', { root_id: 'om_9' })
-  h.runtime.receive(request)
-  await h.runtime.idle()
-  // It is nobody's follow-up: the main Session assesses it, and the worker reads it as context.
-  expect(h.candidates()).toEqual([request.id])
-  expect(notices(h)).toEqual([])
-  expect(h.runtime.store.triggers.disposition(request.id)).toMatchObject({ fanout: [ticket.id], context: [ticket.id] })
-  expect(h.relays(sessionId)).toEqual([expect.objectContaining({ trigger_id: request.id, context: true })])
-})
-
 it('shows a candidate\'s message as its workers would read it, with the message it answers', async () => {
   h = await startRuntime()
-  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const long = `另外，${'导出按钮的文案也需要改。'.repeat(60)}`
   const reply = followup('2', long, { parent_id: 'om_1' })
   h.runtime.receive(reply); await h.runtime.idle()
-  await h.runTool(sessionId, 'orchestrator_trigger_handback', { trigger_id: reply.id, reason: 'Another change.' })
+  // A person sends the delivered follow-up to Eval from the panel, where its candidate carries the message as they wrote it.
+  expect(await h.api('POST', `triggers/${encodeURIComponent(reply.id)}/requeue`)).toMatchObject({ status: 200, body: { queued: true } })
   await h.runtime.pump(); await h.runtime.idle()
   const card = h.relays(h.runtime.masterId).find(item => item.kind === 'candidate' && item.trigger_id === reply.id)!
   expect(card).toMatchObject({ from: 'ou_alice', text: long.slice(0, 600) + '…', chars: long.length, read: `trigger/${reply.id}`,
@@ -263,20 +270,18 @@ it('shows a candidate\'s message as its workers would read it, with the message 
 
 it('keeps a listed member\'s request on a ticket\'s thread to that ticket, so it is not done twice', async () => {
   h = await startRuntime()
-  const { ticket, sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下设置页保存按钮的文案'))
+  const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下设置页保存按钮的文案'))
   h.deliveries.mockClear()
   // The benchmark's case: an addressed request from a listed member on the ticket's own thread.
   const request = followup('2', '@bot [W1-a] 概览页的保存按钮也按同样方式改一下', { mentions: [{ id: 'ou_bot' }] })
+  await afterAssignmentStart()
   h.runtime.receive(request); await h.runtime.idle()
-  // The worker has it and decides; the main Session hears of it and cannot open a second ticket for it.
-  expect(h.relays(sessionId)).toEqual([expect.objectContaining({ trigger_id: request.id })])
+  // The ticket's remote job has it and decides; the main Session hears of it and cannot open a second ticket for it.
+  expect(h.a2a.continues.at(-1)!.input.prompt).toContain('概览页的保存按钮也按同样方式改一下')
   expect(notices(h)).toEqual([expect.objectContaining({ trigger_id: request.id,
     note: expect.stringContaining('orchestrator_route kind stop') })])
   await expect(h.route({ kind: 'accept', trigger_id: request.id, title: '概览页按钮',
     worktree_name: 'overview-button', acknowledgement: '收到。' })).rejects.toThrow(/its worker decides whether it belongs there/)
-  // The worker takes it as within its ticket and says so.
-  expect(await h.runTool(sessionId, 'orchestrator_ack', { trigger_id: request.id, text: '收到：概览页的保存按钮也一起改。' }))
-    .toMatchObject({ trigger_id: request.id })
   expect(h.runtime.store.tickets.list().map(item => item.id)).toEqual([ticket.id])
   expect(h.candidates()).toEqual([])
 })
@@ -294,10 +299,9 @@ it('leaves a follow-up to its ticket\'s worker after the main Session drops the 
   expect(h.runtime.store.tickets.list().map(item => item.id)).toEqual([ticket.id])
 })
 
-it('tells a worker it may hand back a message beyond its ticket or for another one, also when the message resumed it', async () => {
-  expect(inputMessage({ id: 'r', kind: 'resumed', triggerId: 't', at: '' })).toContain('hand it back with orchestrator_trigger_handback')
-  h = await startRuntime()
-  const { sessionId } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
-  expect((h.tools.get(sessionId)!.get('orchestrator_trigger_handback') as unknown as { description: string }).description)
-    .toContain('beyond this ticket or for another one')
+it('tells a resumed ticket\'s input what resuming it means', async () => {
+  const resumed = inputMessage({ id: 'r', kind: 'resumed', triggerId: 't', at: '' })!
+  expect(resumed).toContain('This ticket ended earlier')
+  expect(resumed).toContain('under the same mandate')
+  expect(resumed).toContain('hand it back with orchestrator_trigger_handback')
 })

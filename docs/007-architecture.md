@@ -15,7 +15,8 @@ flowchart TB
   engine -->|Policy| policy[Policy]
   engine -->|SourceScope| registry[SourceRegistry]
   engine -->|Assessor| assessor[MasterAssessor]
-  engine -->|Executor| executor[DshExecutor]
+  engine -->|Executor| executor[A2AExecutor]
+  executor -->|execution_submit, execution_continue, execution_get| gateway[a2a-gateway]
   assessor -->|decide| engine
   engine -->|Outbox| outbox[Outbox]
   executor -->|assignmentStarted, inputsDelivered, report| engine
@@ -89,7 +90,7 @@ Callers receive only their role's `Pick` of the Engine: `EngineForSources`, `Eng
 | Executor | `markUnrelated(ticketId, thread, reason)` | Drops only that Ticket's Subscription to an attached Thread it found unrelated, and hands back, with the reason, the follow-ups there that the Ticket decides |
 | Executor | `followForContext(ticketId, thread)` | Subscribes an open Ticket to a related Thread for context: its messages reach the Ticket but lend it no follow-up strength and do not resume it |
 | Executor | `handback(ticketId, triggerId, reason)` | Records that the Ticket hands back a Trigger that reached it, with the reason its candidate carries, and queues it for a fresh Eval once no other Ticket decides it, if this Ticket did; it answers whether it queued it. A Ticket hands back each Trigger once and keeps its Subscription |
-| Executor | `assignmentInterrupted(ticketId, assignmentId)` | An Assignment was running when the host stopped: one interrupted mid-work, or one that received an Input after its latest Report, starts again with a recovery note and the Inputs delivered to it that its Executor Session did not take, as a retry does; one that had reported since keeps its Session. The DshExecutor reports each at start (`resume`), oldest Ticket first, and queues again a launch that waits |
+| Executor | `assignmentInterrupted(ticketId, assignmentId)` | An Assignment was running when the host stopped: one interrupted mid-work, or one that received an Input after its latest Report, starts again with a recovery note and the Inputs delivered to it that its Executor Session did not take, as a retry does; one that had reported since keeps its Session. The A2AExecutor never interrupts a live remote job: at start (`resume`) it reads each running `a2a` job again with `execution_get` and queues again the launches that wait, oldest Ticket first |
 | Passes | `evaluateDue()` | Unless processing is paused: starts the Evals of the Threads whose queued Triggers wait, one per Thread with the Triggers queued meanwhile as one batch; queues the Triggers of an Eval past its deadline again, twice in a row, and records it `unavailable` the third time; and resumes the ended Tickets a person's message reached during a pause, if their Mandates still hold. An Eval whose candidate has not reached the main Session does not expire. While processing is paused, no Eval expires, and once it resumes each deadline moves later by the pause's length |
 | Settings | `policyChanged(from, to, effects)` | Tells each live Ticket the change bears on how (`policyEffects` in `src/policy.ts`: a rule it was accepted under changed or no longer applies, its requester may no longer start work, or proactive work is no longer accepted), and restarts the Evals in progress under the new version |
 
@@ -114,7 +115,7 @@ Runtime turns `ticket.ended`, `trigger.requeued` and `thread.unsubscribed` into 
 
 The core's codes, such as `timeout`, `policyChanged`, `routed` and `startedTicket`, are `REASONS`, with the English that agents read through `reasonText`; a gate or a Source scope gives its own, such as `not_a_member`; and `said` carries words an assessor or a person wrote. The panel words each code by `reason.<code>`, and a Trigger a Source filtered records the Source's code the same way.
 
-A Ticket keeps each fact once. It is open while it has no `ended`, which records when, by whom, why and with what outcome it ended; what it last said is its latest Assignment Report (`latestReport`); and its Executor Session is named after it (`workerSessionId` in `src/executor/dsh.ts`).
+A Ticket keeps each fact once. It is open while it has no `ended`, which records when, by whom, why and with what outcome it ended; what it last said is its latest Assignment Report (`latestReport`); and the Executor Session history names it (`workerSessionId` in `src/executor/messages.ts`, display only since the A2A cutover).
 
 Its fields are typed: `origin`, the admissible Trigger that gave its Eval's batch its strength and the batch itself (`triggerId`, `triggerIds`); `execution`, what the Executor chose (`name`, `directory` and `assignment`); `delivery`, the last failed Input delivery (`error`, `at`), until a delivery succeeds, a new Assignment starts or the Ticket ends; and `follows`, the Threads a Source made it follow, each `{thread, own, closed?}`: `own` when the Ticket opened it, and `closed` with `at` and `outcome` once it closed. Tickets alone writes `follows`; the GitHub Source reads its pull requests with `pullsOf` and `pullOf` (`src/sources/github-pull.ts`).
 
@@ -172,8 +173,8 @@ Failures retry with exponential backoff. Throwing `Later` defers work without co
 | Kind | Handler | Does | At once | Retry |
 | --- | --- | --- | --- | --- |
 | `assessment` | MasterAssessor | Steers an Eval's candidate card into the main Session's turn, then tells the Engine it was delivered, which starts the Eval's deadline | 4, none while paused | 2 s doubling to 60 s |
-| `launch` | DshExecutor | Launches a pending Assignment: prepare command, Executor Session, assignment message | The free worker slots, none while paused | A passing failure of the model provider or the network runs again after 5 s doubling to 300 s, three times; any other failure, and a failed prepare command, fails its Ticket. One held by a pause or by full worker slots tries again after 5 s |
-| `delivery` | DshExecutor | Hands a Ticket's waiting Inputs to its running Assignment, in order | 4, none while paused | 2 s doubling to 60 s; one that waits for a worker slot tries again after 2 s |
+| `a2a-launch` | A2AExecutor | Submits a remote job for a pending Assignment, or continues the one before it, with the Ticket's request and an inferred Mandate's limits | 4, none while paused | 5 s doubling to 300 s; an error the launch cannot recover from becomes a `failed` Report on the Ticket instead of a retry |
+| `a2a-delivery` | A2AExecutor | Continues the running remote job with a Ticket's waiting Inputs, in order | 4, none while paused | 2 s doubling to 60 s |
 | `relay` | Sessions | Steers a worker's report or question, or a person's follow-up, into the main Session's turn | 1, in queue order | 2 s doubling to 60 s |
 | `notice` | Sessions | Injects a notice into the main Session without waking it | 1, in queue order | 2 s doubling to 60 s |
 | `reply` | Outbox | Sends a message for a Channel through its Source, after the earlier messages of its Ticket to its conversation that have not failed three times; withdrawing the message cancels it | 1, none while paused | 5 s doubling to 300 s; one whose Source is off, or behind an earlier message, tries again after 5 s |
@@ -194,21 +195,17 @@ Plugins receive `SourceHost`: the registry and `context(kind)`. The kind itself 
 
 That context supplies deployment and commands, setup readiness (`ready`, `configured`, `problem`), configuration, `receive`, `atomic`, and typed `state`. It also exposes Thread reads and metadata writes, Ticket reads and binding/closure commands, Trigger reads, `notify` through Outbox, and `report` for declared health entries.
 
-### DshExecutor
-
-`DshExecutor` (`src/executor/dsh.ts`) provides one Session and directory per Ticket. `start` and `deliver` enqueue `launch` and `delivery` effects. `stop` cancels the turn through `Store.afterCommit`, so a rolled-back end does not stop the worker.
-
-`prepare(ticket, outcome)` supplies the Engine's `prepareTicket` hook: short name, directory and `ticketExecution` assignment text. `workerSessionId(ticket.id)` derives the Session id.
-
-`WorkerSlots` reserves capacity before a launch or a delivery that wakes an idle worker. A human message can use one slot beyond `maxWorkers`, and wakes have priority over launches. `activeCount` supplies panel load.
-
-Transient provider and network failures get three retries. Launches use effect backoff; failed turns receive continuation messages after 15, 30 and 60 seconds. `inputMessage` renders each Input from current Ticket state, and `mandateInstructions` adds the matched-rule limits for inferred work.
-
-`install` subscribes to Session events; `dispose` unsubscribes. A turn end normally reports waiting, except after readiness or while human action is required. Errors report failed. At startup, `resume` reports interrupted Assignments through `assignmentInterrupted` and requeues pending launches that do not wait for a person, oldest Ticket first.
-
 ### A2AExecutor
 
-`A2AExecutor` (`src/executor/a2a.ts`) runs team delegations on the loopback gateway. `delegationOf` resolves the mandate's delegation spec with the delegator's `acpRoleId`: a plain role id is the default `roleId`, while any trimmed value containing `:` names a gateway `targetId`, so it becomes the target and never leaks into `roleId`. An explicit `target_id` or `role_id` on the delegation wins. `superagent_delegate` applies the same rule when it creates the mandate, so tool output and executor resolution agree.
+`A2AExecutor` (`src/executor/a2a.ts`) is the only Executor. Every new Assignment runs as a remote A2A job on the loopback gateway, whether a specialist delegated a team task or an Eval accepted an external request: a new Assignment is frozen onto it by `Engine.assignmentExecutor` (`executor: 'a2a'`) before its launch is queued. `start` enqueues `a2a-launch`, `deliver` enqueues `a2a-delivery`, and `stop` cancels the remote job through `Store.afterCommit`, so a rolled-back end does not cancel it.
+
+A launch submits a job (`execution_submit`) or continues the previous open one (`execution_continue`), as `jobBoundary` decides. Its prompt is the Ticket's waiting Inputs rendered by the Runtime (`formatInput`: the trigger's full text, source link, routing note, and the message it replies to), otherwise the origin Trigger, otherwise the assignment text or title; an `inferred` Mandate appends `mandateInstructions`, so its rule scope travels with the work. `input.cwd` is the first absolute path among the delegation's `cwd`, the Ticket directory, the delegating specialist's project directory and the Runtime's default directory, so a GitHub `owner/repo` slug is never sent as a directory. A fixed-role target receives neither `cwd` nor `roleId`.
+
+`delegationOf` resolves the mandate's delegation spec with the delegator's `acpRoleId`: a plain role id is the default `roleId`, while any trimmed value containing `:` names a gateway `targetId`, so it becomes the target and never leaks into `roleId`. An explicit `target_id` or `role_id` on the delegation wins. `superagent_delegate` applies the same rule when it creates the mandate, so tool output and executor resolution agree.
+
+The gateway is the only source of state. `execution_get` snapshots become Reports through `mapExecutionToReport`: `queued` and `running` stay quiet, a `completed` job with an accepted frozen result is `ready`, `waiting_for_user` with a question is `waiting`, a dual-key proposal or an escalation is `blocked`, `failed` is `failed` and `canceled` is `dropped`. The `delegationMirror` is written before any later await, so `session_id` is durable as soon as the gateway returns it. A Ticket whose delegation names no target and whose Runtime has no `DSH_A2A_TARGET_ID` fails with a Report naming both, and never falls back to a local run.
+
+A Report of a Ticket that is not a team delegation is steered to the main Session, which is what a person talks to, so a question, a result or a failure still reaches them; a team Ticket reports inside its team instead, which wakes the delegating specialist. `activeCount` counts open Tickets with a running A2A Assignment for the panel's load. `resume` reads each running `a2a` job again with `execution_get` and relaunches pending ones, never interrupting them; a historical Assignment pinned to the retired local executor is left untouched, so its Ticket stays readable as history.
 
 ### MasterAssessor
 
@@ -238,11 +235,11 @@ A resident superagent reads no local `work`, subscription or reply instructions:
 
 ### Sessions
 
-`Sessions` (`src/app/sessions.ts`) manages DeepSeek Harness Sessions for both roles. `ensure` creates a Session with its role's model. `install` follows agent events and registers prompts, skills and tools for managed Sessions.
+`Sessions` (`src/app/sessions.ts`) manages the three DeepSeek Harness Session roles the plugin owns: the orchestrator (Bob), each resident specialist, and each specialist's companion. `ensure` creates a Session with its role's model. `install` follows agent events and registers prompts, skills and tools for managed Sessions.
 
 `prompt` delivers once per request id. `relay` and `notify` enqueue main-Session messages handled by the `relay` and `notice` effects. `src/app/notices.ts` defines their content; `delivery` checks whether a message arrived.
 
-Each model request binds the Session to the current prompt revision. The revisions it used are stored durably: `promptVersion` identifies the active one and `mayRead` restricts which versions a worker can inspect. Registrations are tracked in one map per agent. A companion Session reads `runtime/companion` from that same current version at each request, so an override applies on the next turn. Only workers get a runtime skill scope: a resident superagent has no `skill` tool, and Bob has no execution tools. `personaOf` adds the superagent's name, role, capabilities, skills, repository, Feishu CLI, project directory and default ACP execution target/role to its composed prompt; it does not repeat the removed-tool warning from `prompts/superagent.md`.
+Each model request binds the Session to the current prompt revision. The revisions it used are stored durably: `promptVersion` identifies the active one and `mayRead` restricts which versions a worker can inspect. Registrations are tracked in one map per agent. A companion Session reads `runtime/companion` from that same current version at each request, so an override applies on the next turn. No Session binds a runtime skill scope any more: with no local Executor Sessions there is nobody to load those skills. A Session of the profile that is none of the three is left exactly as it is. `personaOf` adds the superagent's name, role, capabilities, skills, repository, Feishu CLI, project directory and default ACP execution target/role to its composed prompt; it does not repeat the removed-tool warning from `prompts/superagent.md`.
 
 `status` and `promptVersion` serve prompt pages. Saves go through `Prompts.save` and notify the main Session. `modelRetry` exposes model-budget retry state.
 
@@ -252,7 +249,7 @@ Each model request binds the Session to the current prompt revision. The revisio
 | --- | --- |
 | `src/app/runtime.ts` | The composition root: builds the parts with the interfaces they use, registers the routes and the Source host, and starts and stops dsh-superagent |
 | `src/app/notices.ts` | Domain events and worker reports into notices and relays for the main Session |
-| `src/app/tools/main.ts`, `src/app/tools/executor.ts` | Tool arguments of the main Session and the Executor Sessions into calls of the core classes, and their results into cards |
+| `src/app/tools/main.ts` | Tool arguments of the main Session into calls of the core classes, and their results into cards |
 | `src/app/http.ts`, `src/app/views/`, `src/app/api.ts` | HTTP requests into calls, and Store reads into the panel's views; `api.ts` types every route for the panel |
 | `src/app/resources.ts`, `src/app/links.ts`, `src/app/cards.ts` | Resource names into reads, source messages into links, records into compact cards for models |
 | `src/sources/github*.ts`, `src/sources/feishu*.ts`, `src/sources/poll.ts` | GitHub and Feishu payloads into Triggers and Thread facts, and messages into CLI calls |
@@ -260,7 +257,7 @@ Each model request binds the Session to the current prompt revision. The revisio
 
 ## Dependency rules
 
-- **Explicit, narrow dependencies.** Each class receives an interface that names what it uses, mostly as `Pick` types of other classes: `ExecutorHost`, `AssessorHost`, `SessionsHost`, `SettingsHost`, `SetupHost`, `PassesHost` and `OutboxHost` for the core classes, and `HttpHost`, `MainToolsHost`, `ExecutorToolsHost`, `ResourceHost`, `LinkHost` and `SourceContextDeps` for the glue, with the Engine as the `Pick` of the role that calls it. The Runtime passes itself only behind such an interface. A Source plugin injects the `orchestrator` service, which its type names as a `SourceHost`: the registry and `context(kind)`; its kind's code sees only its `SourceContext`.
+- **Explicit, narrow dependencies.** Each class receives an interface that names what it uses, mostly as `Pick` types of other classes: `ExecutorHost`, `AssessorHost`, `SessionsHost`, `SettingsHost`, `SetupHost`, `PassesHost` and `OutboxHost` for the core classes, and `HttpHost`, `MainToolsHost`, `ResourceHost`, `LinkHost` and `SourceContextDeps` for the glue, with the Engine as the `Pick` of the role that calls it. The Runtime passes itself only behind such an interface. A Source plugin injects the `orchestrator` service, which its type names as a `SourceHost`: the registry and `context(kind)`; its kind's code sees only its `SourceContext`.
 - **What may import what.** `src/core` imports nothing outside itself apart from Node's hashing, and does no I/O. `src/sources` imports nothing from `src/app`. The panel imports only types from the host side, and the plain values of `src/admission.ts`, `src/limits.ts`, `src/setup.ts`, `src/navigation.ts`, `src/sources/host.ts`, `src/core/errors.ts`, `src/core/reasons.ts` and the filter lists of `src/app/api.ts`.
 - **One writer per state.** Each kind of state has one writer, and the others read it or ask that writer.
 
@@ -272,7 +269,7 @@ Each model request binds the Session to the current prompt revision. The revisio
   | Prompt versions | Prompts |
   | Effect rows | Effects |
   | Outbox receipts | The Outbox: the Engine's messages and Sources' `notify` go through its `send`, and its `reply` effects mark them |
-  | A health entry | The part that claimed it on the `HealthBoard` (`src/infra/health.ts`), which refuses a second claim: `runtime` the Runtime, which Passes report through, `evals` the Runtime after each pass, `models` Sessions, each effect kind Effects, `worker` the DshExecutor, a Source kind's entries the SourceRegistry for that kind's Source, `sync:<id>` Settings |
+  | A health entry | The part that claimed it on the `HealthBoard` (`src/infra/health.ts`), which refuses a second claim: `runtime` the Runtime, which Passes report through, `evals` the Runtime after each pass, `models` Sessions, each effect kind Effects, a Source kind's entries the SourceRegistry for that kind's Source, `sync:<id>` Settings |
 
   A Source changes a Ticket only through `SourceContext.tickets.bindThread` and `threadClosed`, which call the Engine.
 - **Requests and facts.** A method that asks for something is named by an imperative verb and its object, such as `stopTicket` or `bindThread`, and may be refused; a method that records what an adapter did is named in the past tense, such as `assignmentStarted` or `deliveryFailed`. Each host receives the Engine as the role type it needs.
@@ -339,7 +336,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, `promptParts`, the order of a role's prompt sections, and `companionSection`, the current `{who}` companion template |
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
-| `src/app/sessions.ts` | Sessions: role prompts, persona attributes, tool guards and the worker-only skill scope |
+| `src/app/sessions.ts` | Sessions: role prompts, persona attributes and tool guards for the orchestrator, specialist and companion Sessions |
 | `src/app/missing-tool-recovery.ts` | `MissingToolRecovery`: bounded corrections (at most two consecutive) when a gateway replaces a missing tool call with its plain-text stop |
 | `src/app/companion.ts` | Companion session ids, the built-in `{who}` companion prompt template, and the standing norms Session for a specialist that set `companionRoleId`; it is not a superagent and it is not in all-hands |
 | `src/app/delivery.ts` | `AgentDelivery`: delivers a message to a DeepSeek Harness agent once per request id, also across a restored Session |
@@ -353,7 +350,6 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/resources.ts` | `RESOURCES` and `readResource`: what `orchestrator_read` reads, for each role |
 | `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
 | `src/app/tools/main.ts` | The main Session's tools: read-only intake target validation before a Decision, a direct team and handoff written only for a new accept, and a routing target restricted to accepts |
-| `src/app/tools/executor.ts` | An Executor Session's tools |
 | `src/app/tools/superagent.ts` | The lead's and a specialist's team tools: propose, dispatch, close, read, report, talk and delegate, with prefixed `acpRoleId` routed to a gateway target |
 | `src/app/tools/coach.ts` | The four Coach tools, structured delivery review records written on approve, send-back and stop, the queued companion note, read-only target discovery (`superagent_targets`), and exemplar capture/inspection (`superagent_exemplar_capture`, `superagent_exemplars`), with the loopback gateway port |
 | `src/app/tools/gateway-manifest.ts` | The L0 manifest contract: load `a2a-gateway`, check method parameters before `/invoke`, and check a typed return value after a success |
@@ -368,10 +364,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/views/settings.ts` | The settings page's view: each block with its revision, each Source's settings with its kind's form, and the execution environment |
 | `src/app/views/overview.ts` | The overview: Tickets that need a person, problems, the last day's flow and the Executor's load |
 | `src/app/views/teams.ts` | The team list and a team's detail: its summary, tasks and messages |
-| `src/executor/dsh.ts` | The DshExecutor, `WorkerSlots`, `ticketExecution`, `inputMessage` and `mandateInstructions` |
-| `src/executor/a2a.ts` | The A2A executor: the loopback gateway client, the job boundary, the L2 to L1 report mapping, review verdicts preserved on unchanged results, prefixed `acpRoleId` delegation resolution, launch, delivery, cancel and resume reconciliation |
-| `src/executor/composite.ts` | Routes a ticket to DSH or A2A and freezes that choice on the assignment |
-| `src/executor/background.ts` | A worker's background work in DeepSeek Harness, the shell jobs its Session owns (`ctx.jobs`) and its subagents (`ctx.subagents`): `runningJobs`, `untilQuiet`, `killJobs`, `collectJobs`, `stopSubagents`, `stopBackground`, `until`, and `cancelled`, the workers whose turn a stop of their subagents cancelled |
+| `src/executor/a2a.ts` | The only Executor: the loopback gateway client, the job boundary, the L2 to L1 report mapping, review verdicts preserved on unchanged results, prefixed `acpRoleId` delegation resolution, the launch prompt with the full Trigger and an inferred Mandate's limits, the absolute-directory fallback, fail-closed target selection, delivery, cancel and resume reconciliation |
+| `src/executor/messages.ts` | The message helpers the views and the Executor share: `workerSessionId` (display only), `workerParentSessionId`, `sourceTrigger`, `triggerMessage`, `batchLine`, `batchOf`, `inputResource`, `inputMessage` and `mandateInstructions` |
+| `src/executor/superagent.ts` | The superagent runner: one Session per specialist, `superagentTaskMessage`, `inboxMessage`, `INBOX_DEBOUNCE_MS`, `superagentSessionId`, `superagentOfSession`, and its launches, deliveries and inbox wake-ups |
 | `src/infra/commands.ts` | `Commands`, the CLI transport: `run`; `api` and `pages`, limited to the configured repository and validated; `lark` as the bot; `git`. `CliError` carries the code a command's output reports, such as a GitHub HTTP status, and a command that prints nothing fails with how it ended, never with its arguments; `validItems` skips and counts the malformed items of a list |
 | `src/infra/environment.ts` | The agent's process environment: command shims, the git configuration and credential helper, `runAsWorker`, and the checks of the environment and of a Ticket's directory |
 | `src/infra/paths.ts` | The package's root, where packaged files are |
@@ -431,7 +426,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | --- | --- |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
 | `tests/team.spec.ts` | The team of superagents: registering identities and teams, the dispatch state machine, dependency ordering and cycles, routing messages to running turns, closing a round, and delegating to a worker |
-| `tests/a2a-executor.spec.ts` | A2A job boundaries, the L2 to L1 mapping, session write-back, resume reconciliation, composite routing, prefixed `acpRoleId` resolution and team-report idempotency |
+| `tests/a2a-executor.spec.ts` | A2A job boundaries, the L2 to L1 mapping, session write-back, executor pinning, prompt rendering with `formatInput` and an inferred Mandate, the absolute-directory fallback, fail-closed target selection, resume reconciliation, prefixed `acpRoleId` resolution and team-report idempotency |
+| `tests/a2a-only.spec.ts` | The A2A cutover: every new Ticket runs as an A2A job with `executor: 'a2a'` pinned, an external Eval Ticket carries its full Trigger, source link and inferred limits without ever sending a repository slug as `cwd`, a missing target fails closed, and a historical local-executor Ticket still renders read-only |
 | `tests/mcp.spec.ts` | The MCP bridge: the management API client and the stdio JSON-RPC server |
 | `tests/stage.spec.ts` | The Ticket stages, row by row |
 | `tests/policy.spec.ts` | Source scope, the gate, the admission table, Mandate revalidation, the Policy version, settings migrations and assessment outcomes |
@@ -441,26 +437,24 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/feishu-read.spec.ts`, `tests/github-read.spec.ts` | Feishu and GitHub reads |
 | `tests/admission-context.spec.ts`, `tests/feishu-image.spec.ts` | The Thread window of assessments, and Feishu image reads |
 | `tests/assessment.spec.ts` | What the MasterAssessor keeps per Eval, and when it lets go |
-| `tests/background.spec.ts` | Waiting for a worker's shell jobs and subagents: an end that woke it, and a host that stops |
 | `tests/bundle-patch.spec.ts` | The bundle's patch, read as DeepSeek Harness reads it, and the agent preset of Executor Sessions it defines |
 | `tests/effects.spec.ts` | The effect queue: coalescing, limits, retries with backoff, health and shutdown |
 | `tests/passes.spec.ts` | Passes: one at a time, the ones asked for during a pass run as one after it, and the runtime health a failed pass reports |
 | `tests/outbox.spec.ts` | The Outbox on a running Runtime: messages wait while processing is paused or their Source is not installed |
 | `tests/cache.spec.ts` | `TextCache` |
 | `tests/queue.spec.ts` | The Runtime's work through the effect queue, and what earlier versions stored |
-| `tests/followups.spec.ts` | A person's follow-up on a Ticket's Thread: its notice to the main Session, the tools that act on it, what a burst costs; a worker's hand-back and context follow, and the main Session's note |
+| `tests/followups.spec.ts` | A person's follow-up on a Ticket's Thread: its notice to the main Session, the tools that act on it, what a burst costs, the continue it sends to the running A2A job, and the main Session's note |
 | `tests/health.spec.ts` | One health entry per part, each cleared by its own next success |
 | `tests/delivery.spec.ts` | `AgentDelivery` |
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
-| `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host, through tools and HTTP |
-| `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for each role, and the shapes and checks of the other main Session tools |
-| `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, Tickets that change during deliveries and launches |
+| `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host and in-memory A2A gateway, through tools and HTTP |
+| `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for the main Session, and the shapes and checks of the other main Session tools |
+| `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, a pause that holds an A2A launch or delivery, an effect retried after a transient gateway failure, a cancel that waits for the ending transaction, and the message each kind of Input renders |
 | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |
 | `tests/coach.spec.ts` | Coach tools: dual-key refusal, L2-before-L1 review, sending a ticket back, stop, escalate, the delegated-ticket tool guard, and direct delegation with prefixed `acpRoleId` |
 | `tests/gateway-manifest.spec.ts` | Coach gateway manifest: the eight live methods, a renamed method or parameter refused before `/invoke`, manifest fallback, and typed return values |
-| `tests/companion.spec.ts` | Companion session ids, the norms prompt and its hot override, superagent persona attributes and the worker-only skill scope, and that the companion is not a superagent or an all-hands member |
-| `tests/memory-tools.spec.ts` | The cross-store memory search tools: Bob and a specialist may call them, a specialist's inherited allow-list is exactly those two, and a worker keeps neither |
-| `tests/worker-native-subagent.spec.ts` | New local workers as native DSH subagents: header lineage, no orphan workspace, parent catalog v0 event and its idempotency, a missing parent, and the unchanged other roles |
+| `tests/companion.spec.ts` | Companion session ids, the norms prompt and its hot override, superagent persona attributes, and that the companion is not a superagent or an all-hands member |
+| `tests/memory-tools.spec.ts` | The cross-store memory search tools: Bob and a specialist may call them, and a specialist's inherited allow-list is exactly those two |
 | `tests/missing-tool-recovery.spec.ts` | A missing-tool stop queues at most two corrections for master, superagent, and companion Sessions, and does not loop; the composed superagent prompt carries the warning once |
 | `tests/panel-roster.spec.tsx` | The sidebar tree: companion and worker rows, archive and unarchive, title tooltips and the initial-load skeleton |
 | `tests/group-chat.spec.tsx` | The dedicated Group Chat workspace: localized composer hint and active send state |

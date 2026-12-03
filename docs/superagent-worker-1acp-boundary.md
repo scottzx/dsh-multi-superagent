@@ -64,7 +64,7 @@ flowchart TD
 1. **非代码角色库必须带独立 `.git` 锚点**（1ACP `worktree-projection.ts:4-6,84`）：DSH 仅从最近 `.git` 祖先热加载技能与规则，裸目录会向上爬穿被拒。推荐建用户级独立 git 仓 **`~/.1agents/library/`**（内部沿用标准 `.1agents/roles/<roleId>/`），加入网关 `projectDiscovery.explicitRoots`；运行时参照现有 `ppt-beautifier` 绑定受控固定 `cwd`（如 `~/.local/share/1agents/roles/<roleId>/workspace`）+ `loadRole: true` + `sandbox`。
 2. **`execution_target_list` 为选模板主数据源**（`execution_project_scan/list` 仅返回未登记草案，不可直接 `execution_submit`）。1ACP 侧需在 Phase 1 给 `ExecutionTarget`（`targets.ts:45-55`）补充轻量的 `tags?` / `domain?`（或 `metadata?`）并在 `describe()` 透出绑定角色的 `lifecycle`（`trial`/`formal`）。
 3. **Manifest `returns` 补齐**：实测 `:36814/manifest` 中 `execution_target_list/get/probe` 与 `execution_project_scan/list` 目前 `hasReturns: false`，1ACP 需先在 `method-returns.ts` 补齐，便于 `dsh-superagent` 做 fail-closed 契约校验。
-4. **`dsh-superagent` 固定角色 `cwd` 处理**（`src/executor/a2a.ts:622-640`）：非代码 Superagent（`directory: undefined`）天然不传 `input.cwd`；但若**绑了仓库的 Superagent** 调用 1ACP **固定角色**（不接受 `cwd` 覆盖），Phase 1 需按 target 类型跳过自动继承 `input.cwd`。
+4. **`dsh-superagent` 固定角色 `cwd` 处理**（`src/executor/a2a.ts` 的 `directoryOf`）：非代码 Superagent（`directory: undefined`）天然不传 `input.cwd`；但若**绑了仓库的 Superagent** 调用 1ACP **固定角色**（不接受 `cwd` 覆盖），Phase 1 需按 target 类型跳过自动继承 `input.cwd`。
 
 ---
 
@@ -72,7 +72,7 @@ flowchart TD
 
 | 维度 | `2c6a48ea` 当时设计 | 现状 / 本版定稿 |
 |---|---|---|
-| Worker 执行层 | `CompositeExecutor` + `A2AExecutor` + Coach 工具 + `trial/formal` | **已落地**（Stage 1–3 PR 1–8，`:3082` 共驻已跑通） |
+| Worker 执行层 | `A2AExecutor`（唯一执行器，本地 `DshExecutor` 已退场）+ Coach 工具 + `trial/formal` | **已落地**（Stage 1–3 PR 1–8 已在 `:3082` 共驻跑通；PR 19 完成 A2A-only 切换） |
 | 持久化记忆 | 当时缺具体机制 | **`main @ 4d077bf / 42285fa` 已内置 per-specialist `tdai-memory`** |
 | 组织粒度 | 项目群 / 主理 / 子智能体（按项目/仓库） | **调整**：Superagent **按业务线划分**（含非代码业务线；`directory` 已可选） |
 | 探索归口 | 允许拉子智能体直接探索 | **收紧**：所有探索一律经 Superagent `delegate` 落账 |

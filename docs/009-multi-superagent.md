@@ -195,7 +195,7 @@ within its task. New admission stays with the lead.
 | Port | `src/core/ports.ts` | `SuperagentRunner`: start, deliver and stop a superagent turn; the team repositories |
 | Engine part | `src/core/team.ts` | `Teams`: superagent and team records, message routing, the dispatch state machine, the all-hands group, closing |
 | Engine | `src/core/engine.ts` | The Teams part, the lead and specialist role interfaces, delegation to a Ticket |
-| Runner | `src/executor/dsh.ts` | `DshExecutor` implements `SuperagentRunner`: one superagent Session and its turns, launched in the superagent's own role directory |
+| Runner | `src/executor/superagent.ts` | `SuperagentRunnerImpl` implements `SuperagentRunner`: one superagent Session and its turns, launched in the superagent's own role directory |
 | Sessions | `src/app/sessions.ts` | The `superagent` role, its preset, its prompt and tools |
 | Runtime | `src/app/runtime.ts` | Registers the main Session's lead identity and the all-hands group at startup |
 | Lead tools | `src/app/tools/main.ts` (and `src/app/tools/superagent.ts`) | `lead_team_create_superagent` (including its `directory`, `persona` and `skills`), `lead_team_list_superagents`, `lead_team_update_superagent`, `lead_team_create`, `lead_team_propose`, `lead_team_dispatch`, `lead_team_message`, `lead_team_close`, `lead_team_read`, `lead_team_wait` |
@@ -208,7 +208,7 @@ within its task. New admission stays with the lead.
 
 - **One writer per state.** Superagents, teams, messages and tasks are written by `Teams`; the
   `SuperagentRunner` only reports facts back (a turn started, inputs delivered, a turn ended, a failure),
-  exactly as `DshExecutor` does for tickets.
+  exactly as `A2AExecutor` does for tickets.
 - **Explicit, narrow dependencies.** `Teams` depends on the repositories, the Policy, the runner port and
   `Tickets` (for delegation). It imports nothing from `src/app`.
 - **Team talk is not a Source.** A team's messages never become Triggers, and a team never enters Eval.
@@ -257,7 +257,7 @@ team, and it speaks through the panel. It is never a group's lead: the lead is t
 | Part | Module | Does |
 | --- | --- | --- |
 | Inbox and batch | `src/core/team.ts` | `sendMessage` records mentions into inboxes, `takeBatch` assembles them, `deliverBatch` advances the cursors, `hop` runs the chain limit, `pause` and `resume` |
-| Wake-up | `src/executor/dsh.ts` | The `superagent-inbox` effect: one per superagent, debounced, held while the superagent is busy, re-armed when it goes idle. A mention of the lead is queued into the main Session, which already has the lead's tools |
+| Wake-up | `src/executor/superagent.ts` | The `superagent-inbox` effect: one per superagent, debounced, held while the superagent is busy, re-armed when it goes idle. A mention of the lead is queued into the main Session, which already has the lead's tools |
 | Storage | `src/app/store.ts` | `team_inbox` and `team_cursor`, schema 13 |
 | Panel routes | `src/app/http.ts` | Speaking as the person in any conversation, pulling messages after a point, pausing and resuming |
 | Chat | `src/client/chat.tsx` | Bubbles and cards, the mention picker, each superagent's status, and the composer |
@@ -298,7 +298,7 @@ The `multi-superagent` fork delivers the design above as a **runnable skeleton**
   separate from the project directory it is responsible for), with unit tests over in-memory repositories;
 - the standing all-hands group: every bot belongs to it, so the lead dispatches to any of them without
   building a group first;
-- the `SuperagentRunner` port and its `DshExecutor` implementation, with superagent Sessions;
+- the `SuperagentRunner` port and its `SuperagentRunnerImpl` implementation, with superagent Sessions;
 - the lead and specialist tools, including `lead_team_wait`, and the `superagent` prompt role, which names the superagent and injects its persona;
 - the team tables, the inbox and cursors of schema 13;
 - the Web panel's Team tab: the list of team conversations, one team's tasks and messages, and closing a

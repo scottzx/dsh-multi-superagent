@@ -1,6 +1,6 @@
 /**
  * In-memory DSH host fixture (as in tests/runtime.spec.ts) running a configured Runtime with GitHub and Feishu sources,
- * allowed member Alice (`ou_alice`), listened chat `oc_team`, and `auto` eval mode. Stop it with `stop()`.
+ * allowed member Alice (`ou_alice`), listened chat `oc_team`, an in-memory A2A gateway, and `auto` eval mode. Stop it with `stop()`.
  */
 import { Context } from '@deepseek-ai/cordis'
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
@@ -16,6 +16,8 @@ import { githubKind } from '../../src/sources/github.ts'
 import { Commands } from '../../src/infra/commands.ts'
 import { credentialHelper, workerGitConfig } from '../../src/infra/environment.ts'
 import type { Trigger } from '../../src/core/index.ts'
+import type { ExecutionCancelRequest, ExecutionContinueRequest, ExecutionGetRequest, ExecutionSnapshot, ExecutionSubmitRequest, A2AGatewayClient, GatewayRun } from '../../src/executor/a2a.ts'
+import type { ExecutionStatus, ReviewStatus } from '@1agents/dreammate-network'
 import { testMachine } from './deployment.ts'
 import { workingDirectoryFake } from './working-directory.ts'
 
@@ -132,8 +134,129 @@ export function subagentRuntime(agents: Map<string, FakeAgent>) {
   return { service, settle, spawn, live: (id: string) => !!children.get(id)?.live }
 }
 
-/** @param seed - writes to the database before the Runtime opens it, such as records an earlier version stored. */
-export async function startRuntime(seed?: (store: Store) => void) {
+/** One remote job as the A2A executor sees it: what it submitted, and the snapshot the gateway reports now. */
+export interface FakeA2AJob {
+  jobId: string
+  targetId: string
+  originSessionId: string
+  title?: string
+  /** The prompt of the submit, then of each continue, newest last. */
+  prompts: string[]
+  cwd?: string
+  roleId?: string
+  lifecycleMode?: string
+  caseId?: string
+  replacesJobId?: string
+  status: ExecutionStatus
+  reviewStatus?: ReviewStatus
+  revision?: string
+  digest?: string
+  summary?: string
+  question?: string
+}
+
+/**
+ * The a2a-gateway in memory: `execution_submit` records a job and returns it queued, `execution_continue` appends a prompt,
+ * `execution_get` reports the job's current snapshot, and `execution_cancel` cancels it. A test drives a job with `finish`,
+ * `fail`, `canceled`, `ask` or `update`, then lets the executor read it with the fixture's `remote`/`complete`.
+ */
+export function fakeA2AGateway(options: { fixedRole?: boolean } = {}) {
+  const jobs = new Map<string, FakeA2AJob>()
+  const submits: ExecutionSubmitRequest[] = []
+  const continues: ExecutionContinueRequest[] = []
+  const cancels: ExecutionCancelRequest[] = []
+  const gets: ExecutionGetRequest[] = []
+  let created = 0
+  const snapshotOf = (job: FakeA2AJob): ExecutionSnapshot => ({
+    status: job.status,
+    ...job.reviewStatus ? { review_status: job.reviewStatus } : {},
+    ...job.revision ? { result_revision: job.revision } : {},
+    ...job.digest ? { result_digest: job.digest } : {},
+    ...job.summary ? { summary: job.summary } : {},
+    ...job.question ? { requires_user_action: job.question } : {},
+  })
+  const runOf = (job: FakeA2AJob): GatewayRun => ({
+    jobId: job.jobId,
+    attemptId: `attempt-${job.jobId}`,
+    sessionId: `remote-${job.jobId}`,
+    submissionUnknown: false,
+    delegationMirror: {
+      job_id: job.jobId, updated_at: new Date().toISOString(), target_id: job.targetId, status: job.status,
+      ...job.roleId ? { role_id: job.roleId } : {},
+      ...job.reviewStatus ? { review_status: job.reviewStatus } : {},
+      ...job.revision ? { result_revision: job.revision } : {},
+      ...job.digest ? { result_digest: job.digest } : {},
+    },
+    snapshot: snapshotOf(job),
+  })
+  const client: A2AGatewayClient = {
+    async execution_submit(request) {
+      submits.push(request)
+      const job: FakeA2AJob = { jobId: `job-${++created}`, targetId: request.targetId, originSessionId: request.originSessionId,
+        ...request.title ? { title: request.title } : {},
+        prompts: [request.input.prompt], ...request.input.cwd ? { cwd: request.input.cwd } : {}, ...request.input.roleId ? { roleId: request.input.roleId } : {},
+        ...request.input.lifecycleMode ? { lifecycleMode: request.input.lifecycleMode } : {}, ...request.caseId ? { caseId: request.caseId } : {},
+        ...request.replacesJobRef ? { replacesJobId: request.replacesJobRef.jobId } : {}, status: 'queued' }
+      jobs.set(job.jobId, job)
+      return runOf(job)
+    },
+    async execution_continue(request) {
+      continues.push(request)
+      const job = jobs.get(request.jobId)
+      if (!job) throw new Error(`unknown job ${request.jobId}`)
+      job.prompts.push(request.input.prompt)
+      return runOf(job)
+    },
+    async execution_get(request) {
+      gets.push(request)
+      const job = jobs.get(request.jobId)
+      if (!job) throw new Error(`unknown job ${request.jobId}`)
+      return runOf(job)
+    },
+    async execution_cancel(request) {
+      cancels.push(request)
+      const job = jobs.get(request.jobId)
+      if (job) job.status = 'canceled'
+    },
+    async execution_target_get() { return options.fixedRole ? { kind: 'resident_agent', targetId: 'test:a2a-target' } : { kind: 'general' } },
+  }
+  /** The newest submitted job. */
+  const latest = (): FakeA2AJob => {
+    const job = [...jobs.values()].at(-1)
+    if (!job) throw new Error('the fake gateway has no job yet')
+    return job
+  }
+  const job = (jobId?: string): FakeA2AJob => jobId === undefined ? latest() : jobs.get(jobId)!
+  /** Change what the gateway reports for `jobId` (the newest job by default). */
+  const update = (jobId: string | undefined, patch: Partial<Omit<FakeA2AJob, 'jobId' | 'prompts'>>): FakeA2AJob => {
+    const target = job(jobId)
+    Object.assign(target, patch)
+    return target
+  }
+  return {
+    client, jobs, submits, continues, cancels, gets, latest, job, update,
+    /** Complete a job with a frozen result, accepted by review unless `accepted: false`. */
+    finish(jobId?: string, accepted = true) {
+      const target = job(jobId)
+      return update(target.jobId, { status: 'completed', revision: `rev-${target.jobId}`, digest: `digest-${target.jobId}`,
+        ...accepted ? { reviewStatus: 'accepted' as const, summary: 'The remote result was accepted.' } : { summary: 'The remote result is ready for a decision.' } })
+    },
+    /** Fail a job with its reason. */
+    fail(jobId?: string, summary = 'The remote job failed.') { return update(jobId, { status: 'failed', summary }) },
+    /** Cancel a job as a remote agent does. */
+    canceled(jobId?: string) { return update(jobId, { status: 'canceled' }) },
+    /** Wait for a person: `requires_user_action` becomes the Ticket's question. */
+    ask(jobId: string | undefined, question: string) { return update(jobId, { status: 'waiting_for_user', question }) },
+  }
+}
+
+/** What a test may change about the A2A wiring: the gateway target a delegation falls back to. */
+export interface RuntimeOptionsForTests { defaultA2ATargetId?: string }
+/**
+ * @param seed - writes to the database before the Runtime opens it, such as records an earlier version stored.
+ * @param options - the gateway target to use; an empty one leaves the Runtime to the environment alone.
+ */
+export async function startRuntime(seed?: (store: Store) => void, options: RuntimeOptionsForTests = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'orchestrator-host-'))
   const AGENT = join(directory, 'agent-gh'), BOT = join(directory, 'lark-bot')
   const repository = { default_branch: 'master', permissions: { push: true } }
@@ -254,7 +377,9 @@ export async function startRuntime(seed?: (store: Store) => void) {
   seeded.saveSettings(SettingsSchema.parse({ ...seeded.settings(), sources }))
   seed?.(seeded)
   seeded.close()
-  const runtime = new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn())
+  const gateway = fakeA2AGateway()
+  const runtime = new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn(),
+    { a2aGateway: gateway.client, defaultA2ATargetId: options.defaultA2ATargetId ?? 'test:a2a-target', a2aPollIntervalMs: 0 })
   await runtime.ready
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
   const settings = runtime.store.settings()
@@ -293,12 +418,26 @@ export async function startRuntime(seed?: (store: Store) => void) {
     await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }
+  /** Change what the remote job reports and let the executor read it: the test's stand-in for a polling tick. */
+  async function remote(jobId?: string, patch: Parameters<typeof gateway.update>[1] = {}) {
+    const updated = gateway.update(jobId, patch)
+    await runtime.executor.pollOnce()
+    await runtime.idle()
+    return updated
+  }
+  /** Complete the newest job (or `jobId`) with a frozen, accepted result and read it back. */
+  async function complete(jobId?: string, accepted = true) {
+    const finished = gateway.finish(jobId, accepted)
+    await runtime.executor.pollOnce()
+    await runtime.idle()
+    return finished
+  }
   async function stop() { await runtime.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) }
   /** The Session's model takes its next step, which takes the messages steered in since its last. */
   const step = (sessionId: string) => { steps.get(sessionId)!() }
   /** A step of the worker claims what waits for it, and is cut off before the Session took it. */
   const claim = (sessionId: string) => { claims.get(sessionId)!() }
   return { runtime, ctx, directory, agents, tools, deliveries, relays, candidates, runTool, route, acceptedTicket, api, controller, subprocess, hooks, resolveDefault, stop,
-    jobs, subagents, step, claim, workingDirectory }
+    jobs, subagents, step, claim, workingDirectory, a2a: gateway, remote, complete }
 }
 export type Host = Awaited<ReturnType<typeof startRuntime>>
