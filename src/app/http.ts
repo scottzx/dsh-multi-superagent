@@ -76,6 +76,11 @@ export interface HttpHost {
   promote?(request: PromoteRequest): Promise<PromoteResult>
   /** Give up a Session this plugin no longer owns: cancel its turn, then release the prompt section, tools and guard. */
   releaseSession?: ReleaseSession
+  /**
+   * The Streamable HTTP MCP endpoint an external ACP superagent Session calls at `/orchestrator/mcp`. It owns its own
+   * authentication, so it is routed before the same-origin management check.
+   */
+  acpMcp?(req: IncomingMessage, res: ServerResponse): Promise<void>
   models(): Promise<ModelCatalog>
 }
 /**
@@ -505,6 +510,9 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   const disposers = [
     ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler: async (req, res) => {
       const url = new URL(req.url ?? '/', 'http://localhost')
+      // An external ACP superagent Session calls its own authenticated MCP endpoint, which is not a panel request: route it
+      // before the same-origin check so `x-orchestrator-request` is never required of it.
+      if (url.pathname === '/orchestrator/mcp' && runtime.acpMcp) { await runtime.acpMcp(req, res); return }
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
       if (!sameOrigin(req, ctx.webServer.port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
       try {

@@ -1,0 +1,316 @@
+/**
+ * PR 21: an external ACP superagent Session (`agy2`, `claude`, `codex`, `grok`) reaches the very same team and coach
+ * tools a native Superagent Session has, over a Streamable HTTP MCP endpoint on the DSH Web server. No subprocess is
+ * spawned, and the endpoint is fenced by a per-process HMAC token, the loopback interface, and the roster's live state.
+ *
+ * The host half covers the `oneagentsAcpMcp` provider (who is offered the endpoint and who is not), the request fence
+ * (`405`/`403`/`401` and the zero-residue rule when a superagent is disabled or rebound), and the full JSON-RPC loop on a
+ * running Runtime — including a real `superagent_team_message` and a real `superagent_delegate` that reaches the gateway.
+ */
+import { describe, expect, it } from 'vitest'
+import { ACP_MCP_MAX_BODY_BYTES, AcpMcpServer, resolveAcpMcpServer, type AcpMcpHttpServer, type AcpMcpSessionContext } from '../src/app/acp-mcp.ts'
+import { startRuntime, type Host } from './fixtures/host.ts'
+
+const MCP_PATH = '/orchestrator/mcp'
+/** A `session-<uuid>` id, as a promoted ordinary Session has. */
+const FORKED = 'session-9f2c1d7a-4b6e-4c1f-9a3d-2e5b8c7d1a4f'
+
+/**
+ * Register a fake `oneagentsAcpMcp` on the fixture's context and collect what a plugin registers on it, including the
+ * release a `Runtime.stop()` runs.
+ */
+function acpRegistry(host: Host) {
+  const providers: { id: string; order?: number; resolve: (context: AcpMcpSessionContext) => unknown }[] = []
+  const released: string[] = []
+  const registry = {
+    register(provider: { id: string; order?: number; resolve: (context: AcpMcpSessionContext) => unknown }) {
+      providers.push(provider)
+      return () => { released.push(provider.id) }
+    },
+  }
+  host.ctx.reflect.provide('oneagentsAcpMcp', registry)
+  return {
+    providers, released,
+    /** The provider `dsh-superagent` registered, once the injection has run. */
+    async ours() {
+      for (let attempt = 0; attempt < 100 && !providers.some(provider => provider.id === 'dsh-superagent'); attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 5))
+      }
+      const provider = providers.find(item => item.id === 'dsh-superagent')
+      if (!provider) throw new Error('dsh-superagent registered no ACP MCP provider')
+      return provider
+    },
+  }
+}
+
+/** The ACP handshake context of a Session, as `oneagents-acp` builds it. */
+const handshake = (sessionId: string, agent = 'agy2', extra: Partial<AcpMcpSessionContext> = {}): AcpMcpSessionContext =>
+  ({ sessionId, agent, cwd: '/tmp', lifecycle: 'new', ...extra })
+
+/** The provider's answer for one handshake, narrowed to a single entry. */
+const entry = (value: unknown): AcpMcpHttpServer => value as AcpMcpHttpServer
+
+describe('the oneagentsAcpMcp provider', () => {
+  it('offers an active superagent its own Session endpoint, default or promoted, and nobody else', async () => {
+    const host = await startRuntime()
+    try {
+      const registry = acpRegistry(host)
+      const provider = await registry.ours()
+      expect(provider.order).toBe(50)
+      // Alice's default Session is served.
+      const alice = entry(await provider.resolve(handshake('superagent-alice')))
+      expect(alice).toEqual({
+        type: 'http',
+        name: 'dsh-superagent',
+        url: 'http://127.0.0.1:3082/orchestrator/mcp',
+        headers: [
+          { name: 'Authorization', value: `Bearer ${host.runtime.acpMcp.token('superagent-alice')}` },
+          { name: 'X-Superagent-Session', value: 'superagent-alice' },
+        ],
+      })
+      // A promoted superagent addresses its own `session-<uuid>`, which is what the handshake names.
+      host.runtime.engine.addSuperagent({ id: 'acp-pm', name: 'ACP PM', role: 'specialist', sessionId: FORKED, createdAt: '' })
+      const promoted = entry(await provider.resolve(handshake(FORKED)))
+      expect(promoted.url).toBe('http://127.0.0.1:3082/orchestrator/mcp')
+      expect(promoted.headers).toEqual([
+        { name: 'Authorization', value: `Bearer ${host.runtime.acpMcp.token(FORKED)}` },
+        { name: 'X-Superagent-Session', value: FORKED },
+      ])
+      // An ordinary Session, the person, a companion and an unknown id own no superagent: no endpoint, no cost.
+      for (const sessionId of ['session-ordinary', 'superagent-me', 'superagent-companion-acp-pm', 'superagent-nobody']) {
+        expect(await provider.resolve(handshake(sessionId)), sessionId).toBeNull()
+      }
+    } finally { await host.stop() }
+  })
+
+  it('withholds the endpoint from a disabled superagent and from an agent without HTTP MCP', async () => {
+    const host = await startRuntime()
+    try {
+      const provider = await acpRegistry(host).ours()
+      host.runtime.engine.addSuperagent({ id: 'acp-pm', name: 'ACP PM', role: 'specialist', sessionId: FORKED, createdAt: '' })
+      expect(entry(await provider.resolve(handshake(FORKED))).type).toBe('http')
+      host.runtime.engine.updateSuperagent('acp-pm', { disabled: { at: '2026-12-01T00:00:00Z', by: 'panel' } })
+      expect(await provider.resolve(handshake(FORKED))).toBeNull()
+      host.runtime.engine.updateSuperagent('acp-pm', { disabled: null })
+      // An adapter that advertised MCP but not HTTP must not receive an HTTP entry: the handshake would break.
+      expect(await provider.resolve(handshake(FORKED, 'claude', { mcpCapabilities: { http: false, sse: true } }))).toBeNull()
+      // Nor may an adapter that advertised nothing at all, when it is not a known HTTP-capable one.
+      expect(await provider.resolve(handshake(FORKED, 'some-other-agent'))).toBeNull()
+      // An explicit `http: true` is enough for any adapter.
+      expect(entry(await provider.resolve(handshake(FORKED, 'some-other-agent', { mcpCapabilities: { http: true } }))).type).toBe('http')
+      // An adapter that advertised nothing, and is known to speak HTTP MCP, is served.
+      for (const agent of ['agy', 'agy1', 'agy2', 'antigravity', 'claude', 'claude-code', 'codex', 'grok']) {
+        expect(entry(await provider.resolve(handshake(FORKED, agent))).name, agent).toBe('dsh-superagent')
+      }
+      // Alice's default Session is served the same way.
+      expect(entry(await provider.resolve(handshake('superagent-alice', 'codex'))).name).toBe('dsh-superagent')
+    } finally { await host.stop() }
+  })
+
+  it('releases the provider when the Runtime stops', async () => {
+    const host = await startRuntime()
+    const registry = acpRegistry(host)
+    await registry.ours()
+    expect(registry.released).toEqual([])
+    await host.runtime.stop()
+    expect(registry.released).toEqual(['dsh-superagent'])
+    // The fixture's `stop()` would stop an already stopped Runtime, which is idempotent, then clean the directory up.
+    await host.stop()
+  })
+
+  it('resolves through a plain structural host, without any ACP dependency', () => {
+    const server = new AcpMcpServer({ superagents: () => [{ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' }],
+      port: () => 4321, toolsFor: () => [] })
+    const host = { superagents: () => [{ id: 'pm', name: 'PM', role: 'specialist' as const, createdAt: '' }], port: () => 4321 }
+    expect(resolveAcpMcpServer(handshake('superagent-pm', 'codex'), server, host)).toEqual({
+      type: 'http', name: 'dsh-superagent', url: 'http://127.0.0.1:4321/orchestrator/mcp',
+      headers: [{ name: 'Authorization', value: `Bearer ${server.token('superagent-pm')}` },
+        { name: 'X-Superagent-Session', value: 'superagent-pm' }],
+    })
+    expect(resolveAcpMcpServer(handshake('superagent-ghost', 'codex'), server, host)).toBeNull()
+  })
+})
+
+describe('the /orchestrator/mcp fence', () => {
+  /** A running host with a promoted superagent on its own Session, and the headers its agent sends. */
+  async function mcpHost() {
+    const host = await startRuntime()
+    host.runtime.engine.addSuperagent({ id: 'acp-pm', name: 'ACP PM', role: 'specialist', sessionId: FORKED, createdAt: '' })
+    const headers = { authorization: `Bearer ${host.runtime.acpMcp.token(FORKED)}`, 'x-superagent-session': FORKED,
+      'content-type': 'application/json' }
+    const call = (body: unknown, overrides: Record<string, string | undefined> = {}, method = 'POST') => {
+      const merged = Object.fromEntries(Object.entries({ ...headers, ...overrides }).filter(([, value]) => value !== undefined))
+      return host.httpRequest(method, MCP_PATH, { body, headers: merged })
+    }
+    return { host, headers, call }
+  }
+
+  it('accepts only a loopback POST without an Origin and with a matching session token', async () => {
+    const { host, call } = await mcpHost()
+    try {
+      const init = { jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-06-18' } }
+      // The method, the socket and the Origin are checked before anything is parsed.
+      expect(await call(init, {}, 'GET')).toMatchObject({ status: 405 })
+      expect(await call(init, {}, 'PUT')).toMatchObject({ status: 405 })
+      expect(await host.httpRequest('POST', MCP_PATH, { body: init, headers: { authorization: `Bearer ${host.runtime.acpMcp.token(FORKED)}`,
+        'x-superagent-session': FORKED }, remoteAddress: '10.0.0.7' })).toMatchObject({ status: 403 })
+      expect(await host.httpRequest('POST', MCP_PATH, { body: init, headers: { authorization: `Bearer ${host.runtime.acpMcp.token(FORKED)}`,
+        'x-superagent-session': FORKED }, remoteAddress: '::1' })).toMatchObject({ status: 200 })
+      // A browser Origin is refused even from the loopback interface and with a valid token.
+      expect(await call(init, { origin: 'http://127.0.0.1:3082' })).toMatchObject({ status: 403 })
+      // Missing, malformed and wrong tokens are all 401, and so is a token minted for another Session.
+      expect(await call(init, { authorization: undefined })).toMatchObject({ status: 401 })
+      expect(await call(init, { authorization: 'Basic abc' })).toMatchObject({ status: 401 })
+      expect(await call(init, { authorization: 'Bearer deadbeef' })).toMatchObject({ status: 401 })
+      expect(await call(init, { authorization: `Bearer ${host.runtime.acpMcp.token('superagent-alice')}` })).toMatchObject({ status: 401 })
+      // A session header that does not match the token is 401, not a hint about which of the two is wrong.
+      expect(await call(init, { 'x-superagent-session': 'superagent-alice' })).toMatchObject({ status: 401 })
+      expect(await call(init, { 'x-superagent-session': undefined })).toMatchObject({ status: 401 })
+      // The happy path still answers a real JSON-RPC result.
+      expect(await call(init)).toMatchObject({ status: 200, body: { jsonrpc: '2.0', id: 1,
+        result: { protocolVersion: '2025-06-18' } } })
+    } finally { await host.stop() }
+  })
+
+  it('loses a still-valid token the moment the superagent is disabled or moves to another Session', async () => {
+    const { host, call } = await mcpHost()
+    try {
+      const init = { jsonrpc: '2.0', id: 1, method: 'ping' }
+      expect(await call(init)).toMatchObject({ status: 200, body: { result: {} } })
+      // Disabling revokes access at once, with the same token and headers.
+      host.runtime.engine.updateSuperagent('acp-pm', { disabled: { at: '2026-12-01T00:00:00Z', by: 'panel' } })
+      expect(await call(init)).toMatchObject({ status: 403 })
+      // Re-enabling restores it; a rebind to another Session does not carry the old Session's authority.
+      host.runtime.engine.updateSuperagent('acp-pm', { disabled: null })
+      expect(await call(init)).toMatchObject({ status: 200 })
+      host.runtime.engine.updateSuperagent('acp-pm', { sessionId: 'session-rebound' })
+      expect(await call(init)).toMatchObject({ status: 403 })
+      // Moving back to the Session the token was minted for restores access: the fence follows the roster, not a cache.
+      host.runtime.engine.updateSuperagent('acp-pm', { sessionId: FORKED })
+      expect(await call(init)).toMatchObject({ status: 200 })
+      // Removing the superagent is 403 with that same, otherwise still-correct token.
+      host.runtime.store.db.prepare('DELETE FROM superagent WHERE id=?').run('acp-pm')
+      expect(await call(init)).toMatchObject({ status: 403 })
+    } finally { await host.stop() }
+  })
+
+  it('answers a body over 1 MiB with 413 and malformed JSON with -32700', async () => {
+    const { host, call } = await mcpHost()
+    try {
+      const oversized = JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping', params: { pad: 'x'.repeat(ACP_MCP_MAX_BODY_BYTES) } })
+      expect(await call(oversized)).toMatchObject({ status: 413 })
+      expect(await call('{not json')).toMatchObject({ status: 200, body: { error: { code: -32700 } } })
+      expect(await call('[]')).toMatchObject({ status: 200, body: { error: { code: -32600 } } })
+      expect(await call({ jsonrpc: '2.0', id: 2 })).toMatchObject({ status: 200, body: { error: { code: -32600 } } })
+    } finally { await host.stop() }
+  })
+})
+
+describe('the Streamable HTTP MCP surface', () => {
+  /** A host whose `acp-pm` superagent leads a group, so its tools have something real to act on. */
+  async function mcpHost() {
+    const host = await startRuntime()
+    host.runtime.engine.addSuperagent({ id: 'acp-pm', name: 'ACP PM', role: 'specialist', sessionId: FORKED, createdAt: '' })
+    host.runtime.engine.addTeam({ id: 'acp-group', name: 'ACP Group', kind: 'group', memberIds: ['acp-pm', 'alice'], leadId: 'acp-pm', createdAt: '' })
+    const headers = { authorization: `Bearer ${host.runtime.acpMcp.token(FORKED)}`, 'x-superagent-session': FORKED,
+      'content-type': 'application/json' }
+    let seq = 0
+    const rpc = (method: string, params?: Record<string, unknown>) =>
+      host.httpRequest('POST', MCP_PATH, { headers, body: { jsonrpc: '2.0', id: ++seq, method, ...params ? { params } : {} } })
+    const notify = (method: string, params?: Record<string, unknown>) =>
+      host.httpRequest('POST', MCP_PATH, { headers, body: { jsonrpc: '2.0', method, ...params ? { params } : {} } })
+    return { host, headers, rpc, notify }
+  }
+
+  it('negotiates the protocol, accepts notifications with 202, and answers ping', async () => {
+    const { host, rpc, notify } = await mcpHost()
+    try {
+      // A supported version is echoed; an unsupported or missing one falls back to 2025-03-26.
+      expect((await rpc('initialize', { protocolVersion: '2025-06-18' })).body).toEqual({ jsonrpc: '2.0', id: expect.any(Number),
+        result: { protocolVersion: '2025-06-18', capabilities: { tools: {} }, serverInfo: { name: 'dsh-superagent', version: '1.0.0' } } })
+      expect((await rpc('initialize', { protocolVersion: '2025-03-26' })).body).toMatchObject({ result: { protocolVersion: '2025-03-26' } })
+      expect((await rpc('initialize', { protocolVersion: '2024-11-05' })).body).toMatchObject({ result: { protocolVersion: '2024-11-05' } })
+      expect((await rpc('initialize', { protocolVersion: '1999-01-01' })).body).toMatchObject({ result: { protocolVersion: '2025-03-26' } })
+      expect((await rpc('initialize')).body).toMatchObject({ result: { protocolVersion: '2025-03-26' } })
+      // A notification is never answered: 202 and no body.
+      expect(await notify('notifications/initialized')).toMatchObject({ status: 202, text: '' })
+      expect(await notify('notifications/cancelled', { requestId: 1 })).toMatchObject({ status: 202, text: '' })
+      expect(await rpc('ping')).toMatchObject({ status: 200, body: { result: {} } })
+      // An unknown method is a JSON-RPC error, not a crash.
+      expect((await rpc('resources/list')).body).toMatchObject({ error: { code: -32601 } })
+    } finally { await host.stop() }
+  })
+
+  it('lists exactly the tools the native Session has, with their real input schemas', async () => {
+    const { host, rpc } = await mcpHost()
+    try {
+      // Provision the native DSH Session so both surfaces exist at once.
+      await host.runtime.ensureSuperagentSession(host.runtime.engine.superagent('acp-pm')!)
+      const body = (await rpc('tools/list')).body as { result: { tools: { name: string; description: string; inputSchema: Record<string, unknown> }[] } }
+      const tools = body.result.tools
+      const names = tools.map(tool => tool.name)
+      for (const name of ['superagent_team_message', 'superagent_team_read', 'superagent_team_report', 'superagent_delegate',
+        'superagent_ticket_inspect', 'superagent_ticket_approve', 'superagent_ticket_reopen', 'superagent_ticket_stop_or_escalate']) {
+        expect(names, name).toContain(name)
+      }
+      // The native Session registers the same builder, so the two surfaces cannot drift.
+      const native = [...(host.tools.get(FORKED)?.keys() ?? [])].sort()
+      expect(native.length).toBeGreaterThan(0)
+      expect(names.slice().sort()).toEqual(native)
+      for (const tool of tools) {
+        expect(tool.description.length, tool.name).toBeGreaterThan(0)
+        expect(tool.inputSchema, tool.name).toMatchObject({ type: 'object' })
+        // `$schema` is dropped: MCP clients read `inputSchema` as a plain document.
+        expect(tool.inputSchema.$schema, tool.name).toBeUndefined()
+        expect(tool.inputSchema.properties, tool.name).toBeTypeOf('object')
+      }
+      const message = tools.find(tool => tool.name === 'superagent_team_message')!
+      expect(message.inputSchema).toMatchObject({ type: 'object', required: expect.arrayContaining(['team_id', 'text']) })
+      expect(Object.keys(message.inputSchema.properties as object)).toEqual(expect.arrayContaining(['team_id', 'text', 'at']))
+    } finally { await host.stop() }
+  })
+
+  it('speaks as the superagent, not as the person, and delegates under its own Session', async () => {
+    const { host, rpc } = await mcpHost()
+    try {
+      // A real message in a real group: its sender is the superagent that owns this Session, never `me`.
+      const sent = await rpc('tools/call', { name: 'superagent_team_message', arguments: { team_id: 'acp-group', text: 'ACP here.' } })
+      expect(sent.body).toMatchObject({ result: { content: [{ type: 'text' }] } })
+      const message = host.runtime.store.team.messages.list('acp-group').at(-1)!
+      expect(message).toMatchObject({ from: 'acp-pm', text: 'ACP here.' })
+      expect(message.from).not.toBe('me')
+
+      // A real delegation: the Ticket is filed in the Store and reaches the gateway with the promoted Session as origin.
+      const delegated = await rpc('tools/call', { name: 'superagent_delegate',
+        arguments: { team_id: 'acp-group', text: 'Add the ACP filter', name: 'acp-filter' } })
+      const result = JSON.parse((delegated.body as { result: { content: { text: string }[] } }).result.content[0]!.text) as { ticket_id: string }
+      await host.runtime.effects.idle()
+      const ticket = host.runtime.store.tickets.get(result.ticket_id)!
+      expect(ticket.mandate.basis).toMatchObject({ via: 'team', team: 'acp-group', delegator: 'acp-pm', direct: true })
+      expect(host.a2a.submits).toHaveLength(1)
+      expect(host.a2a.submits[0]!.originSessionId).toBe(FORKED)
+      expect(host.a2a.submits[0]!.originSessionId).not.toBe('superagent-acp-pm')
+    } finally { await host.stop() }
+  })
+
+  it('refuses an unknown tool with -32602 and reports a bad argument as an MCP error result', async () => {
+    const { host, rpc } = await mcpHost()
+    try {
+      expect((await rpc('tools/call', { name: 'superagent_launch_missiles', arguments: {} })).body)
+        .toMatchObject({ error: { code: -32602, message: expect.stringContaining('superagent_launch_missiles') } })
+      // A missing required argument is a ZodError: an MCP `isError` result, so the turn and the server both continue.
+      const invalid = await rpc('tools/call', { name: 'superagent_team_message', arguments: { team_id: 'acp-group' } })
+      expect(invalid.status).toBe(200)
+      expect(invalid.body).toMatchObject({ result: { isError: true, content: [{ type: 'text', text: expect.stringContaining('Invalid parameters') }] } })
+      expect((invalid.body as { error?: unknown }).error).toBeUndefined()
+      // A domain refusal (a group the superagent is not in) is also an `isError` result, not a 500.
+      const refused = await rpc('tools/call', { name: 'superagent_team_message', arguments: { team_id: 'no-such-group', text: 'hi' } })
+      expect(refused).toMatchObject({ status: 200, body: { result: { isError: true } } })
+      // A non-object `arguments` is refused without running anything.
+      expect((await rpc('tools/call', { name: 'superagent_team_read', arguments: 'nope' })).body)
+        .toMatchObject({ result: { isError: true, content: [{ type: 'text', text: expect.stringContaining('JSON object') }] } })
+      // The server is still healthy after all of that.
+      expect((await rpc('ping')).body).toMatchObject({ result: {} })
+    } finally { await host.stop() }
+  })
+})

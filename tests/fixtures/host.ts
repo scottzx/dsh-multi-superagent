@@ -445,6 +445,22 @@ export async function startRuntime(seed?: (store: Store) => void, options: Runti
     await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
     return { status, body: JSON.parse(text) as Record<string, unknown> }
   }
+  /**
+   * One request to the `/orchestrator` prefix route at `path`, with the loopback socket a real MCP client has. The answer is
+   * the status, the raw text, and the body decoded when it is JSON.
+   */
+  async function httpRequest(method: string, path: string, options: { body?: unknown; headers?: Record<string, string>; remoteAddress?: string } = {}) {
+    let status = 0, text = ''
+    const chunks = options.body === undefined ? []
+      : [Buffer.from(typeof options.body === 'string' ? options.body : JSON.stringify(options.body))]
+    const req = { method, url: path, headers: { host: '127.0.0.1:3082', ...options.headers },
+      socket: { remoteAddress: options.remoteAddress ?? '127.0.0.1' }, async *[Symbol.asyncIterator]() { yield* chunks } }
+    const res = { writeHead: (code: number) => { status = code }, end: (data?: string) => { text = data ?? '' } }
+    await http(req, res)
+    let body: Record<string, unknown> | undefined
+    try { body = text ? JSON.parse(text) as Record<string, unknown> : undefined } catch { body = undefined }
+    return { status, text, body }
+  }
   /** Change what the remote job reports and let the executor read it: the test's stand-in for a polling tick. */
   async function remote(jobId?: string, patch: Parameters<typeof gateway.update>[1] = {}) {
     const updated = gateway.update(jobId, patch)
@@ -464,7 +480,7 @@ export async function startRuntime(seed?: (store: Store) => void, options: Runti
   const step = (sessionId: string) => { steps.get(sessionId)!() }
   /** A step of the worker claims what waits for it, and is cut off before the Session took it. */
   const claim = (sessionId: string) => { claims.get(sessionId)!() }
-  return { runtime, ctx, directory, agents, tools, allows, guards, sections, renames, deliveries, relays, candidates, runTool, route, acceptedTicket, api, controller, subprocess, hooks, resolveDefault, stop,
+  return { runtime, ctx, directory, agents, tools, allows, guards, sections, renames, deliveries, relays, candidates, runTool, route, acceptedTicket, api, httpRequest, controller, subprocess, hooks, resolveDefault, stop,
     jobs, subagents, step, claim, workingDirectory, a2a: gateway, remote, complete }
 }
 export type Host = Awaited<ReturnType<typeof startRuntime>>

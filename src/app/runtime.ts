@@ -55,6 +55,8 @@ import { companionSessionId, ensureCompanionSession } from './companion.ts'
 import { COACH_GATEWAY_ORIGIN, coachTools, HttpCoachGateway } from './tools/coach.ts'
 import { COACH_GATEWAY_SERVICE_ID, DEFAULT_NODE_MANIFEST_URL } from './tools/gateway-manifest.ts'
 import { promoteSuperagent, type PromoteRequest, type PromoteResult } from './promote.ts'
+import { AcpMcpServer, registerAcpMcpProvider } from './acp-mcp.ts'
+import type { Tool } from './tools/tool.ts'
 
 // Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
 declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
@@ -111,6 +113,11 @@ export class Runtime extends Service implements SourceHost {
   private readonly toolHost: MainToolsHost
   /** Coach and `session_bind` share this client. A2A execution uses the loopback gateway beside it. */
   private readonly coachGateway: HttpCoachGateway
+  /**
+   * The Streamable HTTP MCP endpoint an external ACP superagent Session uses. It serves the very same tools the native
+   * superagent Session registers, without spawning a subprocess.
+   */
+  readonly acpMcp: AcpMcpServer
   /** Specialist sessions already accepted by `session_bind`. A failed bind is left out so the next ensure can retry. */
   private readonly boundSessions = new Set<string>()
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
@@ -164,20 +171,7 @@ export class Runtime extends Service implements SourceHost {
       const sessions = this.sessions = new Sessions({ context: ctx, workingDirectory: ctx.workingDirectory, store, prompts, effects, health: board.claim('models'), masterId,
         lifetime: this.lifetime,
         closing: () => this.closing(),
-        tools: (agent, target) => target.superagent
-          ? [...superagentTools({
-              engine: this.toolHost.engine as unknown as Parameters<typeof superagentTools>[0]['engine'],
-              store: this.toolHost.store,
-              superagent: target.superagent,
-              ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
-            }), ...coachTools({
-              superagent: target.superagent,
-              store,
-              engine: this.engine,
-              gateway,
-              deliver: { prompt: (sessionId, requestId, text, mode) => this.sessions.prompt(sessionId, requestId, text, mode) },
-            })]
-          : mainTools(this.toolHost, agent) })
+        tools: (agent, target) => target.superagent ? this.specialistTools(target.superagent) : mainTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
@@ -248,6 +242,13 @@ export class Runtime extends Service implements SourceHost {
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
+      // One builder for a specialist's tools, shared by its native DSH Session and the ACP MCP endpoint, so both surfaces
+      // always offer exactly the same team and coach tools.
+      this.acpMcp = new AcpMcpServer({
+        superagents: () => this.store.team.superagents.list(),
+        port: () => ctx.webServer.port,
+        toolsFor: superagent => this.specialistTools(superagent),
+      })
       this.ready = this.initialize()
     } catch (error) {
       // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
@@ -361,6 +362,11 @@ export class Runtime extends Service implements SourceHost {
   private async initialize(): Promise<void> {
     // Register management HTTP routes before setup completes so operators can fix setup problems in the UI.
     this.disposers.push(registerHttp(this.ctx, this.httpHost()))
+    // `oneagents-acp` may load before or after this plugin: the injection waits for the service and releases on unload.
+    this.disposers.push(registerAcpMcpProvider(this.ctx, this.acpMcp, {
+      superagents: () => this.store.team.superagents.list(),
+      port: () => this.ctx.webServer.port,
+    }))
     const feishuClis = this.store.team.superagents.list().flatMap(superagent => superagent.feishuCli?.trim() ? [superagent.feishuCli.trim()] : [])
     if (!await this.setup.run(this.store.settings(), feishuClis)) {
       this.runtimeHealth.set({ ...health('paused', 'setupPending'), at: now() })
@@ -397,6 +403,24 @@ export class Runtime extends Service implements SourceHost {
     this.effects.start()
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
+  /**
+   * The one builder of a specialist's tool surface: its team tools and its coach tools, exactly as its native DSH Session
+   * registers them. The ACP MCP endpoint calls this too, so an external agent and a native Session never diverge.
+   */
+  private specialistTools(superagent: Superagent): Tool[] {
+    return [...superagentTools({
+      engine: this.toolHost.engine as unknown as Parameters<typeof superagentTools>[0]['engine'],
+      store: this.toolHost.store,
+      superagent,
+      ensureSuperagentSession: target => this.ensureSuperagentSession(target),
+    }), ...coachTools({
+      superagent,
+      store: this.store,
+      engine: this.engine,
+      gateway: this.coachGateway,
+      deliver: { prompt: (sessionId, requestId, text, mode) => this.sessions.prompt(sessionId, requestId, text, mode) },
+    })]
+  }
   private httpHost(): HttpHost {
     const runtime = this
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
@@ -411,6 +435,7 @@ export class Runtime extends Service implements SourceHost {
       releaseSession: (sessionId, options) => runtime.releaseSession(sessionId, options),
       promote: request => runtime.promote(request),
       delivery: runtime.delivery,
+      acpMcp: (req, res) => runtime.acpMcp.handle(req, res),
       models: () => this.ctx.sessionController.modelCatalog() }
   }
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
