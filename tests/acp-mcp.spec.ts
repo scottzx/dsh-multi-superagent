@@ -8,7 +8,10 @@
  * running Runtime — including a real `superagent_team_message` and a real `superagent_delegate` that reaches the gateway.
  */
 import { describe, expect, it } from 'vitest'
+import { z } from 'zod'
 import { ACP_MCP_MAX_BODY_BYTES, AcpMcpServer, resolveAcpMcpServer, type AcpMcpHttpServer, type AcpMcpSessionContext } from '../src/app/acp-mcp.ts'
+import { superagentToolRefusal } from '../src/app/sessions.ts'
+import { tool } from '../src/app/tools/tool.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
 
 const MCP_PATH = '/orchestrator/mcp'
@@ -138,9 +141,9 @@ describe('the /orchestrator/mcp fence', () => {
     host.runtime.engine.addSuperagent({ id: 'acp-pm', name: 'ACP PM', role: 'specialist', sessionId: FORKED, createdAt: '' })
     const headers = { authorization: `Bearer ${host.runtime.acpMcp.token(FORKED)}`, 'x-superagent-session': FORKED,
       'content-type': 'application/json' }
-    const call = (body: unknown, overrides: Record<string, string | undefined> = {}, method = 'POST') => {
+    const call = (body: unknown, overrides: Record<string, string | undefined> = {}, method = 'POST', path = MCP_PATH) => {
       const merged = Object.fromEntries(Object.entries({ ...headers, ...overrides }).filter(([, value]) => value !== undefined))
-      return host.httpRequest(method, MCP_PATH, { body, headers: merged })
+      return host.httpRequest(method, path, { body, headers: merged })
     }
     return { host, headers, call }
   }
@@ -202,6 +205,29 @@ describe('the /orchestrator/mcp fence', () => {
       expect(await call('{not json')).toMatchObject({ status: 200, body: { error: { code: -32700 } } })
       expect(await call('[]')).toMatchObject({ status: 200, body: { error: { code: -32600 } } })
       expect(await call({ jsonrpc: '2.0', id: 2 })).toMatchObject({ status: 200, body: { error: { code: -32600 } } })
+      // JSON-RPC 1.0 is not a 2.0 notification: it is answered with `-32600` and the id it did carry.
+      expect(await call({ jsonrpc: '1.0', id: 7, method: 'ping' })).toMatchObject({ status: 200,
+        body: { jsonrpc: '2.0', id: 7, error: { code: -32600 } } })
+      expect(await call({ jsonrpc: '1.0', method: 'notifications/initialized' })).toMatchObject({ status: 200,
+        body: { error: { code: -32600 } } })
+      expect(await call({ id: 8, method: 'ping' })).toMatchObject({ status: 200, body: { id: 8, error: { code: -32600 } } })
+      // The protocol is still healthy afterwards.
+      expect(await call({ jsonrpc: '2.0', id: 9, method: 'ping' })).toMatchObject({ status: 200, body: { result: {} } })
+    } finally { await host.stop() }
+  })
+
+  it('routes only the exact MCP path, and leaves the panel routes to the same-origin check', async () => {
+    const { host, call } = await mcpHost()
+    try {
+      const init = { jsonrpc: '2.0', id: 1, method: 'ping' }
+      // A sub-path is not the endpoint: it falls through to the prefix route's own 404.
+      expect(await call(init, {}, 'POST', '/orchestrator/mcp/extra')).toMatchObject({ status: 404 })
+      // A query string does not change which route matches.
+      expect(await call(init, {}, 'POST', '/orchestrator/mcp?x=1')).toMatchObject({ status: 200, body: { result: {} } })
+      // An API route is still behind the same-origin check, which the MCP headers do not satisfy.
+      expect(await host.httpRequest('GET', '/orchestrator/api/state', { headers: { authorization: `Bearer ${host.runtime.acpMcp.token(FORKED)}`,
+        'x-superagent-session': FORKED } }))
+        .toMatchObject({ status: 403, body: { error: 'Same-origin management request required' } })
     } finally { await host.stop() }
   })
 })
@@ -312,5 +338,96 @@ describe('the Streamable HTTP MCP surface', () => {
       // The server is still healthy after all of that.
       expect((await rpc('ping')).body).toMatchObject({ result: {} })
     } finally { await host.stop() }
+  })
+})
+
+describe('the ACP MCP server as a tool runner', () => {
+  /**
+   * A server over a fixed roster with one recorded tool, so a test can see exactly what the endpoint passed the tool:
+   * which arguments, and which signal.
+   */
+  function runner(options: { lifetime?: AbortSignal; refusal?: (superagent: { id: string }, tool: string) => string | undefined } = {}) {
+    const calls: { args: unknown; signal: AbortSignal }[] = []
+    const roster = [{ id: 'pm', name: 'PM', role: 'specialist' as const, sessionId: 'session-pm', createdAt: '' }]
+    const server = new AcpMcpServer({
+      superagents: () => roster,
+      port: () => 4321,
+      toolsFor: () => [tool({ name: 'probe', description: 'Record the call.', schema: z.object({ text: z.string() }).strict(),
+        execute: async (args, signal) => { calls.push({ args, signal }); return { ok: true } } })],
+      ...options.refusal ? { refusal: options.refusal } : {},
+      ...options.lifetime ? { lifetime: options.lifetime } : {},
+    })
+    const headers = { authorization: `Bearer ${server.token('session-pm')}`, 'x-superagent-session': 'session-pm',
+      'content-type': 'application/json' }
+    const post = async (body: unknown, closed?: AbortController) => {
+      let status = 0, text = ''
+      const listeners: (() => void)[] = []
+      const req = { method: 'POST', url: '/orchestrator/mcp', headers, socket: { remoteAddress: '127.0.0.1' },
+        async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify(body)) } }
+      const res = { writeHead: (code: number) => { status = code }, end: (data?: string) => { text = data ?? '' },
+        on: (event: string, listener: () => void) => { if (event === 'close') listeners.push(listener) } }
+      const answered = server.handle(req as never, res as never)
+      if (closed) queueMicrotask(() => { closed.abort(); for (const listener of listeners) listener() })
+      await answered
+      return { status, body: text ? JSON.parse(text) as Record<string, unknown> : undefined }
+    }
+    return { server, roster, calls, post }
+  }
+
+  it('passes a signal that aborts with the plugin lifetime, and one that aborts when the client leaves', async () => {
+    const lifetime = new AbortController()
+    const { calls, post } = runner({ lifetime: lifetime.signal })
+    const call = { jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'probe', arguments: { text: 'hi' } } }
+    expect(await post(call)).toMatchObject({ status: 200, body: { result: { content: [{ type: 'text' }] } } })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.args).toEqual({ text: 'hi' })
+    // Neither the connection closing nor an unrelated abort touches a call that already finished.
+    expect(calls[0]!.signal.aborted).toBe(false)
+    lifetime.abort()
+    // The signal a tool received is the composed one: it is aborted by the lifetime, not by a controller of its own.
+    expect(calls[0]!.signal.aborted).toBe(true)
+    // A client that goes away aborts its own call without needing the lifetime.
+    const closed = new AbortController()
+    await post(call, closed)
+    expect(calls).toHaveLength(2)
+    expect(calls[1]!.signal.aborted).toBe(true)
+  })
+
+  it('reads the guard facts from the live store, so a disabled superagent is refused there too', async () => {
+    const host = await startRuntime()
+    try {
+      host.runtime.engine.addSuperagent({ id: 'acp-pm', name: 'ACP PM', role: 'specialist', sessionId: FORKED, createdAt: '' })
+      // An active superagent may call its orchestration tools and is steered to delegate anything else.
+      expect(superagentToolRefusal(host.runtime.store, 'acp-pm', 'superagent_team_message')).toBeUndefined()
+      expect(superagentToolRefusal(host.runtime.store, 'acp-pm', 'bash')).toMatch(/superagent_delegate/)
+      // Disabling it refuses everything, which is the same answer its native Session's `tools.guard` gives.
+      host.runtime.engine.updateSuperagent('acp-pm', { disabled: { at: '2026-12-01T00:00:00Z', by: 'panel' } })
+      expect(superagentToolRefusal(host.runtime.store, 'acp-pm', 'superagent_team_message')).toMatch(/disabled/)
+      // A superagent that no longer exists is refused the same way, never allowed by default.
+      expect(superagentToolRefusal(host.runtime.store, 'nobody', 'superagent_team_message')).toMatch(/disabled/)
+    } finally { await host.stop() }
+  })
+
+  it('refuses a tool the shared superagent guard refuses, before anything executes', async () => {
+    const { calls, post } = runner({ refusal: (_superagent, name) => name === 'probe' ? 'This superagent is disabled' : undefined })
+    const answered = await post({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'probe', arguments: { text: 'hi' } } })
+    expect(answered).toMatchObject({ status: 200,
+      body: { result: { isError: true, content: [{ type: 'text', text: 'This superagent is disabled' }] } } })
+    expect((answered.body as { error?: unknown }).error).toBeUndefined()
+    expect(calls).toHaveLength(0)
+  })
+
+  it('answers -32603 rather than escaping when a response cannot be serialized', async () => {
+    // `tools/list` builds its definitions from the host: a host that throws is an unexpected defect, not a bad request.
+    const server = new AcpMcpServer({ superagents: () => [{ id: 'pm', name: 'PM', role: 'specialist', sessionId: 'session-pm', createdAt: '' }],
+      port: () => 4321, toolsFor: () => { throw new Error('registry exploded') } })
+    let status = 0, text = ''
+    const req = { method: 'POST', url: '/orchestrator/mcp', socket: { remoteAddress: '127.0.0.1' },
+      headers: { authorization: `Bearer ${server.token('session-pm')}`, 'x-superagent-session': 'session-pm' },
+      async *[Symbol.asyncIterator]() { yield Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: 5, method: 'tools/list' })) } }
+    await server.handle(req as never, { writeHead: (code: number) => { status = code }, end: (data?: string) => { text = data ?? '' } } as never)
+    expect(status).toBe(200)
+    // The defect is reported against the id it carried, so the agent can settle that request instead of timing it out.
+    expect(JSON.parse(text)).toMatchObject({ jsonrpc: '2.0', id: 5, error: { code: -32603, message: expect.stringContaining('registry exploded') } })
   })
 })

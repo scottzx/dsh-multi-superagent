@@ -43,7 +43,7 @@ import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
-import { Sessions } from './sessions.ts'
+import { Sessions, superagentToolRefusal } from './sessions.ts'
 import { TeamMessageDelivery } from './delivery.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
@@ -248,6 +248,9 @@ export class Runtime extends Service implements SourceHost {
         superagents: () => this.store.team.superagents.list(),
         port: () => ctx.webServer.port,
         toolsFor: superagent => this.specialistTools(superagent),
+        // The same guard call the native Session's `tools.guard` runs, so the endpoint cannot become a wider door.
+        refusal: (superagent, name) => superagentToolRefusal(this.store, superagent.id, name),
+        lifetime: this.lifetime,
       })
       this.ready = this.initialize()
     } catch (error) {
@@ -423,8 +426,11 @@ export class Runtime extends Service implements SourceHost {
   }
   private httpHost(): HttpHost {
     const runtime = this
-    const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks, setup, passes } = this
-    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, ready, sourceLinks,
+    const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, sourceLinks, setup, passes } = this
+    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, sourceLinks,
+      // Read fresh, never captured: `httpHost()` runs from inside `initialize()`, before `this.ready` has been assigned,
+      // so a snapshot taken here would be `undefined` and `await runtime.ready` would never wait for startup.
+      get ready() { return runtime.ready },
       profiles: runtime.profiles,
       get deployment() { return setup.deployment },
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },

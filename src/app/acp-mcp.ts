@@ -79,6 +79,16 @@ export interface AcpMcpProviderHost {
 export interface AcpMcpHost extends AcpMcpProviderHost {
   /** The tools the DSH Session of `superagent` registers, built by the same builders as the native Session. */
   toolsFor(superagent: Superagent): Tool[]
+  /**
+   * Why `tool` is refused for `superagent`, or undefined when it may run: the very `superagentToolGuard` its native
+   * Session has, so this endpoint cannot become a bypass around that fence.
+   */
+  refusal?(superagent: Superagent, tool: string): string | undefined
+  /**
+   * Aborted when the plugin stops. A tool call in flight is cancelled with it, so a shutdown does not wait out an
+   * external agent's long-running call.
+   */
+  readonly lifetime?: AbortSignal
 }
 
 /** One JSON-RPC 2.0 request or notification, as the Streamable HTTP transport carries it. */
@@ -117,6 +127,17 @@ export class AcpMcpServer {
    * body; every other message gets one JSON response. Tool failures become MCP `isError` results, never a `500`.
    */
   async handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    try {
+      await this.serve(req, res)
+    } catch (error) {
+      // A defect anywhere below is still a JSON-RPC answer: an agent must never receive a bare dropped connection, an
+      // empty 200, or the server's own HTML error page in place of the protocol's own error object.
+      if (res.headersSent) { res.end(); return }
+      json(res, 200, failure(null, -32603, `Internal error: ${messageOf(error)}`))
+    }
+  }
+  /** The fence and the one JSON-RPC message it guards; every failure it raises becomes `handle`'s `-32603`. */
+  private async serve(req: IncomingMessage, res: ServerResponse): Promise<void> {
     if (req.method !== 'POST') { refuse(res, 405, 'The MCP endpoint accepts POST only'); return }
     if (!LOOPBACK_ADDRESSES.has(req.socket?.remoteAddress ?? '')) { refuse(res, 403, 'The MCP endpoint accepts loopback connections only'); return }
     if (req.headers.origin !== undefined) { refuse(res, 403, 'The MCP endpoint refuses a browser Origin'); return }
@@ -132,14 +153,33 @@ export class AcpMcpServer {
     const payload = body.value
     if (!payload || typeof payload !== 'object' || Array.isArray(payload)) { json(res, 200, failure(null, -32600, 'Invalid Request')); return }
     const request = payload as JsonRpcRequest
-    if (typeof request.method !== 'string') {
-      // A notification is never answered, even a malformed one; a request is told what was wrong.
-      if (!Object.hasOwn(request, 'id')) { accepted(res); return }
-      json(res, 200, failure(request.id ?? null, -32600, 'Invalid Request'))
+    // `jsonrpc` is the version marker every JSON-RPC 2.0 message must carry. A message naming another version is not a
+    // notification either, so it is answered with `-32600` and the id it did send, or a null one.
+    if (request.jsonrpc !== '2.0') {
+      json(res, 200, failure(request.id ?? null, -32600, 'Invalid Request: jsonrpc must be "2.0"'))
       return
     }
-    if (!Object.hasOwn(request, 'id') || request.method.startsWith('notifications/')) { accepted(res); return }
-    json(res, 200, await this.respond(request, superagent, abortOnClose(res)))
+    await this.answer(req, res, request, superagent)
+  }
+  /**
+   * Answer one decoded message. This stage knows the request id, so an unexpected failure is reported against it rather
+   * than as an anonymous `-32603`; a notification still gets no body, since JSON-RPC forbids answering one at all.
+   */
+  private async answer(req: IncomingMessage, res: ServerResponse, request: JsonRpcRequest, superagent: Superagent): Promise<void> {
+    try {
+      if (typeof request.method !== 'string') {
+        // A notification is never answered, even a malformed one; a request is told what was wrong.
+        if (!Object.hasOwn(request, 'id')) { accepted(res); return }
+        json(res, 200, failure(request.id ?? null, -32600, 'Invalid Request'))
+        return
+      }
+      if (!Object.hasOwn(request, 'id') || request.method.startsWith('notifications/')) { accepted(res); return }
+      json(res, 200, await this.respond(request, superagent, abortOnClose(res)))
+    } catch (error) {
+      if (res.headersSent) { res.end(); return }
+      if (!Object.hasOwn(request, 'id') || request.method?.startsWith('notifications/')) { accepted(res); return }
+      json(res, 200, failure(request.id ?? null, -32603, `Internal error: ${messageOf(error)}`))
+    }
   }
   /** Answer one JSON-RPC request for `superagent`; `-32601` when the method is unknown. */
   private async respond(request: JsonRpcRequest, superagent: Superagent, signal: AbortSignal): Promise<JsonRpcResponse> {
@@ -181,12 +221,17 @@ export class AcpMcpServer {
     const args = params?.arguments
     const tool = this.host.toolsFor(superagent).find(item => item.name === name)
     if (!tool) return failure(id, -32602, `Unknown tool: ${name}`)
+    // The same guard the native Session runs, checked before anything executes: a disabled superagent, or a tool its
+    // Session would refuse, is refused here too, so this endpoint is never a wider door than the Session it speaks for.
+    const refusal = this.host.refusal?.(superagent, tool.name)
+    if (refusal) return toolFailure(id, refusal)
     if (args !== undefined && (typeof args !== 'object' || args === null || Array.isArray(args))) {
       return toolFailure(id, 'Tool arguments must be a JSON object')
     }
     try {
       const parsed = tool.schema.parse(args ?? {})
-      const result = await tool.execute(parsed, signal)
+      // The call ends when either the client goes away or the plugin stops, so `Runtime.shutdown()` cancels work in flight.
+      const result = await tool.execute(parsed, this.signal(signal))
       return { jsonrpc: '2.0', id, result: { content: [{ type: 'text', text: JSON.stringify(result ?? null) }] } }
     } catch (error) {
       return toolFailure(id, messageOf(error))
@@ -197,6 +242,11 @@ export class AcpMcpServer {
     const expected = Buffer.from(this.token(sessionId), 'utf8')
     const given = Buffer.from(token, 'utf8')
     return expected.length === given.length && timingSafeEqual(expected, given)
+  }
+  /** The signal one tool call runs under: the client's connection closing, or the plugin stopping, whichever comes first. */
+  private signal(client: AbortSignal): AbortSignal {
+    const lifetime = this.host.lifetime
+    return lifetime ? AbortSignal.any([lifetime, client]) : client
   }
 }
 
@@ -303,10 +353,15 @@ function messageOf(error: unknown): string {
   }
   return error instanceof Error ? error.message : String(error)
 }
-/** Write one JSON response with no caching, which MCP clients and intermediaries both require. */
+/**
+ * Write one JSON response with no caching, which MCP clients and intermediaries both require. The body is serialized
+ * first: a value that cannot be turned into JSON must not leave a response whose headers are already committed and whose
+ * body never arrives, so the throw reaches `handle`, which answers with `-32603` instead.
+ */
 function json(res: ServerResponse, status: number, value: unknown): void {
+  const payload = JSON.stringify(value)
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
-  res.end(JSON.stringify(value))
+  res.end(payload)
 }
 /** Refuse a request before it reaches JSON-RPC, with the status the fence chose. */
 function refuse(res: ServerResponse, status: number, message: string): void {

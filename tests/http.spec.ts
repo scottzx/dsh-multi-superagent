@@ -382,3 +382,30 @@ it('archives a ticket in the sidebar list without ending it, and stores companio
   store.close()
   rmSync(directory, { recursive: true, force: true })
 })
+
+it('waits for startup before serving /orchestrator/mcp, and never hangs when startup failed', async () => {
+  /** Mount the prefix route over a host whose `ready` is read fresh, as the Runtime's is. */
+  function mounted(ready: () => Promise<void>) {
+    let handler: Handler = async () => {}
+    const ctx = { webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
+    const served: string[] = []
+    registerHttp(ctx as never, { get ready() { return ready() },
+      acpMcp: async () => { served.push('mcp') } } as unknown as HttpHost)
+    const call = () => handler({ method: 'POST', url: '/orchestrator/mcp', headers: {}, socket: { remoteAddress: '127.0.0.1' } },
+      { writeHead: () => {}, end: () => {} })
+    return { served, call }
+  }
+  // A request that arrives mid-startup is held until startup finishes, then reaches the endpoint.
+  const startup = Promise.withResolvers<void>()
+  const pending = mounted(() => startup.promise)
+  const answered = pending.call()
+  await new Promise(resolve => setTimeout(resolve, 5))
+  expect(pending.served).toEqual([])
+  startup.resolve()
+  await answered
+  expect(pending.served).toEqual(['mcp'])
+  // A startup that failed must not leave the endpoint hanging: the endpoint answers on its own fence.
+  const failed = mounted(() => Promise.reject(new Error('setup failed')))
+  await failed.call()
+  expect(failed.served).toEqual(['mcp'])
+})

@@ -119,6 +119,17 @@ export function superagentToolGuard(input: { member: Pick<Superagent, 'disabled'
   return SUPERAGENT_DELEGATE_ONLY
 }
 /**
+ * The guard call one superagent's tool makes, with the facts it reads fresh from the store: whether a team task of this
+ * superagent is working, and whether it still has an open Ticket it delegated. The native Session's `tools.guard` and the
+ * ACP MCP endpoint both go through this, so the two surfaces cannot refuse different calls.
+ */
+export function superagentToolRefusal(store: Pick<Store, 'team' | 'tickets'>, superagentId: string, tool: string): string | undefined {
+  const working = store.team.teams.list().some(team => store.team.tasks.list(team.id)
+    .some(task => task.assigneeId === superagentId && task.state === 'working' && task.turn && task.turn.state !== 'ended'))
+  return superagentToolGuard({ member: store.team.superagents.get(superagentId), tool, working,
+    openDelegated: hasOpenDelegatedTicket(store.tickets.list(), superagentId) })
+}
+/**
  * Creates and decorates the orchestrator, specialist, and companion DSH `Agent` sessions with role models, system prompt sections from `Prompts`, and restricted tool sets.
  * `Runtime`, `SuperagentRunnerImpl`, `MasterAssessor`, `Settings`, and management routes/tools use it to ensure sessions, deliver deduplicated messages via `AgentDelivery`, and process ordered `relay` and `notice` effects.
  * Feeds session events into `RetryHealth` to report model budget waits on the `models` `HealthEntry`, and durably records which prompt revisions each session has worked under in `Store` (`KV.sessions.prompts`) to authorize prompt version reads.
@@ -454,13 +465,9 @@ export class Sessions {
    */
   private superagentOnly(agent: Agent, superagentId: string): (() => void)[] {
     const store = this.host.store
-    return [agent.ctx.tools.restrict({ allow: this.inheritedMemoryTools(agent) }), agent.ctx.tools.guard(execution => {
-      const working = store.team.teams.list().some(team => store.team.tasks.list(team.id)
-        .some(task => task.assigneeId === superagentId && task.state === 'working' && task.turn && task.turn.state !== 'ended'))
-      // Orchestration tools do not consult `working`. The facts stay on the call so a later guard can.
-      return superagentToolGuard({ member: store.team.superagents.get(superagentId), tool: execution.name, working,
-        openDelegated: hasOpenDelegatedTicket(store.tickets.list(), superagentId) })
-    })]
+    return [agent.ctx.tools.restrict({ allow: this.inheritedMemoryTools(agent) }), agent.ctx.tools.guard(execution =>
+      // The ACP MCP endpoint runs the very same guard, so an external agent is refused exactly what a native Session is.
+      superagentToolRefusal(store, superagentId, execution.name))]
   }
   /** A companion Session: a norms prompt, and read-only tools. It is not a superagent and it is not a worker. */
   private decorateCompanion(agent: Agent, pmId: string): void {

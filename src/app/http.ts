@@ -511,8 +511,13 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
     ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler: async (req, res) => {
       const url = new URL(req.url ?? '/', 'http://localhost')
       // An external ACP superagent Session calls its own authenticated MCP endpoint, which is not a panel request: route it
-      // before the same-origin check so `x-orchestrator-request` is never required of it.
-      if (url.pathname === '/orchestrator/mcp' && runtime.acpMcp) { await runtime.acpMcp(req, res); return }
+      // before the same-origin check so `x-orchestrator-request` is never required of it. It waits for startup the same way
+      // an API route does — a failed startup still serves the endpoint, which then refuses on its own fence.
+      if (url.pathname === '/orchestrator/mcp' && runtime.acpMcp) {
+        await runtime.ready.catch(() => {})
+        await runtime.acpMcp(req, res)
+        return
+      }
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
       if (!sameOrigin(req, ctx.webServer.port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
       try {
