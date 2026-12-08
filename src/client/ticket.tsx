@@ -66,6 +66,81 @@ function Assignments({ ticket }: { ticket: TicketPageView }) {
       sessionId={item.ref} /></div>}
   </li>)}</ul>
 }
+/** Only an `http(s)` URL is ever rendered as a link; anything else in a receipt stays inert text. */
+const safeHttpUrl = (value: string | undefined): string | undefined => value && /^https?:\/\//i.test(value) ? value : undefined
+type Delegation = NonNullable<TicketPageView['delegation']>
+/**
+ * The compact Stage 1 receipt, read-only: the gate verdict, the atomic task id, its checks and rubric, the artifact links,
+ * and, only when the gate passed, the suggested next tasks. It never renders raw logs and never triggers anything.
+ */
+function AtomicTaskReceiptSection({ delegation }: { delegation: Delegation }) {
+  const { t } = usePanel()
+  const receipt = delegation.atomicTaskReceipt
+  const artifacts = delegation.artifactLinks ?? []
+  if (!receipt && !artifacts.length) return null
+  const checks = receipt?.checks ?? []
+  const passed = checks.filter(check => check.ok).length
+  const rubric = receipt?.rubric
+  const steps = receipt?.ok === true ? delegation.suggestedNextSteps ?? [] : []
+  return <Section title={t('atomicReceiptSection')} icon="shield">
+    {receipt && <>
+      <div className="dt-row-meta dt-atomic-gate">
+        <Tag tone={receipt.ok ? 'success' : 'danger'}>{receipt.ok ? t('atomicGatePass') : t('atomicGateFail')}</Tag>
+        <span className="dt-mono">{receipt.atomicTaskId}</span>
+        <span>{t('atomicChecksSummary', { passed, total: checks.length })}</span>
+      </div>
+      {checks.length > 0 && <ul className="dt-list dt-atomic-checks">{checks.map((check, index) => <li
+        key={`${check.id}:${index}`} className="dt-row dt-atomic-check">
+        <Tag tone={check.ok ? 'success' : 'danger'}>{check.ok ? t('atomicCheckOk') : t('atomicCheckFail')}</Tag>
+        <div className="dt-row-main">
+          <div className="dt-row-title dt-mono">{check.id}</div>
+          {check.detail && <div className="dt-row-quote">{check.detail}</div>}
+        </div>
+      </li>)}</ul>}
+      {rubric && (rubric.enforcement || typeof rubric.threshold === 'number' || rubric.dimensions?.length) && <div
+        className="dt-atomic-rubric">
+        <div className="dt-row-meta">
+          {rubric.enforcement && <LabelValue label={t('atomicRubricEnforcement')} value={rubric.enforcement} />}
+          {typeof rubric.threshold === 'number' && <LabelValue label={t('atomicRubricThreshold')}
+            value={String(rubric.threshold)} />}
+        </div>
+        {rubric.dimensions?.length ? <ul className="dt-list dt-atomic-dimensions">{rubric.dimensions.map((dimension,
+          index) => <li key={`${dimension.id ?? dimension.name ?? ''}:${index}`} className="dt-row dt-atomic-check">
+          <Tag tone={dimension.pass === false ? 'danger' : dimension.pass === true ? 'success' : 'neutral'}>
+            {dimension.pass === false ? t('atomicCheckFail') : dimension.pass === true ? t('atomicCheckOk') : t('atomicRubricDimension')}
+          </Tag>
+          <div className="dt-row-main">
+            <div className="dt-row-title">{dimension.name ?? dimension.id ?? t('empty')}</div>
+            <div className="dt-row-meta">
+              {typeof dimension.score === 'number' && <span>{t('atomicRubricScore', { score: dimension.score })}</span>}
+            </div>
+            {dimension.note && <div className="dt-row-quote">{dimension.note}</div>}
+          </div>
+        </li>)}</ul> : null}
+      </div>}
+    </>}
+    {artifacts.length > 0 && <div className="dt-atomic-artifacts">
+      <div className="dt-row-meta"><span className="dt-atomic-label">{t('atomicArtifacts')}</span></div>
+      <ul className="dt-plain-list">{artifacts.map((artifact, index) => {
+        const href = safeHttpUrl(artifact.url)
+        const label = artifact.label ?? artifact.path ?? href ?? ''
+        return <li key={`${href ?? artifact.path ?? ''}:${index}`}>
+          {href ? <ExternalLink href={href}>{label || href}</ExternalLink> : <span className="dt-mono">{label}</span>}
+          {artifact.kind && <span className="dt-hint"> · {artifact.kind}</span>}
+        </li>
+      })}</ul>
+    </div>}
+    {steps.length > 0 && <div className="dt-atomic-next">
+      <div className="dt-row-meta"><span className="dt-atomic-label">{t('atomicSuggestedNextSteps')}</span></div>
+      <ul className="dt-plain-list">{steps.map((step, index) => <li key={`${step.taskId}:${index}`}>
+        <span className="dt-mono">{step.taskId}</span>
+        {step.when && <span className="dt-hint"> · {step.when}</span>}
+        {step.inputsHint?.length ? <span className="dt-hint"> · {step.inputsHint.join(t('listSeparator'))}</span> : null}
+      </li>)}</ul>
+      <Hint>{t('atomicSuggestedHint')}</Hint>
+    </div>}
+  </Section>
+}
 function MandateDetails({ ticket, actor }: { ticket: TicketPageView; actor: string }) {
   const { t, navigate } = usePanel()
   const { mandate, decision } = ticket
@@ -178,11 +253,16 @@ export function TicketPage({ id }: { id: string }) {
         ...d.caseId ? [[t('sidebarCase'), mono(d.caseId)] as [string, ReactNode]] : [],
         ...d.peerJobId ? [[t('a2aPeerJobLabel'), mono(d.peerJobId)] as [string, ReactNode]] : [],
         ...d.replacesJobId ? [[t('a2aReplacesJobLabel'), mono(d.replacesJobId)] as [string, ReactNode]] : [],
+        ...d.sandboxMode ? [[t('atomicSandboxLabel'), mono(d.sandboxMode)] as [string, ReactNode]] : [],
+        ...d.atomicTaskId ? [[t('atomicTaskLabel'), mono(d.atomicTaskId)] as [string, ReactNode]] : [],
+        ...d.skillPack && (typeof d.skillPack === 'string' || d.skillPack.length) ? [[t('atomicSkillPackLabel'),
+          mono(Array.isArray(d.skillPack) ? d.skillPack.join(', ') : d.skillPack)] as [string, ReactNode]] : [],
         ...cwd ? [[t('ticketWorkdirLabel'), mono(cwd)] as [string, ReactNode]] : [],
         ...workbench ? [[t('a2aWorkbench'), <ExternalLink href={workbench}>{t('a2aOpenWorkbench')}</ExternalLink>] as [string, ReactNode]] : [],
       ]
       return <Section title={t('a2aDelegationSection')} icon="external"><KeyValues rows={rows} /></Section>
     })()}
+    {data.delegation && <AtomicTaskReceiptSection delegation={data.delegation} />}
     {data.reviews.length > 0 && <Section title={t('ticketReviewsSection')} count={data.reviews.length}>
       <ul className="dt-list">{data.reviews.map((review, index) => {
         const tone = review.verdict === 'accepted' ? 'success' : review.verdict === 'stopped' ? 'danger' : 'warning'

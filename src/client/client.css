@@ -469,3 +469,12 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
   .dt-org-bob-head { flex-wrap: wrap; }
   .dt-member-grid { grid-template-columns: 1fr; }
 }
+
+/* PR 22 Stage 1: compact atomic task receipt, artifact links and read-only suggested next steps. */
+.dt-atomic-gate { margin-bottom: var(--dt-space-2, 8px); }
+.dt-atomic-checks, .dt-atomic-dimensions { margin-top: var(--dt-space-1, 4px); }
+.dt-atomic-check { align-items: flex-start; }
+.dt-atomic-rubric { display: flex; flex-direction: column; gap: var(--dt-space-1, 4px); margin-top: var(--dt-space-2, 8px); }
+.dt-atomic-artifacts, .dt-atomic-next { display: flex; flex-direction: column; gap: 2px; margin-top: var(--dt-space-2, 8px); }
+.dt-atomic-label { font-weight: 500; color: var(--dsw-alias-label-secondary); }
+.dt-atomic-next .dt-hint { margin-top: 2px; }

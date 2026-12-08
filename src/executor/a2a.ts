@@ -4,7 +4,9 @@
  */
 import { EXECUTION_STATUSES, GOVERNANCE_PROPOSAL_KINDS, LIFECYCLE_MODES, REVIEW_STATUSES } from '@1agents/dreammate-network'
 import type { DelegationMirror, ExecutionStatus, LifecycleMode, ReviewStatus } from '@1agents/dreammate-network'
-import { latestAssignment, liveTicket, runningAssignment, waitsForPerson, type Assignment, type Superagent, type Ticket } from '../core/index.ts'
+import { latestAssignment, liveTicket, runningAssignment, waitsForPerson, type Assignment, type AtomicTaskCheck, type AtomicTaskReceipt,
+  type AtomicTaskRubric, type AtomicTaskRubricDimension, type ExecutionArtifactLink, type ExecutionOutcome, type SkillPack, type SuggestedNextStep,
+  type Superagent, type Ticket } from '../core/index.ts'
 import type { EngineForExecutor, WorkerReport } from '../core/index.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { reportRelay } from '../app/notices.ts'
@@ -34,6 +36,11 @@ export interface ExecutionSnapshot {
   escalated_to_human?: boolean | null
   requires_user_action?: string | null
   summary?: string | null
+  /**
+   * The compact Stage 1 outcome the gateway reported beside the snapshot, sanitized by {@link parseExecutionOutcome}.
+   * It never feeds `status`: it is a receipt, not a second status vocabulary.
+   */
+  outcome?: ExecutionOutcome
 }
 /** L1 report implied by an L2 snapshot. `mirrorOnly` updates the mirror and does not speak in the team. */
 export interface MappedReport {
@@ -56,6 +63,12 @@ export interface ResolvedDelegation {
   replacesJobId?: string
   /** Absolute directory from the delegation spec. Submit still falls back to the ticket and the delegator. */
   cwd?: string
+  /** Stage 1 read-only sandbox, forwarded as `execution_submit.input.sandboxMode`. */
+  sandboxMode?: 'read-only'
+  /** Stage 1 atomic task template id, forwarded as `execution_submit.input.atomicTaskId`. */
+  atomicTaskId?: string
+  /** Stage 1 skill pack(s), forwarded as `execution_submit.input.skillPack`. */
+  skillPack?: SkillPack
 }
 /**
  * Whether the next launch continues `previous.job_id` or opens a new job.
@@ -209,7 +222,13 @@ export interface ExecutionSubmitRequest {
   targetId: string
   clientRequestId: string
   title?: string
-  input: { prompt: string; roleId?: string; cwd?: string; peerJobId?: string; lifecycleMode?: LifecycleMode }
+  input: { prompt: string; roleId?: string; cwd?: string; peerJobId?: string; lifecycleMode?: LifecycleMode
+    /** Stage 1 sandbox, only ever `read-only`. */
+    sandboxMode?: 'read-only'
+    /** Stage 1 atomic task template id; `.1agents/tasks/<atomicTaskId>/task.json` describes it. */
+    atomicTaskId?: string
+    /** Stage 1 skill pack name, or a cloned list of them. */
+    skillPack?: SkillPack }
   replacesJobRef?: { sourceId: string; jobId: string }
   caseId?: string
 }
@@ -375,6 +394,134 @@ export function sanitizeDelegationMirror(raw: Record<string, unknown>, now: stri
     ...typeof count === 'number' ? { pending_proposal_count: count } : {},
   }
 }
+/** The most a compact Stage 1 receipt may carry, so a verbose worker cannot bloat an Assignment or a prompt. */
+const OUTCOME_LIMIT = { id: 200, text: 400, path: 1000, label: 200, hint: 200, checks: 50, dimensions: 20, artifacts: 20, hints: 8, steps: 3 } as const
+/** The top-level keys a Stage 1 outcome is read from. */
+const OUTCOME_KEYS = ['atomicTaskReceipt', 'suggestedNextSteps', 'artifactLinks'] as const
+/** Cut a string at `max` code points, marking the cut, so no field of a receipt can grow unbounded. */
+function clip(value: string, max: number): string {
+  const chars = Array.from(value)
+  return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : value
+}
+/** A value only when it is a usable `http(s)` URL, which is the only scheme a receipt may carry as a link. */
+function httpUrl(value: string): string | undefined {
+  try {
+    const url = new URL(value)
+    return url.protocol === 'http:' || url.protocol === 'https:' ? value : undefined
+  } catch { return undefined }
+}
+/** The record that carries the Stage 1 keys: the body itself, or the `result` / `data` envelope a gateway wraps it in. */
+function outcomeRecord(record: Record<string, unknown>): Record<string, unknown> {
+  if (OUTCOME_KEYS.some(key => record[key] !== undefined)) return record
+  for (const nested of [record.result, record.data]) {
+    if (isRecord(nested) && OUTCOME_KEYS.some(key => nested[key] !== undefined)) return nested
+  }
+  return record
+}
+/** One rubric dimension, or nothing when it names no id, name, score, pass or note. */
+function parseRubricDimension(value: unknown): AtomicTaskRubricDimension | undefined {
+  if (!isRecord(value)) return undefined
+  const id = pickString(value, 'id'), name = pickString(value, 'name'), note = pickString(value, 'note')
+  const dimension: AtomicTaskRubricDimension = {
+    ...id ? { id: clip(id, OUTCOME_LIMIT.id) } : {},
+    ...name ? { name: clip(name, OUTCOME_LIMIT.label) } : {},
+    ...typeof value.score === 'number' && Number.isFinite(value.score) ? { score: value.score } : {},
+    ...typeof value.pass === 'boolean' ? { pass: value.pass } : {},
+    ...note ? { note: clip(note, OUTCOME_LIMIT.text) } : {},
+  }
+  return Object.keys(dimension).length ? dimension : undefined
+}
+/** The rubric of a receipt: its enforcement, a finite threshold, and its bounded dimensions. */
+function parseRubric(value: unknown): AtomicTaskRubric | undefined {
+  if (!isRecord(value)) return undefined
+  const enforcement = pickString(value, 'enforcement')
+  const dimensions = (Array.isArray(value.dimensions) ? value.dimensions : [])
+    .flatMap(item => parseRubricDimension(item) ?? []).slice(0, OUTCOME_LIMIT.dimensions)
+  const rubric: AtomicTaskRubric = {
+    ...enforcement ? { enforcement: clip(enforcement, OUTCOME_LIMIT.label) } : {},
+    ...typeof value.threshold === 'number' && Number.isFinite(value.threshold) ? { threshold: value.threshold } : {},
+    ...dimensions.length ? { dimensions } : {},
+  }
+  return Object.keys(rubric).length ? rubric : undefined
+}
+/**
+ * A compact atomic task receipt, or nothing when it is not one this deployment can trust: `schemaVersion` must be exactly
+ * `1`, `ok` must be a boolean, and the id must be non-empty (the receipt's own `atomicTaskId`, else its `taskId`).
+ */
+function parseAtomicTaskReceipt(value: unknown): AtomicTaskReceipt | undefined {
+  if (!isRecord(value) || value.schemaVersion !== 1 || typeof value.ok !== 'boolean') return undefined
+  const atomicTaskId = pickString(value, 'atomicTaskId') ?? pickString(value, 'taskId')
+  if (!atomicTaskId) return undefined
+  const checks = (Array.isArray(value.checks) ? value.checks : []).flatMap((item): AtomicTaskCheck[] => {
+    if (!isRecord(item)) return []
+    const id = pickString(item, 'id'), detail = pickString(item, 'detail')
+    if (!id || typeof item.ok !== 'boolean') return []
+    return [{ id: clip(id, OUTCOME_LIMIT.id), ok: item.ok, ...detail ? { detail: clip(detail, OUTCOME_LIMIT.text) } : {} }]
+  }).slice(0, OUTCOME_LIMIT.checks)
+  const rubric = parseRubric(value.rubric)
+  return { schemaVersion: 1, atomicTaskId: clip(atomicTaskId, OUTCOME_LIMIT.id), ok: value.ok, checks, ...rubric ? { rubric } : {} }
+}
+/** A bounded list of artifact links: a bare string becomes a path or an `http(s)` URL, an object keeps its known fields. */
+function parseArtifactLinks(value: unknown): ExecutionArtifactLink[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item): ExecutionArtifactLink[] => {
+    if (typeof item === 'string') {
+      const text = item.trim()
+      if (!text) return []
+      const url = httpUrl(text)
+      return [url ? { url: clip(url, OUTCOME_LIMIT.path) } : { path: clip(text, OUTCOME_LIMIT.path) }]
+    }
+    if (!isRecord(item)) return []
+    const rawUrl = pickString(item, 'url'), rawPath = pickString(item, 'path')
+    const url = rawUrl ? httpUrl(rawUrl) : undefined
+    if (!url && !rawPath) return []
+    const label = pickString(item, 'label'), kind = pickString(item, 'kind')
+    return [{
+      ...label ? { label: clip(label, OUTCOME_LIMIT.label) } : {},
+      ...rawPath ? { path: clip(rawPath, OUTCOME_LIMIT.path) } : {},
+      ...url ? { url: clip(url, OUTCOME_LIMIT.path) } : {},
+      ...kind ? { kind: clip(kind, OUTCOME_LIMIT.label) } : {},
+    }]
+  }).slice(0, OUTCOME_LIMIT.artifacts)
+}
+/** Suggested next steps, bounded to three, each with its task id, optional timing and input hints. */
+function parseSuggestedNextSteps(value: unknown): SuggestedNextStep[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item): SuggestedNextStep[] => {
+    if (!isRecord(item)) return []
+    const taskId = pickString(item, 'taskId'), when = pickString(item, 'when')
+    if (!taskId) return []
+    const hints = (Array.isArray(item.inputsHint) ? item.inputsHint : []).flatMap((hint): string[] => {
+      const text = typeof hint === 'string' ? hint.trim() : ''
+      return text ? [clip(text, OUTCOME_LIMIT.hint)] : []
+    }).slice(0, OUTCOME_LIMIT.hints)
+    return [{ taskId: clip(taskId, OUTCOME_LIMIT.id), ...when ? { when: clip(when, OUTCOME_LIMIT.label) } : {}, ...hints.length ? { inputsHint: hints } : {} }]
+  }).slice(0, OUTCOME_LIMIT.steps)
+}
+/**
+ * Sanitize the compact Stage 1 outcome a gateway reported. Pure: it reads a record and returns only what it can trust,
+ * never throwing and never mutating its input.
+ *
+ * The consumer-side hard invariant: a suggested next step is surfaced only for `status === 'completed'` with
+ * `atomicTaskReceipt.ok === true`. When a receipt or suggested steps were present but that invariant does not hold, the
+ * outcome carries `suggestedNextSteps: []`, so no consumer can ever offer a step from a failed or unfinished execution.
+ */
+export function parseExecutionOutcome(record: Record<string, unknown>, status: ExecutionStatus | undefined): ExecutionOutcome | undefined {
+  const source = outcomeRecord(record)
+  const hasReceipt = source.atomicTaskReceipt !== undefined
+  const hasSteps = source.suggestedNextSteps !== undefined
+  const receipt = parseAtomicTaskReceipt(source.atomicTaskReceipt)
+  const artifactLinks = parseArtifactLinks(source.artifactLinks)
+  const allowed = status === 'completed' && receipt?.ok === true
+  const suggestedNextSteps = allowed ? parseSuggestedNextSteps(source.suggestedNextSteps) : []
+  const outcome: ExecutionOutcome = {
+    ...receipt ? { atomicTaskReceipt: receipt } : {},
+    ...(allowed ? suggestedNextSteps.length > 0 : hasReceipt || hasSteps) ? { suggestedNextSteps } : {},
+    ...artifactLinks.length ? { artifactLinks } : {},
+  }
+  return Object.keys(outcome).length ? outcome : undefined
+}
+
 /**
  * Read a gateway JSON body. Real fields win: `executionStatus`, `businessAcceptance`, `result`, then `delegationMirror`.
  * A mirror review is used only when it names the same frozen revision and digest as the body, so a stale `accepted`
@@ -388,6 +535,8 @@ export function gatewayRun(body: unknown, fallbackJobId?: string, now = new Date
   const proposals = Array.isArray(record.proposals) ? record.proposals.flatMap(item => isRecord(item) ? [{ kind: pickString(item, 'kind') ?? null }] : []) : undefined
   const count = record.pendingProposalCount ?? record.pending_proposal_count
   const rawStatus = record.executionStatus ?? record.status
+  const status = toL0ExecutionStatus(rawStatus)
+  const outcome = parseExecutionOutcome(record, status)
   const jobId = pickString(record, 'jobId', 'job_id') ?? fallbackJobId
   if (!jobId) throw new GatewayProtocolError('a2a-gateway returned no job id')
   const rawMirror = isRecord(record.delegationMirror) ? record.delegationMirror : undefined
@@ -409,7 +558,7 @@ export function gatewayRun(body: unknown, fallbackJobId?: string, now = new Date
     submissionUnknown: submissionUnknown(record.submissionStatus),
     ...mirror ? { delegationMirror: mirror } : {},
     snapshot: {
-      ...toL0ExecutionStatus(rawStatus) ? { status: toL0ExecutionStatus(rawStatus) } : {},
+      ...status ? { status } : {},
       ...review ? { review_status: review } : {},
       ...reviewNote ? { review_note: reviewNote } : {},
       ...reviewedAt ? { reviewed_at: reviewedAt } : {},
@@ -423,6 +572,7 @@ export function gatewayRun(body: unknown, fallbackJobId?: string, now = new Date
       ...record.escalated_to_human === true || record.escalatedToHuman === true ? { escalated_to_human: true } : {},
       ...pickString(record, 'requires_user_action', 'requiresUserAction') ? { requires_user_action: pickString(record, 'requires_user_action', 'requiresUserAction') } : {},
       ...pickString(record, 'summary') ?? pickString(record, 'resultSummary') ? { summary: pickString(record, 'summary') ?? pickString(record, 'resultSummary') } : {},
+      ...outcome ? { outcome } : {},
     },
   }
 }
@@ -545,6 +695,9 @@ export function delegationOf(ticket: Ticket, superagent: (id: string) => Pick<Su
     ...spec?.caseId ? { caseId: spec.caseId } : {},
     ...spec?.replacesJobId ? { replacesJobId: spec.replacesJobId } : {},
     ...spec?.cwd ? { cwd: spec.cwd } : {},
+    ...spec?.sandboxMode ? { sandboxMode: spec.sandboxMode } : {},
+    ...spec?.atomicTaskId ? { atomicTaskId: spec.atomicTaskId } : {},
+    ...spec?.skillPack ? { skillPack: Array.isArray(spec.skillPack) ? [...spec.skillPack] : spec.skillPack } : {},
   }
 }
 function previousAssignment(ticket: Ticket, assignmentId: string): Assignment | undefined {
@@ -615,6 +768,43 @@ function mirrorUnchanged(previous: DelegationMirror | undefined, next: Delegatio
   const keys = new Set([...Object.keys(left), ...Object.keys(right)])
   for (const key of keys) if (!Object.is(left[key], right[key])) return false
   return true
+}
+/** Whether two compact Stage 1 outcomes say the same thing, so a quiet poll never writes the mirror again for nothing. */
+function sameOutcome(left: ExecutionOutcome | undefined, right: ExecutionOutcome | undefined): boolean {
+  return sameValue(left, right)
+}
+function sameValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false
+    return left.every((item, index) => sameValue(item, right[index]))
+  }
+  if (!isRecord(left) || !isRecord(right)) return false
+  const keys = new Set([...Object.keys(left), ...Object.keys(right)])
+  for (const key of keys) if (!sameValue(left[key], right[key])) return false
+  return true
+}
+/**
+ * A compact suffix for a Report summary built from the Stage 1 outcome: the gate verdict, the atomic task id and how many
+ * checks passed, how many artifacts there are, and up to three suggested task ids, but only for a completed execution
+ * whose atomic task passed. It never carries logs, artifact bodies or a suggestion the invariant forbids.
+ */
+function outcomeSuffix(outcome: ExecutionOutcome | undefined, status: ExecutionStatus | undefined): string {
+  if (!outcome) return ''
+  const parts: string[] = []
+  const receipt = outcome.atomicTaskReceipt
+  if (receipt) {
+    const passed = receipt.checks.filter(check => check.ok).length
+    parts.push(`atomic task ${receipt.ok ? 'PASS' : 'FAIL'} ${receipt.atomicTaskId} (${passed}/${receipt.checks.length} checks)`)
+  }
+  if (outcome.artifactLinks?.length) {
+    parts.push(`${outcome.artifactLinks.length} artifact${outcome.artifactLinks.length === 1 ? '' : 's'}`)
+  }
+  if (status === 'completed' && receipt?.ok === true) {
+    const steps = (outcome.suggestedNextSteps ?? []).slice(0, 3).map(step => step.taskId).filter(Boolean)
+    if (steps.length) parts.push(`next: ${steps.join(', ')}`)
+  }
+  return parts.length ? ` · ${parts.join(' · ')}` : ''
 }
 
 const TARGET_CACHE_TTL_MS = 60_000
@@ -758,8 +948,19 @@ export class A2AExecutor {
     return configured
   }
   /** Write the mirror before any later await, so `session_id` is durable as soon as the gateway returns it. */
-  private writeMirror(ticketId: string, assignmentId: string, mirror: DelegationMirror, submissionUnknownFlag: boolean): void {
-    this.host.engine.assignmentDelegation(ticketId, assignmentId, mirror, { submissionUnknown: submissionUnknownFlag })
+  private writeMirror(ticketId: string, assignmentId: string, mirror: DelegationMirror, submissionUnknownFlag: boolean,
+    outcome?: ExecutionOutcome): void {
+    this.host.engine.assignmentDelegation(ticketId, assignmentId, mirror,
+      { submissionUnknown: submissionUnknownFlag, ...outcome ? { outcome } : {} })
+  }
+  /**
+   * The compact outcome to keep: this snapshot's when it carried one, else what the Assignment already stored, so a quiet
+   * intermediate poll that omits the receipt never erases it.
+   */
+  private outcomeOf(ticket: Ticket, assignment: Assignment, snapshot?: ExecutionSnapshot): ExecutionOutcome | undefined {
+    if (snapshot?.outcome) return snapshot.outcome
+    const stored = this.host.store.tickets.get(ticket.id)?.assignments.find(item => item.id === assignment.id)?.outcome
+    return stored ?? assignment.outcome
   }
   private boundaryFor(ticket: Ticket, assignment: Assignment, previous: Assignment | undefined): JobBoundary {
     return jobBoundary({
@@ -863,6 +1064,10 @@ export class A2AExecutor {
         ...roleId ? { roleId } : {},
         ...directory?.startsWith('/') ? { cwd: directory } : {},
         ...spec.peerJobId ? { peerJobId: spec.peerJobId } : {},
+        ...spec.sandboxMode ? { sandboxMode: spec.sandboxMode } : {},
+        ...spec.atomicTaskId ? { atomicTaskId: spec.atomicTaskId } : {},
+        // Only a list is cloned: the saved mandate, not the caller's array, is what later submits read.
+        ...spec.skillPack ? { skillPack: Array.isArray(spec.skillPack) ? [...spec.skillPack] : spec.skillPack } : {},
       },
       ...spec.caseId ? { caseId: spec.caseId } : {},
       ...boundary.kind === 'submit' && boundary.replacesJobRef ? { replacesJobRef: boundary.replacesJobRef } : {},
@@ -881,15 +1086,17 @@ export class A2AExecutor {
    */
   private observe(ticket: Ticket, assignment: Assignment, run: GatewayRun, continuedJobId?: string): void {
     const spec = this.spec(ticket)
-    const previous = this.host.store.tickets.get(ticket.id)?.assignments.find(item => item.id === assignment.id)?.delegation ?? assignment.delegation
+    const stored = this.host.store.tickets.get(ticket.id)?.assignments.find(item => item.id === assignment.id)
+    const previous = stored?.delegation ?? assignment.delegation
+    const previousOutcome = stored?.outcome ?? assignment.outcome
     const mirror = mirrorFrom(continuedJobId ?? run.jobId, run.attemptId, run, spec, this.now(), previous)
-    this.writeMirror(ticket.id, assignment.id, mirror, run.submissionUnknown)
+    this.writeMirror(ticket.id, assignment.id, mirror, run.submissionUnknown, this.outcomeOf(ticket, assignment, run.snapshot))
     const current = this.host.store.tickets.get(ticket.id)
-    const stored = current?.assignments.find(item => item.id === assignment.id)
-    if (current && stored && stored.state !== 'running' && stored.state !== 'ended') {
+    const fresh = current?.assignments.find(item => item.id === assignment.id)
+    if (current && fresh && fresh.state !== 'running' && fresh.state !== 'ended') {
       this.host.engine.assignmentStarted(ticket.id, assignment.id, { executor: 'a2a', delegation: mirror })
     }
-    this.apply(ticket.id, assignment.id, run.snapshot, previous)
+    this.apply(ticket.id, assignment.id, run.snapshot, previous, previousOutcome)
   }
   /**
    * Record a Report and steer it to the main Session. A team Ticket reports inside its team, which wakes the delegating
@@ -908,38 +1115,46 @@ export class A2AExecutor {
    * Turn a snapshot into a team report. `previous` is the delegation from before `writeMirror`: that write has already
    * copied this snapshot onto `assignment.delegation`, so reading the stored mirror would compare the result with itself.
    */
-  private apply(ticketId: string, assignmentId: string, snapshot: ExecutionSnapshot, previous?: DelegationMirror): void {
+  private apply(ticketId: string, assignmentId: string, snapshot: ExecutionSnapshot, previous?: DelegationMirror,
+    previousOutcome?: ExecutionOutcome): void {
     const mapped = mapExecutionToReport(snapshot)
     if (mapped.mirrorOnly) return
     const ticket = this.host.store.tickets.get(ticketId)
     const assignment = ticket?.assignments.find(item => item.id === assignmentId)
     if (!ticket || !liveTicket(ticket) || !assignment || assignment.state === 'ended') return
+    // A newly reported compact outcome updates the Report exactly once, even when the status and frozen result did not move.
+    const outcomeChanged = !sameOutcome(previousOutcome, snapshot.outcome)
+    // A compact Stage 1 receipt is appended to the summary, never dumped: a gate verdict, the atomic task id, how many
+    // checks passed, how many artifacts there are, and the next steps a passed task suggests.
+    const suffix = outcomeSuffix(snapshot.outcome, snapshot.status ?? undefined)
+    const summaryWith = (fallback: string) => `${snapshot.summary?.trim() || fallback}${suffix}`
     if (mapped.state === 'ready') {
       const same = assignment.report?.state === 'ready' && previous?.result_revision === snapshot.result_revision
-        && previous?.result_digest === snapshot.result_digest
+        && previous?.result_digest === snapshot.result_digest && !outcomeChanged
       if (same) return
-      this.report(ticketId, { state: 'ready', summary: snapshot.summary?.trim() || 'The remote result was accepted.' })
+      this.report(ticketId, { state: 'ready', summary: summaryWith('The remote result was accepted.') })
       return
     }
     if (mapped.state === 'blocked') {
       if (assignment.report?.state === 'blocked' && ticket.attention?.question === mapped.question) return
-      this.report(ticketId, { state: 'blocked', summary: snapshot.summary?.trim() || mapped.question || 'A person must decide.', question: mapped.question })
+      this.report(ticketId, { state: 'blocked', summary: summaryWith(mapped.question || 'A person must decide.'), question: mapped.question })
       return
     }
     if (mapped.state === 'waiting') {
       const newResult = !!snapshot.result_revision && !!snapshot.result_digest
         && (previous?.result_revision !== snapshot.result_revision || previous?.result_digest !== snapshot.result_digest)
-      if (assignment.report?.state === 'waiting' && (!mapped.question || ticket.attention?.question === mapped.question) && !newResult) return
-      this.report(ticketId, { state: 'waiting', summary: snapshot.summary?.trim() || mapped.question || 'The remote execution is waiting.',
+      if (assignment.report?.state === 'waiting' && (!mapped.question || ticket.attention?.question === mapped.question) && !newResult
+        && !outcomeChanged) return
+      this.report(ticketId, { state: 'waiting', summary: summaryWith(mapped.question || 'The remote execution is waiting.'),
         ...(mapped.question ? { question: mapped.question } : {}) })
       return
     }
-    if (assignment.report?.state === mapped.state) return
+    if (assignment.report?.state === mapped.state && !outcomeChanged) return
     if (mapped.state === 'failed') {
-      this.report(ticketId, { state: 'failed', summary: snapshot.summary?.trim() || 'The remote execution failed.' })
+      this.report(ticketId, { state: 'failed', summary: summaryWith('The remote execution failed.') })
       return
     }
-    if (mapped.state === 'dropped') this.report(ticketId, { state: 'dropped', summary: snapshot.summary?.trim() || 'The remote execution was canceled.' })
+    if (mapped.state === 'dropped') this.report(ticketId, { state: 'dropped', summary: summaryWith('The remote execution was canceled.') })
   }
   /**
    * Continue the running job with each Input that still waits on the Ticket. A launch marks the Inputs its prompt rendered
@@ -965,9 +1180,9 @@ export class A2AExecutor {
           ? await this.continueJob(ticket, assignment, boundary.jobId, text, inputId)
           : await this.submitJob(ticket, assignment, spec, text || workText(ticket), boundary, inputId)
         const next = mirrorFrom(boundary.kind === 'continue' ? boundary.jobId : run.jobId, run.attemptId, run, spec, this.now(), mirror)
-        this.writeMirror(ticketId, assignment.id, next, run.submissionUnknown)
+        this.writeMirror(ticketId, assignment.id, next, run.submissionUnknown, this.outcomeOf(ticket, assignment, run.snapshot))
         this.host.engine.inputsDelivered(ticketId, assignment.id, [inputId])
-        this.apply(ticketId, assignment.id, run.snapshot, mirror)
+        this.apply(ticketId, assignment.id, run.snapshot, mirror, assignment.outcome)
       }
     } catch (error) {
       if (this.host.closing() || error instanceof Later) throw error
@@ -991,10 +1206,13 @@ export class A2AExecutor {
       const previous = assignment.delegation
       const mirror = mirrorFrom(jobId, run.attemptId ?? (previous?.attempt_id ?? undefined), run, spec, this.now(), previous)
       const unknown = assignment.a2aSubmissionUnknown === true
-      if (!mirrorUnchanged(previous, mirror) || unknown !== run.submissionUnknown) {
-        this.writeMirror(ticket.id, assignment.id, mirror, run.submissionUnknown)
+      const outcome = this.outcomeOf(ticket, assignment, run.snapshot)
+      // A new or updated compact outcome must be written even when the mirror itself did not move: the receipt lives
+      // beside the mirror, not inside it.
+      if (!mirrorUnchanged(previous, mirror) || unknown !== run.submissionUnknown || !sameOutcome(assignment.outcome, outcome)) {
+        this.writeMirror(ticket.id, assignment.id, mirror, run.submissionUnknown, outcome)
       }
-      this.apply(ticket.id, assignment.id, run.snapshot, previous)
+      this.apply(ticket.id, assignment.id, run.snapshot, previous, assignment.outcome)
     } catch {
       // The assignment stays running. Interrupting it would discard a job the gateway may still be executing.
     }

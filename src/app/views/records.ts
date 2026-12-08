@@ -1,7 +1,8 @@
 /** Shared view projections for triggers, tickets, threads, decisions, and channel links. */
 import { z } from 'zod'
 import { canRetry, followupOwners, latestAssignment, latestReport, liveTicket, settled, threadKey, ticketStage, type ActorRef, type Assignment,
-  type ChannelRef, type Decision, type DecisionKind, type Thread, type ThreadFacts, type Ticket, type TicketStage, type Trigger } from '../../core/index.ts'
+  type AtomicTaskReceipt, type ChannelRef, type Decision, type DecisionKind, type ExecutionArtifactLink, type SuggestedNextStep, type Thread,
+  type ThreadFacts, type Ticket, type TicketStage, type Trigger } from '../../core/index.ts'
 import { allowedSender, listedBot } from '../../policy.ts'
 import type { ChannelLink, Localized } from '../../sources/kind.ts'
 import type { SourceRegistry } from '../../sources/registry.ts'
@@ -160,6 +161,18 @@ export interface TicketDelegationView {
   replacesJobId?: string
   roleId?: string
   cwd?: string
+  /** Stage 1 read-only sandbox from the mandate's A2A spec. */
+  sandboxMode?: 'read-only'
+  /** Stage 1 atomic task template id from the mandate's A2A spec. */
+  atomicTaskId?: string
+  /** Stage 1 skill pack(s) from the mandate's A2A spec. */
+  skillPack?: string | string[]
+  /** The compact atomic task receipt the Assignment stored, when its worker reported one. */
+  atomicTaskReceipt?: AtomicTaskReceipt
+  /** Read-only suggested follow-ups: only present for a completed execution whose atomic task passed. */
+  suggestedNextSteps?: SuggestedNextStep[]
+  /** Links to the deliverables the worker reported. */
+  artifactLinks?: ExecutionArtifactLink[]
 }
 /** The mandate's A2A delegation spec, only for a team delegation; other bases carry none. */
 const teamA2A = (ticket: Ticket) =>
@@ -208,6 +221,11 @@ export function ticketDelegation(ticket: Ticket, host?: Pick<ViewHost, 'a2aWorkb
   const sessionId = typeof delegation?.session_id === 'string' && delegation.session_id ? delegation.session_id : undefined
   const workbenchUrl = a2aWorkbenchLink(host?.a2aWorkbenchUrl, jobId)
   const a2a = teamA2A(ticket)
+  const outcome = assignment.outcome
+  // Double gate: a suggested next step only reaches the panel for a completed delegation whose atomic task passed,
+  // whatever a stored record may say.
+  const suggestedNextSteps = delegation?.status === 'completed' && outcome?.atomicTaskReceipt?.ok === true
+    ? outcome.suggestedNextSteps : undefined
   return { ...delegation?.target_id ? { targetId: delegation.target_id } : {},
     ...jobId ? { jobId } : {},
     ...delegation?.status ? { status: delegation.status } : {},
@@ -219,6 +237,12 @@ export function ticketDelegation(ticket: Ticket, host?: Pick<ViewHost, 'a2aWorkb
     ...a2a?.replacesJobId ? { replacesJobId: a2a.replacesJobId } : {},
     ...a2a?.roleId ? { roleId: a2a.roleId } : {},
     ...a2a?.cwd ? { cwd: a2a.cwd } : {},
+    ...a2a?.sandboxMode ? { sandboxMode: a2a.sandboxMode } : {},
+    ...a2a?.atomicTaskId ? { atomicTaskId: a2a.atomicTaskId } : {},
+    ...a2a?.skillPack ? { skillPack: Array.isArray(a2a.skillPack) ? [...a2a.skillPack] : a2a.skillPack } : {},
+    ...outcome?.atomicTaskReceipt ? { atomicTaskReceipt: outcome.atomicTaskReceipt } : {},
+    ...suggestedNextSteps?.length ? { suggestedNextSteps } : {},
+    ...outcome?.artifactLinks?.length ? { artifactLinks: outcome.artifactLinks } : {},
     executor }
 }
 

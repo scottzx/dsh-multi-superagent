@@ -8,6 +8,7 @@ import { COACH_GATEWAY_METHODS, COACH_GATEWAY_SERVICE_ID, CoachContractError, Ga
 import { latestAssignment, liveTicket, openTeam, sessionIdOfSuperagent, UserError, type DeliveryReview, type DeliveryReviewVerdict, type Superagent,
   type Team, type Ticket, type WorkerReport } from '../../core/index.ts'
 import { key } from '../../core/ids.ts'
+import { parseExecutionOutcome, toL0ExecutionStatus } from '../../executor/a2a.ts'
 import type { Tool } from './tool.ts'
 
 /** Local copy of `tool()` so this module does not import `tool.ts`, which would cycle through the executor. */
@@ -159,6 +160,7 @@ export interface CoachToolsHost {
  */
 const DOMAIN_BODY_KEYS = [
   'jobId', 'job_id', 'executionStatus', 'delegationMirror', 'requests', 'requestId', 'reviewStatus', 'messageId', 'receipt',
+  'atomicTaskReceipt', 'suggestedNextSteps', 'artifactLinks',
   'targets', 'target', 'targetId', 'health', 'connectionStatus', 'targetStatus',
   'exemplarId', 'exemplars', 'capturedAt', 'signalArtifactCount',
 ] as const
@@ -856,8 +858,18 @@ export function coachTools(host: CoachToolsHost): Tool[] {
           jobId ? gateway.approvalsList(jobId, origin) : Promise.resolve([]),
           jobId ? gateway.ticketGet(jobId, origin) : Promise.resolve(null),
         ])
+        // The compact Stage 1 outcome comes from the gateway execution first, then from what the Assignment already stored.
+        // It is read through the same pure sanitizer the executor writes with, so a pending or failed execution never
+        // surfaces a suggested next step.
+        const executionBody = record(execution)
+        const status = toL0ExecutionStatus(executionBody?.executionStatus ?? executionBody?.status)
+          ?? (assignment?.delegation?.status ?? undefined)
+        const outcome = (executionBody ? parseExecutionOutcome(executionBody, status) : undefined) ?? assignment?.outcome
+        const receipt = outcome?.atomicTaskReceipt
+        const steps = status === 'completed' && receipt?.ok === true ? outcome?.suggestedNextSteps ?? [] : []
         return { ticket_id: ticket.id, title: ticket.title, open: liveTicket(ticket), mandate: ticket.mandate,
           delegation: assignment?.delegation ?? null, executor: assignment?.executor ?? (assignment?.delegation ? 'a2a' : 'dsh'),
+          atomic_task_receipt: receipt ?? null, suggested_next_steps: steps, artifact_links: outcome?.artifactLinks ?? [],
           gateway: { execution, approvals, ticket: gatewayTicket } }
       },
     }),

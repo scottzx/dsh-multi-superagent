@@ -28,6 +28,12 @@ export interface SidebarTask {
   caseId?: string
   roleId?: string
   cwd?: string
+  /** Stage 1 read-only sandbox, when the delegation ran under one. */
+  sandboxMode?: 'read-only'
+  /** Stage 1 atomic task template id, when the delegation named one. */
+  atomicTaskId?: string
+  /** The gate verdict of the atomic task receipt the worker reported; absent when it reported none. */
+  atomicTaskOk?: boolean
   /** Local ticket detail link, when the caller has one. */
   href?: string
   updatedAt?: string
@@ -66,7 +72,10 @@ function workerSidebarTasks(workers: readonly RosterWorkerRow[] | undefined, out
       ...worker.pendingApprovalId ? { pendingApprovalId: worker.pendingApprovalId } : {},
       ...worker.reviewVerdict ? { reviewVerdict: worker.reviewVerdict } : {},
       ...worker.caseId ? { caseId: worker.caseId } : {}, ...worker.roleId ? { roleId: worker.roleId } : {},
-      ...worker.cwd ? { cwd: worker.cwd } : {}, updatedAt: worker.updatedAt }))
+      ...worker.cwd ? { cwd: worker.cwd } : {}, ...worker.sandboxMode ? { sandboxMode: worker.sandboxMode } : {},
+      ...worker.atomicTaskId ? { atomicTaskId: worker.atomicTaskId } : {},
+      ...typeof worker.atomicTaskOk === 'boolean' ? { atomicTaskOk: worker.atomicTaskOk } : {},
+      updatedAt: worker.updatedAt }))
 }
 /** Active delegated tickets for a specialist or group, straight from the host's roster view. */
 export const liveSidebarTasks = (workers: readonly RosterWorkerRow[] | undefined): SidebarTask[] => workerSidebarTasks(workers, false)
@@ -192,6 +201,15 @@ function TaskRows({ tasks, onOpenTicket, compact, gatewayUrl }: { tasks: readonl
           </span> : null}
           {task.cwd ? <span className="dt-rsb-meta-item">
             <span className="dt-rsb-meta-label">{t('sidebarCwd')}</span><span className="dt-rsb-meta-value" title={task.cwd}>{lastSegment(task.cwd)}</span>
+          </span> : null}
+          {task.sandboxMode ? <span className="dt-rsb-meta-item">
+            <Tag tone="neutral" title={t('atomicSandboxReadOnly')}>{t('atomicSandboxBadge')}</Tag>
+          </span> : null}
+          {task.atomicTaskId ? <span className="dt-rsb-meta-item">
+            <span className="dt-rsb-meta-label">{t('atomicTaskLabel')}</span><span className="dt-rsb-meta-value" title={task.atomicTaskId}>{task.atomicTaskId}</span>
+          </span> : null}
+          {typeof task.atomicTaskOk === 'boolean' ? <span className="dt-rsb-meta-item">
+            <Tag tone={task.atomicTaskOk ? 'success' : 'danger'}>{task.atomicTaskOk ? t('atomicGatePass') : t('atomicGateFail')}</Tag>
           </span> : null}
         </div>
         <div className="dt-rsb-task-actions">

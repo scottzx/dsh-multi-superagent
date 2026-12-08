@@ -209,6 +209,12 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
         case_id: MemberSchema.optional().describe('Optional case id forwarded to the gateway.'),
         cwd: z.string().trim().min(1).max(1000).regex(/^\//, 'cwd must be an absolute path').optional()
           .describe('Absolute working directory override for an A2A delegation. It does not by itself route the Ticket to A2A. Omit it to inherit the project directory you are responsible for.'),
+        sandbox_mode: z.literal('read-only').optional()
+          .describe('Stage 1 sandbox for the delegation. Only "read-only" is accepted: the worker may inspect and report, but not write.'),
+        atomic_task_id: MemberSchema.optional()
+          .describe('Stage 1 atomic task template id, referencing .1agents/tasks/<atomic_task_id>/task.json. This is NOT task_id, the team task this Ticket attaches to.'),
+        skill_pack: z.union([SkillSchema, z.array(SkillSchema).min(1).max(16)]).optional()
+          .describe('Stage 1 skill pack, or up to 16 of them, the worker registers for this delegation.'),
       }).strict(),
       execute: async args => {
         // A prefixed acpRoleId names a gateway target, not an ACP role. An explicit target_id always wins; the executor's
@@ -216,6 +222,7 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
         const acpRoleId = superagent.acpRoleId?.trim()
         const targetId = args.target_id ?? (acpRoleId && isGatewayTargetId(acpRoleId) ? acpRoleId : undefined)
         const a2a = args.target_id || args.role_id || args.checks?.length || args.peer_job_id || args.replaces_job_id || args.case_id || acpRoleId
+          || args.sandbox_mode || args.atomic_task_id || args.skill_pack
           ? {
               ...targetId ? { targetId } : {},
               ...args.role_id ? { roleId: args.role_id } : {},
@@ -224,6 +231,10 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
               ...args.replaces_job_id ? { replacesJobId: args.replaces_job_id } : {},
               ...args.case_id ? { caseId: args.case_id } : {},
               ...args.cwd ? { cwd: args.cwd } : {},
+              ...args.sandbox_mode ? { sandboxMode: args.sandbox_mode } : {},
+              ...args.atomic_task_id ? { atomicTaskId: args.atomic_task_id } : {},
+              // Clone a list so a later mutation of the tool arguments cannot reach the saved mandate.
+              ...args.skill_pack ? { skillPack: Array.isArray(args.skill_pack) ? [...args.skill_pack] : args.skill_pack } : {},
             }
           : undefined
         const result = engine.delegateTeamWork(args.team_id, args.task_id, args.text, args.name, args.outputs, a2a, superagent.id)

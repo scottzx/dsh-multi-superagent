@@ -30,6 +30,12 @@ export interface RosterWorkerRow {
   caseId?: string
   roleId?: string
   cwd?: string
+  /** Stage 1 read-only sandbox, when the specialist delegated under one. */
+  sandboxMode?: 'read-only'
+  /** Stage 1 atomic task template id, when the specialist delegated one. */
+  atomicTaskId?: string
+  /** The gate verdict of the atomic task receipt the worker reported; absent when it reported none. */
+  atomicTaskOk?: boolean
   archived: boolean
   updatedAt: string
 }
@@ -144,11 +150,15 @@ function workersOf(store: Store, superagentId: string, a2aWorkbenchUrl?: string)
     const a2a = ticket.mandate.basis.via === 'team' ? ticket.mandate.basis.a2a : undefined
     const reviewVerdict = ticketReviewVerdict(ticket)
     const cwd = a2a?.cwd || ticket.execution?.directory || undefined
+    const receipt = latestA2AAssignment(ticket)?.outcome?.atomicTaskReceipt
     return [{ ticketId: ticket.id, title: ticket.title, summary: ticketBrief(ticket.title), ...sessionId ? { sessionId } : {},
       stage: workerStage(ticket), executor, ...jobId ? { jobId } : {}, ...targetId ? { targetId } : {},
       ...workbenchUrl ? { workbenchUrl } : {}, ...pendingApprovalId ? { pendingApprovalId } : {},
       ...reviewVerdict ? { reviewVerdict } : {}, ...a2a?.caseId ? { caseId: a2a.caseId } : {},
       ...a2a?.roleId ? { roleId: a2a.roleId } : {}, ...cwd ? { cwd } : {},
+      ...a2a?.sandboxMode ? { sandboxMode: a2a.sandboxMode } : {},
+      ...(a2a?.atomicTaskId ?? receipt?.atomicTaskId) ? { atomicTaskId: a2a?.atomicTaskId ?? receipt!.atomicTaskId } : {},
+      ...typeof receipt?.ok === 'boolean' ? { atomicTaskOk: receipt.ok } : {},
       archived: archived.has(ticket.id), updatedAt: ticket.updatedAt }]
   }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 }

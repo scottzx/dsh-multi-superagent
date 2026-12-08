@@ -2,8 +2,8 @@
 import { UserError } from './errors.ts'
 import { key } from './ids.ts'
 import { isoTime, liveTicket } from './model.ts'
-import type { A2ADelegationSpec, AssignmentExecutor, ChannelRef, Decision, DelegationMirror, DeliveryReview, InboxItem, PolicyEffect, Superagent, Team,
-  TeamMessage, TeamMessageKind, TeamTask, ThreadRef, Ticket, Trigger } from './model.ts'
+import type { A2ADelegationSpec, AssignmentExecutor, ChannelRef, Decision, DelegationMirror, DeliveryReview, ExecutionOutcome, InboxItem, PolicyEffect,
+  Superagent, Team, TeamMessage, TeamMessageKind, TeamTask, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type AssignmentFacts, type WorkerReport } from './assignments.ts'
@@ -205,9 +205,11 @@ export class Engine {
   }
   /**
    * The executor's read-only delegation mirror. The first mirror for an assignment also claims the A2A executor.
+   * A compact Stage 1 `outcome`, when supplied, is stored beside the mirror.
    * @throws UserError when the ticket is unknown.
    */
-  assignmentDelegation(ticketId: string, assignmentId: string, mirror: DelegationMirror, facts?: { submissionUnknown?: boolean }): void {
+  assignmentDelegation(ticketId: string, assignmentId: string, mirror: DelegationMirror,
+    facts?: { submissionUnknown?: boolean; outcome?: ExecutionOutcome }): void {
     this.repo.atomic(() => { this.assignments.delegation(ticketId, assignmentId, mirror, facts) })
   }
   /**

@@ -2,7 +2,7 @@
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { latestAssignment, liveTicket, runningAssignment } from './model.ts'
-import type { A2ATicketProposal, AssignmentExecutor, DelegationMirror, ReportState, Ticket } from './model.ts'
+import type { A2ATicketProposal, AssignmentExecutor, DelegationMirror, ExecutionOutcome, ReportState, Ticket } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
 import { automatic, type Tickets } from './tickets.ts'
@@ -67,14 +67,17 @@ export class Assignments extends EnginePart {
   }
   /**
    * Replaces the read-only delegation mirror on a non-ended assignment. The first mirror also claims the A2A executor.
-   * `submissionUnknown` is stored beside the mirror, never inside `status`.
+   * `submissionUnknown` is stored beside the mirror, never inside `status`. `outcome`, when the executor supplies one, is
+   * the compact Stage 1 outcome: it is stored beside the mirror, and an omitted one keeps what is already stored.
    */
-  delegation(ticketId: string, assignmentId: string, mirror: DelegationMirror, facts?: { submissionUnknown?: boolean }): void {
+  delegation(ticketId: string, assignmentId: string, mirror: DelegationMirror,
+    facts?: { submissionUnknown?: boolean; outcome?: ExecutionOutcome }): void {
     const ticket = this.require(ticketId)
     const assignment = ticket.assignments.find(item => item.id === assignmentId)
     if (!assignment || assignment.state === 'ended') return
     if (!assignment.executor) assignment.executor = 'a2a'
     assignment.delegation = mirror
+    if (facts?.outcome) assignment.outcome = facts.outcome
     if (facts?.submissionUnknown) assignment.a2aSubmissionUnknown = true
     else if (facts && facts.submissionUnknown === false) delete assignment.a2aSubmissionUnknown
     ticket.updatedAt = this.now()

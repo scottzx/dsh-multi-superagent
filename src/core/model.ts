@@ -165,6 +165,53 @@ export interface A2ADelegationSpec {
   caseId?: string
   /** Absolute working directory forwarded as `execution_submit.input.cwd`. A relative path is skipped. */
   cwd?: string
+  /**
+   * Stage 1 sandbox contract. Only `read-only` is accepted, and it travels as `execution_submit.input.sandboxMode`;
+   * a worker that receives it may inspect and report, but not write.
+   */
+  sandboxMode?: 'read-only'
+  /**
+   * Stage 1 atomic task template id, forwarded as `execution_submit.input.atomicTaskId`. It names
+   * `.1agents/tasks/<atomicTaskId>/task.json`, the compact task contract the worker reports against. It is never the
+   * team's internal `task_id`, which attaches a Ticket to a team task.
+   */
+  atomicTaskId?: string
+  /** Stage 1 skill pack(s) the worker should register for this delegation, as `execution_submit.input.skillPack`. */
+  skillPack?: SkillPack
+}
+
+/** One skill pack name, or a bounded list of them. */
+export type SkillPack = string | string[]
+
+/** One compact check of an atomic task receipt: an id, whether it passed, and an optional short detail. */
+export interface AtomicTaskCheck { id: string; ok: boolean; detail?: string }
+/** One rubric dimension of an atomic task receipt. Every field is optional, so an unknown shape sanitizes to nothing. */
+export interface AtomicTaskRubricDimension { id?: string; name?: string; score?: number; pass?: boolean; note?: string }
+/** The rubric an atomic task is graded against: its enforcement, its threshold, and its dimensions. */
+export interface AtomicTaskRubric { enforcement?: string; threshold?: number; dimensions?: AtomicTaskRubricDimension[] }
+/**
+ * The compact Stage 1 receipt a worker reports for one atomic task: its schema version (always `1`), the atomic task id,
+ * the gate verdict, its checks, and its optional rubric. It is deliberately small: it never carries raw logs.
+ */
+export interface AtomicTaskReceipt {
+  schemaVersion: 1
+  atomicTaskId: string
+  ok: boolean
+  checks: AtomicTaskCheck[]
+  rubric?: AtomicTaskRubric
+}
+/** One suggested follow-up atomic task, as a read-only suggestion a person or a lead may start. It is never auto-triggered. */
+export interface SuggestedNextStep { taskId: string; when?: string; inputsHint?: string[] }
+/** One link to a deliverable a worker produced: a local path, or an `http(s)` URL with an optional label and kind. */
+export interface ExecutionArtifactLink { label?: string; path?: string; url?: string; kind?: string }
+/**
+ * The compact Stage 1 outcome of one delegated execution, sanitized on the consumer side before it is stored or shown.
+ * `suggestedNextSteps` is only ever non-empty when the execution completed and its atomic task receipt passed.
+ */
+export interface ExecutionOutcome {
+  atomicTaskReceipt?: AtomicTaskReceipt
+  suggestedNextSteps?: SuggestedNextStep[]
+  artifactLinks?: ExecutionArtifactLink[]
 }
 
 /**
@@ -304,6 +351,11 @@ export interface Assignment {
    * `delegation.status` and only stops a later `execution_continue` from reusing the job.
    */
   a2aSubmissionUnknown?: true
+  /**
+   * The compact Stage 1 outcome its worker reported, sanitized before it reaches here. It stays off `delegation`, so the
+   * read-only L0 mirror remains pure `snake_case` L0 fields.
+   */
+  outcome?: ExecutionOutcome
   report?: { state: ReportState; summary: string; at: string; proposals?: A2ATicketProposal[] }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string

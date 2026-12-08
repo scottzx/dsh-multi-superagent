@@ -703,7 +703,8 @@ export class Teams extends EnginePart {
 
   /**
    * Delegate concrete implementation to a worker by creating a Ticket under a team mandate. The mandate names the team, the
-   * task, the lead who authorized it, the delegator, and optional A2A mode/role/target/checks/cwd metadata.
+   * task, the lead who authorized it, the delegator, and optional A2A mode/role/target/checks/cwd metadata, including the
+   * Stage 1 `sandboxMode`, `atomicTaskId` and `skillPack`.
    * A non-empty `taskId` must name a working task; the delegator is that task's assignee. When `delegatorId` is also
    * passed, it must be that assignee. An empty `taskId` delegates directly as `delegatorId` (`direct: true`, `task` is
    * `direct:<delegatorId>`) with no task proposed first.
@@ -745,6 +746,10 @@ export class Teams extends EnginePart {
       ...(a2a.replacesJobId ? { replacesJobId: a2a.replacesJobId } : {}),
       ...(a2a.caseId ? { caseId: a2a.caseId } : {}),
       ...(a2a.cwd ? { cwd: a2a.cwd } : {}),
+      ...(a2a.sandboxMode ? { sandboxMode: a2a.sandboxMode } : {}),
+      ...(a2a.atomicTaskId ? { atomicTaskId: a2a.atomicTaskId } : {}),
+      // The saved mandate owns its own skill pack list, so a later mutation of the caller's array cannot reach it.
+      ...(a2a.skillPack ? { skillPack: Array.isArray(a2a.skillPack) ? [...a2a.skillPack] : a2a.skillPack } : {}),
     } : undefined
     const basis: TeamMandateBasis = {
       via: 'team',
