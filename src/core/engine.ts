@@ -6,7 +6,7 @@ import type { A2ADelegationSpec, AssignmentExecutor, ChannelRef, Decision, Deleg
   Superagent, Team, TeamMessage, TeamMessageKind, TeamTask, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
-import { Assignments, type AssignmentFacts, type WorkerReport } from './assignments.ts'
+import { Assignments, type AssignmentFacts, type DelegationFacts, type WorkerReport } from './assignments.ts'
 import { Evals, type Outcome } from './evals.ts'
 import { Intake, type ReceiveResult } from './intake.ts'
 import { Replies, type Reply, type ReplyRequest } from './replies.ts'
@@ -15,7 +15,7 @@ import { Teams, type InboxBatch, type SendOptions, type SubagentSpawnSpec, type 
   type TeamEventResult } from './team.ts'
 
 export type { EngineOptions } from './part.ts'
-export type { AssignmentFacts, WorkerReport } from './assignments.ts'
+export type { AssignmentFacts, DelegationFacts, WorkerReport } from './assignments.ts'
 export type { Outcome } from './evals.ts'
 export type { ReceiveResult } from './intake.ts'
 export type { Reply, ReplyRequest } from './replies.ts'
@@ -209,8 +209,17 @@ export class Engine {
    * @throws UserError when the ticket is unknown.
    */
   assignmentDelegation(ticketId: string, assignmentId: string, mirror: DelegationMirror,
-    facts?: { submissionUnknown?: boolean; outcome?: ExecutionOutcome | null }): void {
+    facts?: DelegationFacts): void {
     this.repo.atomic(() => { this.assignments.delegation(ticketId, assignmentId, mirror, facts) })
+  }
+  /**
+   * A person (or the trusted `:3082` relay acting for one) answered a process request: the latest A2A assignment drops it,
+   * a matching mirror `pending_approval_id` is dismissed, and the last answer withdraws `attention` and returns a `waiting`
+   * report to progress, so the Ticket leaves the person stage instead of staying on `answer` or dropping to `idle`.
+   * @throws UserError when the ticket is unknown.
+   */
+  resolveProcessRequest(ticketId: string, requestId: string): Ticket {
+    return this.repo.atomic(() => this.assignments.resolveProcessRequest(ticketId, requestId))
   }
   /**
    * The Executor's fact that Inputs reached the Assignment that runs the ticket, which clears a failed delivery. A fact about
@@ -410,7 +419,7 @@ export type EngineForSources = Pick<Engine, 'receive' | 'bindThread' | 'threadCl
 /** What the main Session asks of the Engine. */
 export type EngineForMainSession = Pick<Engine, 'candidate' | 'candidateDelivered' | 'decide' | 'attach' | 'reply' | 'requestStatus' | 'note'>
 /** What people ask of the Engine, through the panel or the main Session. */
-export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss'>
+export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reevaluate' | 'unsubscribe' | 'dismiss' | 'resolveProcessRequest'>
 /** What Settings tells the Engine. */
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */

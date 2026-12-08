@@ -204,6 +204,34 @@ export interface AtomicTaskReceipt {
 export interface SuggestedNextStep { taskId: string; when?: string; inputsHint?: string[] }
 /** One link to a deliverable a worker produced: a local path, or an `http(s)` URL with an optional label and kind. */
 export interface ExecutionArtifactLink { label?: string; path?: string; url?: string; kind?: string }
+/** The three kinds of process request a remote A2A job may raise. `question` addresses a person and is human-only. */
+export type ProcessRequestKind = 'permission' | 'question' | 'plan'
+/** One option a process question offers. `description` is advisory text, never a second label. */
+export interface ProcessQuestionOption { label: string; description?: string }
+/** One structured question of a `question` process request, with its optional bounded option list. */
+export interface ProcessQuestionItem {
+  id: string
+  question: string
+  header?: string
+  options?: ProcessQuestionOption[]
+  multiSelect?: boolean
+}
+/**
+ * A process request a remote job reported and no person has answered yet. It is stored beside the delegation mirror,
+ * never inside it, so `assignment.delegation` stays a pure `snake_case` L0 projection. `sourceJobId` names the job that
+ * actually asked (a child job under a multi-hop delegation), and `attemptId` binds the request to the attempt that raised it.
+ */
+export interface PendingProcessRequest {
+  requestId: string
+  kind: ProcessRequestKind
+  sourceJobId?: string
+  attemptId?: string
+  prompt?: string
+  summary?: string
+  createdAt?: string
+  questions?: ProcessQuestionItem[]
+  options?: ProcessQuestionOption[]
+}
 /**
  * The compact Stage 1 outcome of one delegated execution, sanitized on the consumer side before it is stored or shown.
  * `suggestedNextSteps` is only ever non-empty when the execution completed and its atomic task receipt passed.
@@ -363,6 +391,11 @@ export interface Assignment {
    * read-only L0 mirror remains pure `snake_case` L0 fields.
    */
   outcome?: ExecutionOutcome
+  /**
+   * Process requests the remote job reported and no person has answered yet. It stays off `delegation` for the same reason
+   * as `outcome`: the mirror is a pure L0 projection, and a request is a structured ask, not an L0 status.
+   */
+  pendingRequests?: PendingProcessRequest[]
   report?: { state: ReportState; summary: string; at: string; proposals?: A2ATicketProposal[] }
   /** When Inputs last reached the worker; one at or after `report.at` means the worker has been busy with Inputs since that report. */
   deliveredAt?: string

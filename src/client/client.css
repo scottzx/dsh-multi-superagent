@@ -478,3 +478,21 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-atomic-artifacts, .dt-atomic-next { display: flex; flex-direction: column; gap: 2px; margin-top: var(--dt-space-2, 8px); }
 .dt-atomic-label { font-weight: 500; color: var(--dsw-alias-label-secondary); }
 .dt-atomic-next .dt-hint { margin-top: 2px; }
+
+/* PR 23: inline process-request answer cards (question / permission / plan). */
+.dt-pr-list { display: flex; flex-direction: column; gap: 10px; margin: var(--dt-space-3, 12px) 0; }
+.dt-pr-card { display: flex; flex-direction: column; gap: 8px; padding: 12px 14px; border: 0.5px solid var(--dsw-alias-border-l2); border-radius: var(--dt-radius-card, 10px); background: var(--dsw-alias-bg-layer-1, transparent); }
+.dt-pr-card[data-kind='question'] { border-color: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #b7791f) 40%, transparent); }
+.dt-pr-head { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 10px; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.dt-pr-head .dt-icon-link { margin-left: auto; font-size: 12px; }
+.dt-pr-ticket, .dt-pr-by { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
+.dt-pr-prompt { margin: 0; font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-primary); white-space: pre-wrap; }
+.dt-pr-question { margin: 0; padding: 0; border: 0; display: flex; flex-direction: column; gap: 6px; }
+.dt-pr-question legend { padding: 0; font-size: 13px; font-weight: 600; color: var(--dsw-alias-label-primary); }
+.dt-pr-question-text { margin: 0; font-size: 12px; color: var(--dsw-alias-label-secondary); }
+.dt-pr-options { display: flex; flex-direction: column; gap: 4px; }
+.dt-pr-option { display: flex; align-items: baseline; gap: 8px; font-size: 13px; line-height: 20px; cursor: pointer; }
+.dt-pr-option input { margin: 0; }
+.dt-pr-input { width: 100%; box-sizing: border-box; padding: 6px 10px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 8px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; }
+.dt-pr-input:focus-visible { outline: 2px solid var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)); outline-offset: 1px; }
+.dt-pr-actions { display: flex; align-items: center; gap: 8px; }

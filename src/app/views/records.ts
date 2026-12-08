@@ -2,7 +2,7 @@
 import { z } from 'zod'
 import { canRetry, followupOwners, latestAssignment, latestReport, liveTicket, outcomeMatchesDelegation, settled, threadKey, ticketStage,
   type ActorRef, type Assignment, type AtomicTaskReceipt, type ChannelRef, type Decision, type DecisionKind, type ExecutionArtifactLink,
-  type SuggestedNextStep, type Thread, type ThreadFacts, type Ticket, type TicketStage, type Trigger } from '../../core/index.ts'
+  type PendingProcessRequest, type SuggestedNextStep, type Thread, type ThreadFacts, type Ticket, type TicketStage, type Trigger } from '../../core/index.ts'
 import { allowedSender, listedBot } from '../../policy.ts'
 import type { ChannelLink, Localized } from '../../sources/kind.ts'
 import type { SourceRegistry } from '../../sources/registry.ts'
@@ -173,6 +173,8 @@ export interface TicketDelegationView {
   suggestedNextSteps?: SuggestedNextStep[]
   /** Links to the deliverables the worker reported. */
   artifactLinks?: ExecutionArtifactLink[]
+  /** Open process requests the remote job raised and no person has answered yet. */
+  pendingRequests?: PendingProcessRequest[]
 }
 /** The mandate's A2A delegation spec, only for a team delegation; other bases carry none. */
 const teamA2A = (ticket: Ticket) =>
@@ -245,6 +247,7 @@ export function ticketDelegation(ticket: Ticket, host?: Pick<ViewHost, 'a2aWorkb
     ...outcome?.atomicTaskReceipt ? { atomicTaskReceipt: outcome.atomicTaskReceipt } : {},
     ...suggestedNextSteps?.length ? { suggestedNextSteps } : {},
     ...outcome?.artifactLinks?.length ? { artifactLinks: outcome.artifactLinks } : {},
+    ...assignment.pendingRequests?.length ? { pendingRequests: assignment.pendingRequests } : {},
     executor }
 }
 

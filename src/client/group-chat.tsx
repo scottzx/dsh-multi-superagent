@@ -7,6 +7,7 @@ import { usePoll } from './api.ts'
 import { ProfileForm } from './chat.tsx'
 import { Button, Dot, Icon, Tag } from './controls.tsx'
 import { clearViewing, viewing } from './presence.ts'
+import { PendingRequestList } from './pending-request-card.tsx'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { ConversationRightSidebar, liveSidebarOutcomes, liveSidebarTasks, sidebarStyles, type SidebarTask } from './right-sidebar.tsx'
 import { ChangeOwner, CloseTeam, TASK_MARKS } from './team.tsx'
@@ -602,6 +603,13 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
         {scrolledUp && <button type="button" className="dt-gc-jump" onClick={jumpToBottom}>
           <Icon name="arrow-down" size={13} /><span>{t('groupScrollBottom')}</span>
         </button>}
+
+        {/* Docked above the composer: the group's open process requests, answerable without leaving the conversation. */}
+        {data.pendingRequests?.length > 0 && <PendingRequestList className="dt-gc-requests"
+          entries={data.pendingRequests!.map(row => ({ ticketId: row.ticketId, request: row.request, jobId: row.jobId,
+            title: row.ticketTitle, delegatorName: row.delegatorName }))}
+          workbenchBase={state?.a2aWorkbenchUrl}
+          onResolved={() => { detail.reload(); directory.reload() }} />}
 
         <GroupComposer team={team} statuses={statuses} replying={replying}
           pendingMention={pendingMention} onConsumeMention={consumeMention}

@@ -2,7 +2,8 @@
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { latestAssignment, liveTicket, runningAssignment } from './model.ts'
-import type { A2ATicketProposal, AssignmentExecutor, DelegationMirror, ExecutionOutcome, ReportState, Ticket } from './model.ts'
+import type { A2ATicketProposal, Assignment, AssignmentExecutor, DelegationMirror, ExecutionOutcome, PendingProcessRequest,
+  ReportState, Ticket } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 import type { Replies } from './replies.ts'
 import { automatic, type Tickets } from './tickets.ts'
@@ -24,6 +25,19 @@ export interface WorkerReport {
 export interface AssignmentFacts {
   executor?: AssignmentExecutor
   delegation?: DelegationMirror
+}
+/**
+ * Facts an executor reports beside a delegation mirror: a non-L0 `submissionUnknown` flag, the compact Stage 1 outcome,
+ * the structured process requests the job raised, and whether answering them dismisses the open question.
+ */
+export interface DelegationFacts {
+  submissionUnknown?: boolean
+  /** `null` clears the stored outcome; omitted leaves it untouched. */
+  outcome?: ExecutionOutcome | null
+  /** `null` or `[]` deletes the stored requests; a non-empty list sets them; omitted preserves them. */
+  pendingRequests?: PendingProcessRequest[] | null
+  /** Withdraw the open `attention` and return a `waiting` report to `progress`, so the ticket leaves the person stage. */
+  clearAttention?: boolean
 }
 const RECOVERY_NOTE = 'The host restarted during this ticket. Inspect the current worktree, git history and GitHub state before continuing. Do not repeat an already completed external operation. Finish the original assignment and report its status.'
 
@@ -72,7 +86,7 @@ export class Assignments extends EnginePart {
    * what is already stored.
    */
   delegation(ticketId: string, assignmentId: string, mirror: DelegationMirror,
-    facts?: { submissionUnknown?: boolean; outcome?: ExecutionOutcome | null }): void {
+    facts?: DelegationFacts): void {
     const ticket = this.require(ticketId)
     const assignment = ticket.assignments.find(item => item.id === assignmentId)
     if (!assignment || assignment.state === 'ended') return
@@ -82,8 +96,49 @@ export class Assignments extends EnginePart {
     else if (facts?.outcome) assignment.outcome = facts.outcome
     if (facts?.submissionUnknown) assignment.a2aSubmissionUnknown = true
     else if (facts && facts.submissionUnknown === false) delete assignment.a2aSubmissionUnknown
-    ticket.updatedAt = this.now()
+    // An explicit `null` or an empty list is the gateway's confirmation that nothing is pending: clear the stored ones.
+    // Omitting the field is a quiet poll and keeps them.
+    if (facts?.pendingRequests === null || (facts?.pendingRequests && facts.pendingRequests.length === 0)) delete assignment.pendingRequests
+    else if (facts?.pendingRequests) assignment.pendingRequests = [...facts.pendingRequests]
+    const at = this.now()
+    if (facts?.clearAttention) this.clearAttention(ticket, at, assignment)
+    ticket.updatedAt = at
     this.repo.tickets.save(ticket)
+  }
+  /**
+   * A person answered one process request: remove it from the latest A2A assignment, dismiss a mirror `pending_approval_id`
+   * that names it, and, once nothing is left pending, withdraw the open question and return a `waiting` report to progress.
+   * The last step is what keeps `ticketStage` from staying on `answer` or dropping to `idle` after an answer.
+   */
+  resolveProcessRequest(ticketId: string, requestId: string): Ticket {
+    const ticket = this.require(ticketId)
+    const assignment = latestAssignment(ticket)
+    if (!assignment) return ticket
+    const remaining = (assignment.pendingRequests ?? []).filter(item => item.requestId !== requestId)
+    if (remaining.length) assignment.pendingRequests = remaining
+    else delete assignment.pendingRequests
+    if (assignment.delegation?.pending_approval_id === requestId) {
+      const { pending_approval_id: _dismissed, ...mirror } = assignment.delegation
+      assignment.delegation = mirror
+    }
+    const at = this.now()
+    if (!assignment.pendingRequests?.length) this.clearAttention(ticket, at, assignment)
+    ticket.updatedAt = at
+    this.repo.tickets.save(ticket)
+    return this.require(ticketId)
+  }
+  /**
+   * Dismiss the question a process request raised: withdraw any unsent attention reply, delete `ticket.attention`, and turn a
+   * `waiting` report back into `progress` without a report event, so the stage returns to `working` quietly.
+   */
+  private clearAttention(ticket: Ticket, at: string, assignment?: Assignment): void {
+    if (ticket.attention) {
+      this.replies.withdrawAttention(ticket.attention.id)
+      delete ticket.attention
+    }
+    if (assignment?.report?.state === 'waiting') {
+      assignment.report = { state: 'progress', summary: 'Resumed after pending request resolved.', at }
+    }
   }
   /**
    * Marks `inputIds` delivered on the ticket's running assignment and clears any prior `delivery` failure; ignored if no

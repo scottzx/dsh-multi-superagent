@@ -1,6 +1,7 @@
 /** Loopback-only management HTTP routes with same-origin enforcement for the web panel. */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
+import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
@@ -22,7 +23,7 @@ import type { SourceRegistry } from '../sources/registry.ts'
 import type { Sessions } from './sessions.ts'
 import type { Store } from './store.ts'
 import type { TextCache } from './cache.ts'
-import type { LinkTarget, ViewHost } from './views/records.ts'
+import { latestA2AAssignment, type LinkTarget, type ViewHost } from './views/records.ts'
 import type { Variable } from './execution-environment.ts'
 import { policyHistory } from './settings-history.ts'
 import { overview } from './views/overview.ts'
@@ -49,8 +50,22 @@ export interface HttpHost {
   readonly engine: EngineForPeople & EngineForTeamPanel
   /** A superagent's own files: its directory, its AGENTS.md and the skills it can read. */
   readonly profiles: Profiles
-  readonly executor: Pick<A2AExecutor, 'activeCount'>
+  readonly executor: Pick<A2AExecutor, 'activeCount' | 'pollOnce'>
   readonly health: Record<string, Health>
+  /**
+   * Relay a person's answer to an open A2A process request through the trusted Workbench route, then dismiss the local
+   * pending request and re-read the job without blocking the response. The `:3082` route validates and authorizes it first.
+   */
+  answerProcessRequest?(request: {
+    ticketId: string
+    requestId: string
+    sourceJobId: string
+    outcome: 'accepted' | 'approved' | 'rejected' | 'abandoned' | 'cancelled'
+    answers?: Record<string, string>
+    note?: string
+    expectedAttemptId?: string
+    clientRequestId?: string
+  }): Promise<{ ok: true; requestId: string; alreadyDecided: boolean }>
   readonly machine: Machine
   readonly masterId: string
   /** Resolves once startup finishes or setup determines what is still missing. */
@@ -193,6 +208,21 @@ const PromptsQuery = z.object({ revision: count.optional(), offset: count.defaul
 const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-9-]*$/)])
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
+/** The trusted `:3082` answer body. Every string is bounded, and the outcome is checked against the request's kind below. */
+const AnswerRequest = z.object({
+  outcome: z.enum(['accepted', 'cancelled', 'approved', 'rejected', 'abandoned']),
+  answers: z.record(z.string().min(1).max(200), z.string().trim().min(1).max(4000)).optional(),
+  note: z.string().trim().min(1).max(4000).optional(),
+  sourceJobId: z.string().trim().min(1).max(200).optional(),
+  expectedAttemptId: z.string().trim().min(1).max(200).optional(),
+  clientRequestId: z.string().trim().min(1).max(200).optional(),
+}).strict()
+/** The outcomes each process-request kind accepts. An unknown kind (only a mirror `pending_approval_id`) is not narrowed. */
+const ANSWER_OUTCOMES: Readonly<Record<'question' | 'permission' | 'plan', readonly string[]>> = {
+  question: ['accepted', 'cancelled'],
+  permission: ['approved', 'rejected', 'cancelled'],
+  plan: ['approved', 'rejected', 'abandoned', 'cancelled'],
+}
 
 function routes(runtime: HttpHost): Routes {
   const { store } = runtime
@@ -250,9 +280,51 @@ function routes(runtime: HttpHost): Routes {
       store.set(KV.ui.archivedWorkers, next)
       return { ticketId: id, archived }
     },
+    /**
+     * The trusted same-origin page relay for a person's answer. It matches the request against what the Ticket actually has
+     * pending (never trusting the path or body), refuses a `sourceJobId` this delegation does not own, narrows the outcome
+     * to the request's kind, and hands the answer to the Workbench route. It never calls `execution_process_answer`.
+     */
+    'POST tickets/:id/requests/:requestId/answer': async ({ params, body }) => {
+      const id = ticket(params.id)
+      const request = AnswerRequest.parse(await body())
+      const assignment = latestA2AAssignment(store.tickets.get(id)!)
+      const jobId = assignment?.delegation?.job_id
+      if (!assignment || !jobId) throw new RouteError(409, 'This Ticket has no A2A delegation to answer')
+      const pending = assignment.pendingRequests?.find(item => item.requestId === params.requestId)
+      if (!pending && assignment.delegation?.pending_approval_id !== params.requestId) {
+        throw new RouteError(409, 'That process request is not pending on this Ticket')
+      }
+      // `sourceJobId` may name the child job that asked; it may never point at another delegation (SSRF / cross-job spoofing).
+      if (request.sourceJobId && request.sourceJobId !== pending?.sourceJobId && request.sourceJobId !== jobId) {
+        throw new RouteError(400, 'sourceJobId does not belong to this delegation')
+      }
+      const kind = pending?.kind
+      if (kind && !ANSWER_OUTCOMES[kind].includes(request.outcome)) {
+        throw new RouteError(400, `A ${kind} request does not accept the outcome '${request.outcome}'`)
+      }
+      if (kind === 'question' && request.outcome === 'accepted' && !Object.keys(request.answers ?? {}).length) {
+        throw new RouteError(400, 'An accepted question needs at least one answer')
+      }
+      const answer = runtime.answerProcessRequest
+      if (!answer) throw new RouteError(501, 'This deployment cannot relay a Workbench answer')
+      const expectedAttemptId = request.expectedAttemptId ?? pending?.attemptId
+        ?? (typeof assignment.delegation?.attempt_id === 'string' ? assignment.delegation.attempt_id : undefined)
+      const result = await answer.call(runtime, {
+        ticketId: id,
+        requestId: params.requestId,
+        sourceJobId: pending?.sourceJobId ?? jobId,
+        outcome: request.outcome,
+        ...request.answers ? { answers: request.answers } : {},
+        ...request.note ? { note: request.note } : {},
+        ...expectedAttemptId ? { expectedAttemptId } : {},
+        clientRequestId: request.clientRequestId ?? `sa-answer:${id}:${params.requestId}:${randomUUID()}`,
+      })
+      return { ok: true as const, requestId: params.requestId, alreadyDecided: result.alreadyDecided }
+    },
     'GET teams': () => teamList(store),
     'GET teams/:id': ({ params }) => {
-      const detail = teamDetail(store, params.id)
+      const detail = teamDetail(store, params.id, a2aWorkbenchBase())
       if (!detail) throw new RouteError(404, 'Team not found')
       return detail
     },

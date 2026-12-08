@@ -252,7 +252,7 @@ it('marks all-hands as standing and hides the close action on its detail page', 
     counts: { proposed: 0, waiting: 0, working: 0, done: 0, failed: 0 },
   }
   server.teams.teams.push(allHands)
-  server.teamDetails['all-hands'] = { team: allHands, tasks: [], messages: [], statuses: [] }
+  server.teamDetails['all-hands'] = { team: allHands, tasks: [], messages: [], statuses: [], pendingRequests: [] }
   await mount()
   await click(tab(zh['tab.team']))
   expect(text()).toContain(zh.teamStanding)
@@ -278,6 +278,7 @@ it('keeps sidebar clean without duplicate direct-team section and renders specia
     tasks: [],
     messages: [{ id: 'm-obs', from: 'lead', fromName: 'Lead', text: '仅智能体内部同步', at: '2026-09-23T00:10:00Z', kind: 'discussion', mentions: ['writer'] }],
     statuses: [{ id: 'lead', state: 'idle', queued: 0 }, { id: 'writer', state: 'idle', queued: 0 }],
+    pendingRequests: [],
   }
 
   // Team detail page renders specialist-only group in read-only observer mode without composer.

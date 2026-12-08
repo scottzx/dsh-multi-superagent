@@ -115,8 +115,10 @@ describe('Coach tools', () => {
 
     const byRequest = delegated()
     const requests = fakeGateway({ approvalsList: async () => ({ requests: [{ requestId: 'prc-1', jobId: 'job-1', attemptId: 'attempt-1', kind: 'question', status: 'pending' }] }) })
-    const answered = await run(toolsOf(byRequest, requests.port), 'superagent_ticket_approve', { ticket_id: byRequest.ticketId, approval_id: 'prc-1' }) as { approved: string; approval_id: string }
-    expect(answered).toMatchObject({ approved: 'process', approval_id: 'prc-1' })
+    // PR 23 §5.4: a `question` is human-only, so a specialist Coach can neither answer it nor approve it by id.
+    await expect(run(toolsOf(byRequest, requests.port), 'superagent_ticket_approve', { ticket_id: byRequest.ticketId, approval_id: 'prc-1' }))
+      .rejects.toMatchObject({ code: 'dualKeyBlocked', values: { kind: 'question' } })
+    expect(requests.calls.map(call => call.method)).not.toContain('a2a_process_answer')
     const governed = fakeGateway({ approvalsList: async () => ({ requests: [{ requestId: 'prc-gov', kind: 'promote_formal', status: 'pending' }] }) })
     await expect(run(toolsOf(byRequest, governed.port), 'superagent_ticket_approve', { ticket_id: byRequest.ticketId, approval_id: 'prc-gov' })).rejects.toMatchObject({ code: 'dualKeyBlocked', values: { kind: 'promote_formal' } })
 

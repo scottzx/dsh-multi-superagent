@@ -3,7 +3,8 @@ import { useState, type ReactNode } from 'react'
 import { ApiError, usePoll, type TicketPageView } from './api.ts'
 import { DisclosureRow, Dot, Icon, Tag, type IconName } from './controls.tsx'
 import { decisionMark, reportDot, ticketMark } from './marks.ts'
-import { usePanel } from './provider.tsx'
+import { PendingRequestList } from './pending-request-card.tsx'
+import { usePanel, usePanelData } from './provider.tsx'
 import { ticketWorkbenchUrl } from './right-sidebar.tsx'
 import { settingsRoute } from './route.ts'
 import { Earlier, ThreadLine, automatedRuns } from './rows.tsx'
@@ -185,6 +186,7 @@ function MandateDetails({ ticket, actor }: { ticket: TicketPageView; actor: stri
 
 export function TicketPage({ id }: { id: string }) {
   const { t, call } = usePanel()
+  const { state } = usePanelData()
   const { data, error, reload } = usePoll(() => call('GET tickets/:id', { id }), [id])
   const after = async (request: Promise<unknown>) => { await request; await reload() }
   if (!data) return <><PageHead
@@ -226,11 +228,15 @@ export function TicketPage({ id }: { id: string }) {
       <LabelValue label={t('ticketUpdatedLabel')} value={when(data.updatedAt, t('lang'))} />
     </div>
     {ended && <Hint>{ended}</Hint>}
-    {data.delegation?.pendingApprovalId && <div className="dt-banner dt-approval-banner" role="status">
-      <span className="dt-banner-label">{t('ticketPendingApprovalPrefix')}</span>
-      <span className="dt-mono">{data.delegation.pendingApprovalId}</span>
-      {workbench && <div className="dt-banner-actions"><ActionLink href={workbench} icon="external">{t('a2aOpenWorkbench')}</ActionLink></div>}
-    </div>}
+    {/* A structured request gets the inline answer card; the bare approval banner survives only for a mirror-only id. */}
+    {(data.delegation?.pendingRequests?.length ?? 0) > 0
+      ? <PendingRequestList entries={data.delegation!.pendingRequests!.map(request => ({ ticketId: data.id, request,
+          jobId: data.delegation?.jobId }))} workbenchBase={state?.a2aWorkbenchUrl} onResolved={() => { void reload() }} />
+      : data.delegation?.pendingApprovalId && <div className="dt-banner dt-approval-banner" role="status">
+        <span className="dt-banner-label">{t('ticketPendingApprovalPrefix')}</span>
+        <span className="dt-mono">{data.delegation.pendingApprovalId}</span>
+        {workbench && <div className="dt-banner-actions"><ActionLink href={workbench} icon="external">{t('a2aOpenWorkbench')}</ActionLink></div>}
+      </div>}
     {data.attention && <div className="dt-banner"><span className="dt-banner-label">{t('attentionPrefix')}</span><MarkdownLite
       text={data.attention.question} />
       {channel && <div className="dt-banner-actions">

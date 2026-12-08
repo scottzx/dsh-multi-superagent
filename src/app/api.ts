@@ -39,6 +39,21 @@ export interface Api {
   'POST tickets/:id/retry': { response: { retried: true } }
   'POST tickets/:id/stop': { response: { stopped: true } }
   'POST tickets/:id/archive': { body: { archived: boolean }; response: { ticketId: string; archived: boolean } }
+  /**
+   * Relay a person's answer to an open A2A process request through the trusted Workbench route. The host validates the
+   * request against the Ticket's stored pending requests and never forwards it to `execution_process_answer`.
+   */
+  'POST tickets/:id/requests/:requestId/answer': {
+    body: {
+      outcome: 'accepted' | 'cancelled' | 'approved' | 'rejected' | 'abandoned'
+      answers?: Record<string, string>
+      note?: string
+      sourceJobId?: string
+      expectedAttemptId?: string
+      clientRequestId?: string
+    }
+    response: { ok: true; requestId: string; alreadyDecided: boolean }
+  }
   'GET teams': { response: TeamListView }
   'GET teams/:id': { response: TeamDetailView }
   'POST teams/:id/close': { body: { summary: string }; response: { closed: boolean } }

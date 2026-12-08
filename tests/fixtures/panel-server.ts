@@ -70,7 +70,8 @@ export const teamDetailView = (id = 'team1'): ApiResponse<'GET teams/:id'> => ({
     { id: 'm2', from: 'writer', fromName: 'Writer', text: '已开工', at: '2026-09-23T00:01:00Z', kind: 'report' as const, taskId: 'task1' },
   ],
   statuses: [{ id: 'lead', state: 'idle' as const, queued: 0 }, { id: 'writer', state: 'working' as const, queued: 0 },
-    { id: 'a', state: 'queued' as const, queued: 2 }] })
+    { id: 'a', state: 'queued' as const, queued: 2 }],
+  pendingRequests: [] })
 type TriggerFields = Partial<Omit<TriggerRow, 'disposition' | 'actions'>> & { disposition?: Partial<TriggerRow['disposition']> }
 /** Build a trigger row on the default thread and compute `actions.requeue` using the host's eligibility rules. */
 export function trigger(id: string, at: string, { disposition, ...fields }: TriggerFields = {}): TriggerRow {
@@ -135,6 +136,12 @@ export interface PanelServer {
   promoted: (Record<string, unknown> & { id: string; sessionId: string })[]
   form?: ConfigForm<Record<string, unknown>> | undefined
   opened: string[]
+  /** Gateway base the state view advertises, used for Workbench links. */
+  a2aWorkbenchUrl?: string
+  /** Every answer the panel relayed to `POST tickets/:id/requests/:requestId/answer`. */
+  answers: { ticketId: string; requestId: string; body: Record<string, unknown> }[]
+  /** When true, the next answer reports the request as already decided in the Workbench. */
+  alreadyDecided: boolean
   dropped: DroppedReply[]
   failing: Extract<Problem, { kind: 'outgoing' }>['outgoing'][]
 }
@@ -188,7 +195,7 @@ function sourceStatuses(): SourceStatusRow[] {
 }
 const stateView = (): StateView => ({
   setup: server.setup, load: { running: server.setup.problem ? 0 : 2, queued: 0, a2aRunning: 0, maxWorkers: server.settings.executor.maxWorkers },
-  masterId: 'master', paused: server.settings.paused, superagents: server.superagents.superagents, a2aWorkbenchUrl: undefined,
+  masterId: 'master', paused: server.settings.paused, superagents: server.superagents.superagents, a2aWorkbenchUrl: server.a2aWorkbenchUrl,
   // The panel does not read health; the service script does.
   health: {},
 })
@@ -277,7 +284,8 @@ function initial(): PanelServer {
     en: 'Feishu message' } }
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
-    health: {}, down: false, pending: 0, promoted: [], opened: [], requests: [], misuse: [], queued: new Set(), dropped: [], failing: [], profiles: {},
+    health: {}, down: false, pending: 0, promoted: [], opened: [], answers: [], alreadyDecided: false, requests: [], misuse: [],
+    queued: new Set(), dropped: [], failing: [], profiles: {},
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repository: 'acme/widgets', agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
         name: 'Widgets Bot' } } },
@@ -387,6 +395,11 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     server.tickets.open = []; server.person = server.person.filter(ticket => ticket.id !== params.id)
     return { stopped: true }
   } },
+  'POST tickets/:id/requests/:requestId/answer': { body: true, answer: ({ params, body }) => {
+    if (!ticketOf(params.id)) return refuse(404, 'Ticket not found')
+    server.answers.push({ ticketId: params.id, requestId: params.requestId, body })
+    return { ok: true as const, requestId: params.requestId, alreadyDecided: server.alreadyDecided }
+  } },
   'GET teams': { answer: () => server.teams },
   'GET teams/:id': { answer: ({ params }) => server.teamDetails[params.id] ?? refuse(404, 'Team not found') },
   'POST teams/:id/close': { body: true, answer: ({ params, body }) => {
@@ -418,7 +431,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     const summary = { id, name: body.name, kind: body.kind ?? 'group', members, ...body.lead_id ? { leadId: body.lead_id } : {},
       counts: { proposed: 0, waiting: 0, working: 0, done: 0, failed: 0 } }
     server.teams = { teams: [...server.teams.teams, summary] }
-    server.teamDetails[id] = { team: summary, tasks: [], messages: [], statuses: members.filter(m => m.role !== 'human').map(m => ({ id: m.id, state: 'idle', queued: 0 })) }
+    server.teamDetails[id] = { team: summary, tasks: [], messages: [], statuses: members.filter(m => m.role !== 'human').map(m => ({ id: m.id, state: 'idle', queued: 0 })), pendingRequests: [] }
     return { team_id: id }
   } },
   'POST events/notify': { body: true, answer: ({ body }) => ({

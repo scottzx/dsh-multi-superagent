@@ -1,6 +1,6 @@
 /** Team views: the list of team conversations and one team's tasks and messages. */
-import { latestAssignment, outcomeMatchesDelegation, sessionIdOfSuperagent, ticketStage, type Team, type TeamMessage, type TeamMessageKind,
-  type TeamTask, type TeamTaskState, type Ticket } from '../../core/index.ts'
+import { latestAssignment, liveTicket, outcomeMatchesDelegation, sessionIdOfSuperagent, ticketStage, type PendingProcessRequest, type Team,
+  type TeamMessage, type TeamMessageKind, type TeamTask, type TeamTaskState, type Ticket } from '../../core/index.ts'
 import { companionSessionId } from '../companion.ts'
 import { KV } from '../../kv.ts'
 import type { Store } from '../store.ts'
@@ -24,6 +24,10 @@ export interface RosterWorkerRow {
   workbenchUrl?: string
   /** A governance approval the remote job is waiting on, from the delegation mirror. */
   pendingApprovalId?: string
+  /** Open process requests the remote job reported; a non-zero count raises the `待审批` / `Needs approval` badge. */
+  pendingRequestCount?: number
+  /** At least one of those requests is a `question`: only a person may answer it, so the badge reads `待回答`. */
+  hasPendingQuestion?: boolean
   /** The latest delivery review verdict on the delegated Ticket. */
   reviewVerdict?: 'accepted' | 'changes_requested' | 'stopped'
   /** A2A lineage hints carried by the team mandate, when the specialist delegated them. */
@@ -108,10 +112,25 @@ export interface DirectMessagesView {
 }
 /** What a member is doing, as the chat shows it beside its name. */
 export interface MemberStatusRow { id: string; state: 'idle' | 'queued' | 'working'; /** The mentions waiting for it, which is what `queued` counts. */ queued: number }
+/**
+ * One open process request raised by a job a team delegated. It is the group chat's inline answer card: `jobId` is the
+ * Ticket's delegation, while `request.sourceJobId` may name a child job that actually asked under a multi-hop delegation.
+ */
+export interface TeamPendingRequestRow {
+  ticketId: string
+  ticketTitle: string
+  delegatorId?: string
+  delegatorName?: string
+  jobId: string
+  workbenchUrl?: string
+  request: PendingProcessRequest
+}
 /** The list of a deployment's team conversations. */
 export interface TeamListView { teams: TeamSummary[] }
 /** One team's state: its summary, its tasks, its messages, and what each of its superagents is doing. */
-export interface TeamDetailView { team: TeamSummary; tasks: TeamTaskRow[]; messages: TeamMessageRow[]; statuses: MemberStatusRow[] }
+export interface TeamDetailView { team: TeamSummary; tasks: TeamTaskRow[]; messages: TeamMessageRow[]; statuses: MemberStatusRow[];
+  /** Open process requests of live Tickets belonging to this team, oldest Ticket first. */
+  pendingRequests: TeamPendingRequestRow[] }
 
 /** The superagent identity's display name, recognizing Bob (the HR orchestrator outside groups) and falling back to its id. */
 const name = (store: Store, id: string): string => store.team.superagents.get(id)?.name ?? (id === 'bob' ? 'Bob' : id)
@@ -148,6 +167,7 @@ function workersOf(store: Store, superagentId: string, a2aWorkbenchUrl?: string)
     const workbenchUrl = a2aWorkbenchLink(a2aWorkbenchUrl, jobId)
     const pendingApprovalId = typeof mirror?.pending_approval_id === 'string' && mirror.pending_approval_id
       ? mirror.pending_approval_id : undefined
+    const pending = a2aAssignment?.pendingRequests ?? []
     const a2a = ticket.mandate.basis.via === 'team' ? ticket.mandate.basis.a2a : undefined
     const reviewVerdict = ticketReviewVerdict(ticket)
     const cwd = a2a?.cwd || ticket.execution?.directory || undefined
@@ -156,6 +176,8 @@ function workersOf(store: Store, superagentId: string, a2aWorkbenchUrl?: string)
     return [{ ticketId: ticket.id, title: ticket.title, summary: ticketBrief(ticket.title), ...sessionId ? { sessionId } : {},
       stage: workerStage(ticket), executor, ...jobId ? { jobId } : {}, ...targetId ? { targetId } : {},
       ...workbenchUrl ? { workbenchUrl } : {}, ...pendingApprovalId ? { pendingApprovalId } : {},
+      ...pending.length ? { pendingRequestCount: pending.length } : {},
+      ...pending.some(request => request.kind === 'question') ? { hasPendingQuestion: true } : {},
       ...reviewVerdict ? { reviewVerdict } : {}, ...a2a?.caseId ? { caseId: a2a.caseId } : {},
       ...a2a?.roleId ? { roleId: a2a.roleId } : {}, ...cwd ? { cwd } : {},
       ...a2a?.sandboxMode ? { sandboxMode: a2a.sandboxMode } : {},
@@ -196,8 +218,28 @@ export function teamList(store: Store): TeamListView {
   return { teams: store.team.teams.list().map(team => summary(store, team)) }
 }
 
+/**
+ * Open process requests of live Tickets this team owns, with the Ticket, delegator, job and Workbench facts the group chat
+ * needs to render an answer card. A request from a child job keeps its own `request.sourceJobId`; `jobId` stays the Ticket's
+ * delegation so the Workbench link always opens the job the person knows.
+ */
+function pendingRequestsOf(store: Store, teamId: string, a2aWorkbenchUrl?: string): TeamPendingRequestRow[] {
+  return store.tickets.list().flatMap((ticket): TeamPendingRequestRow[] => {
+    const basis = ticket.mandate.basis
+    if (!liveTicket(ticket) || basis.via !== 'team' || basis.team !== teamId) return []
+    const assignment = latestA2AAssignment(ticket)
+    const requests = assignment?.pendingRequests ?? []
+    const jobId = assignment?.delegation?.job_id
+    if (!requests.length || !jobId) return []
+    const workbenchUrl = a2aWorkbenchLink(a2aWorkbenchUrl, jobId)
+    const delegator = basis.delegator
+    return requests.map(request => ({ ticketId: ticket.id, ticketTitle: ticket.title,
+      ...delegator ? { delegatorId: delegator, delegatorName: name(store, delegator) } : {},
+      jobId, ...workbenchUrl ? { workbenchUrl } : {}, request }))
+  })
+}
 /** Builds one team's detail view: its summary, its tasks oldest first and its messages oldest first. */
-export function teamDetail(store: Store, id: string): TeamDetailView | undefined {
+export function teamDetail(store: Store, id: string, a2aWorkbenchUrl?: string): TeamDetailView | undefined {
   const team = store.team.teams.get(id)
   if (!team) return undefined
   return { team: summary(store, team),
@@ -206,7 +248,8 @@ export function teamDetail(store: Store, id: string): TeamDetailView | undefined
       ...task.report ? { report: task.report } : {}, ...task.reason ? { reason: task.reason } : {}, createdAt: task.createdAt,
       ...task.updatedAt ? { updatedAt: task.updatedAt } : {} })),
     messages: store.team.messages.list(team.id).map(message => messageRow(store, message)),
-    statuses: memberStatuses(store, team.id) }
+    statuses: memberStatuses(store, team.id),
+    pendingRequests: pendingRequestsOf(store, team.id, a2aWorkbenchUrl) }
 }
 
 /** One message as the chat shows it. */

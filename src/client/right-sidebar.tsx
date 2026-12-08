@@ -22,6 +22,10 @@ export interface SidebarTask {
   workbenchUrl?: string
   /** A governance approval the remote job waits on. */
   pendingApprovalId?: string
+  /** Open process requests the remote job reported. */
+  pendingRequestCount?: number
+  /** At least one open request is a `question`, which only a person may answer. */
+  hasPendingQuestion?: boolean
   /** The latest delivery review verdict on the delegated Ticket. */
   reviewVerdict?: 'accepted' | 'changes_requested' | 'stopped'
   /** A2A lineage hints carried by the team mandate. */
@@ -70,6 +74,8 @@ function workerSidebarTasks(workers: readonly RosterWorkerRow[] | undefined, out
       executor: worker.executor, ...worker.targetId ? { targetId: worker.targetId } : {},
       ...worker.jobId ? { jobId: worker.jobId } : {}, ...worker.workbenchUrl ? { workbenchUrl: worker.workbenchUrl } : {},
       ...worker.pendingApprovalId ? { pendingApprovalId: worker.pendingApprovalId } : {},
+      ...worker.pendingRequestCount ? { pendingRequestCount: worker.pendingRequestCount } : {},
+      ...worker.hasPendingQuestion ? { hasPendingQuestion: true } : {},
       ...worker.reviewVerdict ? { reviewVerdict: worker.reviewVerdict } : {},
       ...worker.caseId ? { caseId: worker.caseId } : {}, ...worker.roleId ? { roleId: worker.roleId } : {},
       ...worker.cwd ? { cwd: worker.cwd } : {}, ...worker.sandboxMode ? { sandboxMode: worker.sandboxMode } : {},
@@ -181,7 +187,9 @@ function TaskRows({ tasks, onOpenTicket, compact, gatewayUrl }: { tasks: readonl
           <span className="dt-rsb-stage">{label}</span>
           {task.status ? <span className="dt-rsb-meta-item">{task.status}</span> : null}
           {task.executor === 'a2a' ? <span className="dt-rsb-meta-item">{t('a2aDelegationLabel')}</span> : null}
-          {task.pendingApprovalId ? <span className="dt-rsb-meta-item">
+          {task.hasPendingQuestion ? <span className="dt-rsb-meta-item">
+            <Tag tone="warning">{t('sidebarPendingQuestion')}</Tag>
+          </span> : task.pendingApprovalId || (task.pendingRequestCount ?? 0) > 0 ? <span className="dt-rsb-meta-item">
             <Tag tone="warning" title={task.pendingApprovalId}>{t('sidebarPendingApproval')}</Tag>
           </span> : null}
           {task.reviewVerdict ? <span className="dt-rsb-meta-item">

@@ -8,7 +8,7 @@ import { COACH_GATEWAY_METHODS, COACH_GATEWAY_SERVICE_ID, CoachContractError, Ga
 import { latestAssignment, liveTicket, openTeam, outcomeMatchesDelegation, sessionIdOfSuperagent, UserError, type DeliveryReview,
   type DeliveryReviewVerdict, type Superagent, type Team, type Ticket, type WorkerReport } from '../../core/index.ts'
 import { key } from '../../core/ids.ts'
-import { parseExecutionOutcomeFromResponse } from '../../executor/a2a.ts'
+import { parseExecutionOutcomeFromResponse, parsePendingProcessRequests } from '../../executor/a2a.ts'
 import type { Tool } from './tool.ts'
 
 /** Local copy of `tool()` so this module does not import `tool.ts`, which would cycle through the executor. */
@@ -57,6 +57,11 @@ export const COACH_GATEWAY_ORIGIN = 'http://127.0.0.1:36814'
 
 const DUAL_KEY = new Set<string>(GOVERNANCE_PROPOSAL_KINDS)
 const PROCESS_KIND = new Set<string>(PROCESS_REQUEST_KINDS)
+/**
+ * §5.4 human-only fence: a `question` process request asks a person, so it sits on the same tier as a dual-key governance
+ * proposal. A Coach may neither answer it nor accept a Ticket while one is open, and no `approval_id` route may bypass this.
+ */
+const HUMAN_ONLY_PROCESS_KINDS = new Set<string>(['question'])
 /**
  * Statuses that close a proposal. `canceled` is the protocol spelling (one l).
  * `cancelled` is still accepted so an older gateway receipt is not treated as open.
@@ -442,15 +447,25 @@ function countOf(value: unknown): number {
   const count = record(value)?.pending_proposal_count ?? record(value)?.pendingProposalCount
   return typeof count === 'number' && Number.isFinite(count) ? count : 0
 }
-/** Open dual-key proposals, a positive pending count, or a proposal shape we cannot name, block every accept. */
+/**
+ * Open dual-key proposals, open human-only process requests (`question`), a positive pending count, or a proposal shape we
+ * cannot name, block every accept. A question belongs here because only a person may answer it (§5.4).
+ */
 function dualKey(sources: unknown[]): { blocked: boolean; kind: string } {
   const scans = sources.map(proposalsOf)
   if (scans.some(scan => scan.unrecognized)) return { blocked: true, kind: 'unrecognized' }
-  const open = scans.flatMap(scan => scan.proposals).filter(item => DUAL_KEY.has(item.kind) && !CLOSED_PROPOSAL.has(item.status ?? ''))
+  const open = scans.flatMap(scan => scan.proposals)
+    .filter(item => (DUAL_KEY.has(item.kind) || HUMAN_ONLY_PROCESS_KINDS.has(item.kind)) && !CLOSED_PROPOSAL.has(item.status ?? ''))
+  // A `question` may arrive as the gateway's singular `pendingProcessRequest` rather than in an array `proposalsOf` reads;
+  // the shared sanitizer sees both forms, so the fence cannot be sidestepped by the payload shape.
+  const humanOnlyRequest = sources.flatMap(source => parsePendingProcessRequests(source) ?? [])
+    .find(request => HUMAN_ONLY_PROCESS_KINDS.has(request.kind))
   let count = 0
   for (const source of sources) count = Math.max(count, countOf(source))
-  const kind = open[0]?.kind ?? (count > 0 ? 'pending' : '')
-  return { blocked: open.length > 0 || count > 0, kind }
+  // Name the human-only kind first: it is the reason a Coach cannot take this Ticket any further.
+  const humanOnly = open.find(item => HUMAN_ONLY_PROCESS_KINDS.has(item.kind)) ?? humanOnlyRequest
+  const kind = humanOnly?.kind ?? open[0]?.kind ?? (count > 0 ? 'pending' : '')
+  return { blocked: open.length > 0 || !!humanOnlyRequest || count > 0, kind }
 }
 /** The process request `approvalId` names, from an approvals list or a ticket payload. Missing or shapeless is not a pass. */
 function approvalOf(sources: unknown[], approvalId: string): { kind: string } | undefined {
@@ -869,10 +884,16 @@ export function coachTools(host: CoachToolsHost): Tool[] {
           ?? (outcomeMatchesDelegation(assignment?.outcome, currentRef) ? assignment?.outcome : undefined)
         const receipt = outcome?.atomicTaskReceipt
         const steps = status === 'completed' && receipt?.ok === true ? outcome?.suggestedNextSteps ?? [] : []
+        // The open process requests the gateway reports, else the ones the Assignment already stored. The Coach must see a
+        // human-only `question` here even when it cannot answer it: the accept path is fenced on exactly this evidence.
+        const attemptId = attemptIdOf(execution, currentRef)
+        const pendingRequests = parsePendingProcessRequests(execution, jobId ?? undefined, attemptId)
+          ?? parsePendingProcessRequests(approvals, jobId ?? undefined, attemptId)
+          ?? assignment?.pendingRequests ?? []
         return { ticket_id: ticket.id, title: ticket.title, open: liveTicket(ticket), mandate: ticket.mandate,
           delegation: assignment?.delegation ?? null, executor: assignment?.executor ?? (assignment?.delegation ? 'a2a' : 'dsh'),
           atomic_task_receipt: receipt ?? null, suggested_next_steps: steps, artifact_links: outcome?.artifactLinks ?? [],
-          gateway: { execution, approvals, ticket: gatewayTicket } }
+          pending_requests: pendingRequests, gateway: { execution, approvals, ticket: gatewayTicket } }
       },
     }),
     tool({
@@ -894,7 +915,10 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         if (args.approval_id) {
           const approval = approvalOf([approvals, gatewayTicket], args.approval_id)
           const kind = approval?.kind ?? ''
-          if (!approval || !PROCESS_KIND.has(kind) || DUAL_KEY.has(kind)) throw new UserError('dualKeyBlocked', { kind: kind || 'unrecognized' })
+          // A `question` is human-only: a specialist Coach can neither answer it nor rubber-stamp it through `approval_id`.
+          if (!approval || !PROCESS_KIND.has(kind) || DUAL_KEY.has(kind) || HUMAN_ONLY_PROCESS_KINDS.has(kind)) {
+            throw new UserError('dualKeyBlocked', { kind: kind || 'unrecognized' })
+          }
           await gateway.processAnswer({ jobId, approvalId: args.approval_id, outcome: 'approved', agent: host.superagent.id, originSessionId: origin, ...args.note ? { note: args.note } : {} })
           return { ticket_id: ticket.id, approved: 'process' as const, approval_id: args.approval_id }
         }

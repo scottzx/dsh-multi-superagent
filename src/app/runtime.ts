@@ -73,6 +73,8 @@ export interface RuntimeOptions {
   defaultA2ATargetId?: string
   /** How often running A2A jobs are re-read; 0 disables the timer. Defaults to 5000. */
   a2aPollIntervalMs?: number
+  /** Optional Workbench bearer token for the trusted `:3082` answer relay. Defaults to `A2A_WORKBENCH_TOKEN`. */
+  workbenchToken?: string
 }
 
 /**
@@ -113,6 +115,8 @@ export class Runtime extends Service implements SourceHost {
   private readonly toolHost: MainToolsHost
   /** Coach and `session_bind` share this client. A2A execution uses the loopback gateway beside it. */
   private readonly coachGateway: HttpCoachGateway
+  /** The same A2A client the executor uses, also serving the trusted `:3082` Workbench answer relay. */
+  readonly a2aGateway: A2AGatewayClient
   /**
    * The Streamable HTTP MCP endpoint an external ACP superagent Session uses. It serves the very same tools the native
    * superagent Session registers, without spawning a subprocess.
@@ -177,8 +181,12 @@ export class Runtime extends Service implements SourceHost {
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
       // The gateway target is a configured one first, then the environment; a delegation may still name its own.
       const defaultTargetId = options.defaultA2ATargetId?.trim() || process.env.DSH_A2A_TARGET_ID?.trim() || undefined
+      const a2aGateway = this.a2aGateway = options.a2aGateway ?? createLoopbackGateway({
+        ...configuredGateway ? { baseUrl: configuredGateway } : {}, signal: () => runtime.lifetime,
+        ...options.workbenchToken?.trim() ? { workbenchToken: options.workbenchToken.trim() } : {},
+      })
       this.executor = new A2AExecutor({ get engine() { return runtime.engine }, store, effects,
-        gateway: options.a2aGateway ?? createLoopbackGateway({ ...configuredGateway ? { baseUrl: configuredGateway } : {}, signal: () => runtime.lifetime }),
+        gateway: a2aGateway,
         pollIntervalMs: options.a2aPollIntervalMs ?? 5000,
         paused: () => runtime.paused(), closing: () => runtime.closing(), superagent: id => runtime.engine.superagent(id),
         originSessionId: ticket => workerParentSessionId(ticket, runtime.masterId, id => runtime.store.team.superagents.get(id)),
@@ -441,8 +449,39 @@ export class Runtime extends Service implements SourceHost {
       releaseSession: (sessionId, options) => runtime.releaseSession(sessionId, options),
       promote: request => runtime.promote(request),
       delivery: runtime.delivery,
+      answerProcessRequest: request => runtime.answerProcessRequest(request),
       acpMcp: (req, res) => runtime.acpMcp.handle(req, res),
       models: () => this.ctx.sessionController.modelCatalog() }
+  }
+  /**
+   * Relay a person's answer to the Workbench answers route, dismiss the local pending request, and re-read the job without
+   * blocking the response. The trusted `:3082` route has already authorized it with the same-origin fence and bound it to
+   * this Ticket's stored request; this method never calls `execution_process_answer`.
+   */
+  async answerProcessRequest(request: {
+    ticketId: string
+    requestId: string
+    sourceJobId: string
+    outcome: 'accepted' | 'approved' | 'rejected' | 'abandoned' | 'cancelled'
+    answers?: Record<string, string>
+    note?: string
+    expectedAttemptId?: string
+    clientRequestId?: string
+  }): Promise<{ ok: true; requestId: string; alreadyDecided: boolean }> {
+    const answer = this.a2aGateway.answerProcessRequest ?? this.a2aGateway.workbenchAnswerProcessRequest
+    if (!answer) throw new Error('The configured A2A gateway does not support Workbench process answers')
+    const result = await answer.call(this.a2aGateway, {
+      sourceJobId: request.sourceJobId,
+      requestId: request.requestId,
+      outcome: request.outcome,
+      ...request.answers ? { answers: request.answers } : {},
+      ...request.note ? { note: request.note } : {},
+      ...request.expectedAttemptId ? { expectedAttemptId: request.expectedAttemptId } : {},
+      ...request.clientRequestId ? { clientRequestId: request.clientRequestId } : {},
+    })
+    this.engine.resolveProcessRequest(request.ticketId, request.requestId)
+    void this.executor.pollOnce()
+    return { ok: true, requestId: request.requestId, alreadyDecided: result.alreadyDecided }
   }
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }
