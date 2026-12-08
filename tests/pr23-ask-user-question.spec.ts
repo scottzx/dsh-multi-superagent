@@ -554,6 +554,53 @@ describe('Coach human-only fence', () => {
     expect(port.processAnswer).not.toHaveBeenCalled()
   })
 
+  /** The id-named shape: a mirror `pending_approval_id` with no structured row anywhere. */
+  function mirrorOnly(w: ReturnType<typeof delegated>, approvalId: string) {
+    const stored = w.repo.tickets.get(w.ticketId)!
+    stored.assignments[0]!.delegation = { ...stored.assignments[0]!.delegation!, pending_approval_id: approvalId }
+    w.repo.tickets.save(stored)
+  }
+
+  it('sees the mirror’s scalar pending_approval_id, and refuses the final accept on it', async () => {
+    const w = delegated()
+    mirrorOnly(w, 'appr-1')
+    // A quiet poll and an empty approvals list repeat nothing: the id on the mirror is the only evidence there is.
+    const port = gateway({ executionGet: async () => ({ jobId: 'job-1', executionStatus: 'waiting_for_user' }),
+      approvalsList: async () => [] })
+    const view = await run(tools(w, port), 'superagent_ticket_inspect', { ticket_id: w.ticketId }) as { pending_requests: PendingProcessRequest[] }
+    // The Coach never reads `pending_requests: []` while the executor is asking a person on that id.
+    expect(view.pending_requests).toMatchObject([{ requestId: 'appr-1', kind: 'question' }])
+    // Unknown kind ⇒ human-only tier ⇒ the final accept fails closed instead of ending the Ticket and its banner.
+    await expect(run(tools(w, port), 'superagent_ticket_approve', { ticket_id: w.ticketId, result_revision: 'rev-1',
+      result_digest: 'dig-1' })).rejects.toMatchObject({ code: 'dualKeyBlocked', values: { kind: 'question' } })
+    expect(port.executionReview).not.toHaveBeenCalled()
+  })
+
+  it('still approves a permission named by the mirror’s pending_approval_id', async () => {
+    const w = delegated()
+    mirrorOnly(w, 'appr-perm')
+    // The structured row is the more specific evidence, so the fence reads its kind instead of assuming the worst.
+    const port = gateway({ executionGet: async () => ({ jobId: 'job-1', executionStatus: 'waiting_for_user' }),
+      approvalsList: async () => [{ requestId: 'appr-perm', kind: 'permission', status: 'pending' }] })
+    const answer = await run(tools(w, port), 'superagent_ticket_approve', { ticket_id: w.ticketId, approval_id: 'appr-perm' }) as { approved: string }
+    expect(answer.approved).toBe('process')
+    expect(port.processAnswer).toHaveBeenCalledWith(expect.objectContaining({ approvalId: 'appr-perm', outcome: 'approved' }))
+  })
+
+  it('treats a stale mirror id as resolved once execution answers that nothing is pending', async () => {
+    const w = delegated()
+    mirrorOnly(w, 'appr-old')
+    // `execution_get` explicitly reports no request and carries no id of its own, so the stored id is history.
+    const port = gateway({ executionGet: async () => ({ jobId: 'job-1', executionStatus: 'waiting_for_user',
+      pendingProcessRequest: null }), approvalsList: async () => [] })
+    const view = await run(tools(w, port), 'superagent_ticket_inspect', { ticket_id: w.ticketId }) as { pending_requests: PendingProcessRequest[] }
+    expect(view.pending_requests).toEqual([])
+    const accepted = await run(tools(w, port), 'superagent_ticket_approve', { ticket_id: w.ticketId, result_revision: 'rev-1',
+      result_digest: 'dig-1' }) as { approved: string }
+    expect(accepted.approved).toBe('final')
+    expect(port.executionReview).toHaveBeenCalled()
+  })
+
   it('merges the gateway’s two request sources, and trusts an explicit empty execution answer', async () => {
     const w = delegated()
     const stored = w.repo.tickets.get(w.ticketId)!

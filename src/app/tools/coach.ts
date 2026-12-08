@@ -472,6 +472,38 @@ function dualKey(sources: unknown[], stored: readonly PendingProcessRequest[] = 
   const kind = humanOnly?.kind ?? open[0]?.kind ?? (count > 0 ? 'pending' : '')
   return { blocked: open.length > 0 || !!humanOnlyRequest || count > 0, kind }
 }
+/**
+ * The scalar `pending_approval_id` a delegation mirror can carry with no structured request row: an id-named approval whose
+ * kind nobody stated. The gateway payload is read first (its top level, then its own mirror) and the Assignment's stored
+ * mirror is the fallback, because a quiet poll is allowed to repeat nothing.
+ *
+ * It counts as resolved once `execution` explicitly answers that nothing is pending and carries no id of its own (the
+ * stored id is stale then), or once a structured source already names the id: that row's kind is the more specific
+ * evidence, so {@link dualKey} and {@link approvalOf} decide it instead of this fallback.
+ */
+function openMirrorApproval(execution: unknown, delegation: { pending_approval_id?: string | null } | undefined,
+  sources: readonly unknown[], stored: readonly PendingProcessRequest[]): string | undefined {
+  const reported = field(execution, 'pendingApprovalId', 'pending_approval_id')
+    ?? field(record(execution)?.delegationMirror, 'pending_approval_id', 'pendingApprovalId')
+  const answered = parsePendingProcessRequests(execution)
+  const cleared = Array.isArray(answered) && answered.length === 0
+  const open = reported ?? (cleared ? undefined : presentString(delegation?.pending_approval_id))
+  if (!open) return undefined
+  if (stored.some(request => request.requestId === open)) return undefined
+  if (sources.some(source => (parsePendingProcessRequests(source) ?? []).some(request => request.requestId === open))) return undefined
+  return approvalOf([...sources], open) ? undefined : open
+}
+/**
+ * Surface the id-named mirror approval the gateway never shaped as a request row, so the Coach never reads `[]` while the
+ * executor is asking a person on `pending_approval_id`. Its kind is unknown, so it stays the human-only `question` and the
+ * fence treats it exactly like an unanswered question.
+ */
+function withMirrorApproval(requests: readonly PendingProcessRequest[], approvalId: string | undefined,
+  jobId: string | undefined, attemptId: string | undefined): PendingProcessRequest[] {
+  if (!approvalId || requests.some(request => request.requestId === approvalId)) return [...requests]
+  return [...requests, { requestId: approvalId, kind: 'question',
+    ...jobId ? { sourceJobId: jobId } : {}, ...attemptId ? { attemptId } : {} }]
+}
 /** The process request `approvalId` names, from an approvals list or a ticket payload. Missing or shapeless is not a pass. */
 function approvalOf(sources: unknown[], approvalId: string): { kind: string } | undefined {
   const items: unknown[] = []
@@ -898,9 +930,13 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         const fromApprovals = parsePendingProcessRequests(approvals, jobId ?? undefined, attemptId)
         const reported = [...new Map([...fromExecution ?? [], ...fromApprovals ?? []]
           .map(request => [request.requestId, request] as const)).values()]
-        const pendingRequests = reported.length ? reported
+        const known = reported.length ? reported
           : fromExecution ? fromExecution
             : assignment?.pendingRequests ?? []
+        // An id-named approval the mirror carries without a row is still an open request a person owes, so it is shown even
+        // when every structured source is empty: `pending_requests: []` would tell the Coach nothing waits.
+        const mirrorApproval = openMirrorApproval(execution, currentRef, [execution, approvals, gatewayTicket], assignment?.pendingRequests ?? [])
+        const pendingRequests = withMirrorApproval(known, mirrorApproval, jobId, attemptId)
         return { ticket_id: ticket.id, title: ticket.title, open: liveTicket(ticket), mandate: ticket.mandate,
           delegation: assignment?.delegation ?? null, executor: assignment?.executor ?? (assignment?.delegation ? 'a2a' : 'dsh'),
           atomic_task_receipt: receipt ?? null, suggested_next_steps: steps, artifact_links: outcome?.artifactLinks ?? [],
@@ -921,8 +957,15 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         const execution = await gateway.executionGet(jobId, origin)
         const approvals = await gateway.approvalsList(jobId, origin)
         const gatewayTicket = await gateway.ticketGet(jobId, origin)
-        const pending = dualKey([latestAssignment(ticket)?.delegation, execution, approvals, gatewayTicket],
-          latestAssignment(ticket)?.pendingRequests ?? [])
+        const storedPending = latestAssignment(ticket)?.pendingRequests ?? []
+        const sources = [latestAssignment(ticket)?.delegation, execution, approvals, gatewayTicket]
+        const pending = dualKey(sources, storedPending)
+        // The mirror's scalar `pending_approval_id` is an id-named approval of unknown kind, so it is a human-only request
+        // like a `question` (the `:3082` route fails such a request closed too). It blocks the final accept, which would end
+        // the Ticket and destroy the banner the executor raised. Naming that exact id in `approval_id` is allowed to be
+        // decided by its own structured row below, so a Coach can still approve a `permission` or `plan` it may decide.
+        const mirrorApproval = openMirrorApproval(execution, latestAssignment(ticket)?.delegation, sources, storedPending)
+        if (mirrorApproval && mirrorApproval !== args.approval_id) throw new UserError('dualKeyBlocked', { kind: 'question' })
         if (pending.blocked) throw new UserError('dualKeyBlocked', { kind: pending.kind })
         if (args.approval_id) {
           const approval = approvalOf([approvals, gatewayTicket], args.approval_id)

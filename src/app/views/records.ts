@@ -200,15 +200,16 @@ export function ticketExecutor(ticket: Ticket): 'dsh' | 'a2a' {
   return assignment?.executor === 'a2a' || !!assignment?.delegation ? 'a2a' : 'dsh'
 }
 /**
- * Workbench URL shape: `<a2aWorkbenchUrl>/workbench?job=<encoded job id>`, with a trailing slash on the base trimmed.
- * Kept as one helper so ticket views and roster rows render the same link.
+ * Workbench URL shape: `<origin><pathname>/workbench?job=<encoded job id>`, with the base's trailing slashes trimmed and its
+ * query or fragment dropped. The client rebuilds the same link from `url.origin` + `url.pathname`
+ * (`src/client/pending-request-card.tsx`), so a base carrying a query string never yields a malformed server link.
  */
 export function a2aWorkbenchLink(base: string | undefined, jobId: string | undefined): string | undefined {
   if (!base || !jobId) return undefined
   let url: URL
   try { url = new URL(base) } catch { return undefined }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
-  return `${base.replace(/\/$/, '')}/workbench?job=${encodeURIComponent(jobId)}`
+  return `${url.origin}${url.pathname.replace(/\/+$/, '')}/workbench?job=${encodeURIComponent(jobId)}`
 }
 /** Display facts of the ticket's latest A2A assignment, if any; never fetches or mutates the mirror. */
 export function ticketDelegation(ticket: Ticket, host?: Pick<ViewHost, 'a2aWorkbenchUrl'>): TicketDelegationView | undefined {

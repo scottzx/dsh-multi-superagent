@@ -45,7 +45,7 @@ export interface Api {
    */
   'POST tickets/:id/requests/:requestId/answer': {
     body: {
-      outcome: 'accepted' | 'cancelled' | 'approved' | 'rejected' | 'abandoned'
+      outcome: 'accepted' | 'cancelled' | 'canceled' | 'approved' | 'rejected' | 'abandoned'
       answers?: Record<string, string>
       note?: string
       sourceJobId?: string
