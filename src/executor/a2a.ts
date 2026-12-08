@@ -143,8 +143,11 @@ function submissionUnknown(value: unknown): boolean {
 /**
  * Map one remote snapshot onto a Ticket report.
  * `queued` / `running` and any unknown status are `progress` and mirror-only.
- * A structured pending request asks a person on any live status; `waiting_for_user` also asks when it carries a user
- * action, pending proposals or a `pending_approval_id`. A coach approval with no user action stays `waiting` and does not.
+ * A structured pending request asks a person on any live status. So does `waiting_for_user` when it carries a user
+ * action, pending proposals, or a `pending_approval_id`: that last one is a governance approval a person must decide, so
+ * it raises `Ticket.attention` rather than staying a quiet coach wait (see `asksPerson` below). A `waiting_for_user` with
+ * none of those signals still maps to `waiting` without a question — the job is busy, nothing is owed to a person — and a
+ * cleared request is `progress`.
  * A dual-key proposal or an escalation is `blocked`.
  * `completed` with a frozen result (`result_revision` and `result_digest`) that is not yet `accepted` is `waiting`
  * without a question: the remote job is done and the delegating PM must take it to Coach. `completed` without both
@@ -177,8 +180,9 @@ export function mapExecutionToReport(snapshot: ExecutionSnapshot): MappedReport 
     return { state: 'blocked', question, mirrorOnly: false }
   }
   const pendingRequests = snapshot.pending_requests ?? []
-  // A structured process request asks a person even when the status is not `waiting_for_user` and no count is carried:
-  // missing that combination was the blind spot that left `Ticket.attention` empty while a job waited for an answer.
+  // `pending_requests` asks a person even when the status is not `waiting_for_user` and no count is carried: missing that
+  // combination was the blind spot that left `Ticket.attention` empty while a job waited for an answer. A mirror-only
+  // `pending_approval_id` on a `waiting_for_user` is a decision a person owes too, so it raises `attention` as well.
   const asksPerson = pendingRequests.length > 0
     || (status === 'waiting_for_user' && (!!snapshot.requires_user_action?.trim() || (snapshot.pending_proposal_count ?? 0) > 0
       || !!snapshot.pending_approval_id))
@@ -650,7 +654,8 @@ function parseProcessQuestion(value: unknown): ProcessQuestionItem | undefined {
  * never mutates its input.
  *
  * The three-valued result is deliberate:
- * - a non-empty list means those requests are pending, deduplicated by request id and bounded;
+ * - a non-empty list means those requests are pending, deduplicated by request id and bounded; a concrete row is the more
+ *   specific signal, so it wins over an explicit zero count in the same payload;
  * - `[]` means the gateway confirmed there is nothing pending (an array field is present but yields no open item, a singular
  *   field is `null`, a count is `0`, or the L0 status is terminal), so a stored list must be cleared;
  * - `undefined` means a quiet poll that omitted every signal on a non-terminal status, so the stored list must be kept.
@@ -686,13 +691,16 @@ export function parsePendingProcessRequests(raw: unknown, fallbackJobId?: string
   const counts = PROCESS_REQUEST_COUNTS.map(key => record[key]).filter((value): value is number => typeof value === 'number')
   const hasSignal = sawList || sawSingular || counts.length > 0
   if (!hasSignal) return undefined
-  // An explicit zero count is the gateway saying nothing waits, even when it sent no list.
-  if (counts.some(value => value === 0)) return []
+  // The concrete list is the more specific signal, so it is read first: a payload carrying both a request row and a stale
+  // zero count still asks the person, instead of throwing the only evidence away.
   const requests = pendingRequestsFrom(rows, fallbackJobId, fallbackAttemptId)
+  if (requests.length) return requests
+  // No rows to read and a zero count is the gateway saying nothing waits, even when it sent no list.
+  if (counts.some(value => value === 0)) return []
   // A list or singular field that yields no open request is an explicit "none pending"; a positive count without details
   // is not enough to clear what is stored, so it stays a quiet poll.
-  if (!requests.length && (sawList || sawSingular)) return []
-  return requests.length ? requests : undefined
+  if (sawList || sawSingular) return []
+  return undefined
 }
 /** Sanitize, deduplicate and bound the request rows of one payload, preserving their order. */
 function pendingRequestsFrom(rows: readonly unknown[], fallbackJobId?: string, fallbackAttemptId?: string): PendingProcessRequest[] {
@@ -720,11 +728,14 @@ function parsePendingRequest(row: Record<string, unknown>, fallbackJobId?: strin
   const rawKind = pickString(row, 'kind', 'proposal_kind', 'request_kind', 'type')
   // A named but unknown kind is a governance proposal or another domain's record, never a process request.
   if (rawKind && !(PROCESS_REQUEST_KINDS as readonly string[]).includes(rawKind)) return undefined
-  const kind = (rawKind as ProcessRequestKind | undefined) ?? (questions.length ? 'question' : 'permission')
-  const sourceJobId = pickString(row, 'sourceJobId', 'source_job_id', 'jobId', 'job_id') ?? fallbackJobId
-  const attemptId = pickString(row, 'attemptId', 'attempt_id') ?? fallbackAttemptId
   const prompt = pickString(row, 'prompt', 'message', 'text')
   const summary = pickString(row, 'summary', 'description', 'body')
+  // A row that names no kind but carries human-facing text is a question in every realistic shape, so it defaults to the
+  // human-only `question` and is never handed to a Coach; only a bare row with nothing to read stays a `permission`.
+  const kind = (rawKind as ProcessRequestKind | undefined)
+    ?? (questions.length || prompt || summary ? 'question' : 'permission')
+  const sourceJobId = pickString(row, 'sourceJobId', 'source_job_id', 'jobId', 'job_id') ?? fallbackJobId
+  const attemptId = pickString(row, 'attemptId', 'attempt_id') ?? fallbackAttemptId
   const createdAt = pickString(row, 'createdAt', 'created_at', 'requestedAt', 'requested_at')
   const options = parseQuestionOptions(row.options)
   return { requestId: clip(requestId.trim(), PENDING_LIMIT.id), kind,
@@ -1472,6 +1483,12 @@ export class A2AExecutor {
     if (mapped.state === 'waiting') {
       const newResult = !!snapshot.result_revision && !!snapshot.result_digest
         && (previous?.result_revision !== snapshot.result_revision || previous?.result_digest !== snapshot.result_digest)
+      // A `waiting` mapping that asks nothing means "the remote job is still busy, nobody is owed an answer". When the
+      // Assignment already reports `progress`, that mapping is the leftover of a question a person just dismissed (here or
+      // in the Workbench): re-raising it would carry no question, leave `ticket.attention` empty and knock `ticketStage`
+      // from `working` back to `idle`, so the person would be asked the same question again.
+      const asksNothing = !mapped.question && !assignment.pendingRequests?.length && !ticket.attention
+      if (asksNothing && assignment.report?.state === 'progress' && !newResult && !outcomeChanged) return
       if (assignment.report?.state === 'waiting' && (!mapped.question || ticket.attention?.question === mapped.question) && !newResult
         && !outcomeChanged) return
       this.report(ticketId, { state: 'waiting', summary: summaryWith(mapped.question || 'The remote execution is waiting.'),
@@ -1543,9 +1560,12 @@ export class A2AExecutor {
       const nextPending = pending ?? previousPending ?? []
       // A person may have answered in the A2A Workbench: the gateway then reports no pending request while the job is
       // still live. Dismiss the local card and clear `attention` in the same pass, so the two entries cannot disagree.
+      // `mirror.status` is not the evidence here: the normal window between "the person answered" and "the gateway resumed
+      // the job" is still `waiting_for_user`. "Nothing is pending any more" is the evidence, so every non-terminal status
+      // counts; a terminal one already clears the requests through `pendingRequestsOf`.
       const answeredElsewhere = ((previousPending?.length ?? 0) > 0 || (!!ticket.attention && !!previous?.pending_approval_id))
         && nextPending.length === 0 && !mirror.pending_approval_id
-        && (mirror.status === 'running' || mirror.status === 'queued')
+        && mirror.status !== 'completed' && mirror.status !== 'failed' && mirror.status !== 'canceled'
       const pendingChanged = !samePendingRequests(previousPending, nextPending)
       // A new or updated compact outcome must be written even when the mirror itself did not move: the receipt lives
       // beside the mirror, not inside it. A prior attempt's outcome is deleted the same way.

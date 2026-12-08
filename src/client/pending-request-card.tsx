@@ -21,6 +21,8 @@ export interface PendingRequestEntry {
   request: PendingProcessRequest
   /** The Ticket's delegation job, used for the Workbench link when the request names no `sourceJobId`. */
   jobId?: string
+  /** The Workbench link the server already projected for the job that asked; preferred over a locally built one. */
+  workbenchUrl?: string
   /** Shown above the request in a cross-Ticket list. */
   title?: string
   delegatorName?: string
@@ -40,16 +42,27 @@ export interface PendingRequestListProps {
   className?: string
 }
 
+/** A link the page may render: an `http(s)` URL and nothing else, whatever the caller supplied. */
+function httpLink(href: string | undefined): string | undefined {
+  if (!href?.trim()) return undefined
+  try {
+    const url = new URL(href)
+    return url.protocol === 'http:' || url.protocol === 'https:' ? href : undefined
+  } catch { return undefined }
+}
+
 /**
  * `<gateway>/workbench?job=<encoded job>` for the job that asked, or nothing. Only `http(s)` escapes the page: the same
- * rule the server's `a2aWorkbenchLink` applies, so a `javascript:` base can never become an anchor.
+ * rule the server's `a2aWorkbenchLink` applies, so a `javascript:` base can never become an anchor. The URL is rebuilt from
+ * the parsed origin and path, never by interpolating the raw `base`, so a quote or a query in the configured base cannot
+ * reach the attribute.
  */
 function workbenchLink(base: string | undefined, jobId: string | undefined): string | undefined {
   if (!base?.trim() || !jobId?.trim()) return undefined
   let url: URL
   try { url = new URL(base) } catch { return undefined }
   if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
-  return `${base.replace(/\/+$/, '')}/workbench?job=${encodeURIComponent(jobId)}`
+  return `${url.origin}${url.pathname.replace(/\/+$/, '')}/workbench?job=${encodeURIComponent(jobId)}`
 }
 
 /** The questions to render: the gateway's structured list, or one free-text question derived from the prompt. */
@@ -59,7 +72,11 @@ function questionsOf(request: PendingProcessRequest, fallback: string): ProcessQ
   return [{ id: 'answer', question: request.prompt ?? request.summary ?? fallback }]
 }
 
-/** The answer map a question submission sends: a multi-select joins its labels, a custom text wins a single-select one. */
+/**
+ * The answer map a question submission sends: a multi-select joins its labels with any custom text, while a single-select
+ * sends exactly one of the two — the card clears the picked option as soon as custom text is typed (and the text as soon as
+ * an option is picked), so the visible state and the submitted answer can never say different things.
+ */
 function answersOf(questions: readonly ProcessQuestionItem[], picks: Record<string, string[]>,
   customs: Record<string, string>): Record<string, string> {
   const answers: Record<string, string> = {}
@@ -76,7 +93,7 @@ function answersOf(questions: readonly ProcessQuestionItem[], picks: Record<stri
  * One pending request. Submitting an answer calls the `:3082` relay, shows a bilingual confirmation (an `already_decided`
  * result gets its own "already settled in the Workbench" notice), and hides the card immediately while the view reloads.
  */
-export function PendingRequestCard({ ticketId, request, jobId, title, delegatorName, workbenchBase, onResolved }: PendingRequestCardProps) {
+export function PendingRequestCard({ ticketId, request, jobId, workbenchUrl, title, delegatorName, workbenchBase, onResolved }: PendingRequestCardProps) {
   const { t, call, notify } = usePanel()
   const [busy, setBusy] = useState(false)
   const [dismissed, setDismissed] = useState(false)
@@ -87,12 +104,22 @@ export function PendingRequestCard({ ticketId, request, jobId, title, delegatorN
 
   const questions = questionsOf(request, t('pendingRequestQuestionFallback'))
   const answers = answersOf(questions, picks, customs)
-  const workbench = workbenchLink(workbenchBase, request.sourceJobId ?? jobId)
-  const toggle = (question: ProcessQuestionItem, value: string) => setPicks(previous => {
-    const current = previous[question.id] ?? []
-    if (!question.multiSelect) return { ...previous, [question.id]: [value] }
-    return { ...previous, [question.id]: current.includes(value) ? current.filter(item => item !== value) : [...current, value] }
-  })
+  // The server's link already names the job that asked; the local one is only the fallback when it projected none.
+  const workbench = httpLink(workbenchUrl) ?? workbenchLink(workbenchBase, request.sourceJobId ?? jobId)
+  const toggle = (question: ProcessQuestionItem, value: string) => {
+    // A single-select question sends one value: picking an option drops the typed text so the field shows what is sent.
+    if (!question.multiSelect) setCustoms(previous => (previous[question.id] ? { ...previous, [question.id]: '' } : previous))
+    setPicks(previous => {
+      const current = previous[question.id] ?? []
+      if (!question.multiSelect) return { ...previous, [question.id]: [value] }
+      return { ...previous, [question.id]: current.includes(value) ? current.filter(item => item !== value) : [...current, value] }
+    })
+  }
+  const typeCustom = (question: ProcessQuestionItem, value: string) => {
+    setCustoms(previous => ({ ...previous, [question.id]: value }))
+    // Typing non-empty text into a single-select question un-picks its option: the visible radio and the sent answer agree.
+    if (!question.multiSelect && value.trim()) setPicks(previous => (previous[question.id]?.length ? { ...previous, [question.id]: [] } : previous))
+  }
   const submit = async (outcome: 'accepted' | 'cancelled' | 'approved' | 'rejected') => {
     if (busy) return
     const answered = request.kind === 'question' && outcome === 'accepted'
@@ -137,7 +164,8 @@ export function PendingRequestCard({ ticketId, request, jobId, title, delegatorN
         {question.options.map(option => {
           const checked = (picks[question.id] ?? []).includes(option.label)
           return <label key={option.label} className="dt-pr-option">
-            <input type={question.multiSelect ? 'checkbox' : 'radio'} name={`${request.requestId}:${question.id}`}
+            {/* Scoped by Ticket as well as request: two Tickets may carry the same request id, and both cards share one page. */}
+            <input type={question.multiSelect ? 'checkbox' : 'radio'} name={`${ticketId}:${request.requestId}:${question.id}`}
               checked={checked} onChange={() => toggle(question, option.label)} />
             <span>{option.label}</span>
             {option.description ? <span className="dt-hint">{option.description}</span> : null}
@@ -146,7 +174,7 @@ export function PendingRequestCard({ ticketId, request, jobId, title, delegatorN
       </div> : null}
       <input className="dt-pr-input" aria-label={t('pendingRequestCustomAnswer')}
         placeholder={t('pendingRequestCustomPlaceholder')} maxLength={4000} value={customs[question.id] ?? ''}
-        onChange={event => setCustoms(previous => ({ ...previous, [question.id]: event.target.value }))} />
+        onChange={event => typeCustom(question, event.target.value)} />
     </fieldset>)}
     {request.kind !== 'question' ? <input className="dt-pr-input" aria-label={t('pendingRequestNote')}
       placeholder={t('pendingRequestNote')} maxLength={4000} value={note}

@@ -12,7 +12,8 @@ import { coachTools, type CoachGatewayPort } from '../src/app/tools/coach.ts'
 import { A2AExecutor, createLoopbackGateway, gatewayRun, mapExecutionToReport, mirrorFrom, parsePendingProcessRequests,
   type A2AExecutorHost, type A2AGatewayClient, type GatewayRun, type WorkbenchAnswerRequest } from '../src/executor/a2a.ts'
 import { registerHttp, type HttpHost } from '../src/app/http.ts'
-import { teamDetail } from '../src/app/views/teams.ts'
+import { ticketDelegation } from '../src/app/views/records.ts'
+import { superagentList, teamDetail } from '../src/app/views/teams.ts'
 
 const at = '2026-01-01T00:00:00.000Z'
 const policy = (): Policy => ({ version: 'v1', paused: false, evalTimeoutMs: 60_000, gate: () => ({ admissible: false, reason: 'n/a' }),
@@ -104,6 +105,28 @@ describe('parsePendingProcessRequests', () => {
     const run = gatewayRun({ jobId: 'job-1', executionStatus: 'waiting_for_user',
       pendingProcessRequest: { requestId: 'prc-1', kind: 'question', source_job_id: 'child-1' } })
     expect(run.snapshot.pending_requests?.[0]).toMatchObject({ requestId: 'prc-1', kind: 'question', sourceJobId: 'child-1' })
+  })
+
+  it('lets a concrete request list win over an explicit zero count in the same payload', () => {
+    // The list is the more specific signal: a stale `0` beside a real row must not throw the row away.
+    expect(parsePendingProcessRequests({ pendingRequests: [{ requestId: 'prc-1', kind: 'question' }],
+      pendingProcessRequestCount: 0 })).toMatchObject([{ requestId: 'prc-1', kind: 'question' }])
+    expect(parsePendingProcessRequests({ jobId: 'j', executionStatus: 'working',
+      pending_requests: [{ requestId: 'prc-2', kind: 'permission', prompt: 'Allow push?' }], pending_request_count: 0 }))
+      .toMatchObject([{ requestId: 'prc-2', kind: 'permission' }])
+    // A zero count with no row to read is still an explicit "nothing pending".
+    expect(parsePendingProcessRequests({ pendingRequests: [], pendingProcessRequestCount: 0 })).toEqual([])
+  })
+
+  it('defaults a kind-less request that carries human-facing text to the human-only question', () => {
+    expect(parsePendingProcessRequests({ pendingRequests: [{ requestId: 'prc-1', prompt: 'Which color?' }] })?.[0]?.kind)
+      .toBe('question')
+    expect(parsePendingProcessRequests({ pendingRequests: [{ requestId: 'prc-2', summary: 'Approve the plan' }] })?.[0]?.kind)
+      .toBe('question')
+    expect(parsePendingProcessRequests({ pendingRequests: [{ requestId: 'prc-3',
+      questions: [{ id: 'q', question: 'Pick' }] }] })?.[0]?.kind).toBe('question')
+    // Only a row that says nothing at all stays a permission, which a Coach may decide.
+    expect(parsePendingProcessRequests({ pendingRequests: [{ requestId: 'prc-4' }] })?.[0]?.kind).toBe('permission')
   })
 
   it('caps requests, questions and options, and clips long strings', () => {
@@ -280,6 +303,54 @@ describe('A2AExecutor pending requests', () => {
     expect(writes).not.toHaveBeenCalled()
     expect(box.repo.tickets.get('t1')!.assignments[0]!.pendingRequests?.[0]?.requestId).toBe('prc-1')
   })
+
+  it('does not re-raise waiting over a local dismissal, so the next poll keeps the ticket working', async () => {
+    let body: Record<string, unknown> = asked
+    const gateway: A2AGatewayClient = { execution_submit: vi.fn(), execution_continue: vi.fn(), execution_cancel: vi.fn(async () => {}),
+      execution_get: vi.fn(async () => gatewayRun(body)) }
+    const box = harness(gateway)
+    box.repo.tickets.save(runningTicket())
+    await reconcile(box.a2a, box.repo.tickets.get('t1')!)
+    expect(ticketStage(box.repo.tickets.get('t1')!)).toEqual({ stage: 'person', action: 'answer' })
+    // The person answers on this page: the request is gone, the report is progress and the stage is working.
+    const answeredLocally = box.engine.resolveProcessRequest('t1', 'prc-1')
+    expect(answeredLocally.assignments[0]!.report?.state).toBe('progress')
+    expect(ticketStage(answeredLocally)).toEqual({ stage: 'working' })
+    const reports = vi.spyOn(box.engine, 'reportDetailed')
+    // The gateway has not resumed the job yet: still `waiting_for_user`, with an explicitly empty singular request.
+    body = { jobId: 'job-1', attemptId: 'attempt-1', executionStatus: 'waiting_for_user', pendingProcessRequest: null,
+      delegationMirror: mirror('waiting_for_user') }
+    await reconcile(box.a2a, box.repo.tickets.get('t1')!)
+    const stored = box.repo.tickets.get('t1')!
+    expect(stored.assignments[0]!.report?.state).toBe('progress')
+    expect(stored.attention).toBeUndefined()
+    expect(ticketStage(stored)).toEqual({ stage: 'working' })
+    // The leftover `waiting` mapping is not re-reported: the dismissal stands and nothing is said twice.
+    expect(reports).not.toHaveBeenCalled()
+  })
+
+  it('dismisses the card when the Workbench answered while the job is still waiting_for_user', async () => {
+    let body: Record<string, unknown> = asked
+    const gateway: A2AGatewayClient = { execution_submit: vi.fn(), execution_continue: vi.fn(), execution_cancel: vi.fn(async () => {}),
+      execution_get: vi.fn(async () => gatewayRun(body)) }
+    const box = harness(gateway)
+    box.repo.tickets.save(runningTicket())
+    await reconcile(box.a2a, box.repo.tickets.get('t1')!)
+    const attentionId = box.repo.tickets.get('t1')!.attention!.id
+    const reports = vi.spyOn(box.engine, 'reportDetailed')
+    // A person answered in the Workbench. The normal window before the gateway resumes the job still reports
+    // `waiting_for_user`, which must not keep the stale banner up.
+    body = { jobId: 'job-1', attemptId: 'attempt-1', executionStatus: 'waiting_for_user', pendingRequests: [],
+      delegationMirror: mirror('waiting_for_user') }
+    await reconcile(box.a2a, box.repo.tickets.get('t1')!)
+    const stored = box.repo.tickets.get('t1')!
+    expect(stored.assignments[0]!.pendingRequests).toBeUndefined()
+    expect(stored.attention).toBeUndefined()
+    expect(stored.assignments[0]!.report?.state).toBe('progress')
+    expect(ticketStage(stored)).toEqual({ stage: 'working' })
+    expect(reports).not.toHaveBeenCalled()
+    expect(box.outbox.withdraw).toHaveBeenCalledWith(key('attention-reply', attentionId))
+  })
 })
 
 describe('Engine.resolveProcessRequest', () => {
@@ -323,6 +394,78 @@ describe('Engine.resolveProcessRequest', () => {
     const updated = box.engine.resolveProcessRequest('t1', 'prc-1')
     expect(updated.assignments[0]!.pendingRequests?.map(row => row.requestId)).toEqual(['prc-2'])
     expect(updated.attention?.question).toBe('Which color?')
+  })
+
+  it('is a no-op on an ended Ticket, leaving attention, report and delegation intact', async () => {
+    const { box } = askedWorld()
+    await reconcile(box.a2a, box.repo.tickets.get('t1')!)
+    const stored = box.repo.tickets.get('t1')!
+    expect(stored.attention?.question).toBe('Which color?')
+    box.repo.tickets.save({ ...stored, ended: { at, by: 'human', outcome: 'stopped' } })
+    const updated = box.engine.resolveProcessRequest('t1', 'prc-1')
+    expect(updated.ended).toMatchObject({ outcome: 'stopped' })
+    expect(updated.attention?.question).toBe('Which color?')
+    expect(updated.assignments[0]!.report?.state).toBe('waiting')
+    expect(updated.assignments[0]!.pendingRequests?.map(row => row.requestId)).toEqual(['prc-1'])
+    expect(updated.assignments[0]!.delegation?.pending_approval_id).toBe('prc-1')
+  })
+
+  it('is a no-op on an ended Assignment', async () => {
+    const { box } = askedWorld()
+    await reconcile(box.a2a, box.repo.tickets.get('t1')!)
+    const stored = box.repo.tickets.get('t1')!
+    stored.assignments[0]!.state = 'ended'
+    box.repo.tickets.save(stored)
+    const updated = box.engine.resolveProcessRequest('t1', 'prc-1')
+    expect(updated.assignments[0]!.report?.state).toBe('waiting')
+    expect(updated.attention?.question).toBe('Which color?')
+    expect(updated.assignments[0]!.pendingRequests?.map(row => row.requestId)).toEqual(['prc-1'])
+  })
+
+  it('resolves against the A2A assignment by default and the named one when given, never a different one', async () => {
+    const { box } = askedWorld()
+    await reconcile(box.a2a, box.repo.tickets.get('t1')!)
+    const stored = box.repo.tickets.get('t1')!
+    // A local assignment after the A2A one must not become the target of the dismissal.
+    stored.assignments.push({ id: 'a2', state: 'running', createdAt: at, startedAt: at, executor: 'dsh' })
+    box.repo.tickets.save(stored)
+    // Naming an assignment that does not carry the request resolves nothing at all.
+    for (const id of ['a2', 'nope']) {
+      const other = box.engine.resolveProcessRequest('t1', 'prc-1', id)
+      expect(other.assignments.find(item => item.id === 'a1')!.pendingRequests?.map(row => row.requestId), id).toEqual(['prc-1'])
+      expect(other.attention?.question, id).toBe('Which color?')
+    }
+    // A named A2A assignment is the one the `:3082` route authorized, so the same one is dismissed.
+    const updated = box.engine.resolveProcessRequest('t1', 'prc-1', 'a1')
+    expect(updated.assignments.find(item => item.id === 'a1')!.pendingRequests).toBeUndefined()
+    expect(updated.assignments.find(item => item.id === 'a1')!.report?.state).toBe('progress')
+    expect(updated.attention).toBeUndefined()
+    // The default selector picks that same A2A assignment even when a later local one exists.
+    const fresh = askedWorld()
+    await reconcile(fresh.box.a2a, fresh.box.repo.tickets.get('t1')!)
+    const withLocal = fresh.box.repo.tickets.get('t1')!
+    withLocal.assignments.push({ id: 'a2', state: 'running', createdAt: at, startedAt: at, executor: 'dsh' })
+    fresh.box.repo.tickets.save(withLocal)
+    const picked = fresh.box.engine.resolveProcessRequest('t1', 'prc-1')
+    expect(picked.assignments.find(item => item.id === 'a1')!.pendingRequests).toBeUndefined()
+    expect(picked.assignments[0]!.report?.state).toBe('progress')
+  })
+
+  it('keeps a Coach-escalated blocked attention and report when a process request resolves', async () => {
+    const { box, outbox } = askedWorld()
+    await reconcile(box.a2a, box.repo.tickets.get('t1')!)
+    // A Coach escalation writes a `blocked` report with its own question on top of the open request.
+    box.engine.report('t1', { state: 'blocked', summary: 'Blocked', question: 'Escalated: pick a lane' })
+    const before = box.repo.tickets.get('t1')!
+    expect(before.assignments[0]!.report?.state).toBe('blocked')
+    vi.mocked(outbox.withdraw).mockClear()
+    const updated = box.engine.resolveProcessRequest('t1', 'prc-1')
+    // The request is dismissed, but the blocker's own escalation stays the reason the Ticket is stuck.
+    expect(updated.assignments[0]!.pendingRequests).toBeUndefined()
+    expect(updated.assignments[0]!.delegation?.pending_approval_id).toBeUndefined()
+    expect(updated.attention?.question).toBe('Escalated: pick a lane')
+    expect(updated.assignments[0]!.report?.state).toBe('blocked')
+    expect(outbox.withdraw).not.toHaveBeenCalled()
   })
 
   it('validates pendingRequests facts: null or [] deletes, a list sets, omission preserves', () => {
@@ -390,6 +533,43 @@ describe('Coach human-only fence', () => {
     const answer = await run(tools(w, port), 'superagent_ticket_approve', { ticket_id: w.ticketId, approval_id: 'perm-1' }) as { approved: string }
     expect(answer.approved).toBe('process')
     expect(port.processAnswer).toHaveBeenCalledWith(expect.objectContaining({ approvalId: 'perm-1', outcome: 'approved' }))
+  })
+
+  it('fences on the Assignment’s stored question when the gateway repeats nothing', async () => {
+    const w = delegated()
+    // The request lives only on the Assignment: the gateway is allowed to answer a quiet poll with no request signal at all.
+    const stored = w.repo.tickets.get(w.ticketId)!
+    stored.assignments[0]!.pendingRequests = [{ requestId: 'prc-9', kind: 'question', prompt: 'Which color?' }]
+    w.repo.tickets.save(stored)
+    const port = gateway({ executionGet: async () => ({ jobId: 'job-1', executionStatus: 'waiting_for_user' }),
+      approvalsList: async () => [] })
+    const view = await run(tools(w, port), 'superagent_ticket_inspect', { ticket_id: w.ticketId }) as { pending_requests: PendingProcessRequest[] }
+    expect(view.pending_requests).toMatchObject([{ requestId: 'prc-9', kind: 'question' }])
+    // The accept path reads the same evidence: an empty approvals list cannot hide the stored question.
+    await expect(run(tools(w, port), 'superagent_ticket_approve', { ticket_id: w.ticketId, result_revision: 'rev-1',
+      result_digest: 'dig-1' })).rejects.toMatchObject({ code: 'dualKeyBlocked', values: { kind: 'question' } })
+    expect(port.executionReview).not.toHaveBeenCalled()
+    await expect(run(tools(w, port), 'superagent_ticket_approve', { ticket_id: w.ticketId, approval_id: 'prc-9' }))
+      .rejects.toMatchObject({ code: 'dualKeyBlocked', values: { kind: 'question' } })
+    expect(port.processAnswer).not.toHaveBeenCalled()
+  })
+
+  it('merges the gateway’s two request sources, and trusts an explicit empty execution answer', async () => {
+    const w = delegated()
+    const stored = w.repo.tickets.get(w.ticketId)!
+    stored.assignments[0]!.pendingRequests = [{ requestId: 'prc-9', kind: 'question', prompt: 'Which color?' }]
+    w.repo.tickets.save(stored)
+    // The execution payload and the approvals list are merged and deduplicated by request id, never one shadowing the other.
+    const merged = await run(tools(w, gateway({ executionGet: async () => ({ jobId: 'job-1', executionStatus: 'waiting_for_user',
+      pendingProcessRequest: { requestId: 'prc-1', kind: 'question', prompt: 'Which color?' } }),
+    approvalsList: async () => [{ requestId: 'prc-1', kind: 'question' }, { requestId: 'prc-2', kind: 'permission' }] })),
+    'superagent_ticket_inspect', { ticket_id: w.ticketId }) as { pending_requests: PendingProcessRequest[] }
+    expect(merged.pending_requests.map(request => request.requestId)).toEqual(['prc-1', 'prc-2'])
+    // `execution_get` explicitly answering with an empty list is the gateway clearing it: the stored list is not resurrected.
+    const cleared = await run(tools(w, gateway({ executionGet: async () => ({ jobId: 'job-1', executionStatus: 'running',
+      pendingRequests: [] }), approvalsList: async () => [] })), 'superagent_ticket_inspect',
+    { ticket_id: w.ticketId }) as { pending_requests: PendingProcessRequest[] }
+    expect(cleared.pending_requests).toEqual([])
   })
 })
 
@@ -501,6 +681,54 @@ describe('POST tickets/:id/requests/:requestId/answer', () => {
     expect(ticket.assignments[0]!.report?.state).toBe('progress')
     expect(ticketStage(ticket)).toEqual({ stage: 'working' })
   })
+
+  it('409s an answer to an ended Ticket or an ended assignment instead of relaying it', async () => {
+    const ended = routeWorld({ pendingRequests: [question], attention: true, report: 'waiting' })
+    ended.repo.tickets.save({ ...ended.repo.tickets.get('t1')!, ended: { at, by: 'human', outcome: 'stopped' } })
+    expect(await ended.call('POST', 'tickets/t1/requests/prc-1/answer', { outcome: 'accepted', answers: { q1: 'Red' } }))
+      .toEqual({ status: 409, body: { error: 'This Ticket has ended' } })
+    expect(ended.engineAnswer).not.toHaveBeenCalled()
+    // An ended assignment keeps nothing to answer either, even while its Ticket is still open.
+    const stale = routeWorld({ pendingRequests: [question], attention: true, report: 'waiting' })
+    const ticket = stale.repo.tickets.get('t1')!
+    ticket.assignments[0]!.state = 'ended'
+    stale.repo.tickets.save(ticket)
+    expect(await stale.call('POST', 'tickets/t1/requests/prc-1/answer', { outcome: 'accepted', answers: { q1: 'Red' } }))
+      .toEqual({ status: 409, body: { error: 'This Ticket has no live A2A delegation to answer' } })
+    expect(stale.engineAnswer).not.toHaveBeenCalled()
+  })
+
+  it('binds the dismissal to the assignment the route authorized', async () => {
+    const w = routeWorld({ pendingRequests: [question], attention: true, report: 'waiting' })
+    await w.call('POST', 'tickets/t1/requests/prc-1/answer', { outcome: 'accepted', answers: { q1: 'Red' } })
+    expect(w.answers[0]).toMatchObject({ ticketId: 't1', requestId: 'prc-1', assignmentId: 'a1' })
+  })
+
+  it('fails closed on a mirror-only approval id: cancelling is the only outcome it allows', async () => {
+    const delegation = { job_id: 'job-1', attempt_id: 'attempt-1', status: 'waiting_for_user', lifecycle_mode: 'trial',
+      updated_at: at, pending_approval_id: 'prc-9' }
+    for (const outcome of ['accepted', 'approved', 'rejected', 'abandoned']) {
+      const w = routeWorld({ delegation })
+      expect(await w.call('POST', 'tickets/t1/requests/prc-9/answer', { outcome }), outcome).toEqual({ status: 400,
+        body: { error: 'This request has no structured kind; only cancelling is allowed' } })
+      expect(w.engineAnswer).not.toHaveBeenCalled()
+    }
+  })
+
+  it('accepts both cancel spellings on the way in and relays the two-l one the Workbench knows', async () => {
+    const delegation = { job_id: 'job-1', attempt_id: 'attempt-1', status: 'waiting_for_user', lifecycle_mode: 'trial',
+      updated_at: at, pending_approval_id: 'prc-9' }
+    for (const [sent, relayed] of [['cancelled', 'cancelled'], ['canceled', 'cancelled']] as const) {
+      const w = routeWorld({ delegation })
+      const response = await w.call('POST', 'tickets/t1/requests/prc-9/answer', { outcome: sent })
+      expect(response.status, sent).toBe(200)
+      expect(w.answers[0]?.outcome, sent).toBe(relayed)
+    }
+    // A structured kind keeps its own two-l spelling on the wire, whatever the page typed.
+    const structured = routeWorld({ pendingRequests: [{ requestId: 'prc-1', kind: 'permission', prompt: 'Run it' }] })
+    expect((await structured.call('POST', 'tickets/t1/requests/prc-1/answer', { outcome: 'canceled' })).status).toBe(200)
+    expect(structured.answers[0]?.outcome).toBe('cancelled')
+  })
 })
 
 describe('Workbench relay contract', () => {
@@ -564,10 +792,42 @@ describe('team detail aggregation', () => {
     const detail = teamDetail(store, 'g', 'http://gw.test')!
     expect(detail.pendingRequests).toHaveLength(1)
     expect(detail.pendingRequests[0]).toMatchObject({ ticketId, ticketTitle: 'build', delegatorId: 'pm', delegatorName: 'PM',
-      jobId: 'job-1', workbenchUrl: 'http://gw.test/workbench?job=job-1', request: { requestId: 'prc-1', sourceJobId: 'child-1' } })
+      jobId: 'job-1', workbenchUrl: 'http://gw.test/workbench?job=child-1', request: { requestId: 'prc-1', sourceJobId: 'child-1' } })
     // An ended Ticket is no longer waiting, so its request is not listed.
     repo.tickets.save({ ...repo.tickets.get(ticketId)!, ended: { at, by: 'human', outcome: 'stopped' } })
     expect(teamDetail(store, 'g', 'http://gw.test')!.pendingRequests).toEqual([])
+  })
+})
+
+describe('ended Ticket projections', () => {
+  function delegated() {
+    const { repo, engine } = world()
+    const { ticketId } = engine.delegateTeamWork('g', undefined, 'build', 'build', undefined, { targetId: 'acp-1' }, 'pm')
+    const ticket = repo.tickets.get(ticketId)!
+    ticket.assignments[0]!.executor = 'a2a'
+    ticket.assignments[0]!.delegation = { job_id: 'job-1', attempt_id: 'attempt-1', status: 'waiting_for_user',
+      lifecycle_mode: 'trial', updated_at: at }
+    ticket.assignments[0]!.pendingRequests = [question]
+    repo.tickets.save(ticket)
+    const store = { get: () => undefined, tickets: repo.tickets, team: repo.team } as unknown as Store
+    return { repo, ticketId, store }
+  }
+  const roster = (store: Store) => superagentList(store).superagents.flatMap(agent => agent.workers ?? [])
+
+  it('drops the answer card and the roster badge once the Ticket ends', () => {
+    const w = delegated()
+    const live = w.repo.tickets.get(w.ticketId)!
+    expect(ticketDelegation(live)?.pendingRequests).toHaveLength(1)
+    expect(roster(w.store).find(row => row.ticketId === w.ticketId)).toMatchObject({ pendingRequestCount: 1,
+      hasPendingQuestion: true })
+    // An ended Ticket keeps the stored request only as history: no actionable card, no `待回答` badge.
+    w.repo.tickets.save({ ...live, ended: { at, by: 'human', outcome: 'stopped' } })
+    const ended = w.repo.tickets.get(w.ticketId)!
+    expect(ended.assignments[0]!.pendingRequests).toHaveLength(1)
+    expect(ticketDelegation(ended)?.pendingRequests).toBeUndefined()
+    const row = roster(w.store).find(item => item.ticketId === w.ticketId)!
+    expect(row.pendingRequestCount).toBeUndefined()
+    expect(row.hasPendingQuestion).toBeUndefined()
   })
 })
 

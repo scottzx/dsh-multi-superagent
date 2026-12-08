@@ -607,6 +607,7 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
         {/* Docked above the composer: the group's open process requests, answerable without leaving the conversation. */}
         {data.pendingRequests?.length > 0 && <PendingRequestList className="dt-gc-requests"
           entries={data.pendingRequests!.map(row => ({ ticketId: row.ticketId, request: row.request, jobId: row.jobId,
+            ...row.workbenchUrl ? { workbenchUrl: row.workbenchUrl } : {},
             title: row.ticketTitle, delegatorName: row.delegatorName }))}
           workbenchBase={state?.a2aWorkbenchUrl}
           onResolved={() => { detail.reload(); directory.reload() }} />}

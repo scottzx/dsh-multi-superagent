@@ -12,8 +12,8 @@ import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, b
 import { policyVersion } from '../policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
-import { HUMAN_ID, UserError, sessionIdOfSuperagent, superagentActive, type EngineForPeople, type EngineForTeamPanel, type Superagent,
-  type Ticket } from '../core/index.ts'
+import { HUMAN_ID, UserError, liveTicket, sessionIdOfSuperagent, superagentActive, type EngineForPeople, type EngineForTeamPanel,
+  type Superagent, type Ticket } from '../core/index.ts'
 import { KV } from '../kv.ts'
 import { clashesWithCompanion } from './companion.ts'
 import type { Deployment, Machine } from '../deployment.ts'
@@ -55,10 +55,12 @@ export interface HttpHost {
   /**
    * Relay a person's answer to an open A2A process request through the trusted Workbench route, then dismiss the local
    * pending request and re-read the job without blocking the response. The `:3082` route validates and authorizes it first.
+   * `assignmentId` is the Assignment the route matched the request on, so the dismissal acts on the same one.
    */
   answerProcessRequest?(request: {
     ticketId: string
     requestId: string
+    assignmentId: string
     sourceJobId: string
     outcome: 'accepted' | 'approved' | 'rejected' | 'abandoned' | 'cancelled'
     answers?: Record<string, string>
@@ -208,16 +210,28 @@ const PromptsQuery = z.object({ revision: count.optional(), offset: count.defaul
 const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-9-]*$/)])
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
 const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().nonnegative() })
+/**
+ * The outcome a person picked. Both spellings are accepted on the way in and `canceled` is normalized to `cancelled`: the
+ * 1ACP process-request outcome wire spells the cancel outcome with two l's (`cancelled`, alongside `approved`, `rejected`,
+ * `accepted` and `abandoned`), which is a different vocabulary from the L0 `ExecutionStatus` `canceled`. Normalizing here
+ * is what keeps a liberal receipt from a page from reaching the Workbench as a value it does not know.
+ */
+const AnswerOutcome = z.enum(['accepted', 'canceled', 'cancelled', 'approved', 'rejected', 'abandoned'])
+  .transform(value => (value === 'canceled' ? 'cancelled' as const : value))
 /** The trusted `:3082` answer body. Every string is bounded, and the outcome is checked against the request's kind below. */
 const AnswerRequest = z.object({
-  outcome: z.enum(['accepted', 'cancelled', 'approved', 'rejected', 'abandoned']),
+  outcome: AnswerOutcome,
   answers: z.record(z.string().min(1).max(200), z.string().trim().min(1).max(4000)).optional(),
   note: z.string().trim().min(1).max(4000).optional(),
   sourceJobId: z.string().trim().min(1).max(200).optional(),
   expectedAttemptId: z.string().trim().min(1).max(200).optional(),
   clientRequestId: z.string().trim().min(1).max(200).optional(),
 }).strict()
-/** The outcomes each process-request kind accepts. An unknown kind (only a mirror `pending_approval_id`) is not narrowed. */
+/**
+ * The outcomes each process-request kind accepts. A request known only by a mirror `pending_approval_id` has no kind, so
+ * the route allows it nothing but a cancel: every other outcome means something for a specific kind, and guessing is worse
+ * than refusing.
+ */
 const ANSWER_OUTCOMES: Readonly<Record<'question' | 'permission' | 'plan', readonly string[]>> = {
   question: ['accepted', 'cancelled'],
   permission: ['approved', 'rejected', 'cancelled'],
@@ -288,9 +302,16 @@ function routes(runtime: HttpHost): Routes {
     'POST tickets/:id/requests/:requestId/answer': async ({ params, body }) => {
       const id = ticket(params.id)
       const request = AnswerRequest.parse(await body())
-      const assignment = latestA2AAssignment(store.tickets.get(id)!)
-      const jobId = assignment?.delegation?.job_id
-      if (!assignment || !jobId) throw new RouteError(409, 'This Ticket has no A2A delegation to answer')
+      const current = store.tickets.get(id)!
+      // An ended Ticket is a historical record: its stale request stays a fact, but it is not answerable, and relaying an
+      // answer would rewrite the attention and report of a Ticket (and an Assignment) that already ended.
+      if (!liveTicket(current)) throw new RouteError(409, 'This Ticket has ended')
+      const assignment = latestA2AAssignment(current)
+      if (!assignment || assignment.state === 'ended') {
+        throw new RouteError(409, 'This Ticket has no live A2A delegation to answer')
+      }
+      const jobId = assignment.delegation?.job_id
+      if (!jobId) throw new RouteError(409, 'This Ticket has no A2A delegation to answer')
       const pending = assignment.pendingRequests?.find(item => item.requestId === params.requestId)
       if (!pending && assignment.delegation?.pending_approval_id !== params.requestId) {
         throw new RouteError(409, 'That process request is not pending on this Ticket')
@@ -300,6 +321,11 @@ function routes(runtime: HttpHost): Routes {
         throw new RouteError(400, 'sourceJobId does not belong to this delegation')
       }
       const kind = pending?.kind
+      // Without a stored request the kind is unknown (only a mirror `pending_approval_id`): cancelling is the one outcome
+      // that is safe whatever the request turned out to be, so anything else fails closed instead of being guessed.
+      if (!kind && request.outcome !== 'cancelled') {
+        throw new RouteError(400, 'This request has no structured kind; only cancelling is allowed')
+      }
       if (kind && !ANSWER_OUTCOMES[kind].includes(request.outcome)) {
         throw new RouteError(400, `A ${kind} request does not accept the outcome '${request.outcome}'`)
       }
@@ -313,6 +339,8 @@ function routes(runtime: HttpHost): Routes {
       const result = await answer.call(runtime, {
         ticketId: id,
         requestId: params.requestId,
+        // The exact Assignment this route matched the request on, so the dismissal cannot land on a different one.
+        assignmentId: assignment.id,
         sourceJobId: pending?.sourceJobId ?? jobId,
         outcome: request.outcome,
         ...request.answers ? { answers: request.answers } : {},

@@ -115,6 +115,7 @@ export interface MemberStatusRow { id: string; state: 'idle' | 'queued' | 'worki
 /**
  * One open process request raised by a job a team delegated. It is the group chat's inline answer card: `jobId` is the
  * Ticket's delegation, while `request.sourceJobId` may name a child job that actually asked under a multi-hop delegation.
+ * `workbenchUrl` therefore opens the job that asked, which is the one whose Workbench task carries the request.
  */
 export interface TeamPendingRequestRow {
   ticketId: string
@@ -167,7 +168,9 @@ function workersOf(store: Store, superagentId: string, a2aWorkbenchUrl?: string)
     const workbenchUrl = a2aWorkbenchLink(a2aWorkbenchUrl, jobId)
     const pendingApprovalId = typeof mirror?.pending_approval_id === 'string' && mirror.pending_approval_id
       ? mirror.pending_approval_id : undefined
-    const pending = a2aAssignment?.pendingRequests ?? []
+    // A row's `待回答` badges are live facts: an ended Ticket keeps its stored request only as history, so neither the count
+    // nor the human-only question flag may survive it.
+    const pending = liveTicket(ticket) ? a2aAssignment?.pendingRequests ?? [] : []
     const a2a = ticket.mandate.basis.via === 'team' ? ticket.mandate.basis.a2a : undefined
     const reviewVerdict = ticketReviewVerdict(ticket)
     const cwd = a2a?.cwd || ticket.execution?.directory || undefined
@@ -220,8 +223,8 @@ export function teamList(store: Store): TeamListView {
 
 /**
  * Open process requests of live Tickets this team owns, with the Ticket, delegator, job and Workbench facts the group chat
- * needs to render an answer card. A request from a child job keeps its own `request.sourceJobId`; `jobId` stays the Ticket's
- * delegation so the Workbench link always opens the job the person knows.
+ * needs to render an answer card. A request from a child job keeps its own `request.sourceJobId` and its Workbench link
+ * opens that job, while `jobId` stays the Ticket's delegation so the card can name the delegation the request belongs to.
  */
 function pendingRequestsOf(store: Store, teamId: string, a2aWorkbenchUrl?: string): TeamPendingRequestRow[] {
   return store.tickets.list().flatMap((ticket): TeamPendingRequestRow[] => {
@@ -231,11 +234,15 @@ function pendingRequestsOf(store: Store, teamId: string, a2aWorkbenchUrl?: strin
     const requests = assignment?.pendingRequests ?? []
     const jobId = assignment?.delegation?.job_id
     if (!requests.length || !jobId) return []
-    const workbenchUrl = a2aWorkbenchLink(a2aWorkbenchUrl, jobId)
     const delegator = basis.delegator
-    return requests.map(request => ({ ticketId: ticket.id, ticketTitle: ticket.title,
-      ...delegator ? { delegatorId: delegator, delegatorName: name(store, delegator) } : {},
-      jobId, ...workbenchUrl ? { workbenchUrl } : {}, request }))
+    return requests.map(request => {
+      // The link must open the job that asked, which is the child job when a multi-hop delegation raised it; `jobId` stays
+      // the Ticket's own delegation so the card can still show which delegation the request belongs to.
+      const workbenchUrl = a2aWorkbenchLink(a2aWorkbenchUrl, request.sourceJobId ?? jobId)
+      return { ticketId: ticket.id, ticketTitle: ticket.title,
+        ...delegator ? { delegatorId: delegator, delegatorName: name(store, delegator) } : {},
+        jobId, ...workbenchUrl ? { workbenchUrl } : {}, request }
+    })
   })
 }
 /** Builds one team's detail view: its summary, its tasks oldest first and its messages oldest first. */

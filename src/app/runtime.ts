@@ -461,6 +461,8 @@ export class Runtime extends Service implements SourceHost {
   async answerProcessRequest(request: {
     ticketId: string
     requestId: string
+    /** The Assignment the `:3082` route authorized the answer against; the dismissal lands on that same one. */
+    assignmentId: string
     sourceJobId: string
     outcome: 'accepted' | 'approved' | 'rejected' | 'abandoned' | 'cancelled'
     answers?: Record<string, string>
@@ -479,7 +481,7 @@ export class Runtime extends Service implements SourceHost {
       ...request.expectedAttemptId ? { expectedAttemptId: request.expectedAttemptId } : {},
       ...request.clientRequestId ? { clientRequestId: request.clientRequestId } : {},
     })
-    this.engine.resolveProcessRequest(request.ticketId, request.requestId)
+    this.engine.resolveProcessRequest(request.ticketId, request.requestId, request.assignmentId)
     void this.executor.pollOnce()
     return { ok: true, requestId: request.requestId, alreadyDecided: result.alreadyDecided }
   }

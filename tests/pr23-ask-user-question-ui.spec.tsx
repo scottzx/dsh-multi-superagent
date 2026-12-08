@@ -143,7 +143,7 @@ it('docks the group-wide pending requests above the group composer', async () =>
   server.a2aWorkbenchUrl = workbench
   const detail = server.teamDetails.team1! as TeamDetailView
   server.teamDetails.team1 = { ...detail, pendingRequests: [{ ticketId: 't1', ticketTitle: '修复回归', delegatorId: 'writer',
-    delegatorName: 'Writer', jobId: 'job-1', workbenchUrl: `${workbench}/workbench?job=job-1`, request: request() }] }
+    delegatorName: 'Writer', jobId: 'job-1', workbenchUrl: `${workbench}/workbench?job=child-1`, request: request() }] }
   const host = await render(<GroupChatPage teamId="team1" />, zh)
   expect(host.querySelector('.dt-gc-requests')).not.toBeNull()
   expect(host.textContent).toContain('Pick a color')
@@ -166,4 +166,56 @@ it('shows the dedicated Needs answer badge, and the approval badge otherwise', a
   const approval = await render(<ConversationRightSidebar mode={inspectorTask({ pendingRequestCount: 1 })} />, zh)
   expect(approval.textContent).toContain(zh.sidebarPendingApproval)
   expect(approval.textContent).not.toContain(zh.sidebarPendingQuestion)
+})
+
+it('scopes the radio group to the Ticket, the request and the question', async () => {
+  ticketWith([request()])
+  await mount(zh)
+  await click('修复回归')
+  expect(document.querySelector('input[type="radio"]')!.getAttribute('name')).toBe('t1:prc-1:q1')
+})
+
+it('clears the picked option when custom text is typed, so the card shows what it submits', async () => {
+  ticketWith([request()])
+  await mount(zh)
+  await click('修复回归')
+  await choose('Red')
+  const field = customs(zh)[0]!.closest('fieldset')!
+  expect(field.querySelector<HTMLInputElement>('input[type="radio"]:checked')).not.toBeNull()
+  await type(customs(zh)[0]!, 'green')
+  expect(field.querySelector<HTMLInputElement>('input[type="radio"]:checked')).toBeNull()
+  await click(zh.pendingRequestSubmit)
+  expect(server.answers[0]?.body).toMatchObject({ outcome: 'accepted', answers: { q1: 'green' } })
+})
+
+it('clears typed custom text when a single-select option is picked', async () => {
+  ticketWith([request()])
+  await mount(zh)
+  await click('修复回归')
+  await type(customs(zh)[0]!, 'green')
+  await choose('Blue')
+  expect(customs(zh)[0]!.value).toBe('')
+  await click(zh.pendingRequestSubmit)
+  expect(server.answers[0]?.body).toMatchObject({ outcome: 'accepted', answers: { q1: 'Blue' } })
+})
+
+it('opens the Workbench link the server projected for the job that asked', async () => {
+  ticketWith([request()])
+  // A base that would build a different link: the row's own projection names the asking child job, so it wins.
+  server.a2aWorkbenchUrl = 'http://other.test'
+  const detail = server.teamDetails.team1! as TeamDetailView
+  server.teamDetails.team1 = { ...detail, pendingRequests: [{ ticketId: 't1', ticketTitle: '修复回归', delegatorId: 'writer',
+    delegatorName: 'Writer', jobId: 'job-1', workbenchUrl: `${workbench}/workbench?job=child-9`, request: request() }] }
+  const host = await render(<GroupChatPage teamId="team1" />, zh)
+  expect(host.querySelector<HTMLAnchorElement>(`a[href="${workbench}/workbench?job=child-9"]`)).not.toBeNull()
+  expect(host.querySelector('a[href^="http://other.test"]')).toBeNull()
+})
+
+it('builds the Workbench link from the parsed base, dropping a query and a path slash', async () => {
+  ticketWith([request()])
+  server.a2aWorkbenchUrl = `${workbench}/prefix/?token=abc`
+  await mount(zh)
+  await click('修复回归')
+  expect(document.querySelector<HTMLAnchorElement>(`a[href="${workbench}/prefix/workbench?job=child-1"]`)).not.toBeNull()
+  expect(document.querySelector('a[href*="token=abc"]')).toBeNull()
 })

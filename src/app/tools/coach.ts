@@ -5,8 +5,9 @@
 import { GOVERNANCE_PROPOSAL_KINDS, PROCESS_REQUEST_KINDS, type ReviewStatus } from '@1agents/dreammate-network'
 import { z } from 'zod'
 import { COACH_GATEWAY_METHODS, COACH_GATEWAY_SERVICE_ID, CoachContractError, GatewayContract, extractService, loadGatewayContract, type Manifest, type Service } from './gateway-manifest.ts'
-import { latestAssignment, liveTicket, openTeam, outcomeMatchesDelegation, sessionIdOfSuperagent, UserError, type DeliveryReview,
-  type DeliveryReviewVerdict, type Superagent, type Team, type Ticket, type WorkerReport } from '../../core/index.ts'
+import { latestAssignment, liveTicket, openTeam, outcomeMatchesDelegation, sessionIdOfSuperagent, UserError,
+  type DeliveryReview, type DeliveryReviewVerdict, type PendingProcessRequest, type Superagent, type Team, type Ticket,
+  type WorkerReport } from '../../core/index.ts'
 import { key } from '../../core/ids.ts'
 import { parseExecutionOutcomeFromResponse, parsePendingProcessRequests } from '../../executor/a2a.ts'
 import type { Tool } from './tool.ts'
@@ -450,15 +451,19 @@ function countOf(value: unknown): number {
 /**
  * Open dual-key proposals, open human-only process requests (`question`), a positive pending count, or a proposal shape we
  * cannot name, block every accept. A question belongs here because only a person may answer it (§5.4).
+ *
+ * `stored` is the Assignment's own `pendingRequests`. The gateway is allowed to answer a poll with no request signal at all
+ * (a quiet poll), and on such a poll the stored list is the only proof that a person is owed an answer, so the fence reads
+ * it beside the gateway payloads instead of trusting that one of them repeats the request.
  */
-function dualKey(sources: unknown[]): { blocked: boolean; kind: string } {
+function dualKey(sources: unknown[], stored: readonly PendingProcessRequest[] = []): { blocked: boolean; kind: string } {
   const scans = sources.map(proposalsOf)
   if (scans.some(scan => scan.unrecognized)) return { blocked: true, kind: 'unrecognized' }
   const open = scans.flatMap(scan => scan.proposals)
     .filter(item => (DUAL_KEY.has(item.kind) || HUMAN_ONLY_PROCESS_KINDS.has(item.kind)) && !CLOSED_PROPOSAL.has(item.status ?? ''))
-  // A `question` may arrive as the gateway's singular `pendingProcessRequest` rather than in an array `proposalsOf` reads;
-  // the shared sanitizer sees both forms, so the fence cannot be sidestepped by the payload shape.
-  const humanOnlyRequest = sources.flatMap(source => parsePendingProcessRequests(source) ?? [])
+  // A `question` may arrive as the gateway's singular `pendingProcessRequest`, inside an approvals list, or only on the
+  // Assignment; the shared sanitizer reads every live shape and the stored list is added verbatim.
+  const humanOnlyRequest = [...stored, ...sources.flatMap(source => parsePendingProcessRequests(source) ?? [])]
     .find(request => HUMAN_ONLY_PROCESS_KINDS.has(request.kind))
   let count = 0
   for (const source of sources) count = Math.max(count, countOf(source))
@@ -884,12 +889,18 @@ export function coachTools(host: CoachToolsHost): Tool[] {
           ?? (outcomeMatchesDelegation(assignment?.outcome, currentRef) ? assignment?.outcome : undefined)
         const receipt = outcome?.atomicTaskReceipt
         const steps = status === 'completed' && receipt?.ok === true ? outcome?.suggestedNextSteps ?? [] : []
-        // The open process requests the gateway reports, else the ones the Assignment already stored. The Coach must see a
-        // human-only `question` here even when it cannot answer it: the accept path is fenced on exactly this evidence.
+        // The open process requests the gateway reports, merged with the ones the Assignment already stored. The Coach must
+        // see a human-only `question` here even when it cannot answer it: the accept path is fenced on exactly this evidence.
+        // An empty `approvals` list must not hide the stored request on a quiet poll, and only an explicit empty answer on
+        // `execution_get` counts as the gateway confirming that nothing is pending any more.
         const attemptId = attemptIdOf(execution, currentRef)
-        const pendingRequests = parsePendingProcessRequests(execution, jobId ?? undefined, attemptId)
-          ?? parsePendingProcessRequests(approvals, jobId ?? undefined, attemptId)
-          ?? assignment?.pendingRequests ?? []
+        const fromExecution = parsePendingProcessRequests(execution, jobId ?? undefined, attemptId)
+        const fromApprovals = parsePendingProcessRequests(approvals, jobId ?? undefined, attemptId)
+        const reported = [...new Map([...fromExecution ?? [], ...fromApprovals ?? []]
+          .map(request => [request.requestId, request] as const)).values()]
+        const pendingRequests = reported.length ? reported
+          : fromExecution ? fromExecution
+            : assignment?.pendingRequests ?? []
         return { ticket_id: ticket.id, title: ticket.title, open: liveTicket(ticket), mandate: ticket.mandate,
           delegation: assignment?.delegation ?? null, executor: assignment?.executor ?? (assignment?.delegation ? 'a2a' : 'dsh'),
           atomic_task_receipt: receipt ?? null, suggested_next_steps: steps, artifact_links: outcome?.artifactLinks ?? [],
@@ -910,7 +921,8 @@ export function coachTools(host: CoachToolsHost): Tool[] {
         const execution = await gateway.executionGet(jobId, origin)
         const approvals = await gateway.approvalsList(jobId, origin)
         const gatewayTicket = await gateway.ticketGet(jobId, origin)
-        const pending = dualKey([latestAssignment(ticket)?.delegation, execution, approvals, gatewayTicket])
+        const pending = dualKey([latestAssignment(ticket)?.delegation, execution, approvals, gatewayTicket],
+          latestAssignment(ticket)?.pendingRequests ?? [])
         if (pending.blocked) throw new UserError('dualKeyBlocked', { kind: pending.kind })
         if (args.approval_id) {
           const approval = approvalOf([approvals, gatewayTicket], args.approval_id)

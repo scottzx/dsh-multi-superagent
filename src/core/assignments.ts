@@ -106,15 +106,28 @@ export class Assignments extends EnginePart {
     this.repo.tickets.save(ticket)
   }
   /**
-   * A person answered one process request: remove it from the latest A2A assignment, dismiss a mirror `pending_approval_id`
-   * that names it, and, once nothing is left pending, withdraw the open question and return a `waiting` report to progress.
-   * The last step is what keeps `ticketStage` from staying on `answer` or dropping to `idle` after an answer.
+   * A person answered one process request: remove it from the assignment that carries the delegation, dismiss a mirror
+   * `pending_approval_id` that names it, and, once nothing is left pending, withdraw the open question and return a
+   * `waiting` report to progress. The last step is what keeps `ticketStage` from staying on `answer` or dropping to `idle`
+   * after an answer.
+   *
+   * `assignmentId` is the assignment the caller authorized the answer against, so the route and this dismissal act on the
+   * same one; omitted, the latest A2A assignment is used, which is where a delegation mirror lives. An ended Ticket or an
+   * ended Assignment is a historical record: its `attention` and its report are facts about what happened, never live
+   * state to rewrite, so this is then a no-op that returns the Ticket unchanged.
    */
-  resolveProcessRequest(ticketId: string, requestId: string): Ticket {
+  resolveProcessRequest(ticketId: string, requestId: string, assignmentId?: string): Ticket {
     const ticket = this.require(ticketId)
-    const assignment = latestAssignment(ticket)
-    if (!assignment) return ticket
-    const remaining = (assignment.pendingRequests ?? []).filter(item => item.requestId !== requestId)
+    if (!liveTicket(ticket)) return ticket
+    const assignment = assignmentId
+      ? ticket.assignments.find(item => item.id === assignmentId)
+      : ticket.assignments.findLast(item => item.executor === 'a2a' || !!item.delegation) ?? latestAssignment(ticket)
+    if (!assignment || assignment.state === 'ended') return ticket
+    const stored = assignment.pendingRequests ?? []
+    // Nothing on this assignment names the request, so there is nothing to dismiss: clearing `attention` here would drop a
+    // question some other request (or a Coach escalation) raised.
+    if (!stored.some(item => item.requestId === requestId) && assignment.delegation?.pending_approval_id !== requestId) return ticket
+    const remaining = stored.filter(item => item.requestId !== requestId)
     if (remaining.length) assignment.pendingRequests = remaining
     else delete assignment.pendingRequests
     if (assignment.delegation?.pending_approval_id === requestId) {
@@ -130,8 +143,13 @@ export class Assignments extends EnginePart {
   /**
    * Dismiss the question a process request raised: withdraw any unsent attention reply, delete `ticket.attention`, and turn a
    * `waiting` report back into `progress` without a report event, so the stage returns to `working` quietly.
+   *
+   * A `blocked` report is left alone: a Coach escalation (`superagent_ticket_stop_or_escalate`) or a dual-key block raises
+   * it for the blocker, not for the process request being resolved, so its question and its report stay as the reason the
+   * Ticket is stuck. Deleting them would leave a blocked stage with nothing to read.
    */
   private clearAttention(ticket: Ticket, at: string, assignment?: Assignment): void {
+    if (assignment?.report?.state === 'blocked') return
     if (ticket.attention) {
       this.replies.withdrawAttention(ticket.attention.id)
       delete ticket.attention

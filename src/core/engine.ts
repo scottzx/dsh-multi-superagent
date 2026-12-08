@@ -213,13 +213,15 @@ export class Engine {
     this.repo.atomic(() => { this.assignments.delegation(ticketId, assignmentId, mirror, facts) })
   }
   /**
-   * A person (or the trusted `:3082` relay acting for one) answered a process request: the latest A2A assignment drops it,
-   * a matching mirror `pending_approval_id` is dismissed, and the last answer withdraws `attention` and returns a `waiting`
-   * report to progress, so the Ticket leaves the person stage instead of staying on `answer` or dropping to `idle`.
+   * A person (or the trusted `:3082` relay acting for one) answered a process request: the assignment that carries the
+   * delegation drops it, a matching mirror `pending_approval_id` is dismissed, and the last answer withdraws `attention` and
+   * returns a `waiting` report to progress, so the Ticket leaves the person stage instead of staying on `answer` or dropping
+   * to `idle`. `assignmentId` binds the dismissal to the assignment the answer route authorized, so both act on the same one;
+   * an ended Ticket or an ended Assignment is a historical record and is left untouched.
    * @throws UserError when the ticket is unknown.
    */
-  resolveProcessRequest(ticketId: string, requestId: string): Ticket {
-    return this.repo.atomic(() => this.assignments.resolveProcessRequest(ticketId, requestId))
+  resolveProcessRequest(ticketId: string, requestId: string, assignmentId?: string): Ticket {
+    return this.repo.atomic(() => this.assignments.resolveProcessRequest(ticketId, requestId, assignmentId))
   }
   /**
    * The Executor's fact that Inputs reached the Assignment that runs the ticket, which clears a failed delivery. A fact about
