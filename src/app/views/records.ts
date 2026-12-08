@@ -1,8 +1,8 @@
 /** Shared view projections for triggers, tickets, threads, decisions, and channel links. */
 import { z } from 'zod'
-import { canRetry, followupOwners, latestAssignment, latestReport, liveTicket, settled, threadKey, ticketStage, type ActorRef, type Assignment,
-  type AtomicTaskReceipt, type ChannelRef, type Decision, type DecisionKind, type ExecutionArtifactLink, type SuggestedNextStep, type Thread,
-  type ThreadFacts, type Ticket, type TicketStage, type Trigger } from '../../core/index.ts'
+import { canRetry, followupOwners, latestAssignment, latestReport, liveTicket, outcomeMatchesDelegation, settled, threadKey, ticketStage,
+  type ActorRef, type Assignment, type AtomicTaskReceipt, type ChannelRef, type Decision, type DecisionKind, type ExecutionArtifactLink,
+  type SuggestedNextStep, type Thread, type ThreadFacts, type Ticket, type TicketStage, type Trigger } from '../../core/index.ts'
 import { allowedSender, listedBot } from '../../policy.ts'
 import type { ChannelLink, Localized } from '../../sources/kind.ts'
 import type { SourceRegistry } from '../../sources/registry.ts'
@@ -221,7 +221,9 @@ export function ticketDelegation(ticket: Ticket, host?: Pick<ViewHost, 'a2aWorkb
   const sessionId = typeof delegation?.session_id === 'string' && delegation.session_id ? delegation.session_id : undefined
   const workbenchUrl = a2aWorkbenchLink(host?.a2aWorkbenchUrl, jobId)
   const a2a = teamA2A(ticket)
-  const outcome = assignment.outcome
+  // A stored outcome is bound to the job and attempt that reported it: a previous attempt's receipt, artifact links and
+  // suggested next steps are never projected as the current one's.
+  const outcome = outcomeMatchesDelegation(assignment.outcome, delegation) ? assignment.outcome : undefined
   // Double gate: a suggested next step only reaches the panel for a completed delegation whose atomic task passed,
   // whatever a stored record may say.
   const suggestedNextSteps = delegation?.status === 'completed' && outcome?.atomicTaskReceipt?.ok === true

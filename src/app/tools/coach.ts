@@ -5,10 +5,10 @@
 import { GOVERNANCE_PROPOSAL_KINDS, PROCESS_REQUEST_KINDS, type ReviewStatus } from '@1agents/dreammate-network'
 import { z } from 'zod'
 import { COACH_GATEWAY_METHODS, COACH_GATEWAY_SERVICE_ID, CoachContractError, GatewayContract, extractService, loadGatewayContract, type Manifest, type Service } from './gateway-manifest.ts'
-import { latestAssignment, liveTicket, openTeam, sessionIdOfSuperagent, UserError, type DeliveryReview, type DeliveryReviewVerdict, type Superagent,
-  type Team, type Ticket, type WorkerReport } from '../../core/index.ts'
+import { latestAssignment, liveTicket, openTeam, outcomeMatchesDelegation, sessionIdOfSuperagent, UserError, type DeliveryReview,
+  type DeliveryReviewVerdict, type Superagent, type Team, type Ticket, type WorkerReport } from '../../core/index.ts'
 import { key } from '../../core/ids.ts'
-import { parseExecutionOutcome, toL0ExecutionStatus } from '../../executor/a2a.ts'
+import { parseExecutionOutcomeFromResponse } from '../../executor/a2a.ts'
 import type { Tool } from './tool.ts'
 
 /** Local copy of `tool()` so this module does not import `tool.ts`, which would cycle through the executor. */
@@ -859,12 +859,14 @@ export function coachTools(host: CoachToolsHost): Tool[] {
           jobId ? gateway.ticketGet(jobId, origin) : Promise.resolve(null),
         ])
         // The compact Stage 1 outcome comes from the gateway execution first, then from what the Assignment already stored.
-        // It is read through the same pure sanitizer the executor writes with, so a pending or failed execution never
-        // surfaces a suggested next step.
-        const executionBody = record(execution)
-        const status = toL0ExecutionStatus(executionBody?.executionStatus ?? executionBody?.status)
-          ?? (assignment?.delegation?.status ?? undefined)
-        const outcome = (executionBody ? parseExecutionOutcome(executionBody, status) : undefined) ?? assignment?.outcome
+        // Both the status and the receipt are read from the same unwrapped record, so a receipt nested in `result` / `data`
+        // is never paired with a status the outer object lacks; the mirror's L0 status is only the last fallback.
+        const currentRef = assignment?.delegation
+        const view = parseExecutionOutcomeFromResponse(execution, currentRef?.status ?? undefined)
+        const status = view.status
+        // A stored outcome is bound to the job and attempt that reported it, so another attempt's steps are never offered.
+        const outcome = view.outcome
+          ?? (outcomeMatchesDelegation(assignment?.outcome, currentRef) ? assignment?.outcome : undefined)
         const receipt = outcome?.atomicTaskReceipt
         const steps = status === 'completed' && receipt?.ok === true ? outcome?.suggestedNextSteps ?? [] : []
         return { ticket_id: ticket.id, title: ticket.title, open: liveTicket(ticket), mandate: ticket.mandate,

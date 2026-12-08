@@ -205,11 +205,11 @@ export class Engine {
   }
   /**
    * The executor's read-only delegation mirror. The first mirror for an assignment also claims the A2A executor.
-   * A compact Stage 1 `outcome`, when supplied, is stored beside the mirror.
+   * A compact Stage 1 `outcome`, when supplied, is stored beside the mirror; `null` clears the stored one.
    * @throws UserError when the ticket is unknown.
    */
   assignmentDelegation(ticketId: string, assignmentId: string, mirror: DelegationMirror,
-    facts?: { submissionUnknown?: boolean; outcome?: ExecutionOutcome }): void {
+    facts?: { submissionUnknown?: boolean; outcome?: ExecutionOutcome | null }): void {
     this.repo.atomic(() => { this.assignments.delegation(ticketId, assignmentId, mirror, facts) })
   }
   /**

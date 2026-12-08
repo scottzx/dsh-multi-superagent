@@ -4,9 +4,9 @@
  */
 import { EXECUTION_STATUSES, GOVERNANCE_PROPOSAL_KINDS, LIFECYCLE_MODES, REVIEW_STATUSES } from '@1agents/dreammate-network'
 import type { DelegationMirror, ExecutionStatus, LifecycleMode, ReviewStatus } from '@1agents/dreammate-network'
-import { latestAssignment, liveTicket, runningAssignment, waitsForPerson, type Assignment, type AtomicTaskCheck, type AtomicTaskReceipt,
-  type AtomicTaskRubric, type AtomicTaskRubricDimension, type ExecutionArtifactLink, type ExecutionOutcome, type SkillPack, type SuggestedNextStep,
-  type Superagent, type Ticket } from '../core/index.ts'
+import { latestAssignment, liveTicket, outcomeMatchesDelegation, runningAssignment, waitsForPerson, type Assignment, type AtomicTaskCheck,
+  type AtomicTaskReceipt, type AtomicTaskRubric, type AtomicTaskRubricDimension, type ExecutionArtifactLink, type ExecutionOutcome,
+  type SkillPack, type SuggestedNextStep, type Superagent, type Ticket } from '../core/index.ts'
 import type { EngineForExecutor, WorkerReport } from '../core/index.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { reportRelay } from '../app/notices.ts'
@@ -461,7 +461,13 @@ function parseAtomicTaskReceipt(value: unknown): AtomicTaskReceipt | undefined {
   const rubric = parseRubric(value.rubric)
   return { schemaVersion: 1, atomicTaskId: clip(atomicTaskId, OUTCOME_LIMIT.id), ok: value.ok, checks, ...rubric ? { rubric } : {} }
 }
-/** A bounded list of artifact links: a bare string becomes a path or an `http(s)` URL, an object keeps its known fields. */
+/** A string that names a URI scheme, such as `javascript:` or `data:`. Such a string is a link, never a local path. */
+const URI_SCHEME = /^[a-z][a-z0-9+.-]+:/i
+/**
+ * A bounded list of artifact links: a bare string becomes a path or an `http(s)` URL, an object keeps its known fields.
+ * A bare string that carries any other scheme (`javascript:`, `data:`, `vbscript:`, …) is dropped whole: an inert field
+ * named `path` must never hold something that looks like a link.
+ */
 function parseArtifactLinks(value: unknown): ExecutionArtifactLink[] {
   if (!Array.isArray(value)) return []
   return value.flatMap((item): ExecutionArtifactLink[] => {
@@ -469,7 +475,8 @@ function parseArtifactLinks(value: unknown): ExecutionArtifactLink[] {
       const text = item.trim()
       if (!text) return []
       const url = httpUrl(text)
-      return [url ? { url: clip(url, OUTCOME_LIMIT.path) } : { path: clip(text, OUTCOME_LIMIT.path) }]
+      if (url) return [{ url: clip(url, OUTCOME_LIMIT.path) }]
+      return URI_SCHEME.test(text) ? [] : [{ path: clip(text, OUTCOME_LIMIT.path) }]
     }
     if (!isRecord(item)) return []
     const rawUrl = pickString(item, 'url'), rawPath = pickString(item, 'path')
@@ -520,6 +527,33 @@ export function parseExecutionOutcome(record: Record<string, unknown>, status: E
     ...artifactLinks.length ? { artifactLinks } : {},
   }
   return Object.keys(outcome).length ? outcome : undefined
+}
+
+/** The record a gateway execution answer carries, and the Stage 1 outcome read from it. */
+export interface ExecutionOutcomeResponse {
+  /** The record both the status and the outcome were read from. */
+  record?: Record<string, unknown>
+  /** The L0 status of that record, or the caller's fallback when it names none. */
+  status?: ExecutionStatus
+  outcome?: ExecutionOutcome
+}
+/**
+ * Read one gateway execution answer as a status and a compact Stage 1 outcome, from the same record.
+ *
+ * The record is the body itself, or the `result` / `data` envelope the gateway nests the job in. The status is the job
+ * view's when the body carries one, else the status of the very record the receipt came from. A caller therefore cannot read
+ * the receipt out of a nested envelope while reading the status off an outer object that has none, which would fall back to a
+ * stale `completed` and open the gate for a job that is live, or failed. `fallbackStatus` is what the caller already knows,
+ * such as the stored mirror's L0 status; it is only used once the record names no status at all.
+ */
+export function parseExecutionOutcomeFromResponse(raw: unknown, fallbackStatus?: ExecutionStatus): ExecutionOutcomeResponse {
+  if (!isRecord(raw)) return { ...fallbackStatus ? { status: fallbackStatus } : {} }
+  const outer = unwrap(raw)
+  const source = outcomeRecord(outer)
+  const status = toL0ExecutionStatus(outer.executionStatus ?? outer.status)
+    ?? toL0ExecutionStatus(source.executionStatus ?? source.status) ?? fallbackStatus
+  const outcome = parseExecutionOutcome(source, status)
+  return { record: source, ...status ? { status } : {}, ...outcome ? { outcome } : {} }
 }
 
 /**
@@ -758,6 +792,13 @@ export function mirrorFrom(jobId: string, attemptId: string | undefined, run: Ga
   carryReviewMeta(fallback, run.snapshot)
   return fallback
 }
+/**
+ * Bind a compact Stage 1 outcome to the job and attempt that reported it, so a later poll can tell whether it still
+ * describes the current attempt. The mirror's ids are the authority: an outcome never names its own.
+ */
+function bindOutcome(outcome: ExecutionOutcome, mirror: DelegationMirror): ExecutionOutcome {
+  return { ...outcome, jobId: mirror.job_id, ...mirror.attempt_id ? { attemptId: mirror.attempt_id } : {} }
+}
 /** Same mirror aside from `updated_at`, which a quiet poll refreshes on every read. */
 function mirrorUnchanged(previous: DelegationMirror | undefined, next: DelegationMirror): boolean {
   if (!previous) return false
@@ -947,20 +988,33 @@ export class A2AExecutor {
     if (!configured) throw new MissingExecutionTarget()
     return configured
   }
-  /** Write the mirror before any later await, so `session_id` is durable as soon as the gateway returns it. */
+  /**
+   * Write the mirror before any later await, so `session_id` is durable as soon as the gateway returns it.
+   * `outcome` is the effective compact Stage 1 outcome: `null` clears the stored one, `undefined` leaves it untouched.
+   */
   private writeMirror(ticketId: string, assignmentId: string, mirror: DelegationMirror, submissionUnknownFlag: boolean,
-    outcome?: ExecutionOutcome): void {
+    outcome?: ExecutionOutcome | null): void {
     this.host.engine.assignmentDelegation(ticketId, assignmentId, mirror,
-      { submissionUnknown: submissionUnknownFlag, ...outcome ? { outcome } : {} })
+      { submissionUnknown: submissionUnknownFlag, ...(outcome !== undefined ? { outcome } : {}) })
   }
   /**
-   * The compact outcome to keep: this snapshot's when it carried one, else what the Assignment already stored, so a quiet
-   * intermediate poll that omits the receipt never erases it.
+   * The compact outcome this Assignment keeps for the attempt the mirror now names, bound to that job and attempt.
+   *
+   * A snapshot that carries one always wins. Otherwise the outcome already stored is kept, and only while it still describes
+   * this job and this attempt: a new job (a sealed attempt replaced through `replacesJobRef`) or a new `attempt_id` opens a
+   * fresh attempt, whose stored predecessor must be deleted rather than shown as the current one. `clear` says exactly that:
+   * a stored outcome belongs to a previous attempt, so the write deletes it and nothing is projected.
    */
-  private outcomeOf(ticket: Ticket, assignment: Assignment, snapshot?: ExecutionSnapshot): ExecutionOutcome | undefined {
-    if (snapshot?.outcome) return snapshot.outcome
+  private outcomeOf(ticket: Ticket, assignment: Assignment, mirror: DelegationMirror, snapshot?: ExecutionSnapshot):
+    { outcome?: ExecutionOutcome; clear: boolean } {
+    if (snapshot?.outcome) return { outcome: bindOutcome(snapshot.outcome, mirror), clear: false }
     const stored = this.host.store.tickets.get(ticket.id)?.assignments.find(item => item.id === assignment.id)?.outcome
-    return stored ?? assignment.outcome
+      ?? assignment.outcome
+    if (!stored) return { outcome: undefined, clear: false }
+    // An unbound outcome (stored before outcomes were bound) is adopted by this attempt; a mismatched one is not kept at all.
+    return outcomeMatchesDelegation(stored, mirror)
+      ? { outcome: bindOutcome(stored, mirror), clear: false }
+      : { outcome: undefined, clear: true }
   }
   private boundaryFor(ticket: Ticket, assignment: Assignment, previous: Assignment | undefined): JobBoundary {
     return jobBoundary({
@@ -1090,13 +1144,14 @@ export class A2AExecutor {
     const previous = stored?.delegation ?? assignment.delegation
     const previousOutcome = stored?.outcome ?? assignment.outcome
     const mirror = mirrorFrom(continuedJobId ?? run.jobId, run.attemptId, run, spec, this.now(), previous)
-    this.writeMirror(ticket.id, assignment.id, mirror, run.submissionUnknown, this.outcomeOf(ticket, assignment, run.snapshot))
+    const resolved = this.outcomeOf(ticket, assignment, mirror, run.snapshot)
+    this.writeMirror(ticket.id, assignment.id, mirror, run.submissionUnknown, resolved.clear ? null : resolved.outcome)
     const current = this.host.store.tickets.get(ticket.id)
     const fresh = current?.assignments.find(item => item.id === assignment.id)
     if (current && fresh && fresh.state !== 'running' && fresh.state !== 'ended') {
       this.host.engine.assignmentStarted(ticket.id, assignment.id, { executor: 'a2a', delegation: mirror })
     }
-    this.apply(ticket.id, assignment.id, run.snapshot, previous, previousOutcome)
+    this.apply(ticket.id, assignment.id, run.snapshot, previous, previousOutcome, resolved.outcome)
   }
   /**
    * Record a Report and steer it to the main Session. A team Ticket reports inside its team, which wakes the delegating
@@ -1114,19 +1169,22 @@ export class A2AExecutor {
   /**
    * Turn a snapshot into a team report. `previous` is the delegation from before `writeMirror`: that write has already
    * copied this snapshot onto `assignment.delegation`, so reading the stored mirror would compare the result with itself.
+   * `effectiveOutcome` is the same compact outcome {@link outcomeOf} decided to keep, so the change detection, the write gate
+   * and the summary suffix can never disagree about what "the outcome" is. Comparing the stored outcome with a raw snapshot
+   * that omitted the receipt would read every quiet poll as a change, re-emit the same Report and drop its Stage 1 suffix.
    */
   private apply(ticketId: string, assignmentId: string, snapshot: ExecutionSnapshot, previous?: DelegationMirror,
-    previousOutcome?: ExecutionOutcome): void {
+    previousOutcome?: ExecutionOutcome, effectiveOutcome?: ExecutionOutcome): void {
     const mapped = mapExecutionToReport(snapshot)
     if (mapped.mirrorOnly) return
     const ticket = this.host.store.tickets.get(ticketId)
     const assignment = ticket?.assignments.find(item => item.id === assignmentId)
     if (!ticket || !liveTicket(ticket) || !assignment || assignment.state === 'ended') return
     // A newly reported compact outcome updates the Report exactly once, even when the status and frozen result did not move.
-    const outcomeChanged = !sameOutcome(previousOutcome, snapshot.outcome)
+    const outcomeChanged = !sameOutcome(previousOutcome, effectiveOutcome)
     // A compact Stage 1 receipt is appended to the summary, never dumped: a gate verdict, the atomic task id, how many
     // checks passed, how many artifacts there are, and the next steps a passed task suggests.
-    const suffix = outcomeSuffix(snapshot.outcome, snapshot.status ?? undefined)
+    const suffix = outcomeSuffix(effectiveOutcome, snapshot.status ?? previous?.status ?? undefined)
     const summaryWith = (fallback: string) => `${snapshot.summary?.trim() || fallback}${suffix}`
     if (mapped.state === 'ready') {
       const same = assignment.report?.state === 'ready' && previous?.result_revision === snapshot.result_revision
@@ -1136,7 +1194,7 @@ export class A2AExecutor {
       return
     }
     if (mapped.state === 'blocked') {
-      if (assignment.report?.state === 'blocked' && ticket.attention?.question === mapped.question) return
+      if (assignment.report?.state === 'blocked' && ticket.attention?.question === mapped.question && !outcomeChanged) return
       this.report(ticketId, { state: 'blocked', summary: summaryWith(mapped.question || 'A person must decide.'), question: mapped.question })
       return
     }
@@ -1180,9 +1238,10 @@ export class A2AExecutor {
           ? await this.continueJob(ticket, assignment, boundary.jobId, text, inputId)
           : await this.submitJob(ticket, assignment, spec, text || workText(ticket), boundary, inputId)
         const next = mirrorFrom(boundary.kind === 'continue' ? boundary.jobId : run.jobId, run.attemptId, run, spec, this.now(), mirror)
-        this.writeMirror(ticketId, assignment.id, next, run.submissionUnknown, this.outcomeOf(ticket, assignment, run.snapshot))
+        const resolved = this.outcomeOf(ticket, assignment, next, run.snapshot)
+        this.writeMirror(ticketId, assignment.id, next, run.submissionUnknown, resolved.clear ? null : resolved.outcome)
         this.host.engine.inputsDelivered(ticketId, assignment.id, [inputId])
-        this.apply(ticketId, assignment.id, run.snapshot, mirror, assignment.outcome)
+        this.apply(ticketId, assignment.id, run.snapshot, mirror, assignment.outcome, resolved.outcome)
       }
     } catch (error) {
       if (this.host.closing() || error instanceof Later) throw error
@@ -1206,13 +1265,14 @@ export class A2AExecutor {
       const previous = assignment.delegation
       const mirror = mirrorFrom(jobId, run.attemptId ?? (previous?.attempt_id ?? undefined), run, spec, this.now(), previous)
       const unknown = assignment.a2aSubmissionUnknown === true
-      const outcome = this.outcomeOf(ticket, assignment, run.snapshot)
+      const resolved = this.outcomeOf(ticket, assignment, mirror, run.snapshot)
       // A new or updated compact outcome must be written even when the mirror itself did not move: the receipt lives
-      // beside the mirror, not inside it.
-      if (!mirrorUnchanged(previous, mirror) || unknown !== run.submissionUnknown || !sameOutcome(assignment.outcome, outcome)) {
-        this.writeMirror(ticket.id, assignment.id, mirror, run.submissionUnknown, outcome)
+      // beside the mirror, not inside it. A prior attempt's outcome is deleted the same way.
+      if (!mirrorUnchanged(previous, mirror) || unknown !== run.submissionUnknown || resolved.clear
+        || !sameOutcome(assignment.outcome, resolved.outcome)) {
+        this.writeMirror(ticket.id, assignment.id, mirror, run.submissionUnknown, resolved.clear ? null : resolved.outcome)
       }
-      this.apply(ticket.id, assignment.id, run.snapshot, previous, assignment.outcome)
+      this.apply(ticket.id, assignment.id, run.snapshot, previous, assignment.outcome, resolved.outcome)
     } catch {
       // The assignment stays running. Interrupting it would discard a job the gateway may still be executing.
     }

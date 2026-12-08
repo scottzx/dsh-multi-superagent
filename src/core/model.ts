@@ -207,11 +207,18 @@ export interface ExecutionArtifactLink { label?: string; path?: string; url?: st
 /**
  * The compact Stage 1 outcome of one delegated execution, sanitized on the consumer side before it is stored or shown.
  * `suggestedNextSteps` is only ever non-empty when the execution completed and its atomic task receipt passed.
+ *
+ * An Assignment carries several attempts (a sealed job is continued under a new one), so an outcome is bound to the job and
+ * attempt that reported it. A bound outcome is only ever projected while the delegation still names that job and attempt.
  */
 export interface ExecutionOutcome {
   atomicTaskReceipt?: AtomicTaskReceipt
   suggestedNextSteps?: SuggestedNextStep[]
   artifactLinks?: ExecutionArtifactLink[]
+  /** The `delegation.job_id` this outcome was reported for. Absent on a record stored before outcomes were bound. */
+  jobId?: string
+  /** The `delegation.attempt_id` this outcome was reported for, when the gateway named one. */
+  attemptId?: string
 }
 
 /**
@@ -675,6 +682,19 @@ export function reached(ticket: Ticket, trigger: Trigger, thread: (key: string) 
   }) || (input && (context || !trigger.threads.every(ref => thread(threadKey(ref))?.context?.includes(ticket.id))))
 }
 export const latestAssignment = (ticket: Ticket): Assignment | undefined => ticket.assignments.at(-1)
+/**
+ * Whether a compact Stage 1 outcome belongs to the delegation that would show it. No outcome never matches. Every id the
+ * outcome names must equal the delegation's, so a receipt, a gate badge or a suggested next step from a previous attempt can
+ * never be presented as the current attempt's. An outcome that names no id was stored before outcomes were bound, and stays
+ * projectable.
+ */
+export function outcomeMatchesDelegation(outcome: ExecutionOutcome | undefined,
+  delegation: { job_id?: string | null; attempt_id?: string | null } | undefined): boolean {
+  if (!outcome) return false
+  if (outcome.jobId !== undefined && delegation?.job_id !== outcome.jobId) return false
+  if (outcome.attemptId !== undefined && delegation?.attempt_id !== outcome.attemptId) return false
+  return true
+}
 /** The latest report any of a ticket's Assignments made, which is what the ticket last said. */
 export const latestReport = (ticket: Pick<Ticket, 'assignments'>): Assignment['report'] => ticket.assignments.findLast(assignment => assignment.report)?.report
 /**

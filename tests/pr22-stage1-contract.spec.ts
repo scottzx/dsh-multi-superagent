@@ -4,7 +4,8 @@
  * invariant. Naming stays disambiguated: `atomicTaskId` is never the internal team `task_id`.
  */
 import { describe, expect, it, vi } from 'vitest'
-import { Engine, MemoryRepositories, type A2ADelegationSpec, type Assessor, type Executor, type Policy, type Ticket } from '../src/core/index.ts'
+import { Engine, MemoryRepositories, outcomeMatchesDelegation, type A2ADelegationSpec, type Assessor, type Executor, type Policy,
+  type Ticket } from '../src/core/index.ts'
 import type { Store } from '../src/app/store.ts'
 import { superagentTools } from '../src/app/tools/superagent.ts'
 import { coachTools, type CoachGatewayPort } from '../src/app/tools/coach.ts'
@@ -55,6 +56,16 @@ describe('superagent_delegate Stage 1 schema', () => {
     expect(parse({ skill_pack: [] }).success).toBe(false)
     expect(parse({ skill_pack: Array.from({ length: 17 }, (_, index) => `s${index}`) }).success).toBe(false)
     expect(parse({ unknown_field: 1 }).success).toBe(false)
+  })
+
+  it('treats sandbox_mode alone as an A2A delegation spec, giving basis.a2a only that field', async () => {
+    const { engine, repo } = world()
+    const result = await delegateTool(engine, repo).execute({ team_id: 'g', text: 'Do it', name: 'do-it',
+      sandbox_mode: 'read-only' }, signal()) as { ticket_id: string; a2a: Record<string, unknown> }
+    // NIT-1 pins the widened "does this delegation carry an A2A spec" condition: the field alone is enough, and nothing else
+    // is invented on the spec.
+    expect(result.a2a).toEqual({ sandboxMode: 'read-only' })
+    expect(basisOf(repo, result.ticket_id).a2a).toEqual({ sandboxMode: 'read-only' })
   })
 
   it('saves the three fields on the mandate and keeps the atomic task id apart from the team task id', async () => {
@@ -213,6 +224,14 @@ describe('compact Stage 1 outcome', () => {
     expect(Array.from(long!.atomicTaskReceipt!.checks[0]!.detail!)).toHaveLength(400)
   })
 
+  it('drops a bare artifact string that carries a non-http scheme instead of storing it in path', () => {
+    // NIT-2: a scheme-looking string is a link that failed validation, not a filesystem path, so it is dropped whole.
+    expect(parseExecutionOutcome({ artifactLinks: ['javascript:alert(1)', 'data:text/html,x', 'vbscript:msgbox',
+      'out/report.md', 'https://example.test/a'] }, 'completed'))
+      .toEqual({ artifactLinks: [{ path: 'out/report.md' }, { url: 'https://example.test/a' }] })
+    expect(parseExecutionOutcome({ artifactLinks: ['javascript:alert(1)'] }, 'completed')).toBeUndefined()
+  })
+
   it('reads a receipt wrapped in a result envelope, and returns nothing when no key is present', () => {
     expect(parseExecutionOutcome({ result: { atomicTaskReceipt: receipt } }, 'completed')?.atomicTaskReceipt?.atomicTaskId).toBe('atomic-1')
     expect(parseExecutionOutcome({ status: 'running' }, 'running')).toBeUndefined()
@@ -227,6 +246,20 @@ describe('compact Stage 1 outcome', () => {
     const running = gatewayRun({ jobId: 'job-2', executionStatus: 'working', atomicTaskReceipt: receipt, suggestedNextSteps: steps })
     expect(running.snapshot.status).toBe('running')
     expect(running.snapshot.outcome?.suggestedNextSteps).toEqual([])
+  })
+
+  it('matches a stored outcome only against the job and attempt it was reported for', () => {
+    expect(outcomeMatchesDelegation(undefined, { job_id: 'job-1' })).toBe(false)
+    // An unbound outcome predates attempt binding and stays projectable.
+    expect(outcomeMatchesDelegation({ artifactLinks: [{ path: 'out/x.md' }] }, undefined)).toBe(true)
+    expect(outcomeMatchesDelegation({ jobId: 'job-1' }, { job_id: 'job-1' })).toBe(true)
+    expect(outcomeMatchesDelegation({ jobId: 'job-1' }, { job_id: 'job-2' })).toBe(false)
+    expect(outcomeMatchesDelegation({ jobId: 'job-1' }, undefined)).toBe(false)
+    expect(outcomeMatchesDelegation({ attemptId: 'attempt-1' }, { job_id: 'job-1' })).toBe(false)
+    expect(outcomeMatchesDelegation({ jobId: 'job-1', attemptId: 'attempt-1' }, { job_id: 'job-1', attempt_id: 'attempt-2' }))
+      .toBe(false)
+    expect(outcomeMatchesDelegation({ jobId: 'job-1', attemptId: 'attempt-1' }, { job_id: 'job-1', attempt_id: 'attempt-1' }))
+      .toBe(true)
   })
 })
 
@@ -277,21 +310,57 @@ describe('A2A executor outcome persistence', () => {
     expect(mirrorKeys).not.toContain('outcome')
   })
 
-  it('keeps the previous outcome when a quiet poll omits it', async () => {
-    let body: Record<string, unknown> = pollBody({ atomicTaskReceipt: receipt })
+  it('keeps the previous outcome, its Report and the Stage 1 suffix when a quiet poll omits it', async () => {
+    const completed = (extra: Record<string, unknown>) => ({ jobId: 'job-1', attemptId: 'attempt-1', executionStatus: 'completed',
+      resultRevision: 'rev-1', resultDigest: 'dig-1', ...extra,
+      delegationMirror: { job_id: 'job-1', attempt_id: 'attempt-1', updated_at: at, status: 'completed', lifecycle_mode: 'trial' } })
+    let body: Record<string, unknown> = completed({ atomicTaskReceipt: receipt, suggestedNextSteps: [{ taskId: 'next-1' }] })
     const gateway: A2AGatewayClient = { execution_submit: vi.fn(), execution_continue: vi.fn(), execution_cancel: vi.fn(async () => {}),
       execution_get: vi.fn(async () => gatewayRun(body)) }
     const box = harness(gateway)
     const ticket = runningTicket()
     box.repo.tickets.save(ticket)
     const reconcile = (box.a2a as unknown as { reconcile: (ticket: Ticket, assignment: Ticket['assignments'][number]) => Promise<void> }).reconcile.bind(box.a2a)
+    const reports = vi.spyOn(box.engine, 'reportDetailed')
     await reconcile(ticket, ticket.assignments[0]!)
-    expect(box.repo.tickets.get('t1')!.assignments[0]!.outcome?.atomicTaskReceipt?.ok).toBe(true)
+    const first = box.repo.tickets.get('t1')!.assignments[0]!.report!
+    expect(first.summary).toContain('atomic task PASS atomic-1 (1/2 checks)')
+    expect(first.summary).toContain('next: next-1')
+    expect(reports).toHaveBeenCalledTimes(1)
+    // The stored outcome is bound to the attempt that reported it.
+    expect(box.repo.tickets.get('t1')!.assignments[0]!.outcome).toMatchObject({ jobId: 'job-1', attemptId: 'attempt-1' })
     const writes = vi.spyOn(box.engine, 'assignmentDelegation')
-    body = pollBody()
+    body = completed({})
     await reconcile(box.repo.tickets.get('t1')!, box.repo.tickets.get('t1')!.assignments[0]!)
-    expect(box.repo.tickets.get('t1')!.assignments[0]!.outcome?.atomicTaskReceipt?.ok).toBe(true)
+    const after = box.repo.tickets.get('t1')!.assignments[0]!
     expect(writes).not.toHaveBeenCalled()
+    expect(after.outcome?.atomicTaskReceipt?.ok).toBe(true)
+    // MUST-1: a quiet poll on the same attempt must not re-emit a Report…
+    expect(reports).toHaveBeenCalledTimes(1)
+    // …and the stored summary must still carry the Stage 1 gate suffix and the suggested next step.
+    expect(after.report!.at).toBe(first.at)
+    expect(after.report!.summary).toBe(first.summary)
+    expect(after.report!.summary).toContain('atomic task PASS atomic-1 (1/2 checks)')
+    expect(after.report!.summary).toContain('next: next-1')
+  })
+
+  it('re-reports a blocked Ticket once a receipt arrives while it waits for a person', async () => {
+    let body: Record<string, unknown> = pollBody({ escalated: true })
+    const gateway: A2AGatewayClient = { execution_submit: vi.fn(), execution_continue: vi.fn(), execution_cancel: vi.fn(async () => {}),
+      execution_get: vi.fn(async () => gatewayRun(body)) }
+    const box = harness(gateway)
+    const ticket = runningTicket()
+    box.repo.tickets.save(ticket)
+    const reconcile = (box.a2a as unknown as { reconcile: (ticket: Ticket, assignment: Ticket['assignments'][number]) => Promise<void> }).reconcile.bind(box.a2a)
+    const reports = vi.spyOn(box.engine, 'reportDetailed')
+    await reconcile(ticket, ticket.assignments[0]!)
+    expect(box.repo.tickets.get('t1')!.assignments[0]!.report!.state).toBe('blocked')
+    expect(box.repo.tickets.get('t1')!.assignments[0]!.report!.summary).not.toContain('atomic task')
+    // SHOULD-3: the blocked branch honours an outcome change, so the receipt reaches the Report instead of being deduped away.
+    body = pollBody({ escalated: true, atomicTaskReceipt: receipt })
+    await reconcile(box.repo.tickets.get('t1')!, box.repo.tickets.get('t1')!.assignments[0]!)
+    expect(reports).toHaveBeenCalledTimes(2)
+    expect(box.repo.tickets.get('t1')!.assignments[0]!.report!.summary).toContain('atomic task PASS atomic-1 (1/2 checks)')
   })
 
   it('writes a new outcome even when the mirror itself is unchanged', async () => {
@@ -336,6 +405,104 @@ describe('A2A executor outcome persistence', () => {
     const failedSummary = failedBox.repo.tickets.get('t1')!.assignments[0]!.report!.summary
     expect(failedSummary).toContain('atomic task FAIL atomic-1 (1/2 checks)')
     expect(failedSummary).not.toContain('next:')
+  })
+})
+
+describe('attempt binding of the compact outcome', () => {
+  const receipt = { schemaVersion: 1 as const, atomicTaskId: 'atomic-1', ok: true, checks: [{ id: 'tests', ok: true }] }
+  const steps = [{ taskId: 'next-1' }]
+  function attemptWorld() {
+    const { repo, engine } = world()
+    const { ticketId } = engine.delegateTeamWork('g', undefined, 'build', 'build', undefined,
+      { targetId: 'acp-1', atomicTaskId: 'atomic-1' }, 'pm')
+    const ticket = repo.tickets.get(ticketId)!
+    Object.assign(ticket.assignments[0]!, { state: 'running', startedAt: at, executor: 'a2a',
+      delegation: { job_id: 'job-1', attempt_id: 'attempt-1', status: 'running', lifecycle_mode: 'trial', updated_at: at } })
+    repo.tickets.save(ticket)
+    return { repo, engine, ticketId }
+  }
+  type AttemptBox = ReturnType<typeof attemptWorld>
+  function executorOn(box: AttemptBox, gateway: A2AGatewayClient): A2AExecutor {
+    const host: A2AExecutorHost = { engine: box.engine, store: { tickets: box.repo.tickets, afterCommit: action => { action() } },
+      effects: { enqueue: vi.fn(), handle: vi.fn() } as unknown as A2AExecutorHost['effects'], gateway,
+      paused: () => false, closing: () => false, superagent: () => undefined, originSessionId: () => 'superagent-pm' }
+    return new A2AExecutor(host)
+  }
+  const poll = (a2a: A2AExecutor, box: AttemptBox) => {
+    const ticket = box.repo.tickets.get(box.ticketId)!
+    return (a2a as unknown as { reconcile: (ticket: Ticket, assignment: Ticket['assignments'][number]) => Promise<void> })
+      .reconcile(ticket, ticket.assignments[0]!)
+  }
+  const attemptOne = () => ({ jobId: 'job-1', attemptId: 'attempt-1', executionStatus: 'completed',
+    resultRevision: 'rev-1', resultDigest: 'dig-1', atomicTaskReceipt: receipt, suggestedNextSteps: steps,
+    artifactLinks: ['out/report.md'],
+    delegationMirror: { job_id: 'job-1', attempt_id: 'attempt-1', status: 'completed', lifecycle_mode: 'trial', updated_at: at } })
+  const attemptTwo = (jobId: string) => ({ jobId, attemptId: 'attempt-2', executionStatus: 'working',
+    delegationMirror: { job_id: jobId, attempt_id: 'attempt-2', status: 'running', lifecycle_mode: 'trial', updated_at: at } })
+  const workerRow = (box: AttemptBox) => superagentList({ tickets: box.repo.tickets, team: box.repo.team,
+    get: () => undefined } as unknown as Store).superagents.find(item => item.id === 'pm')!.workers!
+    .find(worker => worker.ticketId === box.ticketId)!
+  const inspect = async (box: AttemptBox, execution: unknown) => coachTools({ superagent: box.engine.superagent('pm')!,
+    store: box.repo, engine: box.engine, gateway: { executionGet: async () => execution, approvalsList: async () => [],
+      ticketGet: async () => null, processAnswer: async () => ({}), executionReview: async () => ({}),
+      executionContinue: async () => ({}), executionCancel: async () => ({}), sessionMessageSend: async () => ({}) } })
+    .find(tool => tool.name === 'superagent_ticket_inspect')!.execute({ ticket_id: box.ticketId }, signal()) as Promise<{
+      atomic_task_receipt: unknown; suggested_next_steps: unknown[]; artifact_links: unknown[] }>
+
+  for (const [label, nextJob] of [['a new attempt id on the same job', 'job-1'],
+    ['a new job id opened through replacesJobRef', 'job-2']] as const) {
+    it(`clears the prior attempt's outcome, receipt, badge and steps on ${label}`, async () => {
+      const box = attemptWorld()
+      let body: Record<string, unknown> = attemptOne()
+      const a2a = executorOn(box, { execution_submit: vi.fn(), execution_continue: vi.fn(), execution_cancel: vi.fn(async () => {}),
+        execution_get: vi.fn(async () => gatewayRun(body)) })
+      await poll(a2a, box)
+
+      // Attempt 1 reported a PASS receipt with a next step: bound to the attempt that reported it.
+      const first = box.repo.tickets.get(box.ticketId)!
+      expect(first.assignments[0]!.outcome).toMatchObject({ jobId: 'job-1', attemptId: 'attempt-1' })
+      expect(ticketDelegation(first)!.suggestedNextSteps).toEqual(steps)
+      expect(ticketDelegation(first)!.atomicTaskReceipt).toMatchObject({ ok: true })
+      expect(workerRow(box).atomicTaskOk).toBe(true)
+
+      // Attempt 2 is running and has reported nothing: attempt 1's outcome must not survive into it.
+      body = attemptTwo(nextJob)
+      await poll(a2a, box)
+      const after = box.repo.tickets.get(box.ticketId)!
+      expect(after.assignments[0]!.outcome).toBeUndefined()
+      expect(after.assignments[0]!.delegation).toMatchObject({ job_id: nextJob, attempt_id: 'attempt-2', status: 'running' })
+      const view = ticketDelegation(after)!
+      expect(view).toMatchObject({ status: 'running', jobId: nextJob })
+      expect(view.atomicTaskReceipt).toBeUndefined()
+      expect(view.suggestedNextSteps).toBeUndefined()
+      expect(view.artifactLinks).toBeUndefined()
+      expect(workerRow(box).atomicTaskOk).toBeUndefined()
+      expect(workerRow(box).atomicTaskId).toBe('atomic-1')
+      const seen = await inspect(box, null)
+      expect(seen.atomic_task_receipt).toBeNull()
+      expect(seen.suggested_next_steps).toEqual([])
+      expect(seen.artifact_links).toEqual([])
+    })
+  }
+
+  it('adopts an outcome stored before attempts were recorded, then clears it once the attempt moves on', async () => {
+    const box = attemptWorld()
+    // A legacy record: the outcome names no job or attempt, so the current attempt adopts (and binds) it.
+    const ticket = box.repo.tickets.get(box.ticketId)!
+    ticket.assignments[0]!.outcome = { atomicTaskReceipt: receipt, suggestedNextSteps: steps }
+    box.repo.tickets.save(ticket)
+    let body: Record<string, unknown> = attemptOne()
+    delete body.atomicTaskReceipt
+    delete body.suggestedNextSteps
+    delete body.artifactLinks
+    const a2a = executorOn(box, { execution_submit: vi.fn(), execution_continue: vi.fn(), execution_cancel: vi.fn(async () => {}),
+      execution_get: vi.fn(async () => gatewayRun(body)) })
+    await poll(a2a, box)
+    expect(box.repo.tickets.get(box.ticketId)!.assignments[0]!.outcome)
+      .toMatchObject({ jobId: 'job-1', attemptId: 'attempt-1', atomicTaskReceipt: { ok: true } })
+    body = attemptTwo('job-1')
+    await poll(a2a, box)
+    expect(box.repo.tickets.get(box.ticketId)!.assignments[0]!.outcome).toBeUndefined()
   })
 })
 
@@ -387,6 +554,29 @@ describe('Coach inspect returns the compact receipt', () => {
     // The mirror says completed and the receipt passed, so the stored suggestion is surfaced.
     expect(stored.suggested_next_steps).toEqual([{ taskId: 'stored-next' }])
   })
+
+  it('reads the status from the same record as the receipt, never from an outer object that has none', async () => {
+    const world = delegated()
+    // The gateway nests the job under `result`: the outer body names a job but carries no status at all.
+    const view = await inspect(world, { jobId: 'job-1', result: { executionStatus: 'failed',
+      atomicTaskReceipt: { schemaVersion: 1, atomicTaskId: 'atomic-1', ok: true, checks: [] },
+      suggestedNextSteps: [{ taskId: 'next-1' }] } })
+    expect(view.atomic_task_receipt).toMatchObject({ atomicTaskId: 'atomic-1' })
+    // The nested status is `failed`, so the stored mirror's `completed` must not be used to open the gate.
+    expect(view.suggested_next_steps).toEqual([])
+  })
+
+  it('never falls back to a stored outcome that belongs to another job or attempt', async () => {
+    const world = delegated()
+    const ticket = world.repo.tickets.get(world.ticketId)!
+    ticket.assignments[0]!.outcome = { atomicTaskReceipt: { schemaVersion: 1, atomicTaskId: 'stored-1', ok: true, checks: [] },
+      suggestedNextSteps: [{ taskId: 'stored-next' }], jobId: 'job-0', attemptId: 'attempt-0' }
+    world.repo.tickets.save(ticket)
+    const view = await inspect(world, null)
+    expect(view.atomic_task_receipt).toBeNull()
+    expect(view.suggested_next_steps).toEqual([])
+    expect(view.artifact_links).toEqual([])
+  })
 })
 
 describe('view projections', () => {
@@ -415,6 +605,21 @@ describe('view projections', () => {
     expect(failed.atomicTaskReceipt?.ok).toBe(false)
   })
 
+  it('never projects an outcome bound to another job or attempt', () => {
+    const staleJob = ticketDelegation(teamTicket({ targetId: 'acp-1' }, { ...outcome, jobId: 'job-0' }))!
+    expect(staleJob.atomicTaskReceipt).toBeUndefined()
+    expect(staleJob.suggestedNextSteps).toBeUndefined()
+    expect(staleJob.artifactLinks).toBeUndefined()
+    const staleAttempt = ticketDelegation(teamTicket({ targetId: 'acp-1' },
+      { ...outcome, jobId: 'job-1', attemptId: 'attempt-9' }))!
+    expect(staleAttempt.atomicTaskReceipt).toBeUndefined()
+    expect(staleAttempt.suggestedNextSteps).toBeUndefined()
+    // Bound to this very job, so the projection stands.
+    const current = ticketDelegation(teamTicket({ targetId: 'acp-1' }, { ...outcome, jobId: 'job-1' }))!
+    expect(current.atomicTaskReceipt?.atomicTaskId).toBe('atomic-1')
+    expect(current.suggestedNextSteps).toEqual([{ taskId: 'next-1' }])
+  })
+
   it('adds the compact Stage 1 badges to the roster row', () => {
     const { repo, engine } = world()
     const { ticketId } = engine.delegateTeamWork('g', undefined, 'build', 'build', undefined,
@@ -427,5 +632,12 @@ describe('view projections', () => {
     const row = superagentList({ tickets: repo.tickets, team: repo.team, get: () => undefined } as unknown as Store)
       .superagents.find(item => item.id === 'pm')!.workers!.find(worker => worker.ticketId === ticketId)!
     expect(row).toMatchObject({ sandboxMode: 'read-only', atomicTaskId: 'atomic-1', atomicTaskOk: true })
+    // The badge belongs to the attempt that reported it: another job's PASS never labels this row.
+    const stale = { ...ticket, assignments: [{ ...ticket.assignments[0]!, outcome: { ...outcome, jobId: 'job-0' } }] }
+    repo.tickets.save(stale)
+    const staleRow = superagentList({ tickets: repo.tickets, team: repo.team, get: () => undefined } as unknown as Store)
+      .superagents.find(item => item.id === 'pm')!.workers!.find(worker => worker.ticketId === ticketId)!
+    expect(staleRow.atomicTaskOk).toBeUndefined()
+    expect(staleRow.atomicTaskId).toBe('atomic-1')
   })
 })

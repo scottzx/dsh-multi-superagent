@@ -81,7 +81,9 @@ function AtomicTaskReceiptSection({ delegation }: { delegation: Delegation }) {
   const checks = receipt?.checks ?? []
   const passed = checks.filter(check => check.ok).length
   const rubric = receipt?.rubric
-  const steps = receipt?.ok === true ? delegation.suggestedNextSteps ?? [] : []
+  // The consumer-side hard invariant, both halves: a suggestion is only rendered for a completed delegation whose atomic task
+  // passed. Checking `receipt.ok` alone would render a stale passing receipt beside work that is still running.
+  const steps = delegation.status === 'completed' && receipt?.ok === true ? delegation.suggestedNextSteps ?? [] : []
   return <Section title={t('atomicReceiptSection')} icon="shield">
     {receipt && <>
       <div className="dt-row-meta dt-atomic-gate">

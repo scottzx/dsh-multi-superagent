@@ -33,6 +33,8 @@ function detail(delegationOver: Partial<TicketDelegationView> = {}) {
   return server.ticketDetails.t1
 }
 const text = () => document.body.textContent ?? ''
+/** The gate `<Tag>` of the receipt section: its tone attribute and exact wording, which a substring check cannot fake. */
+const gateTag = () => document.querySelector<HTMLElement>('.dt-atomic-gate .dt-tag')
 
 it('renders the compact receipt, its artifacts and its read-only suggestions, in Chinese', async () => {
   detail()
@@ -40,7 +42,10 @@ it('renders the compact receipt, its artifacts and its read-only suggestions, in
   await click('修复回归')
   expect(document.querySelector('.dt-page-title h2')?.textContent).toBe('修复回归')
   const gate = document.querySelector('.dt-atomic-gate')
-  expect(gate?.textContent).toContain(zh.atomicGatePass)
+  // The PASS tag is asserted by exact text and tone: `zh.atomicGateFail` contains `zh.atomicGatePass`, so a substring check
+  // could never fail.
+  expect(gateTag()?.dataset.tone).toBe('success')
+  expect(gateTag()?.textContent).toBe(zh.atomicGatePass)
   expect(gate?.textContent).toContain('atomic-1')
   expect(gate?.textContent).toContain(zh.atomicChecksSummary.replace('{passed}', '1').replace('{total}', '2'))
   expect(text()).toContain('219 tests')
@@ -69,7 +74,8 @@ it('words the same receipt in English', async () => {
   await mount(en)
   await click('修复回归')
   expect(text()).toContain(en.atomicReceiptSection)
-  expect(document.querySelector('.dt-atomic-gate')?.textContent).toContain('PASS')
+  expect(gateTag()?.dataset.tone).toBe('success')
+  expect(gateTag()?.textContent).toBe(en.atomicGatePass)
   expect(text()).toContain(en.atomicSuggestedNextSteps)
   expect(text()).toContain(en.atomicSuggestedHint)
   expect(text()).toContain(en.atomicRubricEnforcement)
@@ -79,9 +85,36 @@ it('hides the suggestions when the atomic task failed, and shows the FAIL gate',
   detail({ atomicTaskReceipt: { ...receipt, ok: false } })
   await mount(zh)
   await click('修复回归')
-  expect(document.querySelector('.dt-atomic-gate')?.textContent).toContain(zh.atomicGateFail)
+  expect(gateTag()?.dataset.tone).toBe('danger')
+  expect(gateTag()?.textContent).toBe(zh.atomicGateFail)
   expect(text()).not.toContain(zh.atomicSuggestedNextSteps)
   expect(text()).not.toContain(zh.atomicSuggestedHint)
+  expect(text()).not.toContain('next-1')
+})
+
+it('shows the FAIL gate in English too, told apart from PASS by tone and wording', async () => {
+  detail({ atomicTaskReceipt: { ...receipt, ok: false } })
+  await mount(en)
+  await click('修复回归')
+  expect(gateTag()?.dataset.tone).toBe('danger')
+  expect(gateTag()?.textContent).toBe(en.atomicGateFail)
+  expect(gateTag()?.textContent).not.toBe(en.atomicGatePass)
+  expect(text()).not.toContain(en.atomicSuggestedNextSteps)
+  expect(text()).not.toContain('next-1')
+})
+
+it('never renders suggestions for a delegation that has not completed, even with a passing receipt', async () => {
+  // SHOULD-1: the consumer-side invariant has two halves, and the client checks both. Nothing leaks today because the server
+  // projection already requires `completed`, but a stale passing receipt must not be enough on its own.
+  detail({ status: 'running' })
+  await mount(zh)
+  await click('修复回归')
+  // The receipt itself still renders; only the suggestions are withheld.
+  expect(gateTag()?.dataset.tone).toBe('success')
+  expect(text()).toContain(zh.atomicReceiptSection)
+  expect(text()).not.toContain(zh.atomicSuggestedNextSteps)
+  expect(text()).not.toContain(zh.atomicSuggestedHint)
+  expect(text()).not.toContain('next-1')
 })
 
 it('shows artifacts without a receipt, and nothing at all without either', async () => {
@@ -111,15 +144,21 @@ async function renderSidebar(mode: ConversationSidebarMode, dictionary: Record<s
 }
 
 it('renders the read-only tag, the atomic task id and the PASS gate in the inspector row, in both languages', async () => {
+  const tags = (host: HTMLElement) => [...host.querySelectorAll<HTMLElement>('.dt-tag')]
   const zhHost = await renderSidebar(inspectorTask(), zh)
   const zhText = zhHost.textContent ?? ''
   expect(zhText).toContain(zh.atomicSandboxBadge)
   expect(zhText).toContain(zh.atomicTaskLabel)
   expect(zhText).toContain('atomic-1')
-  expect(zhText).toContain(zh.atomicGatePass)
+  // The gate tag is matched by exact wording and tone: `zh.atomicGateFail` contains `zh.atomicGatePass`.
+  const zhPass = tags(zhHost).find(tag => tag.textContent === zh.atomicGatePass)!
+  expect(zhPass.dataset.tone).toBe('success')
+  expect(tags(zhHost).some(tag => tag.textContent === zh.atomicGateFail)).toBe(false)
   const enHost = await renderSidebar(inspectorTask({ atomicTaskOk: false }), en)
   const enText = enHost.textContent ?? ''
   expect(enText).toContain(en.atomicSandboxBadge)
   expect(enText).toContain('atomic-1')
-  expect(enText).toContain(en.atomicGateFail)
+  const enFail = tags(enHost).find(tag => tag.textContent === en.atomicGateFail)!
+  expect(enFail.dataset.tone).toBe('danger')
+  expect(tags(enHost).some(tag => tag.textContent === en.atomicGatePass)).toBe(false)
 })

@@ -1,6 +1,6 @@
 /** Team views: the list of team conversations and one team's tasks and messages. */
-import { latestAssignment, sessionIdOfSuperagent, ticketStage, type Team, type TeamMessage, type TeamMessageKind, type TeamTask, type TeamTaskState,
-  type Ticket } from '../../core/index.ts'
+import { latestAssignment, outcomeMatchesDelegation, sessionIdOfSuperagent, ticketStage, type Team, type TeamMessage, type TeamMessageKind,
+  type TeamTask, type TeamTaskState, type Ticket } from '../../core/index.ts'
 import { companionSessionId } from '../companion.ts'
 import { KV } from '../../kv.ts'
 import type { Store } from '../store.ts'
@@ -141,7 +141,8 @@ function workersOf(store: Store, superagentId: string, a2aWorkbenchUrl?: string)
     const assignment = latestAssignment(ticket)
     const executor = ticketExecutor(ticket)
     const sessionId = openableSessionId(assignment?.delegation?.session_id, ticket.id, executor)
-    const mirror = latestA2AAssignment(ticket)?.delegation
+    const a2aAssignment = latestA2AAssignment(ticket)
+    const mirror = a2aAssignment?.delegation
     const jobId = typeof mirror?.job_id === 'string' && mirror.job_id ? mirror.job_id : undefined
     const targetId = typeof mirror?.target_id === 'string' && mirror.target_id ? mirror.target_id : undefined
     const workbenchUrl = a2aWorkbenchLink(a2aWorkbenchUrl, jobId)
@@ -150,7 +151,8 @@ function workersOf(store: Store, superagentId: string, a2aWorkbenchUrl?: string)
     const a2a = ticket.mandate.basis.via === 'team' ? ticket.mandate.basis.a2a : undefined
     const reviewVerdict = ticketReviewVerdict(ticket)
     const cwd = a2a?.cwd || ticket.execution?.directory || undefined
-    const receipt = latestA2AAssignment(ticket)?.outcome?.atomicTaskReceipt
+    // The gate badge belongs to the attempt that reported it: a previous attempt's PASS never labels running work.
+    const receipt = outcomeMatchesDelegation(a2aAssignment?.outcome, mirror) ? a2aAssignment?.outcome?.atomicTaskReceipt : undefined
     return [{ ticketId: ticket.id, title: ticket.title, summary: ticketBrief(ticket.title), ...sessionId ? { sessionId } : {},
       stage: workerStage(ticket), executor, ...jobId ? { jobId } : {}, ...targetId ? { targetId } : {},
       ...workbenchUrl ? { workbenchUrl } : {}, ...pendingApprovalId ? { pendingApprovalId } : {},
