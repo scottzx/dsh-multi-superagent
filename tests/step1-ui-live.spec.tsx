@@ -377,6 +377,33 @@ for (const [locale, dictionary] of DICTIONARIES) {
       // The live task's receipt is what the page shows when the mirror carries none.
       expect(server.requests.some(request => request.path === 'a2a/tasks/job-live')).toBe(true)
     })
+
+    it('refuses a suggested next step on a failed delegation even when its receipt passed', async () => {
+      // The Ticket page's own half of the double gate (`AtomicTaskReceiptSection`): it re-checks both halves instead of
+      // trusting the route, so a hand-written payload carrying a passing receipt, a non-empty step list and
+      // `executionStatus: 'failed'` still renders no suggestion block.
+      const steps = [{ taskId: 'follow-up-x', when: 'later' }]
+      const detail = server.ticketDetails.t1!
+      const delegation = { executor: 'a2a' as const, jobId: 'job-gate', status: 'failed',
+        atomicTaskReceipt: { schemaVersion: 1 as const, atomicTaskId: 'atomic-gate', ok: true, checks: [{ id: 'tests', ok: true }] },
+        suggestedNextSteps: steps }
+      server.ticketDetails.t1 = { ...detail, actions: { ...detail.actions, retry: false, stop: true }, delegation }
+      const failed = await render(<TicketPage id="t1" />, dictionary)
+      const shown = shownText(failed.host)
+      // The receipt itself still renders: only the suggestion block is withheld.
+      expect(shown).toContain(copy(dictionary, 'atomicReceiptSection'))
+      expect(shown).toContain('atomic-gate')
+      expect(shown).toContain(copy(dictionary, 'atomicGatePass'))
+      expect(shown).not.toContain(copy(dictionary, 'atomicSuggestedNextSteps'))
+      expect(shown).not.toContain('follow-up-x')
+      // The positive control: the identical receipt and step list on a completed delegation do render the block, so the
+      // assertion above cannot pass merely because this page never shows suggestions at all.
+      server.ticketDetails.t1 = { ...detail, actions: { ...detail.actions, retry: false, stop: true },
+        delegation: { ...delegation, status: 'completed' } }
+      const completed = await render(<TicketPage id="t1" />, dictionary)
+      expect(shownText(completed.host)).toContain(copy(dictionary, 'atomicSuggestedNextSteps'))
+      expect(shownText(completed.host)).toContain('follow-up-x')
+    })
   })
 }
 

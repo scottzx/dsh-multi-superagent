@@ -1,4 +1,5 @@
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { getEventListeners } from 'node:events'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { Writable } from 'node:stream'
@@ -269,6 +270,45 @@ describe('WorkbenchClient transport', () => {
     expect(await caller).not.toBeInstanceOf(WorkbenchUnavailableError)
   })
 
+  it('keeps the per-call timeout armed while a REST body is still reading', async () => {
+    // The regression this pins: the timer used to be cleared as soon as `fetch` resolved headers, which left
+    // `jsonBody(response)` unbounded. A Workbench that answers `200` and then stalls mid-body would hold the page request
+    // (and so the panel) open forever. The ceiling now spans the body of a REST exchange.
+    const headersThenStall = (async (_input: string | URL | Request, init?: RequestInit) => new Response(new ReadableStream({
+      // Headers arrive immediately; not one body byte ever does. A real `fetch` fails the body read when its signal aborts,
+      // so the fake errors the stream the same way.
+      start(controller) {
+        init?.signal?.addEventListener('abort', () => controller.error(Object.assign(new Error('aborted'), { name: 'AbortError' })))
+      },
+    }), { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch
+    const workbench = client(headersThenStall, { timeoutMs: 25 })
+    for (const run of [
+      () => workbench.listTasks({ originSessionId: 's1' }),
+      () => workbench.getTask('job-1'),
+      () => workbench.listApprovals({ originSessionId: 's1' }),
+      () => workbench.answerProcessRequest({ sourceJobId: 'job-1', requestId: 'req-1', outcome: 'cancelled' }),
+      () => workbench.sessionBind({ originSessionId: 's1', host: '127.0.0.1', sessionId: 'sess-stall' }),
+    ]) {
+      const failure = await rejection(run())
+      expect(failure).toBeInstanceOf(WorkbenchUnavailableError)
+    }
+  })
+
+  it('clears the handshake timeout once an event stream answers, so a long-lived stream is never cut off', async () => {
+    // The one exception, and it must stay one: the stream outlives `timeoutMs` by design, so only its handshake is on a clock.
+    let aborted = false
+    const stream = (async (_input: string | URL | Request, init?: RequestInit) => {
+      init?.signal?.addEventListener('abort', () => { aborted = true })
+      return new Response(new ReadableStream({ start(controller) { controller.enqueue(new TextEncoder().encode(': ping\n\n')) } }),
+        { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    }) as unknown as typeof fetch
+    const response = await client(stream, { timeoutMs: 20 }).openEventStream({ originSessionId: 's1' })
+    expect(response.status).toBe(200)
+    await new Promise(resolve => setTimeout(resolve, 60))
+    expect(aborted).toBe(false)
+    expect(response.body).not.toBeNull()
+  })
+
   it('reads credentials from the gateway file and lets the environment override them', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'dsh-workbench-credentials-'))
     temporaryDirectories.push(directory)
@@ -500,6 +540,51 @@ describe('a2a proxy routes', () => {
     await within(oneStream.ended, 'the single-Session relay never finished')
     expect(oneStream.text()).toContain('"jobId":"j1"')
     expect(single.calls[0]!.url).toBe('http://gw.test:36814/workbench/events?originSessionId=lead')
+  })
+
+  it('opens several event streams without stacking listeners on the plugin lifetime, and closes them all on shutdown', async () => {
+    // A page may legitimately hold a stream per tab, and Node warns once an emitter carries more than ten listeners. One
+    // shutdown listener serves every open stream, and shutting the plugin down closes all of them (and their upstream
+    // requests) rather than leaving a connection behind.
+    const encoder = new TextEncoder()
+    const upstreams: AbortSignal[] = []
+    const { stub } = transport((_url, init) => {
+      if (init.signal) upstreams.push(init.signal)
+      return new Response(new ReadableStream({
+        start(controller) { controller.enqueue(encoder.encode(': ping\n\n')) },
+      }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
+    })
+    const lifetime = new AbortController()
+    const { event } = serve(client(stub), lifetime)
+    const streams = []
+    for (let index = 0; index < 4; index += 1) {
+      const streamed = await event(`?originSessionId=s${index}`)
+      await streamed.firstWrite
+      streams.push(streamed)
+    }
+    expect(upstreams).toHaveLength(4)
+    // The bound: one `abort` listener on `runtime.lifetime` no matter how many streams are open.
+    expect(getEventListeners(lifetime.signal, 'abort')).toHaveLength(1)
+    lifetime.abort()
+    await within(Promise.all(streams.map(stream => stream.ended)), 'a proxied event stream survived the plugin shutdown')
+    expect(upstreams.every(signal => signal.aborted)).toBe(true)
+    // The shutdown listener is registered `once`, so the abort consumed it and the lifetime holds nothing afterwards.
+    expect(getEventListeners(lifetime.signal, 'abort')).toHaveLength(0)
+  })
+
+  it('cancels a refused upstream event body instead of leaving it open behind the 502', async () => {
+    // A non-`2xx` answer still carries a body. It is never relayed, so it must be cancelled: otherwise every refused
+    // attempt leaks a connection against the Workbench.
+    const cancelled = Promise.withResolvers<void>()
+    const { stub } = transport(() => new Response(new ReadableStream({
+      start() { /* headers are in, the body never arrives */ },
+      cancel() { cancelled.resolve() },
+    }), { status: 503, headers: { 'content-type': 'text/event-stream' } }))
+    const { event } = serve(client(stub))
+    const streamed = await event('?originSessionId=s1')
+    await within(cancelled.promise, 'the refused upstream body was never cancelled')
+    expect(streamed.status()).toBe(502)
+    expect(streamed.text()).toContain('The A2A Workbench event stream failed (503)')
   })
 
   it('answers nothing when the page goes away while the upstream stream is still opening', async () => {

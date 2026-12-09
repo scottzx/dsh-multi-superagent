@@ -583,28 +583,130 @@ describe('A2A executor', () => {
     expect(workbenchEvents.openEventStream).toHaveBeenCalledTimes(1)
     box.a2a.dispose()
   })
-  it('does not overlap a poll that is still reading, and skips one while paused', async () => {
+  it('never overlaps two passes, and turns a call that arrives mid-pass into one follow-up pass', async () => {
     let paused = false
     let release: () => void = () => {}
     const gate = new Promise<void>(resolve => { release = resolve })
     let entered = 0
+    let concurrent = 0
+    let maxConcurrent = 0
     const gateway: A2AGatewayClient = {
       execution_submit: vi.fn(), execution_continue: vi.fn(), execution_cancel: vi.fn(async () => {}),
-      execution_get: vi.fn(async () => { entered += 1; await gate; return run({ snapshot: { status: 'running' } }) }),
+      execution_get: vi.fn(async () => {
+        entered += 1
+        concurrent += 1
+        maxConcurrent = Math.max(maxConcurrent, concurrent)
+        await gate
+        concurrent -= 1
+        return run({ snapshot: { status: 'running' } })
+      }),
     }
     const box = harness(gateway, {}, undefined, { paused: () => paused })
     box.repo.tickets.save(ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a', delegation: mirror({ status: 'running' }) }] }))
     const first = box.a2a.pollOnce()
+    // A second call while the first is still reading never starts a second read: it asks for one pass afterwards.
     const second = box.a2a.pollOnce()
-    expect(entered).toBe(1)
+    expect([entered, maxConcurrent]).toEqual([1, 1])
     release()
     await first
     await second
-    expect(entered).toBe(1)
+    await vi.waitFor(() => { expect(entered).toBe(2) })
+    expect(maxConcurrent).toBe(1)
+    expect(gateway.execution_get).toHaveBeenCalledTimes(2)
+    // A paused host reads nothing, and drops any pass it still owed rather than replaying it on resume.
     paused = true
     await box.a2a.pollOnce()
+    expect(entered).toBe(2)
+    paused = false
+    box.a2a.dispose()
+  })
+  it('runs one more pass for a Workbench event that arrives while a pass is still reading', async () => {
+    // The regression this pins: `pollOnce` used to drop a call made while a pass was in flight. An SSE `task_updated` frame
+    // therefore vanished when it landed mid-read, and the Ticket stayed stale until an unrelated event arrived. The trigger is
+    // now remembered (`passAgain`) and honored as soon as the reading pass settles.
+    let entered = 0
+    let open: () => void = () => {}
+    const gateway: A2AGatewayClient = {
+      execution_submit: vi.fn(async () => run({ snapshot: { status: 'queued' } })),
+      execution_continue: vi.fn(),
+      execution_cancel: vi.fn(async () => {}),
+      execution_get: vi.fn(async request => {
+        entered += 1
+        // The first pass is held open, so the event below certainly lands while it is still reading.
+        if (entered === 1) await new Promise<void>(resolve => { open = resolve })
+        return run({ jobId: request.jobId, snapshot: { status: 'running' } })
+      }),
+    }
+    let stream: (frame: string) => void = () => {}
+    const workbenchEvents = {
+      openEventStream: vi.fn(async (_input: unknown, options?: { signal?: AbortSignal }) => {
+        let controller!: ReadableStreamDefaultController<Uint8Array>
+        const body = new ReadableStream<Uint8Array>({ start(value) { controller = value } })
+        options?.signal?.addEventListener('abort', () => {
+          try { controller.error(Object.assign(new Error('aborted'), { name: 'AbortError' })) } catch { /* already closed */ }
+        })
+        stream = frame => { controller.enqueue(new TextEncoder().encode(frame)) }
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }),
+    }
+    const box = harness(gateway, {}, undefined, { workbenchEvents })
+    const running = ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a',
+      delegation: mirror({ job_id: 'job-1', status: 'running' }) }] })
+    box.repo.tickets.save(running)
+    // Delivery arms the stream, exactly as a launch does when an external Assignment starts running.
+    box.a2a.deliver(running)
+    await vi.waitFor(() => { expect(workbenchEvents.openEventStream).toHaveBeenCalledTimes(1) })
+    const pass = box.a2a.pollOnce()
+    await vi.waitFor(() => { expect(entered).toBe(1) })
+    // The Workbench says this executor's job moved while that pass is still reading: previously dropped.
+    stream('event: task_updated\ndata: {"jobId":"job-1"}\n\n')
+    await new Promise(resolve => setTimeout(resolve, 20))
     expect(entered).toBe(1)
-    expect(gateway.execution_get).toHaveBeenCalledTimes(1)
+    open()
+    await pass
+    // The trigger survived the in-flight pass and was honored with exactly one follow-up read.
+    await vi.waitFor(() => { expect(entered).toBe(2) })
+    await box.a2a.settled()
+    expect(gateway.execution_get).toHaveBeenCalledTimes(2)
+    expect(gateway.execution_get).toHaveBeenLastCalledWith({ originSessionId: 'superagent-alice', jobId: 'job-1' })
+    box.a2a.dispose()
+  })
+  it('closes the event stream at once when stop ends the last external Ticket', async () => {
+    // The stream is only there while an external Assignment runs. Stopping the last one must close it in the ending
+    // transaction's own commit rather than leaving it open until some further Workbench event happens to arrive.
+    const gateway: A2AGatewayClient = {
+      execution_submit: vi.fn(), execution_get: vi.fn(), execution_continue: vi.fn(), execution_cancel: vi.fn(async () => {}),
+    }
+    const opened: { aborted: boolean }[] = []
+    const workbenchEvents = {
+      openEventStream: vi.fn(async (_input: unknown, options?: { signal?: AbortSignal }) => {
+        const entry = { aborted: false }
+        opened.push(entry)
+        let controller!: ReadableStreamDefaultController<Uint8Array>
+        const body = new ReadableStream<Uint8Array>({ start(value) { controller = value } })
+        options?.signal?.addEventListener('abort', () => {
+          entry.aborted = true
+          try { controller.error(Object.assign(new Error('aborted'), { name: 'AbortError' })) } catch { /* already closed */ }
+        })
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }),
+    }
+    const box = harness(gateway, {}, undefined, { workbenchEvents })
+    const running = ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a',
+      delegation: mirror({ job_id: 'job-1', status: 'running' }) }] })
+    box.repo.tickets.save(running)
+    box.a2a.deliver(running)
+    await vi.waitFor(() => { expect(workbenchEvents.openEventStream).toHaveBeenCalledTimes(1) })
+    expect(opened[0]!.aborted).toBe(false)
+    // The ending transaction ends the Assignment; `afterCommit` then runs against that committed state, as it does at runtime.
+    const ended = ticket({ assignments: [{ id: 'a1', state: 'ended', createdAt: at, startedAt: at, endedAt: at, executor: 'a2a',
+      delegation: mirror({ job_id: 'job-1', status: 'canceled' }) }] })
+    box.repo.tickets.save(ended)
+    box.a2a.stop(ended, ended.assignments[0]!, 'stopped')
+    await vi.waitFor(() => { expect(opened[0]!.aborted).toBe(true) })
+    expect(gateway.execution_cancel).toHaveBeenCalledWith({ originSessionId: 'superagent-alice', jobId: 'job-1' })
+    expect(workbenchEvents.openEventStream).toHaveBeenCalledTimes(1)
+    box.a2a.dispose()
   })
   it('continues a running job with an Input no prompt has carried yet, and cancels on stop', async () => {
     const gateway: A2AGatewayClient = {

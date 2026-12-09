@@ -707,6 +707,13 @@ export class A2AExecutor {
   private tail: Promise<void> = Promise.resolve()
   /** A reconcile pass still reading the gateway. A second call waits instead of overlapping it. */
   private passInFlight = false
+  /**
+   * A call asked for a pass while one was still reading. The question a pass answers is "read the world again", so a
+   * trigger that arrives mid-pass is not redundant: it may describe state the running pass had already read past, and
+   * dropping it would leave the Ticket stale until some unrelated event arrived. One follow-up pass covers any number of
+   * such triggers, which is why a flag is enough.
+   */
+  private passAgain = false
   /** Per-targetId cache of fixed-role status with a short TTL. Errors are never cached; cleared on `dispose()`. */
   private readonly targetRoleCache = new Map<string, { fixedRole: boolean; expiresAt: number }>()
   /** The one Workbench event stream watched while an external A2A Assignment runs, and how to stop it. */
@@ -742,13 +749,20 @@ export class A2AExecutor {
    * A retry is the exception: the Assignment that replaces the stalled one continues the same job, so canceling it here would
    * kill the work the retry asks for. A completed Ticket is the other: its remote job delivered the accepted result, and a
    * gateway that accepts and finishes at different moments must not have that result cancelled under it.
+   *
+   * The same commit closes the event stream when this was the last external Ticket: the stream exists only while an external
+   * Assignment runs, so waiting for one more Workbench event to notice that would leave a connection open for nothing.
    */
   stop(ticket: Ticket, assignment: Assignment, reason: string): void {
-    if (reason === 'retried' || reason === 'completed' || assignment.report?.state === 'ready') return
     const jobId = assignment.delegation?.job_id
-    if (!jobId) return
-    const originSessionId = this.host.originSessionId(ticket)
-    this.host.store.afterCommit(() => { void this.host.gateway.execution_cancel({ originSessionId, jobId }).catch(() => { /* The next resume observes a job that is still there. */ }) })
+    const cancel = !!jobId && reason !== 'retried' && reason !== 'completed' && assignment.report?.state !== 'ready'
+    this.host.store.afterCommit(() => {
+      if (cancel) {
+        const originSessionId = this.host.originSessionId(ticket)
+        void this.host.gateway.execution_cancel({ originSessionId, jobId }).catch(() => { /* The next resume observes a job that is still there. */ })
+      }
+      if (!this.shouldWatch()) this.stopWatching()
+    })
   }
   install(): void {}
   /**
@@ -773,19 +787,29 @@ export class A2AExecutor {
    * Read every running A2A assignment once, on demand: startup reconciliation, a launch, an operator's refresh and — the
    * reason an external Ticket never stalls — a Workbench Server-Sent Event all call this.
    * Nothing arms a timer, so `:3082` never holds a five-second poll open against the gateway. A pass skips itself when the
-   * host is paused or closing, or when the previous one has not finished.
+   * host is paused or closing. A call that arrives while a pass is still reading is not dropped: it sets {@link passAgain},
+   * and one more pass runs as soon as the reading one settles, so an event that arrived mid-pass is still honored.
    */
   pollOnce(): Promise<void> {
-    if (this.passInFlight || this.host.paused() || this.host.closing()) {
-      // A paused or closing host reads nothing, so nothing is left to watch either.
-      if (this.host.paused() || this.host.closing()) this.stopWatching()
+    if (this.host.paused() || this.host.closing()) {
+      // A paused or closing host reads nothing, so nothing is left to watch either — and nothing is owed a later pass.
+      this.passAgain = false
+      this.stopWatching()
+      return Promise.resolve()
+    }
+    if (this.passInFlight) {
+      this.passAgain = true
       return Promise.resolve()
     }
     this.passInFlight = true
     const work = this.pollRunning().then(() => {}, () => {}).finally(() => {
       this.passInFlight = false
+      if (this.passAgain && !this.host.paused() && !this.host.closing() && !this.disposed) {
+        // A trigger arrived while this pass was reading, so it runs again instead of being dropped.
+        this.passAgain = false
+        void this.pollOnce()
+      } else if (this.shouldWatch()) this.ensureWatching()
       // Nothing is running any more: the stream has nothing left to watch, so it is closed rather than left open.
-      if (this.activeCount() > 0) this.ensureWatching()
       else this.stopWatching()
     })
     this.track(work)

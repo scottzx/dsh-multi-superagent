@@ -20,8 +20,9 @@ import type { ProcessQuestionItem, ProcessQuestionOption, ProcessRequestKind } f
 export const WORKBENCH_DEFAULT_URL = 'http://127.0.0.1:36814'
 /**
  * How long one Workbench call may take before it is abandoned. A route runs inside a page request, so a gateway that accepts
- * the connection and then never answers must not hold that request (and the panel) open indefinitely. For the event stream
- * this bounds only the opening handshake: once the headers arrive the stream lives as long as its owner.
+ * the connection and then never answers must not hold that request (and the panel) open indefinitely. A REST call is only
+ * answered once its body has been read, so its ceiling spans the whole exchange, body included. For the event stream it
+ * bounds only the opening handshake: once the headers arrive the stream lives as long as its owner.
  */
 export const WORKBENCH_CALL_TIMEOUT_MS = 10_000
 /** The file 1ACP writes its gateway credentials to; `0600`, so only this account can read it. */
@@ -214,7 +215,7 @@ export interface WorkbenchClientOptions {
   token?: string
   /** The `X-Workbench-Page-Relay` secret, overriding the environment and the config file. */
   pageRelaySecret?: string
-  /** Per-call ceiling in milliseconds, applied to every REST call and to the stream's opening handshake. */
+  /** Per-call ceiling in milliseconds: the whole of a REST exchange (body included), and only the handshake of the stream. */
   timeoutMs?: number
 }
 
@@ -530,32 +531,42 @@ export class WorkbenchClient {
   /** Whether the page-relay secret is configured. The secret itself is never exposed. */
   get hasPageRelaySecret(): boolean { return this.#pageRelaySecret !== undefined }
   /**
-   * One transport call, under the caller's signal and this client's per-call timeout.
+   * One transport call, under the caller's signal and this client's per-call timeout, with `read` resolving the part of the
+   * answer the caller actually needs.
    *
-   * The timeout bounds the *handshake*: it is cleared as soon as the response headers arrive, so a long-lived event stream
-   * is never cut off. A caller's own abort is rethrown as itself; anything else (a connection failure, or this client's own
+   * The timer stays armed until `read` settles, so a REST call is bounded through its body: a gateway that sends `200` and
+   * then stalls mid-body is as unusable as one that never answers, and must not pin a page request open. `openEventStream`
+   * is the one deliberate exception, and it asks for no body at all (`read` hands the response straight back): its handshake
+   * is on the clock, while the long-lived stream that follows is never cut off by `timeoutMs`.
+   *
+   * A caller's own abort is rethrown as itself; anything else (a connection failure, a stalled body, or this client's own
    * timeout) means the Workbench could not be reached, which routes turn into a usable, empty payload.
    */
-  private async send(url: string, init: RequestInit, options: WorkbenchCallOptions = {}): Promise<Response> {
+  private async send<T>(url: string, init: RequestInit, read: (response: Response) => Promise<T>,
+    options: WorkbenchCallOptions = {}): Promise<{ response: Response; body: T }> {
     const deadline = new AbortController()
     const timer = setTimeout(() => { deadline.abort(new Error(`The A2A Workbench did not answer within ${this.timeoutMs}ms`)) },
       this.timeoutMs)
     // Nothing awaits this timer between calls, so it must not keep the process alive on its own.
     ;(timer as unknown as { unref?: () => void }).unref?.()
     try {
-      return await this.fetchImpl(url, {
+      const response = await this.fetchImpl(url, {
         ...init,
         signal: options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal,
       })
+      const body = await read(response)
+      // `jsonBody` swallows a rejected read (an unreadable or aborted body), so the deadline is what reports a body that
+      // never arrived. Without this check a stalled body would look like an empty, successful answer.
+      if (deadline.signal.aborted && !options.signal?.aborted) throw new WorkbenchUnavailableError(deadline.signal.reason)
+      return { response, body }
     } catch (error) {
       if (options.signal?.aborted) throw error
-      throw new WorkbenchUnavailableError(error)
+      throw error instanceof WorkbenchUnavailableError ? error : new WorkbenchUnavailableError(error)
     } finally { clearTimeout(timer) }
   }
-  /** One `GET` call, with a transport failure separated from an HTTP one. */
+  /** One `GET` call, with a transport failure separated from an HTTP one. The body is read under the same deadline. */
   private async get(path: string, options: WorkbenchCallOptions = {}): Promise<{ response: Response; body: unknown }> {
-    const response = await this.send(`${this.baseUrl}${path}`, { method: 'GET', headers: { accept: 'application/json' } }, options)
-    return { response, body: await jsonBody(response) }
+    return this.send(`${this.baseUrl}${path}`, { method: 'GET', headers: { accept: 'application/json' } }, jsonBody, options)
   }
   /** Every task the Workbench lists for an origin Session (or every task when none is named). */
   async listTasks(input: { originSessionId?: string; filter?: WorkbenchTaskFilter; limit?: number; offset?: number } = {},
@@ -634,7 +645,8 @@ export class WorkbenchClient {
     if (this.#token) headers.authorization = `Bearer ${this.#token}`
     if (this.#pageRelaySecret) headers['x-workbench-page-relay'] = this.#pageRelaySecret
     const outcome: WorkbenchAnswerOutcome = input.outcome === 'canceled' ? 'cancelled' : input.outcome
-    const response = await this.send(url, {
+    // The relay is a REST call: the answer is only known once its body is read, so the deadline covers both.
+    const { response, body } = await this.send(url, {
       method: 'POST', headers,
       body: JSON.stringify({
         clientRequestId: input.clientRequestId ?? `sa-answer-${randomUUID()}`,
@@ -645,8 +657,7 @@ export class WorkbenchClient {
         decidedBy: { kind: 'person' },
         ...input.expectedAttemptId ? { expectedAttemptId: input.expectedAttemptId } : {},
       }),
-    }, options)
-    const body = await jsonBody(response)
+    }, jsonBody, options)
     if (alreadyDecided(response.status, body)) return { ok: true, requestId: input.requestId, alreadyDecided: true }
     if (!response.ok) {
       throw new WorkbenchHttpError(errorOf(body) ?? `The A2A Workbench refused the answer (${response.status})`,
@@ -660,12 +671,11 @@ export class WorkbenchClient {
    */
   async sessionBind(input: WorkbenchSessionBindRequest, options: WorkbenchCallOptions = {}): Promise<void> {
     if (this.boundSessions.has(input.sessionId)) return
-    const response = await this.send(`${this.baseUrl}/invoke`, {
+    const { response, body } = await this.send(`${this.baseUrl}/invoke`, {
       method: 'POST', headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ method: 'session_bind', params: {
         originSessionId: input.originSessionId, host: input.host, sessionId: input.sessionId } }),
-    }, options)
-    const body = await jsonBody(response)
+    }, jsonBody, options)
     if (!response.ok || (record(body) && typeof record(body)!.error === 'string' && record(body)!.error)) {
       throw new WorkbenchHttpError(errorOf(body) ?? `The A2A Workbench refused session_bind (${response.status})`, response.status, errorOf(body))
     }
@@ -690,8 +700,11 @@ export class WorkbenchClient {
     const suffix = query.toString()
     const headers: Record<string, string> = { accept: 'text/event-stream' }
     if (input.lastEventId?.trim()) headers['last-event-id'] = input.lastEventId.trim()
-    // Only the handshake is on a clock (`send` clears its timer once the headers are in): the stream that follows outlives it.
-    return this.send(`${this.baseUrl}/workbench/events${suffix ? `?${suffix}` : ''}`, { method: 'GET', headers }, options)
+    // Only the handshake is on a clock: `send` is asked for no body here, so its timer is cleared the moment the headers
+    // are in and the stream that follows outlives it.
+    const { response } = await this.send(`${this.baseUrl}/workbench/events${suffix ? `?${suffix}` : ''}`,
+      { method: 'GET', headers }, async answer => answer, options)
+    return response
   }
 }
 
