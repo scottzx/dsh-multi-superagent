@@ -30,13 +30,21 @@ const REFRESH_DEBOUNCE_MS = 200
 const LIVE_EVENTS = ['task_updated', 'process_request', 'process_request_resolved', 'resync_required'] as const
 
 /**
- * The same-origin SSE URL for one Session's Workbench stream. The proxy accepts a single `originSessionId`, so callers
- * pass one; `includeSnapshot=1` asks the Workbench for the current state as the first event, which is what makes the very
- * first paint authoritative instead of waiting for the next change.
+ * The same-origin SSE URL for the Workbench streams of a set of origin Sessions.
+ *
+ * One Session is asked for as `originSessionId`, which the proxy relays upstream untouched. A group chat names every member
+ * as `originSessionIds`: the proxy then holds one unfiltered upstream stream and filters its frames, so the browser still
+ * opens exactly one connection no matter how many bots are in the group. `includeSnapshot=1` asks the Workbench for the
+ * current state as the first event, which is what makes the very first paint authoritative instead of waiting for a change.
  */
-export function eventStreamUrl(originSessionId: string, includeSnapshot = true): string {
-  const query = new URLSearchParams({ originSessionId, includeSnapshot: includeSnapshot ? '1' : '0' })
-  return `/orchestrator/api/a2a/events?${query.toString()}`
+export function eventStreamUrl(originSessionIds: readonly string[], includeSnapshot = true): string {
+  const ids = originSessionIds.map(id => id.trim()).filter(Boolean)
+  // Each id is encoded, the comma between them is not: it is the separator the route parses, and a literal one keeps the
+  // stream URL readable in a log or a devtools entry.
+  const named = ids.length > 1
+    ? `originSessionIds=${ids.map(encodeURIComponent).join(',')}`
+    : `originSessionId=${encodeURIComponent(ids[0] ?? '')}`
+  return `/orchestrator/api/a2a/events?${named}&includeSnapshot=${includeSnapshot ? '1' : '0'}`
 }
 
 /** The reason an unreachable answer names, so the panel can say why its list is empty. */
@@ -125,11 +133,12 @@ export function useA2ALive(input: { originSessionIds: readonly string[]; enabled
     // A person-driven reload (after answering, say) is not a storm: it cancels a pending debounce and reads at once.
     refresh.current = () => { clearTimeout(timer); timer = undefined; void once() }
     void once()
-    // The stream follows the first id only: the proxy accepts one Session, while the queries above merge every Session.
+    // One connection covers every Session in `key`: the proxy filters a single upstream stream, so a group of any size
+    // still costs one browser connection.
     if (typeof EventSource === 'function') {
-      const first = key.split(',')[0]!
+      const ids = key.split(',')
       try {
-        const source = new EventSource(eventStreamUrl(first))
+        const source = new EventSource(eventStreamUrl(ids))
         stream = source
         for (const name of LIVE_EVENTS) source.addEventListener(name, schedule)
         source.onopen = () => { if (active) setConnected(true) }

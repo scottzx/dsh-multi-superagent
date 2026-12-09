@@ -183,6 +183,8 @@ export class Runtime extends Service implements SourceHost {
       // A2A execution reads a job when something asks it to (a launch, a delivery, or startup reconciliation); no timer polls it.
       this.executor = new A2AExecutor({ get engine() { return runtime.engine }, store, effects,
         gateway: a2aGateway,
+        // The same `:36814` client the panel reads through: an external job is reconciled when this stream says it moved.
+        workbenchEvents: workbench,
         paused: () => runtime.paused(), closing: () => runtime.closing(), superagent: id => runtime.engine.superagent(id),
         originSessionId: ticket => workerParentSessionId(ticket, runtime.masterId, id => runtime.store.team.superagents.get(id)),
         relay: (ticketId, text) => sessions.relay(ticketId, text),

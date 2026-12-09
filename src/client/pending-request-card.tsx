@@ -7,7 +7,7 @@
  * names the job that asked (and, under a multi-hop delegation, the child job in `sourceJobId`), and an `already_decided`
  * answer is treated as an idempotent success and dismissed at once.
  */
-import { useState } from 'react'
+import { useId, useState } from 'react'
 import type { WorkbenchApprovalItem } from '../app/workbench-client.ts'
 import type { ProcessQuestionItem, ProcessRequestKind } from '../core/model.ts'
 import { Button, Tag, type TagTone } from './controls.tsx'
@@ -96,6 +96,11 @@ export function PendingRequestCard({ approval, workbenchBase, title, delegatorNa
   const [picks, setPicks] = useState<Record<string, string[]>>({})
   const [customs, setCustoms] = useState<Record<string, string>>({})
   const [note, setNote] = useState('')
+  // Radios group by `name`, and a page may render the same approval twice (the group dock and an inspector detail). The
+  // request id alone would merge those two cards into one group, so one card picking "Red" would silently clear the other.
+  // `useId()` is unique per mounted card, which keeps each card's answers its own; `data-request-id` still names the request.
+  // It is read with the other hooks, above the early return a dismissed card takes.
+  const instanceId = useId()
   if (dismissed) return null
 
   const questions = questionsOf(approval, t('pendingRequestQuestionFallback'))
@@ -105,7 +110,6 @@ export function PendingRequestCard({ approval, workbenchBase, title, delegatorNa
   const blocked = approval.canAnswer === false
   // A permission or plan is about a concrete call: show the tool and its input before the prompt, truncated but legible.
   const tool = approval.kind === 'permission' || approval.kind === 'plan' ? approval : undefined
-  const questionName = `${approval.sourceJobId ?? approval.jobId ?? ''}:${approval.requestId}`
   const toggle = (question: ProcessQuestionItem, value: string) => {
     // A single-select question sends one value: picking an option drops the typed text so the field shows what is sent.
     if (!question.multiSelect) setCustoms(previous => (previous[question.id] ? { ...previous, [question.id]: '' } : previous))
@@ -145,7 +149,8 @@ export function PendingRequestCard({ approval, workbenchBase, title, delegatorNa
     finally { setBusy(false) }
   }
 
-  return <article className="dt-pr-card" data-kind={approval.kind} role="group" aria-label={t(`pendingRequestKind.${approval.kind}`)}>
+  return <article className="dt-pr-card" data-kind={approval.kind} data-request-id={approval.requestId} role="group"
+    aria-label={t(`pendingRequestKind.${approval.kind}`)}>
     <header className="dt-pr-head">
       <Tag tone={KIND_TONE[approval.kind]}>{t(`pendingRequestKind.${approval.kind}`)}</Tag>
       {approval.escalation
@@ -177,8 +182,7 @@ export function PendingRequestCard({ approval, workbenchBase, title, delegatorNa
         {question.options.map(option => {
           const checked = (picks[question.id] ?? []).includes(option.label)
           return <label key={option.label} className="dt-pr-option">
-            {/* Scoped by request: two requests may reuse a question id, and both cards share one page. */}
-            <input type={question.multiSelect ? 'checkbox' : 'radio'} name={`${questionName}:${question.id}`}
+            <input type={question.multiSelect ? 'checkbox' : 'radio'} name={`${instanceId}:${question.id}`}
               checked={checked} disabled={blocked} onChange={() => toggle(question, option.label)} />
             <span>{option.label}</span>
             {option.description ? <span className="dt-hint">{option.description}</span> : null}

@@ -284,8 +284,10 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
   const updated = commitPromotion(host, request, target, childId, directory)
   if (previousSessionId && previousSessionId !== childId) releasePromotedSession(host, previousSessionId)
   await host.ensureSuperagentSession(updated)
+  // Bind after the promotion is already durable, and never wait for it: `ensure` above binds the same Session, so this is a
+  // belt-and-braces call whose failure (or slow Workbench) must not hold the promotion open. The next `ensure` retries it.
   if (host.bindSession) {
-    try { await host.bindSession(childId) } catch { /* The Session exists; a bind failure is retried by the next ensure. */ }
+    void host.bindSession(childId).catch(() => { /* retried by the next ensure */ })
   }
   return { id: updated.id, sessionId: childId, sourceSessionId, mode, ...(updated.directory ? { directory: updated.directory } : {}) }
 }

@@ -15,6 +15,8 @@ import { latestAssignment, liveTicket, runningAssignment, waitsForPerson, type A
 import type { EngineForExecutor, WorkerReport } from '../core/index.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { reportRelay } from '../app/notices.ts'
+import { SseParser } from '../app/sse.ts'
+import type { WorkbenchClient } from '../app/workbench-client.ts'
 import { mandateInstructions } from './messages.ts'
 
 /** Loopback a2a-gateway. Tests inject {@link A2AGatewayClient}. */
@@ -285,6 +287,12 @@ export interface A2AExecutorHost {
   }
   readonly effects: Pick<Effects, 'enqueue' | 'handle'>
   readonly gateway: A2AGatewayClient
+  /**
+   * The `:36814` Workbench event stream, when the host has one. An external Ticket's job is advanced on demand: the executor
+   * keeps one lightweight stream open while an A2A Assignment runs and reads the job back when the Workbench says it moved,
+   * so nothing arms a timer.
+   */
+  workbenchEvents?: Pick<WorkbenchClient, 'openEventStream'>
   paused(): boolean
   closing(): boolean
   superagent(id: string): Pick<Superagent, 'acpRoleId' | 'directory'> | undefined
@@ -665,6 +673,23 @@ function mirrorUnchanged(previous: DelegationMirror | undefined, next: Delegatio
   return true
 }
 const TARGET_CACHE_TTL_MS = 60_000
+/** First delay before re-opening a dropped Workbench event stream, and the ceiling the doubling stops at. */
+const WATCH_BACKOFF_MIN_MS = 2_000
+const WATCH_BACKOFF_MAX_MS = 30_000
+/** The Workbench events that mean "one of your jobs moved, read it again". Everything else is ignored. */
+const WATCH_EVENTS: ReadonlySet<string> = new Set(['task_updated', 'process_request', 'process_request_resolved', 'resync_required'])
+/** The job one event payload names, at its top level or under its `task` / `request` payload, or undefined. */
+export function eventJobId(data: string): string | undefined {
+  if (!data.trim()) return undefined
+  let payload: unknown
+  try { payload = JSON.parse(data) as unknown } catch { return undefined }
+  const row = isRecord(payload) ? payload : undefined
+  for (const candidate of [row, isRecord(row?.task) ? row.task : undefined, isRecord(row?.request) ? row.request : undefined]) {
+    const jobId = pickString(candidate, 'jobId', 'job_id')
+    if (jobId) return jobId
+  }
+  return undefined
+}
 
 /**
  * Runs every Ticket's Assignment on the a2a-gateway. Launch and delivery are effects; `stop` cancels after commit, except
@@ -675,7 +700,8 @@ const TARGET_CACHE_TTL_MS = 60_000
  * Step 1 removed the five-second polling loop that used to mirror remote progress into this plugin's store: a person's tasks,
  * approvals and events now come straight from the `:36814` Workbench (`workbench-client.ts`). What remains here is the thin
  * external-source path — a Feishu or GitHub `Eval` whose mandate basis is not `team` — which launches a job, delivers inputs
- * and reads a job back when startup reconciles it.
+ * and reads a job back when startup reconciles it. An external job still has to advance after it was launched, so while one
+ * runs this executor watches the Workbench event stream and reconciles on demand (`ensureWatching`); no timer is involved.
  */
 export class A2AExecutor {
   private tail: Promise<void> = Promise.resolve()
@@ -683,6 +709,13 @@ export class A2AExecutor {
   private passInFlight = false
   /** Per-targetId cache of fixed-role status with a short TTL. Errors are never cached; cleared on `dispose()`. */
   private readonly targetRoleCache = new Map<string, { fixedRole: boolean; expiresAt: number }>()
+  /** The one Workbench event stream watched while an external A2A Assignment runs, and how to stop it. */
+  private watchController?: AbortController
+  /** The pending reconnect delay, cleared the moment watching stops so no timer outlives it. */
+  private reconnectTimer?: ReturnType<typeof setTimeout>
+  private reconnectWake?: () => void
+  /** Set by `dispose()`, so a watcher that was stopping cannot re-arm itself. */
+  private disposed = false
   constructor(private readonly host: A2AExecutorHost) {
     host.effects.handle('a2a-launch', payload => this.launch(payload), { limit: () => host.paused() ? 0 : 4, retry: [5000, 300_000] })
     host.effects.handle('a2a-delivery', payload => this.deliverQueued(payload.ticketId), { limit: () => host.paused() ? 0 : 4, quiet: true })
@@ -698,8 +731,12 @@ export class A2AExecutor {
   start(ticket: Ticket, assignment: Assignment): void {
     if (!assignment.executor) this.host.engine.assignmentExecutor(ticket.id, assignment.id, 'a2a')
     this.host.effects.enqueue('a2a-launch', assignment.id, { ticketId: ticket.id, assignmentId: assignment.id })
+    this.ensureWatching()
   }
-  deliver(ticket: Ticket, _assignment?: Assignment): void { this.host.effects.enqueue('a2a-delivery', ticket.id, { ticketId: ticket.id }) }
+  deliver(ticket: Ticket, _assignment?: Assignment): void {
+    this.host.effects.enqueue('a2a-delivery', ticket.id, { ticketId: ticket.id })
+    this.ensureWatching()
+  }
   /**
    * After the ending transaction commits, cancel the remote job. A rolled-back end does not cancel it.
    * A retry is the exception: the Assignment that replaces the stalled one continues the same job, so canceling it here would
@@ -730,26 +767,134 @@ export class A2AExecutor {
         else this.host.engine.assignmentInterrupted(ticket.id, running.id)
       } else if (latest?.state === 'pending' && latest.executor === 'a2a' && !waitsForPerson(ticket)) this.start(ticket, latest)
     }
+    this.ensureWatching()
   }
   /**
-   * Read every running A2A assignment once, on demand: startup reconciliation, a launch, and an operator's refresh call this.
+   * Read every running A2A assignment once, on demand: startup reconciliation, a launch, an operator's refresh and — the
+   * reason an external Ticket never stalls — a Workbench Server-Sent Event all call this.
    * Nothing arms a timer, so `:3082` never holds a five-second poll open against the gateway. A pass skips itself when the
    * host is paused or closing, or when the previous one has not finished.
    */
   pollOnce(): Promise<void> {
-    if (this.passInFlight || this.host.paused() || this.host.closing()) return Promise.resolve()
+    if (this.passInFlight || this.host.paused() || this.host.closing()) {
+      // A paused or closing host reads nothing, so nothing is left to watch either.
+      if (this.host.paused() || this.host.closing()) this.stopWatching()
+      return Promise.resolve()
+    }
     this.passInFlight = true
-    const work = this.pollRunning().then(() => {}, () => {}).finally(() => { this.passInFlight = false })
+    const work = this.pollRunning().then(() => {}, () => {}).finally(() => {
+      this.passInFlight = false
+      // Nothing is running any more: the stream has nothing left to watch, so it is closed rather than left open.
+      if (this.activeCount() > 0) this.ensureWatching()
+      else this.stopWatching()
+    })
     this.track(work)
     return work
   }
-  async shutdown(): Promise<void> { await this.settled() }
-  dispose(): void { this.targetRoleCache.clear() }
+  async shutdown(): Promise<void> {
+    this.stopWatching()
+    await this.settled()
+  }
+  dispose(): void {
+    this.disposed = true
+    this.stopWatching()
+    this.targetRoleCache.clear()
+  }
   activeCount(): number {
     return this.host.store.tickets.open().filter(ticket => runningAssignment(ticket)?.executor === 'a2a').length
   }
   /** Resolves when resume reconciliations started so far have finished. */
   settled(): Promise<void> { return this.tail }
+  /** Whether a stream is worth watching right now: there is a running external job, and nothing is stopping us. */
+  private shouldWatch(): boolean {
+    return !!this.host.workbenchEvents && !this.disposed && !this.host.paused() && !this.host.closing() && this.activeCount() > 0
+  }
+  /** The job id of each running external A2A Assignment, which is what a Workbench event is matched against. */
+  private runningJobIds(): Set<string> {
+    const found = new Set<string>()
+    for (const ticket of this.host.store.tickets.open()) {
+      const running = runningAssignment(ticket)
+      const jobId = running?.executor === 'a2a' ? running.delegation?.job_id : undefined
+      if (jobId) found.add(jobId)
+    }
+    return found
+  }
+  /**
+   * Make sure exactly one Workbench event stream is watched while an external A2A Assignment runs.
+   *
+   * This replaces the five-second polling loop Step 1 deleted. The stream is the trigger, not the source of truth: an event
+   * only means "read your jobs again" through `pollOnce`, which is the same pass a launch and a startup run.
+   */
+  private ensureWatching(): void {
+    if (this.watchController || !this.shouldWatch()) return
+    const controller = new AbortController()
+    this.watchController = controller
+    void this.watch(controller).catch(() => { /* a dropped stream is expected; the loop reconnects or stops */ })
+      .finally(() => { if (this.watchController === controller) this.watchController = undefined })
+  }
+  /** Stop watching and drop any pending reconnect delay, so no timer outlives the watcher that armed it. */
+  private stopWatching(): void {
+    const controller = this.watchController
+    this.watchController = undefined
+    const wake = this.reconnectWake
+    this.reconnectWake = undefined
+    if (this.reconnectTimer) { clearTimeout(this.reconnectTimer); this.reconnectTimer = undefined }
+    wake?.()
+    controller?.abort()
+  }
+  /** Keep one stream open while work runs, re-opening it with bounded backoff when the Workbench drops it. */
+  private async watch(controller: AbortController): Promise<void> {
+    let delay = WATCH_BACKOFF_MIN_MS
+    while (!controller.signal.aborted && this.shouldWatch()) {
+      try {
+        const upstream = await this.host.workbenchEvents!.openEventStream({ includeSnapshot: false }, { signal: controller.signal })
+        if (!upstream.ok || !upstream.body) throw new Error(`The A2A Workbench event stream failed (${upstream.status})`)
+        if (await this.readStream(upstream.body, controller.signal)) delay = WATCH_BACKOFF_MIN_MS
+      } catch { /* a stream that ended or failed is re-opened below, unless the watcher was stopped */ }
+      if (controller.signal.aborted || !this.shouldWatch()) return
+      await this.sleep(delay)
+      delay = Math.min(delay * 2, WATCH_BACKOFF_MAX_MS)
+    }
+  }
+  /** Read one stream to its end, reconciling on every event that names a job this executor runs. */
+  private async readStream(body: ReadableStream<Uint8Array>, signal: AbortSignal): Promise<boolean> {
+    const parser = new SseParser()
+    const reader = body.getReader()
+    let sawFrame = false
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        for (const frame of parser.push(value)) { sawFrame = true; this.onEvent(frame.event, frame.data) }
+        if (signal.aborted) break
+      }
+      if (!signal.aborted) for (const frame of parser.flush()) { sawFrame = true; this.onEvent(frame.event, frame.data) }
+      return sawFrame
+    } finally { reader.releaseLock() }
+  }
+  /**
+   * Act on one Workbench event. `resync_required`, and an event that names no job, mean the stream lost its place and the
+   * whole set of running jobs is read again; an event that names a job only triggers a pass when this executor runs it.
+   */
+  private onEvent(name: string | undefined, data: string): void {
+    if (!name || !WATCH_EVENTS.has(name)) return
+    if (name === 'resync_required') { void this.pollOnce(); return }
+    const jobId = eventJobId(data)
+    if (!jobId || this.runningJobIds().has(jobId)) void this.pollOnce()
+  }
+  /** A reconnect delay whose timer is `unref`'d, so a pending retry never keeps the process alive by itself. */
+  private sleep(ms: number): Promise<void> {
+    return new Promise<void>(resolve => {
+      if (this.watchController?.signal.aborted) { resolve(); return }
+      this.reconnectWake = () => { resolve() }
+      this.reconnectTimer = setTimeout(() => {
+        this.reconnectTimer = undefined
+        this.reconnectWake = undefined
+        resolve()
+      }, ms)
+      ;(this.reconnectTimer as unknown as { unref?: () => void }).unref?.()
+    })
+  }
   /** Running A2A assignments only. A job that is pending, local, or already ended is left for `resume` and delivery. */
   private async pollRunning(): Promise<void> {
     const tickets = this.host.store.tickets.open().slice().sort((left, right) => left.createdAt.localeCompare(right.createdAt))
@@ -931,6 +1076,8 @@ export class A2AExecutor {
     if (current && fresh && fresh.state !== 'running' && fresh.state !== 'ended') {
       this.host.engine.assignmentStarted(ticket.id, assignment.id, { executor: 'a2a', delegation: mirror })
     }
+    // A launch that produced a running external job is exactly what the Workbench stream is there to watch.
+    this.ensureWatching()
     this.apply(ticket.id, assignment.id, run.snapshot, previous)
   }
   /**

@@ -6,8 +6,10 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { Readable } from 'node:stream'
 import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
-import { WORKBENCH_TASK_FILTERS, WorkbenchHttpError, WorkbenchUnavailableError, type WorkbenchApprovalItem,
-  type WorkbenchClient, type WorkbenchTaskFilter, type WorkbenchTaskSummary } from './workbench-client.ts'
+import { WORKBENCH_TASK_FILTERS, WorkbenchHttpError, WorkbenchUnavailableError, workbenchOrigin, type WorkbenchApprovalItem,
+  type WorkbenchClient, type WorkbenchRequestKind, type WorkbenchTaskDetail, type WorkbenchTaskFilter,
+  type WorkbenchTaskSummary } from './workbench-client.ts'
+import { SseParser, frameBelongsTo } from './sse.ts'
 import { sourceSkills } from './context.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
@@ -53,7 +55,7 @@ export interface HttpHost {
   readonly engine: EngineForPeople & EngineForTeamPanel
   /** A superagent's own files: its directory, its AGENTS.md and the skills it can read. */
   readonly profiles: Profiles
-  readonly executor: Pick<A2AExecutor, 'activeCount' | 'pollOnce'>
+  readonly executor: Pick<A2AExecutor, 'activeCount'>
   readonly health: Record<string, Health>
   /**
    * Direct client for 1ACP's `:36814` Workbench. The `a2a/*` routes read tasks and approvals straight from it and relay a
@@ -159,19 +161,17 @@ function setupView(runtime: HttpHost) {
     accounts: resolved?.github ? { repository: resolved.repository, agent: resolved.github.login, feishu: resolved.feishu ? { appId: resolved.feishu.appId, brand: resolved.feishu.brand, botId: resolved.feishu.botId, name: resolved.feishu.name } : null } : null,
   }
 }
-/** Base URL of the configured A2A gateway, used only to render read-only Workbench links in the panel. */
-const a2aWorkbenchBase = () => process.env.DSH_A2A_GATEWAY_URL?.trim().replace(/\/+$/, '') || undefined
 /** Build the `/orchestrator/api/state` response consumed by the management panel and `scripts/dsh-superagent status` (`docs/006-deployment.md`). */
 export function stateView(runtime: HttpHost) {
   const settings = runtime.store.settings()
-  const workbench = a2aWorkbenchBase()
+  const workbench = workbenchOrigin()
   return { setup: setupView(runtime), load: { ...executorLoad(runtime.store, runtime.executor.activeCount()),
     maxWorkers: settings.executor.maxWorkers },
     masterId: runtime.masterId, paused: settings.paused, health: runtime.health, a2aWorkbenchUrl: workbench,
     superagents: superagentList(runtime.store, workbench).superagents }
 }
 const views = (runtime: HttpHost): ViewHost => ({ store: runtime.store, sources: runtime.sources, links: runtime.links(),
-  a2aWorkbenchUrl: a2aWorkbenchBase() })
+  a2aWorkbenchUrl: workbenchOrigin() })
 const setupState = (runtime: HttpHost): SetupState => ({ deployment: runtime.configured() ? runtime.deployment : undefined,
   problem: runtime.setupProblem, feishuProblem: runtime.feishuProblem })
 export type StateView = ReturnType<typeof stateView>
@@ -259,6 +259,37 @@ function workbenchProblem(error: unknown): string | undefined {
   if (error instanceof WorkbenchUnavailableError) return error.message
   if (error instanceof WorkbenchHttpError) return error.message
   return undefined
+}
+/** The parsed, bounded body of an answer; the type the zod schema narrows it to. */
+type A2AAnswerBody = z.infer<typeof A2AAnswerRequest>
+/**
+ * Refuse an outcome the request's kind cannot take. `kind` is the authoritative one when the Workbench named it; a request
+ * whose kind is unknown may only be cancelled, because every other outcome means something for a specific kind.
+ */
+function checkOutcome(kind: WorkbenchRequestKind | undefined, request: A2AAnswerBody): void {
+  const allowed = kind ? ANSWER_OUTCOMES[kind] : CANCEL_ONLY
+  if (!allowed.includes(request.outcome)) {
+    throw new RouteError(400, kind
+      ? `A ${kind} request does not accept the outcome '${request.outcome}'`
+      : `A request of unknown kind may only be cancelled, not '${request.outcome}'`)
+  }
+  if (kind === 'question' && request.outcome === 'accepted' && !Object.keys(request.answers ?? {}).length) {
+    throw new RouteError(400, 'An accepted question needs at least one answer')
+  }
+}
+/**
+ * The kind the Workbench itself reports for one open request, or `undefined` when it cannot say: an unreachable Workbench,
+ * a job it does not know, or a task that no longer carries this request (already answered, so the relay may proceed).
+ */
+async function liveRequestKind(runtime: HttpHost, sourceJobId: string, requestId: string): Promise<WorkbenchRequestKind | undefined> {
+  let task: WorkbenchTaskDetail
+  try { task = await runtime.workbench.getTask(sourceJobId, { signal: runtime.lifetime }) }
+  catch (error) {
+    if (error instanceof WorkbenchHttpError || error instanceof WorkbenchUnavailableError) return undefined
+    throw error
+  }
+  const pending = task.pendingProcessRequest
+  return pending?.requestId === requestId ? pending.kind : undefined
 }
 /** Merge per-Session task pages into one list, newest first, without duplicate jobs. */
 function mergeTasks(pages: { tasks: WorkbenchTaskSummary[]; total: number }[]): { tasks: WorkbenchTaskSummary[]; total: number } {
@@ -378,21 +409,25 @@ function routes(runtime: HttpHost): Routes {
       }
     },
     /**
-     * The trusted same-origin page relay for one A2A process request. It narrows the outcome to the request's kind (a
-     * request whose kind the page did not name may only be cancelled) and posts the answer to the Workbench answers route as
-     * `decidedBy: { kind: 'person' }`. The relay secrets stay on this side: they never reach the browser.
+     * The trusted same-origin page relay for one A2A process request. It narrows the outcome to the request's kind and posts
+     * the answer to the Workbench answers route as `decidedBy: { kind: 'person' }`. The relay secrets stay on this side: they
+     * never reach the browser.
+     *
+     * The kind the page states is checked against the Workbench's own live task before anything is forwarded: a page that
+     * calls a question a permission must not get the Workbench to settle it as one. A live task that no longer carries this
+     * request (already answered elsewhere) is not an error — the answer is still relayed so the Workbench can return its
+     * canonical `already_decided`.
      */
     'POST a2a/tasks/:sourceJobId/requests/:requestId/answer': async ({ params, body }) => {
       const request = A2AAnswerRequest.parse(await body())
-      const allowed = request.kind ? ANSWER_OUTCOMES[request.kind] : CANCEL_ONLY
-      if (!allowed.includes(request.outcome)) {
-        throw new RouteError(400, request.kind
-          ? `A ${request.kind} request does not accept the outcome '${request.outcome}'`
-          : `A request of unknown kind may only be cancelled, not '${request.outcome}'`)
+      // The page's own claim is validated first, so a malformed request is refused without touching the Workbench.
+      if (request.kind) checkOutcome(request.kind, request)
+      const liveKind = await liveRequestKind(runtime, params.sourceJobId, params.requestId)
+      if (request.kind && liveKind && liveKind !== request.kind) {
+        throw new RouteError(400, `The Workbench reports a ${liveKind} request for ${params.requestId}, not a ${request.kind} one`)
       }
-      if (request.kind === 'question' && request.outcome === 'accepted' && !Object.keys(request.answers ?? {}).length) {
-        throw new RouteError(400, 'An accepted question needs at least one answer')
-      }
+      // A page that named no kind is held to the live one when the Workbench names it, and to a cancel alone when it does not.
+      if (!request.kind) checkOutcome(liveKind, request)
       try {
         return await runtime.workbench.answerProcessRequest({
           sourceJobId: params.sourceJobId,
@@ -411,7 +446,7 @@ function routes(runtime: HttpHost): Routes {
     },
     'GET teams': () => teamList(store),
     'GET teams/:id': ({ params }) => {
-      const detail = teamDetail(store, params.id, a2aWorkbenchBase())
+      const detail = teamDetail(store, params.id, workbenchOrigin())
       if (!detail) throw new RouteError(404, 'Team not found')
       return detail
     },
@@ -509,7 +544,7 @@ function routes(runtime: HttpHost): Routes {
         createdAt: '' })
       return { team_id: team.id }
     },
-    'GET superagents': () => superagentList(store, a2aWorkbenchBase()),
+    'GET superagents': () => superagentList(store, workbenchOrigin()),
     'GET superagents/:id/messages': async ({ params, query }) => {
       const superagent = store.team.superagents.get(params.id)
       if (!superagent) throw new RouteError(404, 'Superagent not found')
@@ -667,16 +702,42 @@ function match(table: Routes, method: string, segments: string[]) {
  * The query keys the SSE proxy forwards. Anything else is refused, so the route cannot be used to smuggle a Workbench call
  * this deployment's tokens should not make.
  */
-const EVENT_QUERY_KEYS = new Set(['originSessionId', 'jobId', 'afterEventId', 'includeSnapshot'])
+const EVENT_QUERY_KEYS = new Set(['originSessionId', 'originSessionIds', 'jobId', 'afterEventId', 'includeSnapshot'])
+/**
+ * The shutdown aborter every open SSE proxy registers with: one listener per plugin lifetime instead of one per stream.
+ *
+ * A page legitimately holds several streams open (a tab per group), and Node warns once an emitter carries more than ten
+ * listeners, so each stream's abort callback lives in this set and a single listener walks it. Registering returns the
+ * function that removes the callback, which the stream calls when it ends on its own.
+ */
+class LifetimeAborters {
+  private readonly active = new Set<() => void>()
+  private watched?: AbortSignal
+  add(lifetime: AbortSignal, run: () => void): () => void {
+    if (lifetime.aborted) { run(); return () => {} }
+    if (this.watched !== lifetime) {
+      this.watched = lifetime
+      lifetime.addEventListener('abort', () => { for (const item of [...this.active]) item() }, { once: true })
+    }
+    this.active.add(run)
+    return () => { this.active.delete(run) }
+  }
+}
 /**
  * Proxy `GET /orchestrator/api/a2a/events` to the Workbench event stream.
  *
  * A browser `EventSource` is a GET that cannot set a custom header, so this route is fenced on the loopback/tailnet
  * `Host` and `Origin` alone (`samePageOrigin`) instead of requiring `x-orchestrator-request`. The upstream body is streamed
- * verbatim with the headers a proxy must not let anything buffer, and the upstream request is aborted both when the page
- * closes the connection and when the plugin shuts down (`runtime.lifetime`).
+ * with the headers a proxy must not let anything buffer, and the upstream request is aborted both when the page closes the
+ * connection and when the plugin shuts down (`runtime.lifetime`).
+ *
+ * One Session is relayed upstream as `originSessionId`, byte for byte. A group chat names several Sessions
+ * (`originSessionIds`), and then the browser keeps **one** connection while the proxy holds **one** unfiltered upstream
+ * stream and forwards only the frames that name one of them: one connection per direction instead of one per member, which
+ * is what keeps a browser's six HTTP/1.1 connections from starving the panel.
  */
-async function a2aEvents(runtime: HttpHost, req: IncomingMessage, res: ServerResponse, url: URL, port: number): Promise<void> {
+async function a2aEvents(runtime: HttpHost, req: IncomingMessage, res: ServerResponse, url: URL, port: number,
+  aborters: LifetimeAborters): Promise<void> {
   if (req.method !== 'GET') { json(res, 405, { error: 'The A2A event stream is a GET' }); return }
   if (!samePageOrigin(req, port)) { json(res, 403, { error: 'Same-origin event request required' }); return }
   for (const key of url.searchParams.keys()) {
@@ -688,24 +749,43 @@ async function a2aEvents(runtime: HttpHost, req: IncomingMessage, res: ServerRes
   if (includeSnapshot !== null && includeSnapshot !== '0' && includeSnapshot !== '1') {
     json(res, 400, { error: 'includeSnapshot must be 0 or 1' }); return
   }
-  // One cleanup for both ends: the page closing and the plugin shutting down cancel the same upstream request, and the
-  // shutdown listener is removed with it rather than when this function returns — the stream outlives the return.
+  // The same parser the task and approval routes use, so `originSessionId` and `originSessionIds` mean the same thing here.
+  const ids = originSessionIds({ originSessionId: url.searchParams.get('originSessionId') ?? '',
+    originSessionIds: url.searchParams.get('originSessionIds') ?? '' })
+  const filter = ids.length > 1 ? new Set(ids) : undefined
+  // One cleanup for both ends: the page closing and the plugin shutting down cancel the same upstream request. It runs once,
+  // and it removes this stream's shutdown callback, so a finished stream leaves nothing behind on the plugin lifetime.
   const upstreamAbort = new AbortController()
+  let finished = false
+  let unregister: () => void = () => {}
   const cleanup = () => {
+    if (finished) return
+    finished = true
     upstreamAbort.abort()
-    runtime.lifetime.removeEventListener('abort', cleanup)
+    res.removeListener('close', onClose)
+    unregister()
   }
-  res.on('close', cleanup)
-  runtime.lifetime.addEventListener('abort', cleanup, { once: true })
+  const onClose = () => { cleanup() }
+  unregister = aborters.add(runtime.lifetime, () => {
+    upstreamAbort.abort()
+    if (!res.destroyed && !res.writableEnded) res.end()
+    cleanup()
+  })
+  if (finished) return
+  res.on('close', onClose)
   try {
     const upstream = await runtime.workbench.openEventStream({
-      ...url.searchParams.get('originSessionId') ? { originSessionId: url.searchParams.get('originSessionId')! } : {},
+      ...!filter && ids[0] ? { originSessionId: ids[0] } : {},
       ...url.searchParams.get('jobId') ? { jobId: url.searchParams.get('jobId')! } : {},
       ...afterEventId !== null ? { afterEventId: Number(afterEventId) } : {},
       ...includeSnapshot !== null ? { includeSnapshot: includeSnapshot === '1' } : {},
       ...typeof req.headers['last-event-id'] === 'string' ? { lastEventId: req.headers['last-event-id'] } : {},
     }, { signal: upstreamAbort.signal })
     if (!upstream.ok || !upstream.body) {
+      // The refused body is never read: cancel it so the connection is not left open behind the answer.
+      await upstream.body?.cancel().catch(() => {})
+      cleanup()
+      if (res.destroyed || res.writableEnded) return
       json(res, upstream.status === 404 ? 404 : 502, { error: `The A2A Workbench event stream failed (${upstream.status})` })
       return
     }
@@ -718,11 +798,25 @@ async function a2aEvents(runtime: HttpHost, req: IncomingMessage, res: ServerRes
     })
     if (typeof res.flushHeaders === 'function') res.flushHeaders()
     const body = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0])
-    body.on('error', cleanup)
-    body.pipe(res)
+    body.on('error', () => { cleanup(); if (!res.destroyed && !res.writableEnded) res.end() })
     res.on('close', () => body.destroy())
+    if (!filter) { body.pipe(res); return }
+    // Several Sessions: relay each frame whose payload names one of them, and every frame that names none at all (a
+    // snapshot, a resync, a heartbeat comment), so the page can never be left stale by a filtered control frame.
+    const parser = new SseParser()
+    const write = (frames: ReturnType<SseParser['push']>) => {
+      for (const frame of frames) {
+        if (finished || res.destroyed || res.writableEnded || !frameBelongsTo(frame, filter)) continue
+        res.write(frame.raw)
+      }
+    }
+    body.on('data', (chunk: Buffer) => { write(parser.push(chunk)) })
+    body.on('end', () => { write(parser.flush()); if (!res.destroyed && !res.writableEnded) res.end() })
   } catch (error) {
     cleanup()
+    // A page that went away mid-handshake, or an upstream abort this proxy itself caused, is not a failure to report.
+    if (res.destroyed || res.writableEnded) return
+    if (error instanceof Error && error.name === 'AbortError') return
     if (res.headersSent) { res.end(); return }
     json(res, 502, { error: workbenchProblem(error) ?? (error instanceof Error ? error.message : String(error)) })
   }
@@ -730,6 +824,7 @@ async function a2aEvents(runtime: HttpHost, req: IncomingMessage, res: ServerRes
 export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
   const table = routes(runtime)
+  const aborters = new LifetimeAborters()
   const disposers = [
     ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler: async (req, res) => {
       const url = new URL(req.url ?? '/', 'http://localhost')
@@ -745,7 +840,7 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
       // before the JSON API handler so it never waits for `readBody`.
       if (url.pathname === '/orchestrator/api/a2a/events') {
         await runtime.ready.catch(() => {})
-        await a2aEvents(runtime, req, res, url, ctx.webServer.port)
+        await a2aEvents(runtime, req, res, url, ctx.webServer.port, aborters)
         return
       }
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }

@@ -12,6 +12,7 @@ import { en, zh } from '../src/client/locales.ts'
 import { PendingRequestCard } from '../src/client/pending-request-card.tsx'
 import { PanelProvider } from '../src/client/provider.tsx'
 import { ConversationRightSidebar, type ConversationSidebarMode } from '../src/client/right-sidebar.tsx'
+import { TicketPage } from '../src/client/ticket.tsx'
 import { settle, text, translator, type, usePanel } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
@@ -176,6 +177,28 @@ for (const [locale, dictionary] of DICTIONARIES) {
       expect(resolved).toBe(2)
     })
 
+    it('keeps two cards for the same approval in separate radio groups', async () => {
+      // The same request can be on screen twice (the group dock and an inspector detail). One shared `name` would make
+      // answering the second card silently clear the first, so each card scopes its radio group per instance.
+      const { host } = await render(<>
+        <PendingRequestCard approval={ask({ requestId: 'prc-dup' })} />
+        <PendingRequestCard approval={ask({ requestId: 'prc-dup' })} />
+      </>, dictionary)
+      const cards = [...host.querySelectorAll<HTMLElement>('.dt-pr-card')]
+      expect(cards).toHaveLength(2)
+      const nameOf = (card: HTMLElement) => card.querySelector<HTMLInputElement>('input[type="radio"]')!.name
+      expect(nameOf(cards[0]!)).not.toBe(nameOf(cards[1]!))
+      // The request id still identifies both cards for anything that needs to name the request.
+      expect(cards.map(card => card.getAttribute('data-request-id'))).toEqual(['prc-dup', 'prc-dup'])
+      // Picking in one card leaves the other's pick standing.
+      await choose('Red', cards[0]!)
+      await choose('Blue', cards[1]!)
+      expect(cards[0]!.querySelector<HTMLInputElement>('input[type="radio"]:checked')?.closest('label')?.textContent)
+        .toContain('Red')
+      expect(cards[1]!.querySelector<HTMLInputElement>('input[type="radio"]:checked')?.closest('label')?.textContent)
+        .toContain('Blue')
+    })
+
     it('disables every action when the Workbench says a person may not answer', async () => {
       const { host } = await render(<PendingRequestCard approval={{ requestId: 'perm-2', jobId: 'job-2',
         kind: 'permission', canAnswer: false, toolTitle: 'Bash', question: 'Run this command?' }} />, dictionary)
@@ -288,6 +311,26 @@ for (const [locale, dictionary] of DICTIONARIES) {
       expect(shownText(withSteps)).toContain('docs/')
     })
 
+    it('renders no suggested next steps without both a completed execution and a passing receipt', async () => {
+      const steps = [{ taskId: 'follow-up-x', when: 'later' }]
+      server.a2aTaskDetails = {
+        // Failed work whose receipt passed must not offer a follow-up.
+        'job-1': { ...gatedDetail(), executionStatus: 'failed', suggestedNextSteps: steps },
+        // A completed run whose receipt failed must not offer one either.
+        'job-2': { ...detailWithSteps(), executionStatus: 'completed',
+          atomicTaskReceipt: { schemaVersion: 1, atomicTaskId: 'atomic-2', ok: false, checks: [] }, suggestedNextSteps: steps },
+      }
+      const { host } = await render(<ConversationRightSidebar mode={specialistMode()} gatewayUrl={WORKBENCH}
+        a2aTasks={a2aRows()} />, dictionary)
+      const panel = panelOf(host)
+      for (const index of [0, 1]) {
+        await press(panel.querySelectorAll<HTMLButtonElement>('.dt-rsb-a2a-open')[index]!)
+        const shown = shownText(panel.querySelector<HTMLElement>('.dt-rsb-a2a-detail')!)
+        expect(shown).not.toContain(copy(dictionary, 'a2aSuggestedNextSteps'))
+        expect(shown).not.toContain('follow-up-x')
+      }
+    })
+
     it('answers a pending request inline in the job detail and asks the caller to reload', async () => {
       let reloads = 0
       server.a2aTaskDetails = { 'job-1': { ...gatedDetail(), executionStatus: 'blocked',
@@ -307,6 +350,32 @@ for (const [locale, dictionary] of DICTIONARIES) {
       expect(server.answers[0]).toMatchObject({ sourceJobId: 'job-1', requestId: 'prc-9',
         body: { outcome: 'accepted', answers: { q1: 'Red' }, expectedAttemptId: 'attempt-9', kind: 'question' } })
       expect(reloads).toBe(1)
+    })
+  })
+}
+
+for (const [locale, dictionary] of DICTIONARIES) {
+  describe(`TicketPage live A2A (${locale})`, () => {
+    it('reads the live Workbench task and answers the request it reports', async () => {
+      // The Ticket page reads `GET a2a/tasks/:jobId` for a live remote job, so the request a person sees is the one open in
+      // the Workbench rather than the one this plugin last mirrored (which may be empty or stale).
+      const detail = server.ticketDetails.t1!
+      server.ticketDetails.t1 = { ...detail, actions: { ...detail.actions, retry: false, stop: true },
+        delegation: { executor: 'a2a', jobId: 'job-live', status: 'waiting_for_user' } }
+      server.a2aTaskDetails['job-live'] = { jobId: 'job-live', executionStatus: 'waiting_for_user',
+        pendingProcessRequest: { requestId: 'prc-live', jobId: 'job-live', attemptId: 'att-live', kind: 'question',
+          questions: [{ id: 'q1', question: 'Pick a color', options: [{ label: 'Red' }, { label: 'Blue' }] }] } }
+      const { host } = await render(<TicketPage id="t1" />, dictionary)
+      expect(server.requests.some(request => request.method === 'GET' && request.path === 'a2a/tasks/job-live')).toBe(true)
+      const card = host.querySelector<HTMLElement>('.dt-pr-card')!
+      expect(card).not.toBeNull()
+      expect(shownText(card)).toContain('Pick a color')
+      await choose('Red', card)
+      await press(buttonNamed(card, copy(dictionary, 'pendingRequestSubmit')))
+      expect(server.answers[0]).toMatchObject({ sourceJobId: 'job-live', requestId: 'prc-live',
+        body: { outcome: 'accepted', answers: { q1: 'Red' }, expectedAttemptId: 'att-live', kind: 'question' } })
+      // The live task's receipt is what the page shows when the mirror carries none.
+      expect(server.requests.some(request => request.path === 'a2a/tasks/job-live')).toBe(true)
     })
   })
 }
@@ -353,8 +422,9 @@ for (const [locale, dictionary] of DICTIONARIES) {
       const { host, unmount } = await render(<GroupChatPage teamId="team1" />, dictionary)
       expect(FakeSource.all).toHaveLength(1)
       const source = FakeSource.all[0]!
-      // The proxy takes one Session and asks for the snapshot, so the first paint is already authoritative.
-      expect(source.url).toBe('/orchestrator/api/a2a/events?originSessionId=superagent-lead&includeSnapshot=1')
+      // One connection names every member and asks for the snapshot, so the first paint is already authoritative and the
+      // second bot's events reach the page over the same stream instead of a connection of their own.
+      expect(source.url).toBe('/orchestrator/api/a2a/events?originSessionIds=superagent-lead,superagent-writer&includeSnapshot=1')
       const reads = (path: string) => server.requests.filter(request => request.path.startsWith(`${path}?`)).length
       expect([reads('a2a/tasks'), reads('a2a/approvals')]).toEqual([1, 1])
       // A burst of four events collapses into exactly one refresh pair.
@@ -364,10 +434,17 @@ for (const [locale, dictionary] of DICTIONARIES) {
       await act(async () => { await vi.advanceTimersByTimeAsync(250) })
       await settle()
       expect([reads('a2a/tasks'), reads('a2a/approvals')]).toEqual([2, 2])
+      // An event for the *second* member refreshes the group as well: the one filtered stream covers every member.
+      server.a2aTasks = [{ jobId: 'job-w', originSessionId: 'superagent-writer', title: 'Writer task',
+        executionStatus: 'working' }]
+      await act(async () => { source.emit('task_updated') })
+      await act(async () => { await vi.advanceTimersByTimeAsync(250) })
+      await settle()
+      expect([reads('a2a/tasks'), reads('a2a/approvals')]).toEqual([3, 3])
       // Several seconds of a live stream with no change cost nothing: there is no interval polling here.
       await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
       await settle()
-      expect([reads('a2a/tasks'), reads('a2a/approvals')]).toEqual([2, 2])
+      expect([reads('a2a/tasks'), reads('a2a/approvals')]).toEqual([3, 3])
       expect(host.querySelector('.dt-gc-composer')).not.toBeNull()
       unmount()
       expect(source.closed).toBe(true)

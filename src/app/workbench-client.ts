@@ -18,6 +18,12 @@ import type { ProcessQuestionItem, ProcessQuestionOption, ProcessRequestKind } f
 
 /** The loopback Workbench origin 1ACP serves when nothing configures another one. */
 export const WORKBENCH_DEFAULT_URL = 'http://127.0.0.1:36814'
+/**
+ * How long one Workbench call may take before it is abandoned. A route runs inside a page request, so a gateway that accepts
+ * the connection and then never answers must not hold that request (and the panel) open indefinitely. For the event stream
+ * this bounds only the opening handshake: once the headers arrive the stream lives as long as its owner.
+ */
+export const WORKBENCH_CALL_TIMEOUT_MS = 10_000
 /** The file 1ACP writes its gateway credentials to; `0600`, so only this account can read it. */
 export const WORKBENCH_CONFIG_FILE = join('.config', '1agents', 'a2a-gateway.json')
 /** The task filters the Workbench list accepts. */
@@ -208,6 +214,8 @@ export interface WorkbenchClientOptions {
   token?: string
   /** The `X-Workbench-Page-Relay` secret, overriding the environment and the config file. */
   pageRelaySecret?: string
+  /** Per-call ceiling in milliseconds, applied to every REST call and to the stream's opening handshake. */
+  timeoutMs?: number
 }
 
 interface Credentials { token?: string; pageRelaySecret?: string }
@@ -327,7 +335,9 @@ export function parseArtifacts(value: unknown): WorkbenchArtifactLink[] {
     if (!row) return []
     const rawUrl = pick(row, 'url')
     const url = rawUrl ? httpUrl(rawUrl) : undefined
-    const path = pick(row, 'path', 'file')
+    const rawPath = pick(row, 'path', 'file')
+    // A `path` is a workspace-relative file, never a URL: a scheme in it is a payload, so the entry is dropped whole.
+    const path = rawPath && !URI_SCHEME.test(rawPath) ? rawPath : undefined
     if (!url && !path) return []
     const label = pick(row, 'label', 'title'), kind = pick(row, 'kind')
     return [{ ...label ? { label } : {}, ...path ? { path } : {}, ...url ? { url } : {}, ...kind ? { kind } : {} }]
@@ -489,6 +499,8 @@ export class WorkbenchClient {
   /** The Workbench origin, without a trailing slash. */
   readonly baseUrl: string
   private readonly fetchImpl: typeof fetch
+  /** The ceiling one call may take, before it is abandoned as an unreachable Workbench. */
+  private readonly timeoutMs: number
   /**
    * The two relay secrets. True ECMAScript private fields, not TypeScript `private`: `private` is erased at compile time and
    * an own enumerable property would print in clear text through `JSON.stringify` or a console dump.
@@ -504,6 +516,7 @@ export class WorkbenchClient {
     const env = options.env ?? process.env
     this.baseUrl = (options.baseUrl ?? env.DSH_A2A_GATEWAY_URL?.trim() ?? WORKBENCH_DEFAULT_URL).replace(/\/+$/, '')
     this.fetchImpl = options.fetch ?? globalThis.fetch
+    this.timeoutMs = typeof options.timeoutMs === 'number' && options.timeoutMs > 0 ? options.timeoutMs : WORKBENCH_CALL_TIMEOUT_MS
     const home = env.HOME?.trim() || homedir()
     const file = options.configFile ?? (env.DSH_A2A_GATEWAY_CONFIG_FILE?.trim() || (home ? join(home, WORKBENCH_CONFIG_FILE) : ''))
     const fromFile = options.readConfig === false || !file ? {} : readWorkbenchCredentials(file)
@@ -516,18 +529,32 @@ export class WorkbenchClient {
   get hasToken(): boolean { return this.#token !== undefined }
   /** Whether the page-relay secret is configured. The secret itself is never exposed. */
   get hasPageRelaySecret(): boolean { return this.#pageRelaySecret !== undefined }
-  /** One `GET` call, with a transport failure separated from an HTTP one. */
-  private async get(path: string, options: WorkbenchCallOptions = {}): Promise<{ response: Response; body: unknown }> {
-    let response: Response
+  /**
+   * One transport call, under the caller's signal and this client's per-call timeout.
+   *
+   * The timeout bounds the *handshake*: it is cleared as soon as the response headers arrive, so a long-lived event stream
+   * is never cut off. A caller's own abort is rethrown as itself; anything else (a connection failure, or this client's own
+   * timeout) means the Workbench could not be reached, which routes turn into a usable, empty payload.
+   */
+  private async send(url: string, init: RequestInit, options: WorkbenchCallOptions = {}): Promise<Response> {
+    const deadline = new AbortController()
+    const timer = setTimeout(() => { deadline.abort(new Error(`The A2A Workbench did not answer within ${this.timeoutMs}ms`)) },
+      this.timeoutMs)
+    // Nothing awaits this timer between calls, so it must not keep the process alive on its own.
+    ;(timer as unknown as { unref?: () => void }).unref?.()
     try {
-      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
-        method: 'GET', headers: { accept: 'application/json' },
-        ...options.signal ? { signal: options.signal } : {},
+      return await this.fetchImpl(url, {
+        ...init,
+        signal: options.signal ? AbortSignal.any([options.signal, deadline.signal]) : deadline.signal,
       })
     } catch (error) {
-      if (error instanceof Error && error.name === 'AbortError') throw error
+      if (options.signal?.aborted) throw error
       throw new WorkbenchUnavailableError(error)
-    }
+    } finally { clearTimeout(timer) }
+  }
+  /** One `GET` call, with a transport failure separated from an HTTP one. */
+  private async get(path: string, options: WorkbenchCallOptions = {}): Promise<{ response: Response; body: unknown }> {
+    const response = await this.send(`${this.baseUrl}${path}`, { method: 'GET', headers: { accept: 'application/json' } }, options)
     return { response, body: await jsonBody(response) }
   }
   /** Every task the Workbench lists for an origin Session (or every task when none is named). */
@@ -558,7 +585,10 @@ export class WorkbenchClient {
     const inner = record(outer.task) ?? record(outer.result) ?? record(outer.data) ?? outer
     const base = taskSummary(inner) ?? { jobId }
     const receipt = parseReceipt(inner.atomicTaskReceipt ?? inner.atomic_task_receipt)
-    const artifactLinks = parseArtifacts(inner.artifactLinks ?? inner.artifact_links ?? inner.resultArtifacts ?? inner.result_artifacts)
+    // The Workbench's own `artifactLinks` wins, but an *empty* list is not an answer: a job that reported only
+    // `resultArtifacts` still has deliverables to show, so the fallback applies whenever the primary list is empty.
+    const primary = parseArtifacts(inner.artifactLinks ?? inner.artifact_links)
+    const artifactLinks = primary.length ? primary : parseArtifacts(inner.resultArtifacts ?? inner.result_artifacts)
     const gate = record(inner.atomicTaskGate ?? inner.atomic_task_gate)
     const request = pendingRequest(inner.pendingProcessRequest ?? inner.pending_process_request)
     const validation = record(inner.validation)
@@ -604,25 +634,18 @@ export class WorkbenchClient {
     if (this.#token) headers.authorization = `Bearer ${this.#token}`
     if (this.#pageRelaySecret) headers['x-workbench-page-relay'] = this.#pageRelaySecret
     const outcome: WorkbenchAnswerOutcome = input.outcome === 'canceled' ? 'cancelled' : input.outcome
-    let response: Response
-    try {
-      response = await this.fetchImpl(url, {
-        method: 'POST', headers,
-        body: JSON.stringify({
-          clientRequestId: input.clientRequestId ?? `sa-answer-${randomUUID()}`,
-          outcome,
-          ...input.answers ? { answers: input.answers } : {},
-          ...input.note ? { note: input.note } : {},
-          // The exact human-only contract: never `human`, never a coach or an agent actor.
-          decidedBy: { kind: 'person' },
-          ...input.expectedAttemptId ? { expectedAttemptId: input.expectedAttemptId } : {},
-        }),
-        ...options.signal ? { signal: options.signal } : {},
-      })
-    } catch (error) {
-      if (error instanceof Error && error.name === 'AbortError') throw error
-      throw new WorkbenchUnavailableError(error)
-    }
+    const response = await this.send(url, {
+      method: 'POST', headers,
+      body: JSON.stringify({
+        clientRequestId: input.clientRequestId ?? `sa-answer-${randomUUID()}`,
+        outcome,
+        ...input.answers ? { answers: input.answers } : {},
+        ...input.note ? { note: input.note } : {},
+        // The exact human-only contract: never `human`, never a coach or an agent actor.
+        decidedBy: { kind: 'person' },
+        ...input.expectedAttemptId ? { expectedAttemptId: input.expectedAttemptId } : {},
+      }),
+    }, options)
     const body = await jsonBody(response)
     if (alreadyDecided(response.status, body)) return { ok: true, requestId: input.requestId, alreadyDecided: true }
     if (!response.ok) {
@@ -637,18 +660,11 @@ export class WorkbenchClient {
    */
   async sessionBind(input: WorkbenchSessionBindRequest, options: WorkbenchCallOptions = {}): Promise<void> {
     if (this.boundSessions.has(input.sessionId)) return
-    let response: Response
-    try {
-      response = await this.fetchImpl(`${this.baseUrl}/invoke`, {
-        method: 'POST', headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ method: 'session_bind', params: {
-          originSessionId: input.originSessionId, host: input.host, sessionId: input.sessionId } }),
-        ...options.signal ? { signal: options.signal } : {},
-      })
-    } catch (error) {
-      if (error instanceof Error && error.name === 'AbortError') throw error
-      throw new WorkbenchUnavailableError(error)
-    }
+    const response = await this.send(`${this.baseUrl}/invoke`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ method: 'session_bind', params: {
+        originSessionId: input.originSessionId, host: input.host, sessionId: input.sessionId } }),
+    }, options)
     const body = await jsonBody(response)
     if (!response.ok || (record(body) && typeof record(body)!.error === 'string' && record(body)!.error)) {
       throw new WorkbenchHttpError(errorOf(body) ?? `The A2A Workbench refused session_bind (${response.status})`, response.status, errorOf(body))
@@ -674,14 +690,8 @@ export class WorkbenchClient {
     const suffix = query.toString()
     const headers: Record<string, string> = { accept: 'text/event-stream' }
     if (input.lastEventId?.trim()) headers['last-event-id'] = input.lastEventId.trim()
-    try {
-      return await this.fetchImpl(`${this.baseUrl}/workbench/events${suffix ? `?${suffix}` : ''}`, {
-        method: 'GET', headers, ...options.signal ? { signal: options.signal } : {},
-      })
-    } catch (error) {
-      if (error instanceof Error && error.name === 'AbortError') throw error
-      throw new WorkbenchUnavailableError(error)
-    }
+    // Only the handshake is on a clock (`send` clears its timer once the headers are in): the stream that follows outlives it.
+    return this.send(`${this.baseUrl}/workbench/events${suffix ? `?${suffix}` : ''}`, { method: 'GET', headers }, options)
   }
 }
 

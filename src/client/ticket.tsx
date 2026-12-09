@@ -1,6 +1,6 @@
 /** Ticket detail page: stage and actions, Mandate details, undelivered/delivered Inputs, subscribed Threads, and Assignments. */
-import { useState, type ReactNode } from 'react'
-import type { WorkbenchApprovalItem } from '../app/workbench-client.ts'
+import { useEffect, useState, type ReactNode } from 'react'
+import type { WorkbenchApprovalItem, WorkbenchTaskDetail } from '../app/workbench-client.ts'
 import type { PendingProcessRequest } from '../core/model.ts'
 import { ApiError, usePoll, type TicketPageView } from './api.ts'
 import { DisclosureRow, Dot, Icon, Tag, type IconName } from './controls.tsx'
@@ -76,17 +76,21 @@ type Delegation = NonNullable<TicketPageView['delegation']>
  * The compact Stage 1 receipt, read-only: the gate verdict, the atomic task id, its checks and rubric, the artifact links,
  * and, only when the gate passed, the suggested next tasks. It never renders raw logs and never triggers anything.
  */
-function AtomicTaskReceiptSection({ delegation }: { delegation: Delegation }) {
+function AtomicTaskReceiptSection({ delegation, live }: { delegation: Delegation; live?: WorkbenchTaskDetail }) {
   const { t } = usePanel()
-  const receipt = delegation.atomicTaskReceipt
-  const artifacts = delegation.artifactLinks ?? []
-  if (!receipt && !artifacts.length) return null
+  // The mirror is what a Ticket stores; the live `:36814` task is the same fact, read directly. The mirror wins when it has
+  // one, and the live task fills in a receipt, artifacts or steps a mirrored outcome never carried.
+  const receipt = delegation.atomicTaskReceipt ?? live?.atomicTaskReceipt
+  const artifacts = delegation.artifactLinks ?? live?.artifactLinks ?? live?.resultArtifacts ?? []
+  const executionStatus = delegation.status ?? live?.executionStatus
+  const suggested = delegation.suggestedNextSteps ?? live?.suggestedNextSteps
+  if (!receipt && !artifacts.length && !suggested?.length) return null
   const checks = receipt?.checks ?? []
   const passed = checks.filter(check => check.ok).length
   const rubric = receipt?.rubric
-  // The consumer-side hard invariant, both halves: a suggestion is only rendered for a completed delegation whose atomic task
+  // The consumer-side hard invariant, both halves: a suggestion is only rendered for a completed execution whose atomic task
   // passed. Checking `receipt.ok` alone would render a stale passing receipt beside work that is still running.
-  const steps = delegation.status === 'completed' && receipt?.ok === true ? delegation.suggestedNextSteps ?? [] : []
+  const steps = executionStatus === 'completed' && receipt?.ok === true ? suggested ?? [] : []
   return <Section title={t('atomicReceiptSection')} icon="shield">
     {receipt && <>
       <div className="dt-row-meta dt-atomic-gate">
@@ -202,6 +206,21 @@ export function TicketPage({ id }: { id: string }) {
   const { state } = usePanelData()
   const { data, error, reload } = usePoll(() => call('GET tickets/:id', { id }), [id])
   const after = async (request: Promise<unknown>) => { await request; await reload() }
+  // The live Workbench task behind this Ticket's job, read straight from `:36814`: it is the authority on what is pending
+  // and on the receipt of a run, while `data.delegation` is what this plugin last mirrored. Read whenever the Ticket view
+  // reloads (including right after an answer), and never for a Ticket that already ended.
+  const liveJobId = data?.ended ? undefined : data?.delegation?.jobId
+  const [live, setLive] = useState<WorkbenchTaskDetail>()
+  const [liveReload, setLiveReload] = useState(0)
+  useEffect(() => {
+    if (!liveJobId) { setLive(undefined); return }
+    let active = true
+    void call('GET a2a/tasks/:jobId', { jobId: liveJobId })
+      .then(value => { if (active) setLive(value) })
+      // An unreachable or unknown Workbench is not an error here: the mirrored facts below still render.
+      .catch(() => { if (active) setLive(undefined) })
+    return () => { active = false }
+  }, [call, liveJobId, liveReload, data?.updatedAt])
   if (!data) return <><PageHead
     title={t('term.ticket')} />{error instanceof ApiError && error.missing ? <Hint>{t('ticketNotFound')}</Hint> : <LoadState
       error={error} loading />}</>
@@ -241,10 +260,14 @@ export function TicketPage({ id }: { id: string }) {
       <LabelValue label={t('ticketUpdatedLabel')} value={when(data.updatedAt, t('lang'))} />
     </div>
     {ended && <Hint>{ended}</Hint>}
-    {/* A structured request gets the inline answer card; the bare approval banner survives only for a mirror-only id. */}
-    {(data.delegation?.pendingRequests?.length ?? 0) > 0
+    {/* The live Workbench request first: it is the one still open, and answering it reloads both this page and its task. A
+        structured mirrored request is the fallback when `:36814` is unreachable; the bare banner survives for a mirror-only id. */}
+    {live?.pendingProcessRequest
+      ? <PendingRequestList approvals={[live.pendingProcessRequest]} title={data.title} workbenchBase={state?.a2aWorkbenchUrl}
+          onResolved={() => { void reload(); setLiveReload(value => value + 1) }} />
+      : (data.delegation?.pendingRequests?.length ?? 0) > 0
       ? <PendingRequestList approvals={data.delegation!.pendingRequests!.map(request => mirrorApproval(request, data.delegation?.jobId))}
-          title={data.title} workbenchBase={state?.a2aWorkbenchUrl} onResolved={() => { void reload() }} />
+          title={data.title} workbenchBase={state?.a2aWorkbenchUrl} onResolved={() => { void reload(); setLiveReload(value => value + 1) }} />
       : data.delegation?.pendingApprovalId && <div className="dt-banner dt-approval-banner" role="status">
         <span className="dt-banner-label">{t('ticketPendingApprovalPrefix')}</span>
         <span className="dt-mono">{data.delegation.pendingApprovalId}</span>
@@ -283,7 +306,7 @@ export function TicketPage({ id }: { id: string }) {
       ]
       return <Section title={t('a2aDelegationSection')} icon="external"><KeyValues rows={rows} /></Section>
     })()}
-    {data.delegation && <AtomicTaskReceiptSection delegation={data.delegation} />}
+    {data.delegation && <AtomicTaskReceiptSection delegation={data.delegation} live={live} />}
     {data.reviews.length > 0 && <Section title={t('ticketReviewsSection')} count={data.reviews.length}>
       <ul className="dt-list">{data.reviews.map((review, index) => {
         const tone = review.verdict === 'accepted' ? 'success' : review.verdict === 'stopped' ? 'danger' : 'warning'

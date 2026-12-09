@@ -123,7 +123,8 @@ describe('the project directory a promoted Session inherited', () => {
  * `fork` may be `false` (a build with no `sessionController.fork`), or an error a fork should throw: `session/fork-unavailable`,
  * `session/migration-required`, `gateway/bad-request`, or `session/workspace-attach-failed` with the child Session it created.
  */
-function promoteHarness(options: { fork?: boolean | { code: string; sessionId?: string } } = {}) {
+function promoteHarness(options: { fork?: boolean | { code: string; sessionId?: string }
+  bindSession?: (sessionId: string) => Promise<void> } = {}) {
   const repo = new MemoryRepositories()
   const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy,
     assessor: { request: vi.fn(), release: vi.fn() }, executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() },
@@ -171,6 +172,7 @@ function promoteHarness(options: { fork?: boolean | { code: string; sessionId?: 
     machine: { stateDir: '/state' },
     masterId: 'orchestrator-master',
     ensureSuperagentSession: async (superagent: Superagent) => { ensured.push(superagent) },
+    ...options.bindSession ? { bindSession: options.bindSession } : {},
     // As `Runtime.releaseSession` does: cancel the turn (keeping pending input unless told otherwise), then release.
     releaseSession: (sessionId: string, options?: { keepInbox?: boolean }) => {
       cancelled.push({ id: sessionId, keepInbox: options?.keepInbox })
@@ -295,6 +297,22 @@ describe('POST superagents/promote', () => {
     const noFork = promoteHarness({ fork: false })
     await expect(promoteSuperagent(noFork.host as never, { sourceSessionId: 'session-plain', targetSuperagentId: 'pm-1acp' }))
       .rejects.toMatchObject({ status: 501 })
+  })
+
+  it('does not wait for the Workbench bind: a bind that never settles still returns the promotion', async () => {
+    const bound: string[] = []
+    // A Workbench that accepts the request and never answers is what the per-call timeout exists for; the promotion itself
+    // must already be durable, so this call cannot be what a person waits on.
+    const { host, engine } = promoteHarness({ bindSession: sessionId => { bound.push(sessionId); return new Promise<void>(() => {}) } })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const promotion = await Promise.race([promoteSuperagent(host as never, { sourceSessionId: 'session-plain',
+      targetSuperagentId: 'pm-1acp' }), new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error('a hanging bindSession blocked the promotion')), 1000)
+    })]).finally(() => { if (timer) clearTimeout(timer) })
+    expect(promotion.sessionId).toBe('session-fork-1')
+    expect(engine.superagent('pm-1acp')?.sessionId).toBe('session-fork-1')
+    // The bind was still attempted, fire-and-forget, for the Session the superagent now addresses.
+    expect(bound).toEqual(['session-fork-1'])
   })
 
   it('binds the superagent to the Session itself without forking it', async () => {

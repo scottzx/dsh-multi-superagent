@@ -277,7 +277,9 @@ function A2AJobDetail({ jobId, gatewayUrl, onClose, onReload }: { jobId: string;
   const receipt = detail?.atomicTaskReceipt
   const gate = detail?.atomicTaskGate
   const artifacts = detail?.artifactLinks ?? detail?.resultArtifacts ?? []
-  const steps = detail?.suggestedNextSteps ?? []
+  // The whole gate, both halves: the server already keeps the list empty for anything but a completed, passing execution,
+  // and this re-checks the execution status and the receipt beside it so a hand-written payload cannot offer a step either.
+  const steps = detail?.executionStatus === 'completed' && receipt?.ok === true ? (detail.suggestedNextSteps ?? []) : []
   const workbench = a2aWorkbenchUrl(gatewayUrl ?? configuredGateway(), jobId)
   return <section className="dt-rsb-a2a-detail" aria-label={t('a2aJobDetail')}>
     <header className="dt-rsb-a2a-detail-head">

@@ -35,7 +35,8 @@ function run(overrides: Partial<GatewayRun> & { jobId?: string } = {}): GatewayR
 
 function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}, defaultTargetId?: string,
   options: { paused?: () => boolean; closing?: () => boolean; directories?: Record<string, string>;
-    formatInput?: A2AExecutorHost['formatInput']; defaultDirectory?: string; relay?: A2AExecutorHost['relay'] } = {}) {
+    formatInput?: A2AExecutorHost['formatInput']; defaultDirectory?: string; relay?: A2AExecutorHost['relay']
+    workbenchEvents?: NonNullable<A2AExecutorHost['workbenchEvents']> } = {}) {
   const repo = new MemoryRepositories()
   const executor: Executor = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }
   const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy, assessor: { request: vi.fn() }, executor,
@@ -56,6 +57,7 @@ function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}, 
     ...options.formatInput ? { formatInput: options.formatInput } : {},
     ...options.defaultDirectory !== undefined ? { defaultDirectory: () => options.defaultDirectory } : {},
     ...options.relay ? { relay: options.relay } : {},
+    ...options.workbenchEvents ? { workbenchEvents: options.workbenchEvents } : {},
   }
   const a2a = new A2AExecutor(host)
   return { repo, engine, a2a, handlers, gateway, effects, interrupted: vi.spyOn(engine, 'assignmentInterrupted') }
@@ -526,6 +528,60 @@ describe('A2A executor', () => {
       await vi.advanceTimersByTimeAsync(20_000)
       expect(gateway.execution_get).toHaveBeenCalledTimes(beforeDispose)
     } finally { vi.useRealTimers() }
+  })
+  it('advances an external job from the Workbench event stream, and stops watching once nothing runs', async () => {
+    // The regression this pins: an external (Feishu/GitHub) Ticket launched through `a2a-launch` used to stay `running`
+    // forever, because the only reconcile entry points were startup and an operator's refresh. It is now driven by the
+    // Workbench's own Server-Sent Events — no restart, no interval — and the stream is released the moment work is done.
+    let status: 'queued' | 'completed' = 'queued'
+    const gateway: A2AGatewayClient = {
+      execution_submit: vi.fn(async () => run({ snapshot: { status: 'queued' } })),
+      execution_continue: vi.fn(),
+      execution_cancel: vi.fn(async () => {}),
+      execution_get: vi.fn(async request => run({ jobId: request.jobId, snapshot: status === 'completed'
+        ? { status: 'completed', review_status: 'accepted', result_revision: 'rev-1', result_digest: 'dig-1' }
+        : { status: 'queued' } })),
+    }
+    // The Workbench stream: the executor asks for it without a snapshot, and the test drives and observes it.
+    const opened: { input: unknown; aborted: boolean }[] = []
+    let emit: (frame: string) => void = () => {}
+    const workbenchEvents = {
+      openEventStream: vi.fn(async (input: unknown, options?: { signal?: AbortSignal }) => {
+        const entry = { input, aborted: false }
+        opened.push(entry)
+        let controller!: ReadableStreamDefaultController<Uint8Array>
+        const body = new ReadableStream<Uint8Array>({ start(value) { controller = value } })
+        emit = frame => { controller.enqueue(new TextEncoder().encode(frame)) }
+        options?.signal?.addEventListener('abort', () => {
+          entry.aborted = true
+          try { controller.error(Object.assign(new Error('aborted'), { name: 'AbortError' })) } catch { /* already closed */ }
+        })
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }),
+    }
+    const box = harness(gateway, {}, undefined, { workbenchEvents })
+    const launched = await launch(box)
+    expect(launched.assignments.at(-1)!.delegation?.job_id).toBe('job-1')
+    expect(launched.ended).toBeUndefined()
+    await vi.waitFor(() => { expect(workbenchEvents.openEventStream).toHaveBeenCalledTimes(1) })
+    // One unfiltered, snapshot-free stream, opened by the launch itself.
+    expect(opened[0]!.input).toEqual({ includeSnapshot: false })
+    // Nothing is read on its own: a freshly submitted job was never read back, and no timer fires one.
+    expect(gateway.execution_get).not.toHaveBeenCalled()
+    await new Promise(resolve => setTimeout(resolve, 30))
+    expect(gateway.execution_get).not.toHaveBeenCalled()
+    // The job finishes remotely, and the Workbench says the task moved.
+    status = 'completed'
+    emit('event: task_updated\ndata: {"jobId":"job-1"}\n\n')
+    await vi.waitFor(() => { expect(box.repo.tickets.get('t1')!.assignments.at(-1)!.report?.state).toBe('ready') })
+    const finished = box.repo.tickets.get('t1')!
+    expect(finished.assignments.at(-1)!.delegation?.status).toBe('completed')
+    // The event is what caused the read, and it read the job the event named.
+    expect(gateway.execution_get).toHaveBeenCalledWith({ originSessionId: 'superagent-alice', jobId: 'job-1' })
+    // No running A2A Assignment is left, so the stream is aborted instead of being left open against the gateway.
+    await vi.waitFor(() => { expect(opened[0]!.aborted).toBe(true) })
+    expect(workbenchEvents.openEventStream).toHaveBeenCalledTimes(1)
+    box.a2a.dispose()
   })
   it('does not overlap a poll that is still reading, and skips one while paused', async () => {
     let paused = false

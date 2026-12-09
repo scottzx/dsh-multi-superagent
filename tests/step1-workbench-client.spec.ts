@@ -56,7 +56,12 @@ describe('WorkbenchClient transport', () => {
     const page = await client(stub).listTasks({ originSessionId: 's1', filter: 'pending', limit: 50, offset: 0 },
       { signal: signal.signal })
     expect(calls[0]!.url).toBe('http://gw.test:36814/workbench/tasks?originSessionId=s1&filter=pending&limit=50&offset=0')
-    expect(calls[0]!.init.signal).toBe(signal.signal)
+    // The caller's signal is combined with this client's per-call timeout, so either one cancels the call.
+    const sent = calls[0]!.init.signal as AbortSignal
+    expect(sent).toBeInstanceOf(AbortSignal)
+    expect(sent.aborted).toBe(false)
+    signal.abort()
+    expect(sent.aborted).toBe(true)
     expect(page.total).toBe(7)
     expect(page.tasks.map(task => task.jobId)).toEqual(['j1', 'j2'])
     // A bare array is a page too, and its row count is its total.
@@ -87,6 +92,19 @@ describe('WorkbenchClient transport', () => {
     const both = transport(() => json(200, { jobId: 'job-1', artifactLinks: [{ path: 'kept.md' }],
       resultArtifacts: [{ path: 'ignored.md' }] }))
     expect((await client(both.stub).getTask('job-1')).artifactLinks).toEqual([{ path: 'kept.md' }])
+  })
+
+  it('falls back to resultArtifacts when artifactLinks is empty, and drops a path that carries a scheme', async () => {
+    // An empty primary list is not an answer: a job that reported only `resultArtifacts` still has deliverables.
+    const emptyPrimary = transport(() => json(200, { jobId: 'job-2', artifactLinks: [], resultArtifacts: [{ path: 'fallback.md' }] }))
+    expect((await client(emptyPrimary.stub).getTask('job-2')).artifactLinks).toEqual([{ path: 'fallback.md' }])
+    // A `path` is a workspace-relative file, never a URL: a scheme in it is a payload, so the entry is dropped whole.
+    const unsafePath = transport(() => json(200, { jobId: 'job-3', artifactLinks: [
+      { path: 'javascript:alert(1)', name: 'xss' },
+      { path: 'data:text/html,<script>alert(1)</script>', label: 'data' },
+      { path: 'artifacts/ok.md', label: 'ok' },
+    ] }))
+    expect((await client(unsafePath.stub).getTask('job-3')).artifactLinks).toEqual([{ label: 'ok', path: 'artifacts/ok.md' }])
   })
 
   it('parses the atomic-task receipt, its gate and the validation block', async () => {
@@ -235,6 +253,22 @@ describe('WorkbenchClient transport', () => {
     }
   })
 
+  it('abandons a call the Workbench never answers, reporting it as unreachable', async () => {
+    // A gateway that accepts the connection and never replies must not hold a page request open forever.
+    const hanging = (async (_input: string | URL | Request, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      init?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })))
+    })) as unknown as typeof fetch
+    const workbench = client(hanging, { timeoutMs: 25 })
+    const failure = await rejection(workbench.listTasks({ originSessionId: 's1' }))
+    expect(failure).toBeInstanceOf(WorkbenchUnavailableError)
+    expect((failure as WorkbenchUnavailableError).cause).toBeInstanceOf(Error)
+    // A caller's own abort stays an abort: it is not the Workbench being unreachable.
+    const controller = new AbortController()
+    const caller = rejection(workbench.listTasks({}, { signal: controller.signal }))
+    controller.abort()
+    expect(await caller).not.toBeInstanceOf(WorkbenchUnavailableError)
+  })
+
   it('reads credentials from the gateway file and lets the environment override them', async () => {
     const directory = mkdtempSync(join(tmpdir(), 'dsh-workbench-credentials-'))
     temporaryDirectories.push(directory)
@@ -272,6 +306,7 @@ function streamResponse() {
   let status = 0
   let markWritable: () => void = () => {}
   const firstWrite = new Promise<void>(resolve => { markWritable = resolve })
+  const ended = Promise.withResolvers<void>()
   const res = new Writable({
     write(chunk: Buffer, _encoding: BufferEncoding, done: () => void) {
       chunks.push(Buffer.from(chunk))
@@ -279,12 +314,15 @@ function streamResponse() {
       done()
     },
   })
+  res.on('finish', () => ended.resolve())
+  res.on('close', () => ended.resolve())
   return Object.assign(res, {
     writeHead(code: number, values: Record<string, string> = {}) { status = code; Object.assign(headers, values) },
     flushHeaders() {},
     status: () => status,
     headers,
     firstWrite,
+    ended: ended.promise,
     text: () => Buffer.concat(chunks).toString('utf8'),
   })
 }
@@ -312,7 +350,7 @@ function serve(workbench: WorkbenchClient, lifetime = new AbortController()) {
     await handler(req, response)
     return response
   }
-  return { call, event }
+  return { call, event, handler }
 }
 
 describe('a2a proxy routes', () => {
@@ -380,10 +418,14 @@ describe('a2a proxy routes', () => {
     // A request whose kind the page did not name may only be cancelled.
     expect(await answer({ outcome: 'approved' })).toEqual({ status: 400,
       body: { error: "A request of unknown kind may only be cancelled, not 'approved'" } })
-    expect(calls).toHaveLength(0)
+    // The refusal happens before the Workbench is asked anything: the first two refusals never reached it at all.
+    expect(calls.filter(entry => entry.init.method === 'POST')).toHaveLength(0)
     expect(await answer({ kind: 'question', outcome: 'canceled' })).toMatchObject({ status: 200,
       body: { ok: true, requestId: 'req-1', alreadyDecided: false } })
-    expect(bodyOf(calls[0]!).outcome).toBe('cancelled')
+    // Each relay first reads the live task (the authority on the request's kind) and then posts the answer.
+    const posts = calls.filter(entry => entry.init.method === 'POST')
+    expect(calls[0]!.url).toBe('http://gw.test:36814/workbench/tasks/job-1')
+    expect(bodyOf(posts[0]!).outcome).toBe('cancelled')
     expect(await answer({ kind: 'question', outcome: 'accepted', answers: { q1: 'yes' } })).toMatchObject({ status: 200 })
     expect(await answer({ outcome: 'cancelled' })).toMatchObject({ status: 200 })
     // The answer relay is a page request: the same-origin header is required.
@@ -415,6 +457,96 @@ describe('a2a proxy routes', () => {
     streamed.destroy()
     await within(aborted.promise, 'the upstream event request was not aborted')
     expect(calls[0]!.init.signal?.aborted).toBe(true)
+  })
+
+  it('relays one unfiltered upstream stream for a group and forwards only the frames of its members', async () => {
+    // A group chat asks for several Sessions; the proxy still holds exactly one upstream connection and filters the frames.
+    const encoder = new TextEncoder()
+    const frames = [
+      'event: snapshot\ndata: {"tasks":[]}\n\n',
+      'event: task_updated\ndata: {"jobId":"j-writer","originSessionId":"writer"}\n\n',
+      'event: task_updated\ndata: {"jobId":"j-lead","task":{"originSessionId":"lead"}}\n\n',
+      'event: task_updated\ndata: {"jobId":"j-ancestor","request":{"ancestorOriginSessionIds":["writer"]}}\n\n',
+      'event: task_updated\ndata: {"jobId":"j-other","originSessionId":"other-bot"}\n\n',
+      ': ping\n\n',
+      'event: resync_required\ndata: {}\n\n',
+    ]
+    const { stub, calls } = transport(() => new Response(new ReadableStream({
+      start(controller) { for (const frame of frames) controller.enqueue(encoder.encode(frame)); controller.close() },
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+    const { event } = serve(client(stub))
+    const streamed = await event('?originSessionIds=lead,writer&includeSnapshot=0')
+    await within(streamed.ended, 'the filtered relay never finished')
+    const relayed = streamed.text()
+    // One connection, and it is unfiltered: a group never invites the Workbench to filter for one Session.
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.url).toBe('http://gw.test:36814/workbench/events?includeSnapshot=0')
+    expect(streamed.status()).toBe(200)
+    // A task event for either member is forwarded, however the frame names it.
+    expect(relayed).toContain('"jobId":"j-writer"')
+    expect(relayed).toContain('"jobId":"j-lead"')
+    expect(relayed).toContain('"jobId":"j-ancestor"')
+    // A frame for a Session nobody asked about is dropped, and the control frames that belong to everybody are kept.
+    expect(relayed).not.toContain('"jobId":"j-other"')
+    expect(relayed).toContain('event: snapshot')
+    expect(relayed).toContain(': ping')
+    expect(relayed).toContain('event: resync_required')
+    // A single Session is still relayed upstream as before, byte for byte, with no filtering.
+    const single = transport(() => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(encoder.encode('event: task_updated\ndata: {"jobId":"j1"}\n\n')); controller.close() },
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+    const one = serve(client(single.stub))
+    const oneStream = await one.event('?originSessionId=lead')
+    await within(oneStream.ended, 'the single-Session relay never finished')
+    expect(oneStream.text()).toContain('"jobId":"j1"')
+    expect(single.calls[0]!.url).toBe('http://gw.test:36814/workbench/events?originSessionId=lead')
+  })
+
+  it('answers nothing when the page goes away while the upstream stream is still opening', async () => {
+    // The browser closing its EventSource while the Workbench handshake is pending is not an upstream failure: writing a 502
+    // to a connection that is gone would be noise (and an unhandled error on a destroyed response).
+    const aborted = Promise.withResolvers<void>()
+    const { stub, calls } = transport((_url, init) => new Promise<Response>((_resolve, reject) => {
+      // A real `fetch` rejects when its signal aborts; the fake does the same so the route sees the cancellation.
+      init.signal?.addEventListener('abort', () => {
+        aborted.resolve()
+        reject(Object.assign(new Error('aborted'), { name: 'AbortError' }))
+      })
+    }))
+    const { handler } = serve(client(stub))
+    const response = streamResponse()
+    const running = handler({ method: 'GET', url: '/orchestrator/api/a2a/events?originSessionId=s1',
+      headers: { host: '127.0.0.1:3082' } }, response)
+    await vi.waitFor(() => { expect(calls).toHaveLength(1) })
+    response.destroy()
+    await within(aborted.promise, 'the upstream handshake was not aborted')
+    await running
+    // Nothing was written: no status, no body.
+    expect(response.status()).toBe(0)
+    expect(response.text()).toBe('')
+  })
+
+  it('checks the live request kind before relaying an answer, and still relays an already-decided one', async () => {
+    // The Workbench says the open request is a question; a page that calls it a permission must not get it settled as one.
+    const conflicting = transport(url => url.endsWith('/workbench/tasks/job-1')
+      ? json(200, { jobId: 'job-1', executionStatus: 'waiting_for_user', pendingProcessRequest: {
+        requestId: 'req-1', jobId: 'job-1', kind: 'question', question: 'Pick a color' } })
+      : json(200, {}))
+    const first = serve(client(conflicting.stub))
+    expect(await first.call('POST', 'a2a/tasks/job-1/requests/req-1/answer', { kind: 'permission', outcome: 'approved' }))
+      .toEqual({ status: 400, body: { error: 'The Workbench reports a question request for req-1, not a permission one' } })
+    // The kind lookup was the only call: no answer ever reached the Workbench answers route.
+    expect(conflicting.calls.filter(entry => entry.url.endsWith('/answers'))).toHaveLength(0)
+    // Already answered elsewhere: the task no longer carries the request, so the answer is relayed and `:36814` answers
+    // `already_decided`, which is an idempotent success rather than a conflict.
+    const decided = transport(url => url.endsWith('/workbench/tasks/job-2')
+      ? json(200, { jobId: 'job-2', executionStatus: 'working' })
+      : json(409, { code: 'already_decided' }))
+    const second = serve(client(decided.stub))
+    expect(await second.call('POST', 'a2a/tasks/job-2/requests/req-2/answer',
+      { kind: 'question', outcome: 'accepted', answers: { q1: 'Red' } }))
+      .toMatchObject({ status: 200, body: { ok: true, alreadyDecided: true } })
+    expect(decided.calls.filter(entry => entry.url.endsWith('/answers'))).toHaveLength(1)
   })
 
   it('refuses unknown event query keys and foreign page origins before reaching the Workbench', async () => {
