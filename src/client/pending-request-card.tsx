@@ -70,6 +70,11 @@ function questionsOf(approval: WorkbenchApprovalItem, fallback: string): Process
  * The answer map a question submission sends: a multi-select joins its labels with any custom text, while a single-select
  * sends exactly one of the two — the card clears the picked option as soon as custom text is typed (and the text as soon
  * as an option is picked), so the visible state and the submitted answer can never say different things.
+ *
+ * The keys are the question TEXT, never its id: `:36814` validates an `accepted` answer set against
+ * `request.questions.map(question => question.question)` (`process-request.js`) and refuses any other key with
+ * `invalid: Answers must address the recorded questions`. `picks` and `customs` stay keyed by `question.id`, because they
+ * are this card's own per-item state rather than the wire's answer map.
  */
 function answersOf(questions: readonly ProcessQuestionItem[], picks: Record<string, string[]>,
   customs: Record<string, string>): Record<string, string> {
@@ -78,9 +83,20 @@ function answersOf(questions: readonly ProcessQuestionItem[], picks: Record<stri
     const selected = picks[question.id] ?? []
     const custom = (customs[question.id] ?? '').trim()
     const values = question.multiSelect ? [...selected, ...(custom ? [custom] : [])] : custom ? [custom] : selected
-    if (values.length) answers[question.id] = values.join(', ')
+    if (values.length) answers[question.question] = values.join(', ')
   }
   return answers
+}
+
+/**
+ * Whether an accepted question carries an answer for every recorded question. `:36814` compares the answer key count with
+ * the recorded question count, so a multi-question card must not submit a partial map; the fallback question derived from
+ * the prompt is the only one a card can show, and an empty list leaves the old "any answer" rule.
+ */
+function allAnswered(questions: readonly ProcessQuestionItem[], answers: Record<string, string>): boolean {
+  return questions.length
+    ? questions.every(question => Boolean(answers[question.question]))
+    : Object.keys(answers).length > 0
 }
 
 /**
@@ -127,8 +143,8 @@ export function PendingRequestCard({ approval, workbenchBase, title, delegatorNa
   const submit = async (outcome: 'accepted' | 'cancelled' | 'approved' | 'rejected') => {
     if (busy || blocked) return
     const answered = approval.kind === 'question' && outcome === 'accepted'
-    // An accepted question always carries at least one answer; the route refuses one that does not.
-    if (answered && !Object.keys(answers).length) return
+    // An accepted question carries an answer for every recorded question; the route and `:36814` refuse a partial map.
+    if (answered && !allAnswered(questions, answers)) return
     setBusy(true)
     try {
       const result = await call('POST a2a/tasks/:sourceJobId/requests/:requestId/answer', {
@@ -199,7 +215,7 @@ export function PendingRequestCard({ approval, workbenchBase, title, delegatorNa
     {blocked ? <p className="dt-hint">{t('pendingRequestCannotAnswer')}</p> : null}
     <footer className="dt-pr-actions">
       {approval.kind === 'question' ? <>
-        <Button variant="primary" size="sm" disabled={busy || blocked || !Object.keys(answers).length}
+        <Button variant="primary" size="sm" disabled={busy || blocked || !allAnswered(questions, answers)}
           onClick={() => { void submit('accepted') }}>{t('pendingRequestSubmit')}</Button>
         <Button variant="outline" size="sm" disabled={busy || blocked}
           onClick={() => { void submit('cancelled') }}>{t('pendingRequestCancel')}</Button>

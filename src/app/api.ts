@@ -62,6 +62,7 @@ export interface Api {
   'POST a2a/tasks/:sourceJobId/requests/:requestId/answer': {
     body: {
       outcome: WorkbenchAnswerOutcomeInput
+      /** The answers of an accepted `question`, keyed by the question text; an id key is rewritten from the live request. */
       answers?: Record<string, string>
       note?: string
       expectedAttemptId?: string

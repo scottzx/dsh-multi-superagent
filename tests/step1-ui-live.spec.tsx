@@ -116,7 +116,7 @@ for (const [locale, dictionary] of DICTIONARIES) {
       expect(customFields(dictionary, host)[0]!.value).toBe('Green please')
       await press(buttonNamed(host, copy(dictionary, 'pendingRequestSubmit')))
       expect(server.answers).toHaveLength(1)
-      expect(server.answers[0]?.body).toMatchObject({ outcome: 'accepted', answers: { q1: 'Green please' } })
+      expect(server.answers[0]?.body).toMatchObject({ outcome: 'accepted', answers: { 'Pick a color': 'Green please' } })
     })
 
     it('joins the picked labels and the custom text of a multi-select question', async () => {
@@ -131,7 +131,7 @@ for (const [locale, dictionary] of DICTIONARIES) {
       // A multi-select keeps its picks while the custom answer is added as one more value.
       expect(host.querySelectorAll('input[type="checkbox"]:checked')).toHaveLength(2)
       await press(buttonNamed(host, copy(dictionary, 'pendingRequestSubmit')))
-      expect(server.answers[0]?.body).toMatchObject({ outcome: 'accepted', answers: { checks: 'Tests, Types, ship it' } })
+      expect(server.answers[0]?.body).toMatchObject({ outcome: 'accepted', answers: { 'Which checks?': 'Tests, Types, ship it' } })
     })
 
     it('renders one input for a free-text question and submits it', async () => {
@@ -141,7 +141,7 @@ for (const [locale, dictionary] of DICTIONARIES) {
       expect(shownText(host)).toContain('Anything else?')
       await type(customFields(dictionary, host)[0]!, 'ship it')
       await press(buttonNamed(host, copy(dictionary, 'pendingRequestSubmit')))
-      expect(server.answers[0]?.body).toMatchObject({ outcome: 'accepted', answers: { answer: 'ship it' } })
+      expect(server.answers[0]?.body).toMatchObject({ outcome: 'accepted', answers: { 'Anything else?': 'ship it' } })
     })
 
     it('posts to the asking job with the attempt and kind, and never a ticket id', async () => {
@@ -152,10 +152,33 @@ for (const [locale, dictionary] of DICTIONARIES) {
       expect(server.requests.some(request => request.method === 'POST'
         && request.path === 'a2a/tasks/child-9/requests/prc-5/answer')).toBe(true)
       const sent = server.answers[0]!
-      // Exactly the body the route accepts: no `ticketId` and no unasked-for note.
+      // Exactly the body the route accepts: no `ticketId` and no unasked-for note. The answers are keyed by the question
+      // TEXT, which is the only spelling `:36814` validates an accepted question against.
       expect(sent).toEqual({ sourceJobId: 'child-9', requestId: 'prc-5',
-        body: { outcome: 'accepted', answers: { q1: 'Red' }, expectedAttemptId: 'attempt-9', kind: 'question' } })
+        body: { outcome: 'accepted', answers: { 'Pick a color': 'Red' }, expectedAttemptId: 'attempt-9', kind: 'question' } })
       expect(sent.body).not.toHaveProperty('ticketId')
+    })
+
+    it('keys every answer by its question text and refuses a partial multi-question map', async () => {
+      // `:36814` compares the answer key count with the recorded question count, so one answered question of two is a
+      // partial map it refuses with `invalid: Answers must address the recorded questions`. The card must not offer it.
+      const { host } = await render(<PendingRequestCard approval={ask({ requestId: 'prc-multi', questions: [
+        { id: 'ending_style', question: '结尾风格？', header: '结尾', options: [{ label: '留白' }, { label: '反转' }] },
+        { id: 'tone', question: '语气？', options: [{ label: '克制' }, { label: '热烈' }] },
+      ] })} />, dictionary)
+      const submit = () => buttonNamed(host, copy(dictionary, 'pendingRequestSubmit'))
+      expect(submit().disabled).toBe(true)
+      await choose('留白', host)
+      expect(submit().disabled).toBe(true)
+      await choose('克制', host)
+      expect(submit().disabled).toBe(false)
+      await press(submit())
+      const answers = (server.answers[0]?.body as { answers: Record<string, string> }).answers
+      // The keys are the question texts verbatim, never the ids the card keeps its own state under.
+      expect(answers).toEqual({ '结尾风格？': '留白', '语气？': '克制' })
+      expect(answers).not.toHaveProperty('ending_style')
+      expect(answers).not.toHaveProperty('tone')
+      expect(server.answers[0]?.body).toMatchObject({ outcome: 'accepted', expectedAttemptId: 'attempt-1', kind: 'question' })
     })
 
     it('shows the already-settled notice and dismisses the card, resolving either way', async () => {
@@ -348,7 +371,7 @@ for (const [locale, dictionary] of DICTIONARIES) {
       await press(buttonNamed(card, copy(dictionary, 'pendingRequestSubmit')))
       expect(server.answers).toHaveLength(1)
       expect(server.answers[0]).toMatchObject({ sourceJobId: 'job-1', requestId: 'prc-9',
-        body: { outcome: 'accepted', answers: { q1: 'Red' }, expectedAttemptId: 'attempt-9', kind: 'question' } })
+        body: { outcome: 'accepted', answers: { 'Pick a color': 'Red' }, expectedAttemptId: 'attempt-9', kind: 'question' } })
       expect(reloads).toBe(1)
     })
   })
@@ -373,7 +396,7 @@ for (const [locale, dictionary] of DICTIONARIES) {
       await choose('Red', card)
       await press(buttonNamed(card, copy(dictionary, 'pendingRequestSubmit')))
       expect(server.answers[0]).toMatchObject({ sourceJobId: 'job-live', requestId: 'prc-live',
-        body: { outcome: 'accepted', answers: { q1: 'Red' }, expectedAttemptId: 'att-live', kind: 'question' } })
+        body: { outcome: 'accepted', answers: { 'Pick a color': 'Red' }, expectedAttemptId: 'att-live', kind: 'question' } })
       // The live task's receipt is what the page shows when the mirror carries none.
       expect(server.requests.some(request => request.path === 'a2a/tasks/job-live')).toBe(true)
     })
@@ -435,7 +458,7 @@ for (const [locale, dictionary] of DICTIONARIES) {
       await choose('Red', dock)
       await press(buttonNamed(dock, copy(dictionary, 'pendingRequestSubmit')))
       expect(server.answers[0]).toMatchObject({ sourceJobId: 'child-1', requestId: 'prc-dock',
-        body: { outcome: 'accepted', answers: { q1: 'Red' }, expectedAttemptId: 'attempt-1', kind: 'question' } })
+        body: { outcome: 'accepted', answers: { 'Pick a color': 'Red' }, expectedAttemptId: 'attempt-1', kind: 'question' } })
       expect(server.requests.some(request => request.method === 'POST'
         && request.path === 'a2a/tasks/child-1/requests/prc-dock/answer')).toBe(true)
     })

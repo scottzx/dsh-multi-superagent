@@ -591,7 +591,10 @@ describe('a2a proxy routes', () => {
     // A request whose kind the page did not name may only be cancelled.
     expect(await answer({ outcome: 'approved' })).toEqual({ status: 400,
       body: { error: "A request of unknown kind may only be cancelled, not 'approved'" } })
-    // The refusal happens before the Workbench is asked anything: the first two refusals never reached it at all.
+    // A plan is settled by `approved | rejected | abandoned`: `:36814` knows no `cancelled` outcome for one.
+    expect(await answer({ kind: 'plan', outcome: 'cancelled' })).toEqual({ status: 400,
+      body: { error: "A plan request does not accept the outcome 'cancelled'" } })
+    // The refusals happen before the Workbench is asked anything: not one of them reached it.
     expect(calls.filter(entry => entry.init.method === 'POST')).toHaveLength(0)
     expect(await answer({ kind: 'question', outcome: 'canceled' })).toMatchObject({ status: 200,
       body: { ok: true, requestId: 'req-1', alreadyDecided: false } })
@@ -605,6 +608,8 @@ describe('a2a proxy routes', () => {
     expect(await call('POST', 'a2a/tasks/job-1/requests/req-1/answer', { kind: 'question', outcome: 'cancelled' },
       { 'x-orchestrator-request': undefined })).toEqual({ status: 403,
       body: { error: 'Same-origin management request required' } })
+    // Abandoning a plan is the outcome `:36814` does accept for one.
+    expect(await answer({ kind: 'plan', outcome: 'abandoned' })).toMatchObject({ status: 200 })
   })
 
   it('streams the Workbench events through the proxy and aborts upstream when the page closes', async () => {
@@ -787,6 +792,31 @@ describe('a2a proxy routes', () => {
       { kind: 'question', outcome: 'accepted', answers: { q1: 'Go on' } }))
       .toMatchObject({ status: 200, body: { ok: true, requestId: 'req-1', alreadyDecided: false } })
     expect(calls.filter(entry => entry.url.endsWith('/answers'))).toHaveLength(1)
+  })
+
+  it('keys an accepted question\'s answers by the question text before relaying them', async () => {
+    // `:36814` validates an accepted answer set as `request.questions.map(question => question.question)` against the
+    // answer keys (`process-request.js`), so an answer keyed by `question.id` is refused there with
+    // `invalid: Answers must address the recorded questions`. The relay normalizes the id to the live text, which keeps an
+    // API caller's id-keyed body working while the browser card already sends the text.
+    const { stub, calls } = transport(url => url.includes('/workbench/tasks/')
+      ? json(200, { jobId: 'job-1', executionStatus: 'waiting_for_user', pendingProcessRequest: {
+        requestId: 'req-1', jobId: 'job-1', kind: 'question', question: '结尾风格？',
+        questions: [{ id: 'ending_style', question: '结尾风格？', options: [{ label: '留白' }] }], canAnswer: true } })
+      : json(200, {}))
+    const { call } = serve(client(stub))
+    const relayed = () => bodyOf(calls.filter(entry => entry.url.endsWith('/answers')).at(-1)!).answers
+    expect(await call('POST', 'a2a/tasks/job-1/requests/req-1/answer',
+      { kind: 'question', outcome: 'accepted', answers: { ending_style: '留白' } })).toMatchObject({ status: 200 })
+    expect(relayed()).toEqual({ '结尾风格？': '留白' })
+    // A key that already names the question text is kept verbatim, so the browser card's own body is untouched.
+    expect(await call('POST', 'a2a/tasks/job-1/requests/req-1/answer',
+      { kind: 'question', outcome: 'accepted', answers: { '结尾风格？': '留白' } })).toMatchObject({ status: 200 })
+    expect(relayed()).toEqual({ '结尾风格？': '留白' })
+    // A key the live task names neither as an id nor as a text is relayed untouched, so `:36814` reports its own refusal.
+    expect(await call('POST', 'a2a/tasks/job-1/requests/req-1/answer',
+      { kind: 'question', outcome: 'accepted', answers: { unknown_question: '留白' } })).toMatchObject({ status: 200 })
+    expect(relayed()).toEqual({ unknown_question: '留白' })
   })
 
   it('refuses unknown event query keys and foreign page origins before reaching the Workbench', async () => {

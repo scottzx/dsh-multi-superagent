@@ -7,7 +7,7 @@ import { Readable } from 'node:stream'
 import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
 import { WORKBENCH_TASK_FILTERS, WorkbenchHttpError, WorkbenchUnavailableError, workbenchOrigin, type WorkbenchApprovalItem,
-  type WorkbenchClient, type WorkbenchRequestKind, type WorkbenchTaskDetail, type WorkbenchTaskFilter,
+  type WorkbenchClient, type WorkbenchPendingRequest, type WorkbenchRequestKind, type WorkbenchTaskDetail, type WorkbenchTaskFilter,
   type WorkbenchTaskSummary } from './workbench-client.ts'
 import { SseParser, frameBelongsTo } from './sse.ts'
 import { sourceSkills } from './context.ts'
@@ -240,7 +240,9 @@ const A2AAnswerRequest = z.object({
 const ANSWER_OUTCOMES: Readonly<Record<'question' | 'permission' | 'plan', readonly string[]>> = {
   question: ['accepted', 'cancelled'],
   permission: ['approved', 'rejected', 'cancelled'],
-  plan: ['approved', 'rejected', 'abandoned', 'cancelled'],
+  // A plan that is dropped is abandoned, never cancelled: `:36814` settles a plan with `approved | rejected | abandoned`
+  // and knows no `cancelled` outcome for it (`process-request.js`).
+  plan: ['approved', 'rejected', 'abandoned'],
 }
 /** Process-request kinds whose `cancelled` outcome is accepted even when the page named the kind loosely. */
 const CANCEL_ONLY: readonly string[] = ['cancelled']
@@ -278,10 +280,12 @@ function checkOutcome(kind: WorkbenchRequestKind | undefined, request: A2AAnswer
   }
 }
 /**
- * The kind the Workbench itself reports for one open request, or `undefined` when it cannot say: an unreachable Workbench,
- * a job it does not know, or a task that no longer carries this request (already answered, so the relay may proceed).
+ * The open request the Workbench itself reports for `requestId`, or `undefined` when it cannot say: an unreachable
+ * Workbench, a job it does not know, or a task that no longer carries this request (already answered, so the relay may
+ * proceed). Its `kind` is the authority on what outcome is legal, and its `questions` are the authority on what keys an
+ * accepted question's answers must carry.
  */
-async function liveRequestKind(runtime: HttpHost, sourceJobId: string, requestId: string): Promise<WorkbenchRequestKind | undefined> {
+async function livePendingRequest(runtime: HttpHost, sourceJobId: string, requestId: string): Promise<WorkbenchPendingRequest | undefined> {
   let task: WorkbenchTaskDetail
   try { task = await runtime.workbench.getTask(sourceJobId, { signal: runtime.lifetime }) }
   catch (error) {
@@ -289,7 +293,23 @@ async function liveRequestKind(runtime: HttpHost, sourceJobId: string, requestId
     throw error
   }
   const pending = task.pendingProcessRequest
-  return pending?.requestId === requestId ? pending.kind : undefined
+  return pending?.requestId === requestId ? pending : undefined
+}
+/**
+ * The answers keyed the way `:36814` matches an `accepted` question: by the question TEXT, never by its id. The Workbench
+ * compares `request.questions.map(question => question.question)` with the answer keys and refuses anything else with
+ * `invalid: Answers must address the recorded questions` (`process-request.js`). A browser card already sends the text; an
+ * API caller that sends the id is normalized here, so both spellings reach the Workbench as the one it validates. A key
+ * that already names a question text is kept verbatim, and anything the live task does not name is relayed untouched so
+ * the Workbench reports its own refusal.
+ */
+function textKeyedAnswers(live: WorkbenchPendingRequest | undefined, request: A2AAnswerBody): Record<string, string> | undefined {
+  const answers = request.answers
+  if (!answers || request.outcome !== 'accepted' || live?.kind !== 'question' || !live.questions?.length) return answers
+  const texts = new Set(live.questions.map(question => question.question))
+  const byId = new Map(live.questions.map(question => [question.id, question.question]))
+  return Object.fromEntries(Object.entries(answers)
+    .map(([key, value]) => [texts.has(key) ? key : byId.get(key) ?? key, value]))
 }
 /** Merge per-Session task pages into one list, newest first, without duplicate jobs. */
 function mergeTasks(pages: { tasks: WorkbenchTaskSummary[]; total: number }[]): { tasks: WorkbenchTaskSummary[]; total: number } {
@@ -427,24 +447,28 @@ function routes(runtime: HttpHost): Routes {
      * The kind the page states is checked against the Workbench's own live task before anything is forwarded: a page that
      * calls a question a permission must not get the Workbench to settle it as one. A live task that no longer carries this
      * request (already answered elsewhere) is not an error — the answer is still relayed so the Workbench can return its
-     * canonical `already_decided`.
+     * canonical `already_decided`. The live task also supplies the question texts, so an accepted answer keyed by
+     * `question.id` is rewritten to the text `:36814` validates before it is relayed.
      */
     'POST a2a/tasks/:sourceJobId/requests/:requestId/answer': async ({ params, body }) => {
       const request = A2AAnswerRequest.parse(await body())
       // The page's own claim is validated first, so a malformed request is refused without touching the Workbench.
       if (request.kind) checkOutcome(request.kind, request)
-      const liveKind = await liveRequestKind(runtime, params.sourceJobId, params.requestId)
+      const live = await livePendingRequest(runtime, params.sourceJobId, params.requestId)
+      const liveKind = live?.kind
       if (request.kind && liveKind && liveKind !== request.kind) {
         throw new RouteError(400, `The Workbench reports a ${liveKind} request for ${params.requestId}, not a ${request.kind} one`)
       }
       // A page that named no kind is held to the live one when the Workbench names it, and to a cancel alone when it does not.
       if (!request.kind) checkOutcome(liveKind, request)
+      // The Workbench validates a question's answers by the question text, so an id-keyed API call is normalized here.
+      const answers = textKeyedAnswers(live, request)
       try {
         return await runtime.workbench.answerProcessRequest({
           sourceJobId: params.sourceJobId,
           requestId: params.requestId,
           outcome: request.outcome,
-          ...request.answers ? { answers: request.answers } : {},
+          ...answers ? { answers } : {},
           ...request.note ? { note: request.note } : {},
           ...request.expectedAttemptId ? { expectedAttemptId: request.expectedAttemptId } : {},
           clientRequestId: request.clientRequestId ?? `sa-answer:${params.sourceJobId}:${params.requestId}:${randomUUID()}`,
