@@ -47,7 +47,10 @@ export interface Api {
   }
   /** One A2A task in full, with its receipt, gate, artifacts and the pending request a person may answer. */
   'GET a2a/tasks/:jobId': { response: WorkbenchTaskDetail }
-  /** Live A2A approvals, read straight from the Workbench and merged the same way as `a2a/tasks`. */
+  /**
+   * The open process requests live from the Workbench, merged the same way as `a2a/tasks`. The full list is the default:
+   * `?summary=1` asks the Workbench for counts only (no `items`), and `?summary=0` is refused by `:36814`.
+   */
   'GET a2a/approvals': {
     query?: { originSessionId?: string; originSessionIds?: string; summary?: number | string }
     response: { items: WorkbenchApprovalItem[]; total: number; unavailable?: string }

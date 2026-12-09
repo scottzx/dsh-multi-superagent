@@ -163,7 +163,78 @@ describe('WorkbenchClient transport', () => {
     expect((missing as WorkbenchHttpError).status).toBe(404)
   })
 
-  it('lists approvals with every answer field and asks for the summary unless told not to', async () => {
+  it('parses the live task detail: progressSummary, revision buckets and a projected processRequests list', async () => {
+    // The exact `GET /workbench/tasks/:jobId` shape `:36814` answers: no top-level `resultSummary`, artifacts as revision
+    // buckets, and the open request projected in a list rather than a singular `pendingProcessRequest`.
+    const live = transport(() => json(200, {
+      jobId: 'parent-1', currentAttemptId: 'att-2', executionStatus: 'working',
+      progressSummary: '正在处理第二步。',
+      attempts: [
+        { attemptId: 'att-1', result: { resultSummary: 'first attempt',
+          atomicTaskReceipt: { schemaVersion: 1, atomicTaskId: 'at-1', ok: false, checks: [] } } },
+        { attemptId: 'att-2', result: { resultSummary: 'second attempt', artifactLinks: [], resultArtifacts: [] } },
+      ],
+      artifacts: [
+        { revision: 'result-1', digest: 'a'.repeat(64), artifacts: [
+          { path: 'artifacts/old.md', mediaType: 'text/markdown', size: 10, sha256: 'b'.repeat(64) },
+        ] },
+        { revision: 'result-2', digest: 'c'.repeat(64), artifacts: [
+          { path: 'artifacts/latest.md', mediaType: 'text/markdown', size: 20, sha256: 'd'.repeat(64) },
+          { url: 'javascript:alert(1)', mediaType: 'text/html' },
+          { path: 'javascript:alert(2)', mediaType: 'text/plain' },
+        ] },
+      ],
+      processRequests: [
+        { requestId: 'req-old', jobId: 'child-1', status: 'answered', kind: 'question' },
+        { requestId: 'req-1', jobId: 'child-1', attemptId: 'att-2', kind: 'question', status: 'pending',
+          questions: [{ id: 'q1', question: 'Continue?' }], canAnswer: true, deadlineAt: '2026-12-09T10:30:00.000Z' },
+        { requestId: 'req-2', jobId: 'child-1', status: 'answered', kind: 'question' },
+      ],
+    }))
+    const detail = await client(live.stub).getTask('parent-1')
+    // `progressSummary` stands in for the missing `resultSummary`, ahead of the current attempt's own summary.
+    expect(detail.resultSummary).toBe('正在处理第二步。')
+    // The newest revision bucket is flattened, and an unsafe scheme on `.url`/`.path` is stripped like anywhere else.
+    expect(detail.artifactLinks).toEqual([{ path: 'artifacts/latest.md' }])
+    expect(detail.resultArtifacts).toEqual([{ path: 'artifacts/latest.md' }])
+    // The answered entries are skipped: only the still-open request is offered, under the child job that raised it.
+    expect(detail.pendingProcessRequest).toMatchObject({ requestId: 'req-1', sourceJobId: 'child-1', jobId: 'child-1',
+      attemptId: 'att-2', kind: 'question', canAnswer: true, deadlineAt: '2026-12-09T10:30:00.000Z' })
+    expect(detail.pendingProcessRequest?.questions).toEqual([{ id: 'q1', question: 'Continue?' }])
+    expect(detail.pendingProcessRequestCount).toBe(1)
+    // A task with no open request reports none, even though its history is projected.
+    const settled = transport(() => json(200, { jobId: 'parent-2', processRequests: [
+      { requestId: 'req-9', jobId: 'parent-2', status: 'answered', kind: 'question' }] }))
+    expect((await client(settled.stub).getTask('parent-2')).pendingProcessRequest).toBeUndefined()
+  })
+
+  it('falls back to the current attempt result for the summary, artifacts, receipt and suggested steps', async () => {
+    const body = {
+      jobId: 'job-att', currentAttemptId: 'att-2', executionStatus: 'completed',
+      attempts: [
+        { attemptId: 'att-1', result: { resultSummary: 'stale', resultArtifacts: [{ path: 'stale.md' }] } },
+        { attemptId: 'att-2', result: { resultSummary: 'the current result',
+          resultArtifacts: [{ path: 'artifacts/current.md' }],
+          atomicTaskReceipt: { schemaVersion: 1, atomicTaskId: 'at-2', ok: true, checks: [] },
+          suggestedNextSteps: [{ taskId: 't1' }, { taskId: 't2' }] } },
+      ],
+    }
+    const { stub } = transport(() => json(200, body))
+    const detail = await client(stub).getTask('job-att')
+    expect(detail.resultSummary).toBe('the current result')
+    expect(detail.artifactLinks).toEqual([{ path: 'artifacts/current.md' }])
+    expect(detail.atomicTaskReceipt).toMatchObject({ atomicTaskId: 'at-2', ok: true })
+    expect(detail.atomicTaskOk).toBe(true)
+    // The completion gate still holds when the receipt came from the attempt rather than the top level.
+    expect(detail.suggestedNextSteps?.map(step => step.taskId)).toEqual(['t1', 't2'])
+    const unfinished = transport(() => json(200, { ...body, executionStatus: 'failed' }))
+    expect((await client(unfinished.stub).getTask('job-att')).suggestedNextSteps).toEqual([])
+    const noReceipt = transport(() => json(200, { ...body, attempts: [{ attemptId: 'att-2', result: {
+      resultSummary: 'the current result', suggestedNextSteps: [{ taskId: 't1' }] } }] }))
+    expect((await client(noReceipt.stub).getTask('job-att')).suggestedNextSteps).toEqual([])
+  })
+
+  it('lists approvals with every answer field and never asks for the summary-only view by default', async () => {
     const { stub, calls } = transport(() => json(200, { items: [{ requestId: 'req-1', sourceJobId: 'job-1',
       jobId: 'job-1', attemptId: 'att-1', kind: 'permission', status: 'pending', escalation: 'person',
       toolTitle: 'Bash', toolDetail: 'rm -rf build', question: 'Run it?',
@@ -171,14 +242,71 @@ describe('WorkbenchClient transport', () => {
       deadlineAt: '2026-09-01T00:00:00Z', canAnswer: true }] }))
     const workbench = client(stub)
     const page = await workbench.listApprovals({ originSessionId: 's1' })
-    expect(calls[0]!.url).toBe('http://gw.test:36814/workbench/approvals?originSessionId=s1&summary=1')
+    // `?summary=1` answers counts without any `items`, and `?summary=0` is refused: a list call sends neither.
+    expect(calls[0]!.url).toBe('http://gw.test:36814/workbench/approvals?originSessionId=s1')
     expect(page.items[0]).toMatchObject({ requestId: 'req-1', sourceJobId: 'job-1', jobId: 'job-1', attemptId: 'att-1',
       kind: 'permission', status: 'pending', escalation: 'person', toolTitle: 'Bash', toolDetail: 'rm -rf build',
       question: 'Run it?', deadlineAt: '2026-09-01T00:00:00Z', canAnswer: true })
     expect(page.items[0]?.options).toEqual([{ label: 'Allow' }, { label: 'Deny', description: 'Stop' }])
     expect(page.items[0]?.questions).toEqual([{ id: 'q1', question: 'Allow?' }])
+    // An explicit `summary: false` stays a full list, not a `summary=0` the Workbench would refuse.
     await workbench.listApprovals({ originSessionId: 's1', summary: false })
     expect(calls[1]!.url).toBe('http://gw.test:36814/workbench/approvals?originSessionId=s1')
+    // Only a caller that asks for the counts gets `summary=1`.
+    await workbench.listApprovals({ originSessionId: 's1', summary: true })
+    expect(calls[2]!.url).toBe('http://gw.test:36814/workbench/approvals?originSessionId=s1&summary=1')
+    expect(calls.map(call => new URL(call.url).searchParams.get('summary'))).toEqual([null, null, '1'])
+  })
+
+  it('unwraps the live process_request rows and drops governance proposals', async () => {
+    const { stub } = transport(() => json(200, {
+      totalPending: 4,
+      counts: { process_request: 2, step_gate: 0, review: 0, handoff: 0, proposal: 2 },
+      latestCreatedAt: '2026-12-09T09:00:00.000Z',
+      items: [
+        {
+          kind: 'process_request', id: 'req-1', jobId: 'job-1', originSessionId: 's1', title: '工具「Bash」待批准',
+          summary: '需要批准才能运行 Bash', createdAt: '2026-12-09T09:00:00.000Z', updatedAt: '2026-12-09T09:00:00.000Z',
+          canDecide: true, deadlineAt: '2026-12-09T09:30:00.000Z',
+          processRequest: {
+            requestId: 'req-1', jobId: 'job-1', attemptId: 'att-1', kind: 'permission', status: 'pending',
+            toolTitle: 'Bash', toolDetail: 'git push origin main',
+            questions: [{ id: 'q1', question: 'Run it?', options: [{ label: 'Allow' }] }],
+            deadlineAt: '2026-12-09T09:30:00.000Z', canAnswer: true,
+          },
+        },
+        {
+          kind: 'process_request', id: 'req-2', jobId: 'job-2', originSessionId: 's1', title: '问题待回答',
+          summary: '请选择要继续的方案',
+          processRequest: {
+            requestId: 'req-2', jobId: 'job-2', attemptId: 'att-2', kind: 'question', status: 'pending',
+            prompt: 'Pick a colour', canAnswer: true,
+          },
+        },
+        { kind: 'process_request', id: 'req-settled', jobId: 'job-1',
+          processRequest: { requestId: 'req-settled', jobId: 'job-1', kind: 'question', status: 'answered' } },
+        { kind: 'proposal', id: 'job-2:R1-1', jobId: 'job-2', title: '检查项提议', summary: '新增两条确定性检查',
+          canDecide: true, proposalId: 'R1-1', proposalKind: 'check' },
+        { kind: 'review', id: 'job-3:CR-1', jobId: 'job-3', title: '审查请求', summary: '请复核' },
+      ],
+    }))
+    const page = await client(stub).listApprovals({ originSessionId: 's1' })
+    // Only the two open process requests survive: the settled one is history, and a governance row is not a card here.
+    expect(page.items.map(item => item.requestId)).toEqual(['req-1', 'req-2'])
+    expect(page.items[0]).toMatchObject({ requestId: 'req-1', sourceJobId: 'job-1', jobId: 'job-1', attemptId: 'att-1',
+      kind: 'permission', status: 'pending', title: '工具「Bash」待批准', originSessionId: 's1', toolTitle: 'Bash',
+      toolDetail: 'git push origin main', canAnswer: true, deadlineAt: '2026-12-09T09:30:00.000Z' })
+    expect(page.items[0]?.questions).toEqual([{ id: 'q1', question: 'Run it?', options: [{ label: 'Allow' }] }])
+    // A prompt becomes the free-text question; the wrapper's summary is only the fallback.
+    expect(page.items[1]).toMatchObject({ requestId: 'req-2', sourceJobId: 'job-2', kind: 'question',
+      title: '问题待回答', question: 'Pick a colour', canAnswer: true })
+    // `total` counts the cards this list renders, never the wire's unrelated rows.
+    expect(page.total).toBe(2)
+    // A summary-only answer carries no rows at all: `totalPending` is the only count it reports.
+    const summaryOnly = transport(() => json(200, { totalPending: 4,
+      counts: { process_request: 2, step_gate: 0, review: 0, handoff: 0, proposal: 2 } }))
+    expect(await client(summaryOnly.stub).listApprovals({ summary: true })).toEqual({ items: [], total: 4 })
+    expect(new URL(summaryOnly.calls[0]!.url).searchParams.get('summary')).toBe('1')
   })
 
   it('relays an answer with the configured secrets and normalizes the cancel spelling', async () => {
@@ -430,7 +558,12 @@ describe('a2a proxy routes', () => {
     const answer = await call('GET', 'a2a/approvals?originSessionIds=a,b')
     expect((answer.body.items as Array<{ requestId: string }>).map(item => item.requestId)).toEqual(['r3', 'r2', 'r1'])
     expect(answer.body.total).toBe(3)
-    expect(calls.every(entry => new URL(entry.url).searchParams.get('summary') === '1')).toBe(true)
+    expect(calls.map(entry => new URL(entry.url).searchParams.get('originSessionId'))).toEqual(['a', 'b'])
+    // The full list is the default: a plain read forwards no `summary` at all, never a `summary=0` the Workbench refuses.
+    expect(calls.map(entry => new URL(entry.url).searchParams.get('summary'))).toEqual([null, null])
+    // Only an explicit `?summary=1` is forwarded, for a caller that wants the counts-only view.
+    await call('GET', 'a2a/approvals?originSessionIds=a&summary=1')
+    expect(new URL(calls.at(-1)!.url).searchParams.get('summary')).toBe('1')
     const down = serve(client(transport(() => { throw new TypeError('connect ECONNREFUSED') }).stub))
     const degraded = await down.call('GET', 'a2a/approvals?originSessionId=a')
     expect(degraded).toMatchObject({ status: 200, body: { items: [], total: 0 } })
@@ -632,6 +765,28 @@ describe('a2a proxy routes', () => {
       { kind: 'question', outcome: 'accepted', answers: { q1: 'Red' } }))
       .toMatchObject({ status: 200, body: { ok: true, alreadyDecided: true } })
     expect(decided.calls.filter(entry => entry.url.endsWith('/answers'))).toHaveLength(1)
+  })
+
+  it('checks the live request kind from the projected processRequests list', async () => {
+    // `:36814` projects open requests as `processRequests: [{ requestId, status, kind }]`, not only as a singular
+    // `pendingProcessRequest`; the live-kind check must read that projection the same way.
+    const { stub, calls } = transport(url => url.includes('/workbench/tasks/')
+      ? json(200, { jobId: 'child-1', executionStatus: 'waiting_for_user', processRequests: [
+        { requestId: 'req-1', jobId: 'child-1', attemptId: 'att-1', status: 'pending', kind: 'question',
+          questions: [{ id: 'q1', question: 'Continue?' }] },
+        { requestId: 'req-0', jobId: 'child-1', status: 'answered', kind: 'permission' },
+      ] })
+      : json(200, {}))
+    const { call } = serve(client(stub))
+    // A page that calls the live question a permission is refused before anything is relayed.
+    expect(await call('POST', 'a2a/tasks/child-1/requests/req-1/answer', { kind: 'permission', outcome: 'approved' }))
+      .toEqual({ status: 400, body: { error: 'The Workbench reports a question request for req-1, not a permission one' } })
+    expect(calls.filter(entry => entry.url.endsWith('/answers'))).toHaveLength(0)
+    // Answered as what it is, the same request goes through.
+    expect(await call('POST', 'a2a/tasks/child-1/requests/req-1/answer',
+      { kind: 'question', outcome: 'accepted', answers: { q1: 'Go on' } }))
+      .toMatchObject({ status: 200, body: { ok: true, requestId: 'req-1', alreadyDecided: false } })
+    expect(calls.filter(entry => entry.url.endsWith('/answers'))).toHaveLength(1)
   })
 
   it('refuses unknown event query keys and foreign page origins before reaching the Workbench', async () => {

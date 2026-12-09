@@ -140,7 +140,11 @@ export interface WorkbenchTaskDetail extends WorkbenchTaskSummary {
   pendingProcessRequest?: WorkbenchPendingRequest
 }
 
-/** One approval row as `GET /workbench/approvals` reports it. `toolTitle`/`toolDetail` are what a permission asks about. */
+/**
+ * One open process request as `GET /workbench/approvals` reports it. `toolTitle`/`toolDetail` are what a permission asks
+ * about; `title`, `originSessionId` and `planContent` come from the wrapper row and the projected request, so a card can
+ * say what the work is and where it came from.
+ */
 export interface WorkbenchApprovalItem {
   requestId: string
   sourceJobId?: string
@@ -148,12 +152,15 @@ export interface WorkbenchApprovalItem {
   attemptId?: string
   kind: WorkbenchRequestKind
   status?: string
+  title?: string
+  originSessionId?: string
   escalation?: string
   toolTitle?: string
   toolDetail?: string
   question?: string
   questions?: ProcessQuestionItem[]
   options?: ProcessQuestionOption[]
+  planContent?: string
   createdAt?: string
   deadlineAt?: string
   canAnswer?: boolean
@@ -344,6 +351,16 @@ export function parseArtifacts(value: unknown): WorkbenchArtifactLink[] {
     return [{ ...label ? { label } : {}, ...path ? { path } : {}, ...url ? { url } : {}, ...kind ? { kind } : {} }]
   }).slice(0, ARTIFACT_LIMIT)
 }
+/**
+ * The deliverables of the newest revision bucket of a task's `artifacts` (`[{ revision, digest, artifacts: [...] }]`). The
+ * Workbench appends one bucket per result revision, so the last one is the newest. Every entry still goes through
+ * `parseArtifacts`, so an unsafe URI scheme on `.url`/`.path` is stripped here exactly as everywhere else.
+ */
+function artifactBuckets(value: unknown): WorkbenchArtifactLink[] {
+  if (!Array.isArray(value)) return []
+  const latest = record(value.flatMap(item => record(item) ?? []).at(-1))
+  return parseArtifacts(Array.isArray(latest?.artifacts) ? latest.artifacts : [])
+}
 /** The receipt of a task, or nothing when it is not one this deployment can trust (`schemaVersion` exactly `1`). */
 export function parseReceipt(value: unknown): WorkbenchAtomicTaskReceipt | undefined {
   const row = record(value)
@@ -413,7 +430,9 @@ function taskSummary(raw: unknown): WorkbenchTaskSummary | undefined {
     ...pick(row, 'lifecycleMode', 'lifecycle_mode') ? { lifecycleMode: pick(row, 'lifecycleMode', 'lifecycle_mode') } : {},
     ...pick(row, 'updatedAt', 'updated_at') ? { updatedAt: pick(row, 'updatedAt', 'updated_at') } : {},
     ...pick(row, 'createdAt', 'created_at') ? { createdAt: pick(row, 'createdAt', 'created_at') } : {},
-    ...pick(row, 'resultSummary', 'result_summary', 'summary') ? { resultSummary: pick(row, 'resultSummary', 'result_summary', 'summary') } : {},
+    // The list projection has no `resultSummary` of its own: `progressSummary` is the summary it reports instead.
+    ...pick(row, 'resultSummary', 'result_summary', 'summary', 'progressSummary', 'progress_summary')
+      ? { resultSummary: pick(row, 'resultSummary', 'result_summary', 'summary', 'progressSummary', 'progress_summary') } : {},
     ...pick(row, 'atomicTaskId', 'atomic_task_id') ? { atomicTaskId: pick(row, 'atomicTaskId', 'atomic_task_id') } : {},
     ...typeof (row.atomicTaskOk ?? row.atomic_task_ok) === 'boolean' ? { atomicTaskOk: (row.atomicTaskOk ?? row.atomic_task_ok) as boolean } : {},
     ...typeof count === 'number' ? { pendingProcessRequestCount: count } : {},
@@ -446,11 +465,100 @@ function pendingRequest(raw: unknown): WorkbenchPendingRequest | undefined {
     ...typeof row.canAnswer === 'boolean' ? { canAnswer: row.canAnswer } : {},
   }
 }
-/** One approval row, or nothing when it names no request id. */
+/**
+ * The attempt a task detail calls current (`currentAttemptId`), else its last reported attempt, and that attempt's
+ * `result`. The live Workbench keeps a `resultSummary`, `artifactLinks` and sometimes a receipt on the attempt result, so
+ * the detail reads them from here when it has no top-level equivalent.
+ */
+function currentAttemptOf(inner: Record<string, unknown>): { attempt?: Record<string, unknown>; result?: Record<string, unknown> } {
+  const attempts: Record<string, unknown>[] = (Array.isArray(inner.attempts) ? inner.attempts : [])
+    .flatMap((item: unknown): Record<string, unknown>[] => { const row = record(item); return row ? [row] : [] })
+  const currentId = pick(inner, 'currentAttemptId', 'current_attempt_id')
+  const attempt = (currentId ? attempts.find(item => pick(item, 'attemptId', 'attempt_id') === currentId) : undefined)
+    ?? attempts.at(-1)
+  if (!attempt) return {}
+  const result = record(attempt.result)
+  return { attempt, ...result ? { result } : {} }
+}
+/**
+ * The open request a task detail projects as `processRequests` (`[{ requestId, jobId, status, kind, ... }]`): the newest
+ * entry that is still `pending`. `sourceJobId` is the job that raised it, falling back to the detail's own job id.
+ */
+function pendingFromList(value: unknown, jobId: string): WorkbenchPendingRequest | undefined {
+  if (!Array.isArray(value)) return undefined
+  const open = value.flatMap(entry => {
+    const row = record(entry)
+    return row && pick(row, 'status', 'state') === 'pending' ? [row] : []
+  }).at(-1)
+  if (!open) return undefined
+  return pendingRequest({ ...open, sourceJobId: pick(open, 'sourceJobId', 'source_job_id') ?? pick(open, 'jobId', 'job_id') ?? jobId })
+}
+/**
+ * The approval kinds that are *not* process requests. `:36814` lists governance decisions (`proposal`, `review`,
+ * `handoff`, `step_gate`) beside the requests a person answers, and a row like that has no `requestId` of its own: it is
+ * dropped here so it can never render as a broken request card.
+ */
+const GOVERNANCE_APPROVAL_KINDS: readonly string[] = ['proposal', 'review', 'handoff', 'step_gate']
+/**
+ * One approval row, or nothing when it is not an open process request a card can answer.
+ *
+ * The live Workbench wraps a process request (`{ kind: 'process_request', id, jobId, originSessionId, title, summary,
+ * canDecide, processRequest: { requestId, jobId, attemptId, kind, status, toolTitle, toolDetail, questions, ... } }`),
+ * so the inner projection is what a card renders: the wrapper only contributes its ids, title and origin Session. A flat
+ * process-request row (`{ requestId, kind: 'question' | 'permission' | 'plan', ... }`) is still accepted for older answers.
+ */
 function approvalItem(raw: unknown): WorkbenchApprovalItem | undefined {
   const row = record(raw)
+  if (!row) return undefined
+  const wrapped = record(row.processRequest) ?? record(row.process_request)
+  if (wrapped || row.kind === 'process_request') {
+    // A wrapper without its projection names nothing a person could answer.
+    if (!wrapped) return undefined
+    const status = pick(wrapped, 'status', 'state')
+    // A settled (or otherwise not pending) request is history, not an open card.
+    if (status !== undefined && status !== 'pending') return undefined
+    const requestId = pick(wrapped, 'requestId', 'request_id') ?? pick(row, 'id', 'requestId', 'request_id')
+    if (!requestId) return undefined
+    const questions = parseQuestions(wrapped.questions)
+    const question = pick(wrapped, 'prompt', 'question') ?? pick(row, 'summary')
+    const parsed = options(wrapped.options)
+    const sourceJobId = pick(wrapped, 'jobId', 'job_id') ?? pick(row, 'jobId', 'job_id')
+    const jobId = pick(row, 'jobId', 'job_id') ?? pick(wrapped, 'jobId', 'job_id')
+    const attemptId = pick(wrapped, 'attemptId', 'attempt_id')
+    const escalation = pick(wrapped, 'escalation', 'escalated_to') ?? pick(row, 'escalation')
+    const toolTitle = pick(wrapped, 'toolTitle', 'tool_title', 'toolName', 'tool_name')
+    const toolDetail = pick(wrapped, 'toolDetail', 'tool_detail', 'toolInput', 'tool_input')
+    const planContent = pick(wrapped, 'planContent', 'plan_content')
+    const title = pick(row, 'title')
+    const originSessionId = pick(row, 'originSessionId', 'origin_session_id')
+    const createdAt = pick(wrapped, 'createdAt', 'created_at') ?? pick(row, 'createdAt', 'created_at')
+    const deadlineAt = pick(wrapped, 'deadlineAt', 'deadline_at') ?? pick(row, 'deadlineAt', 'deadline_at')
+    const canAnswer = typeof wrapped.canAnswer === 'boolean' ? wrapped.canAnswer
+      : typeof row.canDecide === 'boolean' ? row.canDecide : undefined
+    return {
+      requestId,
+      ...sourceJobId ? { sourceJobId } : {},
+      ...jobId ? { jobId } : {},
+      ...attemptId ? { attemptId } : {},
+      kind: kindOf(wrapped, question, questions),
+      ...status ? { status } : {},
+      ...title ? { title } : {},
+      ...originSessionId ? { originSessionId } : {},
+      ...escalation ? { escalation } : {},
+      ...toolTitle ? { toolTitle } : {},
+      ...toolDetail ? { toolDetail } : {},
+      ...question ? { question } : {},
+      ...questions.length ? { questions } : {},
+      ...parsed.length ? { options: parsed } : {},
+      ...planContent ? { planContent } : {},
+      ...createdAt ? { createdAt } : {},
+      ...deadlineAt ? { deadlineAt } : {},
+      ...canAnswer !== undefined ? { canAnswer } : {},
+    }
+  }
+  if (GOVERNANCE_APPROVAL_KINDS.includes(pick(row, 'kind') ?? '')) return undefined
   const requestId = pick(row, 'requestId', 'request_id', 'id')
-  if (!row || !requestId) return undefined
+  if (!requestId) return undefined
   const questions = parseQuestions(row.questions)
   const question = pick(row, 'question')
   const parsed = options(row.options)
@@ -461,12 +569,15 @@ function approvalItem(raw: unknown): WorkbenchApprovalItem | undefined {
     ...pick(row, 'attemptId', 'attempt_id') ? { attemptId: pick(row, 'attemptId', 'attempt_id') } : {},
     kind: kindOf(row, question, questions),
     ...pick(row, 'status', 'state') ? { status: pick(row, 'status', 'state') } : {},
+    ...pick(row, 'title') ? { title: pick(row, 'title') } : {},
+    ...pick(row, 'originSessionId', 'origin_session_id') ? { originSessionId: pick(row, 'originSessionId', 'origin_session_id') } : {},
     ...pick(row, 'escalation', 'escalated_to') ? { escalation: pick(row, 'escalation', 'escalated_to') } : {},
     ...pick(row, 'toolTitle', 'tool_title', 'toolName', 'tool_name') ? { toolTitle: pick(row, 'toolTitle', 'tool_title', 'toolName', 'tool_name') } : {},
     ...pick(row, 'toolDetail', 'tool_detail', 'toolInput', 'tool_input') ? { toolDetail: pick(row, 'toolDetail', 'tool_detail', 'toolInput', 'tool_input') } : {},
     ...question ? { question } : {},
     ...questions.length ? { questions } : {},
     ...parsed.length ? { options: parsed } : {},
+    ...pick(row, 'planContent', 'plan_content') ? { planContent: pick(row, 'planContent', 'plan_content') } : {},
     ...pick(row, 'createdAt', 'created_at') ? { createdAt: pick(row, 'createdAt', 'created_at') } : {},
     ...pick(row, 'deadlineAt', 'deadline_at') ? { deadlineAt: pick(row, 'deadlineAt', 'deadline_at') } : {},
     ...typeof row.canAnswer === 'boolean' ? { canAnswer: row.canAnswer } : {},
@@ -490,6 +601,15 @@ function totalOf(body: unknown, rows: readonly unknown[]): number {
   const row = record(body)
   const total = row?.total ?? record(row?.result)?.total ?? record(row?.data)?.total
   return typeof total === 'number' && Number.isFinite(total) ? total : rows.length
+}
+/** The pending count a summary-only response reports (it carries no rows of its own), on the body or in its envelope. */
+function pendingTotal(body: unknown): number | undefined {
+  const row = record(body)
+  for (const source of [row, record(row?.result), record(row?.data)]) {
+    const total = source?.totalPending ?? source?.total_pending
+    if (typeof total === 'number' && Number.isFinite(total)) return total
+  }
+  return undefined
 }
 
 /**
@@ -595,16 +715,37 @@ export class WorkbenchClient {
     const outer = record(body) ?? {}
     const inner = record(outer.task) ?? record(outer.result) ?? record(outer.data) ?? outer
     const base = taskSummary(inner) ?? { jobId }
-    const receipt = parseReceipt(inner.atomicTaskReceipt ?? inner.atomic_task_receipt)
+    const current = currentAttemptOf(inner)
+    const attemptResult = current.result
+    // `:36814` keeps the receipt on the current attempt (or its result) until its `projectWorkbenchTask` projection lifts
+    // it to the top level, so both places are read and the gate below is applied to whichever receipt answered.
+    const receipt = parseReceipt(inner.atomicTaskReceipt ?? inner.atomic_task_receipt
+      ?? current.attempt?.atomicTaskReceipt ?? current.attempt?.atomic_task_receipt
+      ?? attemptResult?.atomicTaskReceipt ?? attemptResult?.atomic_task_receipt)
     // The Workbench's own `artifactLinks` wins, but an *empty* list is not an answer: a job that reported only
-    // `resultArtifacts` still has deliverables to show, so the fallback applies whenever the primary list is empty.
+    // `resultArtifacts` still has deliverables to show, so the fallback applies whenever the primary list is empty. The
+    // current attempt's result and the newest revision bucket of `artifacts` are the remaining two places it reports them.
     const primary = parseArtifacts(inner.artifactLinks ?? inner.artifact_links)
-    const artifactLinks = primary.length ? primary : parseArtifacts(inner.resultArtifacts ?? inner.result_artifacts)
+    const reported = parseArtifacts(inner.resultArtifacts ?? inner.result_artifacts)
+    const observed = parseArtifacts(attemptResult?.artifactLinks ?? attemptResult?.resultArtifacts)
+    const artifactLinks = primary.length ? primary : reported.length ? reported : observed.length ? observed
+      : artifactBuckets(inner.artifacts)
     const gate = record(inner.atomicTaskGate ?? inner.atomic_task_gate)
+    // A single pending request wins; a task that only projects its requests as a list is read from the list.
     const request = pendingRequest(inner.pendingProcessRequest ?? inner.pending_process_request)
+      ?? pendingFromList(inner.processRequests, base.jobId)
     const validation = record(inner.validation)
+    // The live Workbench reports `progressSummary` (and the current attempt's result summary) where the older projection
+    // reported `resultSummary`: the panel shows whichever one is there, the result first.
+    const resultSummary = pick(inner, 'resultSummary', 'result_summary')
+      ?? pick(inner, 'progressSummary', 'progress_summary')
+      ?? pick(attemptResult, 'resultSummary', 'result_summary')
+    const steps = parseSuggestedNextSteps(inner.suggestedNextSteps ?? inner.suggested_next_steps
+      ?? current.attempt?.suggestedNextSteps ?? current.attempt?.suggested_next_steps
+      ?? attemptResult?.suggestedNextSteps ?? attemptResult?.suggested_next_steps)
     return {
       ...base,
+      ...resultSummary ? { resultSummary } : {},
       ...artifactLinks.length ? { artifactLinks, resultArtifacts: artifactLinks } : {},
       ...validation ? { validation } : {},
       ...receipt ? { atomicTaskReceipt: receipt, atomicTaskOk: receipt.ok, atomicTaskId: base.atomicTaskId ?? receipt.atomicTaskId } : {},
@@ -614,23 +755,34 @@ export class WorkbenchClient {
         ...typeof gate.passed === 'number' ? { passed: gate.passed } : {},
         ...typeof gate.total === 'number' ? { total: gate.total } : {},
       } } : {},
-      suggestedNextSteps: gateSuggestedNextSteps(parseSuggestedNextSteps(inner.suggestedNextSteps ?? inner.suggested_next_steps),
-        base.executionStatus, receipt),
+      suggestedNextSteps: gateSuggestedNextSteps(steps, base.executionStatus, receipt),
       ...request ? { pendingProcessRequest: request, pendingProcessRequestCount: base.pendingProcessRequestCount ?? 1 } : {},
     }
   }
-  /** Every approval the Workbench lists for an origin Session, open or settled. */
+  /**
+   * The open process requests the Workbench lists for an origin Session.
+   *
+   * The wire format is asymmetric: `?summary=1` answers counts only (`{ totalPending, counts, latestCreatedAt }`, no
+   * `items` at all) and `?summary=0` is refused as an invalid parameter. So `summary=1` is requested only when a caller
+   * explicitly asks for it, and a plain list call sends no `summary` parameter at all — never `0`, never a default `1`.
+   * Governance rows (`proposal`, `review`, `handoff`, `step_gate`) are filtered out by `approvalItem`, so `total` counts
+   * the process requests a person can actually answer.
+   */
   async listApprovals(input: { originSessionId?: string; summary?: boolean } = {},
     options: WorkbenchCallOptions = {}): Promise<WorkbenchApprovalPage> {
     const query = new URLSearchParams()
     if (input.originSessionId?.trim()) query.set('originSessionId', input.originSessionId.trim())
-    if (input.summary !== false) query.set('summary', '1')
+    if (input.summary === true) query.set('summary', '1')
     const suffix = query.toString()
     const { response, body } = await this.get(`/workbench/approvals${suffix ? `?${suffix}` : ''}`, options)
     if (response.status === 404) return { items: [], total: 0 }
     if (!response.ok) throw new WorkbenchHttpError(errorOf(body) ?? `The A2A Workbench refused the approvals (${response.status})`, response.status, errorOf(body))
     const rows = rowsOf(body, 'items', 'approvals', 'tasks')
-    return { items: rows.flatMap(row => approvalItem(row) ?? []), total: totalOf(body, rows) }
+    const items = rows.flatMap(row => approvalItem(row) ?? [])
+    // Rows present: the process requests that survived filtering are the answer. A summary-only answer carries no rows at
+    // all, so its `totalPending` is the only count it can report.
+    const total = rows.length ? items.length : pendingTotal(body) ?? totalOf(body, rows)
+    return { items, total }
   }
   /**
    * Relay a person's answer. The page relay is the only writer: it posts to the Workbench answers route with

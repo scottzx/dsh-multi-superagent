@@ -298,7 +298,11 @@ function mergeTasks(pages: { tasks: WorkbenchTaskSummary[]; total: number }[]): 
   const tasks = [...seen.values()].sort((left, right) => (right.updatedAt ?? '').localeCompare(left.updatedAt ?? ''))
   return { tasks, total: tasks.length }
 }
-/** Merge approval pages into one list, newest first, without duplicate request ids. */
+/**
+ * Merge approval pages into one list, newest first, without duplicate request ids. Each page already holds only the
+ * process requests a person can answer (the client drops governance proposals), so `total` is the number of cards the
+ * merged list will actually render, never the wire count of unrelated rows.
+ */
 function mergeApprovals(pages: { items: WorkbenchApprovalItem[]; total: number }[]): { items: WorkbenchApprovalItem[]; total: number } {
   const seen = new Map<string, WorkbenchApprovalItem>()
   for (const page of pages) for (const item of page.items) if (!seen.has(item.requestId)) seen.set(item.requestId, item)
@@ -393,13 +397,20 @@ function routes(runtime: HttpHost): Routes {
         throw error
       }
     },
-    /** Live A2A approvals, merged across the origin Sessions named and empty when the Workbench is unreachable. */
+    /**
+     * Live A2A approvals, merged across the origin Sessions named and empty when the Workbench is unreachable.
+     *
+     * The Workbench's `?summary=1` answers counts only (`{ totalPending, counts, latestCreatedAt }`, no `items`), which is
+     * useless to a card list, and `?summary=0` is refused as an invalid parameter. The full list is therefore the default:
+     * `summary` is forwarded only when the page explicitly asks for `?summary=1`.
+     */
     'GET a2a/approvals': async ({ query }) => {
       const ids = originSessionIds(query)
-      const summary = query.summary !== '0'
+      const summary = query.summary === '1'
       try {
         const pages = await Promise.all((ids.length ? ids : [undefined]).map(originSessionId =>
-          runtime.workbench.listApprovals({ ...originSessionId ? { originSessionId } : {}, summary }, { signal: runtime.lifetime })))
+          runtime.workbench.listApprovals({ ...originSessionId ? { originSessionId } : {}, ...summary ? { summary: true } : {} },
+            { signal: runtime.lifetime })))
         const merged = mergeApprovals(pages)
         return { items: merged.items, total: merged.total }
       } catch (error) {
