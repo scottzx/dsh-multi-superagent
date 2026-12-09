@@ -1,14 +1,17 @@
 /**
- * The only Executor: every Ticket runs as a remote A2A job. It never creates a local worktree. The Engine is the only writer
- * of the Assignment mirror, and that mirror's `status` is only an L0 `ExecutionStatus`.
+ * The thin external-source Executor: a Feishu or GitHub `Eval` whose mandate basis is not `team` runs as a remote A2A job.
+ * It never creates a local worktree. The Engine is the only writer of the Assignment mirror, and that mirror's `status` is
+ * only an L0 `ExecutionStatus`.
+ *
+ * A team delegation does not come through here any more. A resident specialist dispatches and reviews work with 1ACP's own
+ * Layer B tools (`task_dispatch`, `task_review`, `approval_list`, …), and the panel reads the resulting tasks, approvals and
+ * events straight from the `:36814` Workbench. That is why nothing in this file parses a Stage 1 receipt, a pending process
+ * request, or mirrors a person's answer: those are the Workbench's facts, read by `workbench-client.ts`.
  */
-import { randomUUID } from 'node:crypto'
-import { EXECUTION_STATUSES, GOVERNANCE_PROPOSAL_KINDS, LIFECYCLE_MODES, PROCESS_REQUEST_KINDS, REVIEW_STATUSES } from '@1agents/dreammate-network'
+import { EXECUTION_STATUSES, GOVERNANCE_PROPOSAL_KINDS, LIFECYCLE_MODES, REVIEW_STATUSES } from '@1agents/dreammate-network'
 import type { DelegationMirror, ExecutionStatus, LifecycleMode, ReviewStatus } from '@1agents/dreammate-network'
-import { latestAssignment, liveTicket, outcomeMatchesDelegation, runningAssignment, waitsForPerson, type Assignment, type AtomicTaskCheck,
-  type AtomicTaskReceipt, type AtomicTaskRubric, type AtomicTaskRubricDimension, type ExecutionArtifactLink, type ExecutionOutcome,
-  type PendingProcessRequest, type ProcessQuestionItem, type ProcessQuestionOption, type ProcessRequestKind, type SkillPack,
-  type SuggestedNextStep, type Superagent, type Ticket } from '../core/index.ts'
+import { latestAssignment, liveTicket, runningAssignment, waitsForPerson, type Assignment, type SkillPack, type Superagent,
+  type Ticket } from '../core/index.ts'
 import type { EngineForExecutor, WorkerReport } from '../core/index.ts'
 import { Later, type Effects } from '../app/effects.ts'
 import { reportRelay } from '../app/notices.ts'
@@ -38,16 +41,6 @@ export interface ExecutionSnapshot {
   escalated_to_human?: boolean | null
   requires_user_action?: string | null
   summary?: string | null
-  /**
-   * The compact Stage 1 outcome the gateway reported beside the snapshot, sanitized by {@link parseExecutionOutcome}.
-   * It never feeds `status`: it is a receipt, not a second status vocabulary.
-   */
-  outcome?: ExecutionOutcome
-  /**
-   * Open process requests, sanitized by {@link parsePendingProcessRequests}. `[]` is the gateway's confirmation that none is
-   * pending (so a stored list is cleared); an absent field is a quiet poll that leaves the stored list untouched.
-   */
-  pending_requests?: PendingProcessRequest[]
 }
 /** L1 report implied by an L2 snapshot. `mirrorOnly` updates the mirror and does not speak in the team. */
 export interface MappedReport {
@@ -143,16 +136,17 @@ function submissionUnknown(value: unknown): boolean {
 /**
  * Map one remote snapshot onto a Ticket report.
  * `queued` / `running` and any unknown status are `progress` and mirror-only.
- * A structured pending request asks a person on any live status. So does `waiting_for_user` when it carries a user
- * action, pending proposals, or a `pending_approval_id`: that last one is a governance approval a person must decide, so
- * it raises `Ticket.attention` rather than staying a quiet coach wait (see `asksPerson` below). A `waiting_for_user` with
- * none of those signals still maps to `waiting` without a question — the job is busy, nothing is owed to a person — and a
- * cleared request is `progress`.
+ * A `waiting_for_user` that carries a user action, pending proposals, or a `pending_approval_id` asks a person: that last
+ * one is a governance approval a person must decide, so it raises `Ticket.attention` rather than staying a quiet wait. A
+ * `waiting_for_user` with none of those signals still maps to `waiting` without a question — the job is busy, nothing is
+ * owed to a person.
  * A dual-key proposal or an escalation is `blocked`.
  * `completed` with a frozen result (`result_revision` and `result_digest`) that is not yet `accepted` is `waiting`
- * without a question: the remote job is done and the delegating PM must take it to Coach. `completed` without both
- * frozen fields stays `progress` and mirror-only, because the result is not frozen yet.
+ * without a question: the remote job is done and its result waits for review. `completed` without both frozen fields stays
+ * `progress` and mirror-only, because the result is not frozen yet.
  * `input_required`, `auth_required` and `rejected` are mapped before this function, so they cannot sit in `progress`.
+ * Structured process requests are no longer read here: the panel and the group chat read them from the `:36814` Workbench
+ * (see `workbench-client.ts`), which is what makes an answer immediate instead of polled.
  */
 export function mapExecutionToReport(snapshot: ExecutionSnapshot): MappedReport {
   const status = snapshot.status ?? undefined
@@ -179,15 +173,11 @@ export function mapExecutionToReport(snapshot: ExecutionSnapshot): MappedReport 
       || (kinds.length ? `Governance approval required: ${kinds.join(', ')}` : 'A person must decide before this delegation can continue.')
     return { state: 'blocked', question, mirrorOnly: false }
   }
-  const pendingRequests = snapshot.pending_requests ?? []
-  // `pending_requests` asks a person even when the status is not `waiting_for_user` and no count is carried: missing that
-  // combination was the blind spot that left `Ticket.attention` empty while a job waited for an answer. A mirror-only
-  // `pending_approval_id` on a `waiting_for_user` is a decision a person owes too, so it raises `attention` as well.
-  const asksPerson = pendingRequests.length > 0
-    || (status === 'waiting_for_user' && (!!snapshot.requires_user_action?.trim() || (snapshot.pending_proposal_count ?? 0) > 0
-      || !!snapshot.pending_approval_id))
+  // A mirror-only `pending_approval_id` on a `waiting_for_user` is a decision a person owes, so it raises `attention` too.
+  const asksPerson = status === 'waiting_for_user' && (!!snapshot.requires_user_action?.trim()
+    || (snapshot.pending_proposal_count ?? 0) > 0 || !!snapshot.pending_approval_id)
   if (asksPerson) {
-    const question = pendingRequestQuestion(pendingRequests) ?? snapshot.requires_user_action?.trim()
+    const question = snapshot.requires_user_action?.trim()
       ?? ((snapshot.pending_proposal_count ?? 0) > 0
         ? `${snapshot.pending_proposal_count} proposal${snapshot.pending_proposal_count === 1 ? '' : 's'} need a decision before this delegation can continue.`
         : snapshot.pending_approval_id
@@ -274,22 +264,10 @@ export interface GatewayRun {
   snapshot: ExecutionSnapshot
 }
 /**
- * A person's answer to a process request, relayed to the A2A Workbench. `decidedBy` is fixed to `{ kind: 'person' }` by
- * the gateway client: a human verdict must never travel as an agent or coach decision.
+ * The a2a-gateway execution methods this plugin still calls. `execution_get` asks for `delegationMirror` and retries without
+ * it on a strict gateway. A person's answers do not travel through here: they are posted to the Workbench answers route by
+ * `workbench-client.ts`, whose contract forbids `execution_process_answer`.
  */
-export interface WorkbenchAnswerRequest {
-  /** The job that actually raised the request (a child job under a multi-hop delegation). */
-  sourceJobId: string
-  requestId: string
-  outcome: 'accepted' | 'approved' | 'rejected' | 'abandoned' | 'cancelled'
-  answers?: Record<string, string>
-  note?: string
-  expectedAttemptId?: string
-  clientRequestId?: string
-}
-/** The answer's idempotent result: an already-decided request is a success, not an error. */
-export interface WorkbenchAnswerResult { ok: true; alreadyDecided: boolean; requestId: string }
-/** The a2a-gateway methods. `execution_get` asks for `delegationMirror` and retries without it on a strict gateway. */
 export interface A2AGatewayClient {
   execution_submit(request: ExecutionSubmitRequest): Promise<GatewayRun>
   execution_continue(request: ExecutionContinueRequest): Promise<GatewayRun>
@@ -297,13 +275,6 @@ export interface A2AGatewayClient {
   execution_cancel(request: ExecutionCancelRequest): Promise<void>
   /** Optional target metadata lookup used to detect fixed-role targets before `execution_submit`. */
   execution_target_get?(request: ExecutionTargetGetRequest): Promise<unknown>
-  /**
-   * Optional trusted page relay to the A2A Workbench. Only a same-origin `:3082` route may call it; it posts a person's
-   * answer as `decidedBy: { kind: 'person' }` and treats `already_decided` as an idempotent success.
-   */
-  answerProcessRequest?(request: WorkbenchAnswerRequest): Promise<WorkbenchAnswerResult>
-  /** Alias of {@link A2AGatewayClient.answerProcessRequest}, named for the trusted Workbench route it posts to. */
-  workbenchAnswerProcessRequest?(request: WorkbenchAnswerRequest): Promise<WorkbenchAnswerResult>
 }
 export interface A2AExecutorHost {
   readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'assignmentExecutor' | 'assignmentDelegation' | 'reportDetailed'
@@ -338,11 +309,7 @@ export interface A2AExecutorHost {
   defaultDirectory?: () => string | undefined
   /** Registered gateway target used when the mandate does not name `targetId`. From `DSH_A2A_TARGET_ID` at runtime. */
   defaultTargetId?: string
-  /**
-   * How often to re-read running A2A jobs. A timer starts only when this is greater than zero, so tests that omit it
-   * do not leak an interval.
-   */
-  pollIntervalMs?: number
+  /** A clock seam. Defaults to the wall clock. */
   now?: () => string
 }
 /** Thrown when a `.strict()` gateway rejects `includeDelegationMirror`. */
@@ -438,329 +405,6 @@ export function sanitizeDelegationMirror(raw: Record<string, unknown>, now: stri
     ...typeof count === 'number' ? { pending_proposal_count: count } : {},
   }
 }
-/** The most a compact Stage 1 receipt may carry, so a verbose worker cannot bloat an Assignment or a prompt. */
-const OUTCOME_LIMIT = { id: 200, text: 400, path: 1000, label: 200, hint: 200, checks: 50, dimensions: 20, artifacts: 20, hints: 8, steps: 3 } as const
-/** The top-level keys a Stage 1 outcome is read from. */
-const OUTCOME_KEYS = ['atomicTaskReceipt', 'suggestedNextSteps', 'artifactLinks'] as const
-/** Cut a string at `max` code points, marking the cut, so no field of a receipt can grow unbounded. */
-function clip(value: string, max: number): string {
-  const chars = Array.from(value)
-  return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : value
-}
-/** A value only when it is a usable `http(s)` URL, which is the only scheme a receipt may carry as a link. */
-function httpUrl(value: string): string | undefined {
-  try {
-    const url = new URL(value)
-    return url.protocol === 'http:' || url.protocol === 'https:' ? value : undefined
-  } catch { return undefined }
-}
-/** The record that carries the Stage 1 keys: the body itself, or the `result` / `data` envelope a gateway wraps it in. */
-function outcomeRecord(record: Record<string, unknown>): Record<string, unknown> {
-  if (OUTCOME_KEYS.some(key => record[key] !== undefined)) return record
-  for (const nested of [record.result, record.data]) {
-    if (isRecord(nested) && OUTCOME_KEYS.some(key => nested[key] !== undefined)) return nested
-  }
-  return record
-}
-/** One rubric dimension, or nothing when it names no id, name, score, pass or note. */
-function parseRubricDimension(value: unknown): AtomicTaskRubricDimension | undefined {
-  if (!isRecord(value)) return undefined
-  const id = pickString(value, 'id'), name = pickString(value, 'name'), note = pickString(value, 'note')
-  const dimension: AtomicTaskRubricDimension = {
-    ...id ? { id: clip(id, OUTCOME_LIMIT.id) } : {},
-    ...name ? { name: clip(name, OUTCOME_LIMIT.label) } : {},
-    ...typeof value.score === 'number' && Number.isFinite(value.score) ? { score: value.score } : {},
-    ...typeof value.pass === 'boolean' ? { pass: value.pass } : {},
-    ...note ? { note: clip(note, OUTCOME_LIMIT.text) } : {},
-  }
-  return Object.keys(dimension).length ? dimension : undefined
-}
-/** The rubric of a receipt: its enforcement, a finite threshold, and its bounded dimensions. */
-function parseRubric(value: unknown): AtomicTaskRubric | undefined {
-  if (!isRecord(value)) return undefined
-  const enforcement = pickString(value, 'enforcement')
-  const dimensions = (Array.isArray(value.dimensions) ? value.dimensions : [])
-    .flatMap(item => parseRubricDimension(item) ?? []).slice(0, OUTCOME_LIMIT.dimensions)
-  const rubric: AtomicTaskRubric = {
-    ...enforcement ? { enforcement: clip(enforcement, OUTCOME_LIMIT.label) } : {},
-    ...typeof value.threshold === 'number' && Number.isFinite(value.threshold) ? { threshold: value.threshold } : {},
-    ...dimensions.length ? { dimensions } : {},
-  }
-  return Object.keys(rubric).length ? rubric : undefined
-}
-/**
- * A compact atomic task receipt, or nothing when it is not one this deployment can trust: `schemaVersion` must be exactly
- * `1`, `ok` must be a boolean, and the id must be non-empty (the receipt's own `atomicTaskId`, else its `taskId`).
- */
-function parseAtomicTaskReceipt(value: unknown): AtomicTaskReceipt | undefined {
-  if (!isRecord(value) || value.schemaVersion !== 1 || typeof value.ok !== 'boolean') return undefined
-  const atomicTaskId = pickString(value, 'atomicTaskId') ?? pickString(value, 'taskId')
-  if (!atomicTaskId) return undefined
-  const checks = (Array.isArray(value.checks) ? value.checks : []).flatMap((item): AtomicTaskCheck[] => {
-    if (!isRecord(item)) return []
-    const id = pickString(item, 'id'), detail = pickString(item, 'detail')
-    if (!id || typeof item.ok !== 'boolean') return []
-    return [{ id: clip(id, OUTCOME_LIMIT.id), ok: item.ok, ...detail ? { detail: clip(detail, OUTCOME_LIMIT.text) } : {} }]
-  }).slice(0, OUTCOME_LIMIT.checks)
-  const rubric = parseRubric(value.rubric)
-  return { schemaVersion: 1, atomicTaskId: clip(atomicTaskId, OUTCOME_LIMIT.id), ok: value.ok, checks, ...rubric ? { rubric } : {} }
-}
-/** A string that names a URI scheme, such as `javascript:` or `data:`. Such a string is a link, never a local path. */
-const URI_SCHEME = /^[a-z][a-z0-9+.-]+:/i
-/**
- * A bounded list of artifact links: a bare string becomes a path or an `http(s)` URL, an object keeps its known fields.
- * A bare string that carries any other scheme (`javascript:`, `data:`, `vbscript:`, …) is dropped whole: an inert field
- * named `path` must never hold something that looks like a link.
- */
-function parseArtifactLinks(value: unknown): ExecutionArtifactLink[] {
-  if (!Array.isArray(value)) return []
-  return value.flatMap((item): ExecutionArtifactLink[] => {
-    if (typeof item === 'string') {
-      const text = item.trim()
-      if (!text) return []
-      const url = httpUrl(text)
-      if (url) return [{ url: clip(url, OUTCOME_LIMIT.path) }]
-      return URI_SCHEME.test(text) ? [] : [{ path: clip(text, OUTCOME_LIMIT.path) }]
-    }
-    if (!isRecord(item)) return []
-    const rawUrl = pickString(item, 'url'), rawPath = pickString(item, 'path')
-    const url = rawUrl ? httpUrl(rawUrl) : undefined
-    if (!url && !rawPath) return []
-    const label = pickString(item, 'label'), kind = pickString(item, 'kind')
-    return [{
-      ...label ? { label: clip(label, OUTCOME_LIMIT.label) } : {},
-      ...rawPath ? { path: clip(rawPath, OUTCOME_LIMIT.path) } : {},
-      ...url ? { url: clip(url, OUTCOME_LIMIT.path) } : {},
-      ...kind ? { kind: clip(kind, OUTCOME_LIMIT.label) } : {},
-    }]
-  }).slice(0, OUTCOME_LIMIT.artifacts)
-}
-/** Suggested next steps, bounded to three, each with its task id, optional timing and input hints. */
-function parseSuggestedNextSteps(value: unknown): SuggestedNextStep[] {
-  if (!Array.isArray(value)) return []
-  return value.flatMap((item): SuggestedNextStep[] => {
-    if (!isRecord(item)) return []
-    const taskId = pickString(item, 'taskId'), when = pickString(item, 'when')
-    if (!taskId) return []
-    const hints = (Array.isArray(item.inputsHint) ? item.inputsHint : []).flatMap((hint): string[] => {
-      const text = typeof hint === 'string' ? hint.trim() : ''
-      return text ? [clip(text, OUTCOME_LIMIT.hint)] : []
-    }).slice(0, OUTCOME_LIMIT.hints)
-    return [{ taskId: clip(taskId, OUTCOME_LIMIT.id), ...when ? { when: clip(when, OUTCOME_LIMIT.label) } : {}, ...hints.length ? { inputsHint: hints } : {} }]
-  }).slice(0, OUTCOME_LIMIT.steps)
-}
-/**
- * Sanitize the compact Stage 1 outcome a gateway reported. Pure: it reads a record and returns only what it can trust,
- * never throwing and never mutating its input.
- *
- * The consumer-side hard invariant: a suggested next step is surfaced only for `status === 'completed'` with
- * `atomicTaskReceipt.ok === true`. When a receipt or suggested steps were present but that invariant does not hold, the
- * outcome carries `suggestedNextSteps: []`, so no consumer can ever offer a step from a failed or unfinished execution.
- */
-export function parseExecutionOutcome(record: Record<string, unknown>, status: ExecutionStatus | undefined): ExecutionOutcome | undefined {
-  const source = outcomeRecord(record)
-  const hasReceipt = source.atomicTaskReceipt !== undefined
-  const hasSteps = source.suggestedNextSteps !== undefined
-  const receipt = parseAtomicTaskReceipt(source.atomicTaskReceipt)
-  const artifactLinks = parseArtifactLinks(source.artifactLinks)
-  const allowed = status === 'completed' && receipt?.ok === true
-  const suggestedNextSteps = allowed ? parseSuggestedNextSteps(source.suggestedNextSteps) : []
-  const outcome: ExecutionOutcome = {
-    ...receipt ? { atomicTaskReceipt: receipt } : {},
-    ...(allowed ? suggestedNextSteps.length > 0 : hasReceipt || hasSteps) ? { suggestedNextSteps } : {},
-    ...artifactLinks.length ? { artifactLinks } : {},
-  }
-  return Object.keys(outcome).length ? outcome : undefined
-}
-
-/** The record a gateway execution answer carries, and the Stage 1 outcome read from it. */
-export interface ExecutionOutcomeResponse {
-  /** The record both the status and the outcome were read from. */
-  record?: Record<string, unknown>
-  /** The L0 status of that record, or the caller's fallback when it names none. */
-  status?: ExecutionStatus
-  outcome?: ExecutionOutcome
-}
-/**
- * Read one gateway execution answer as a status and a compact Stage 1 outcome, from the same record.
- *
- * The record is the body itself, or the `result` / `data` envelope the gateway nests the job in. The status is the job
- * view's when the body carries one, else the status of the very record the receipt came from. A caller therefore cannot read
- * the receipt out of a nested envelope while reading the status off an outer object that has none, which would fall back to a
- * stale `completed` and open the gate for a job that is live, or failed. `fallbackStatus` is what the caller already knows,
- * such as the stored mirror's L0 status; it is only used once the record names no status at all.
- */
-export function parseExecutionOutcomeFromResponse(raw: unknown, fallbackStatus?: ExecutionStatus): ExecutionOutcomeResponse {
-  if (!isRecord(raw)) return { ...fallbackStatus ? { status: fallbackStatus } : {} }
-  const outer = unwrap(raw)
-  const source = outcomeRecord(outer)
-  const status = toL0ExecutionStatus(outer.executionStatus ?? outer.status)
-    ?? toL0ExecutionStatus(source.executionStatus ?? source.status) ?? fallbackStatus
-  const outcome = parseExecutionOutcome(source, status)
-  return { record: source, ...status ? { status } : {}, ...outcome ? { outcome } : {} }
-}
-
-/** Bounds for one pending process request, so a chatty gateway cannot bloat an Assignment or the panel. */
-const PENDING_LIMIT = { requests: 16, questions: 16, options: 16, id: 200, text: 1000, prompt: 2000, label: 300, description: 500,
-  time: 100 } as const
-/** Array fields a gateway may carry open process requests in. */
-const PROCESS_REQUEST_LISTS = ['pendingRequests', 'pending_requests', 'pendingProcessRequests', 'requests', 'approvals', 'pending_approvals'] as const
-/** Singular fields `1acp@1.1.29` emits at the top level of `execution_get`; `null` is an explicit "none pending". */
-const PROCESS_REQUEST_SINGULAR = ['pendingProcessRequest', 'pending_process_request'] as const
-/** Count fields a gateway may use to confirm there is nothing pending. */
-const PROCESS_REQUEST_COUNTS = ['pendingProcessRequestCount', 'pending_process_request_count', 'pending_request_count'] as const
-/**
- * Statuses that close a process request. `canceled` is the protocol spelling (one l); `cancelled` is accepted so an older
- * receipt is not read as open. `abandoned` and `already_decided` are terminal outcomes too.
- */
-const CLOSED_PROCESS_STATUS = new Set(['resolved', 'rejected', 'accepted', 'canceled', 'cancelled', 'abandoned', 'already_decided'])
-/** Timestamps that make a request closed even when it names no status. */
-const CLOSED_PROCESS_FIELDS = ['answeredAt', 'answered_at', 'decidedAt', 'decided_at', 'resolvedAt', 'resolved_at'] as const
-/** The record that carries process-request signals: the body itself, or the `result` / `data` envelope a gateway wraps it in. */
-function processRecord(record: Record<string, unknown>): Record<string, unknown> {
-  const carries = (row: Record<string, unknown>) => [...PROCESS_REQUEST_LISTS, ...PROCESS_REQUEST_SINGULAR, ...PROCESS_REQUEST_COUNTS]
-    .some(key => row[key] !== undefined)
-  if (carries(record)) return record
-  for (const nested of [record.result, record.data]) if (isRecord(nested) && carries(nested)) return nested
-  return record
-}
-/** One question option, or nothing when it names no label. */
-function parseQuestionOption(value: unknown): ProcessQuestionOption | undefined {
-  if (!isRecord(value)) return undefined
-  const label = pickString(value, 'label', 'text', 'title', 'value')
-  if (!label?.trim()) return undefined
-  const description = pickString(value, 'description', 'detail', 'hint')
-  return { label: clip(label.trim(), PENDING_LIMIT.label), ...description ? { description: clip(description.trim(), PENDING_LIMIT.description) } : {} }
-}
-function parseQuestionOptions(value: unknown): ProcessQuestionOption[] {
-  if (!Array.isArray(value)) return []
-  return value.flatMap(item => parseQuestionOption(item) ?? []).slice(0, PENDING_LIMIT.options)
-}
-/** One structured question, or nothing when it names no id or no question text. */
-function parseProcessQuestion(value: unknown): ProcessQuestionItem | undefined {
-  if (!isRecord(value)) return undefined
-  const id = pickString(value, 'id', 'questionId', 'question_id')
-  const question = pickString(value, 'question', 'text', 'prompt', 'title')
-  if (!id?.trim() || !question?.trim()) return undefined
-  const header = pickString(value, 'header', 'label')
-  const options = parseQuestionOptions(value.options)
-  const multiSelect = value.multiSelect === true || value.multi_select === true || value.multiple === true || value.allowMultiple === true
-  return { id: clip(id.trim(), PENDING_LIMIT.id), question: clip(question.trim(), PENDING_LIMIT.text),
-    ...header ? { header: clip(header.trim(), PENDING_LIMIT.label) } : {},
-    ...options.length ? { options } : {}, ...multiSelect ? { multiSelect: true } : {} }
-}
-/**
- * Read the open process requests a gateway reported. Pure: it reads a record (or a bare array of rows), never throws and
- * never mutates its input.
- *
- * The three-valued result is deliberate:
- * - a non-empty list means those requests are pending, deduplicated by request id and bounded; a concrete row is the more
- *   specific signal, so it wins over an explicit zero count in the same payload;
- * - `[]` means the gateway confirmed there is nothing pending (an array field is present but yields no open item, a singular
- *   field is `null`, a count is `0`, or the L0 status is terminal), so a stored list must be cleared;
- * - `undefined` means a quiet poll that omitted every signal on a non-terminal status, so the stored list must be kept.
- *
- * `sourceJobId` and `attemptId` are preserved from the row first and the caller's fallbacks second: that is how a child
- * job's question survives the multi-hop bubble-up and stays bound to the attempt that asked it.
- */
-export function parsePendingProcessRequests(raw: unknown, fallbackJobId?: string, fallbackAttemptId?: string): PendingProcessRequest[] | undefined {
-  // `execution_process_requests` may answer with the rows themselves; an empty list is still an explicit "none pending".
-  if (Array.isArray(raw)) return pendingRequestsFrom(raw, fallbackJobId, fallbackAttemptId)
-  if (!isRecord(raw)) return undefined
-  const outer = unwrap(raw)
-  const record = processRecord(outer)
-  const status = toL0ExecutionStatus(outer.executionStatus ?? outer.status)
-    ?? toL0ExecutionStatus(record.executionStatus ?? record.status)
-  // A terminal job has nothing left to ask, whatever an older payload still carries.
-  if (status === 'completed' || status === 'failed' || status === 'canceled') return []
-  const rows: Record<string, unknown>[] = []
-  let sawList = false
-  for (const key of PROCESS_REQUEST_LISTS) {
-    const list = record[key]
-    if (list === undefined) continue
-    sawList = true
-    if (Array.isArray(list)) for (const item of list) if (isRecord(item)) rows.push(item)
-  }
-  let sawSingular = false
-  for (const key of PROCESS_REQUEST_SINGULAR) {
-    const value = record[key]
-    if (value === undefined) continue
-    sawSingular = true
-    if (isRecord(value)) rows.push(value)
-  }
-  const counts = PROCESS_REQUEST_COUNTS.map(key => record[key]).filter((value): value is number => typeof value === 'number')
-  const hasSignal = sawList || sawSingular || counts.length > 0
-  if (!hasSignal) return undefined
-  // The concrete list is the more specific signal, so it is read first: a payload carrying both a request row and a stale
-  // zero count still asks the person, instead of throwing the only evidence away.
-  const requests = pendingRequestsFrom(rows, fallbackJobId, fallbackAttemptId)
-  if (requests.length) return requests
-  // No rows to read and a zero count is the gateway saying nothing waits, even when it sent no list.
-  if (counts.some(value => value === 0)) return []
-  // A list or singular field that yields no open request is an explicit "none pending"; a positive count without details
-  // is not enough to clear what is stored, so it stays a quiet poll.
-  if (sawList || sawSingular) return []
-  return undefined
-}
-/** Sanitize, deduplicate and bound the request rows of one payload, preserving their order. */
-function pendingRequestsFrom(rows: readonly unknown[], fallbackJobId?: string, fallbackAttemptId?: string): PendingProcessRequest[] {
-  const requests: PendingProcessRequest[] = []
-  const seen = new Set<string>()
-  for (const item of rows) {
-    if (!isRecord(item)) continue
-    const request = parsePendingRequest(item, fallbackJobId, fallbackAttemptId)
-    if (!request || seen.has(request.requestId)) continue
-    seen.add(request.requestId)
-    requests.push(request)
-    if (requests.length >= PENDING_LIMIT.requests) break
-  }
-  return requests
-}
-/** One row as a pending request, or nothing when it is closed, names no id, or is not a process request at all. */
-function parsePendingRequest(row: Record<string, unknown>, fallbackJobId?: string, fallbackAttemptId?: string): PendingProcessRequest | undefined {
-  const requestId = pickString(row, 'requestId', 'request_id', 'id', 'approvalId', 'approval_id')
-  if (!requestId?.trim()) return undefined
-  const status = pickString(row, 'status', 'state')
-  if (status && CLOSED_PROCESS_STATUS.has(status)) return undefined
-  if (row.open === false || CLOSED_PROCESS_FIELDS.some(key => row[key] !== undefined)) return undefined
-  const questions = (Array.isArray(row.questions) ? row.questions : []).flatMap(item => parseProcessQuestion(item) ?? [])
-    .slice(0, PENDING_LIMIT.questions)
-  const rawKind = pickString(row, 'kind', 'proposal_kind', 'request_kind', 'type')
-  // A named but unknown kind is a governance proposal or another domain's record, never a process request.
-  if (rawKind && !(PROCESS_REQUEST_KINDS as readonly string[]).includes(rawKind)) return undefined
-  const prompt = pickString(row, 'prompt', 'message', 'text')
-  const summary = pickString(row, 'summary', 'description', 'body')
-  // A row that names no kind but carries human-facing text is a question in every realistic shape, so it defaults to the
-  // human-only `question` and is never handed to a Coach; only a bare row with nothing to read stays a `permission`.
-  const kind = (rawKind as ProcessRequestKind | undefined)
-    ?? (questions.length || prompt || summary ? 'question' : 'permission')
-  const sourceJobId = pickString(row, 'sourceJobId', 'source_job_id', 'jobId', 'job_id') ?? fallbackJobId
-  const attemptId = pickString(row, 'attemptId', 'attempt_id') ?? fallbackAttemptId
-  const createdAt = pickString(row, 'createdAt', 'created_at', 'requestedAt', 'requested_at')
-  const options = parseQuestionOptions(row.options)
-  return { requestId: clip(requestId.trim(), PENDING_LIMIT.id), kind,
-    ...sourceJobId ? { sourceJobId: clip(sourceJobId, PENDING_LIMIT.id) } : {},
-    ...attemptId ? { attemptId: clip(attemptId, PENDING_LIMIT.id) } : {},
-    ...prompt ? { prompt: clip(prompt.trim(), PENDING_LIMIT.prompt) } : {},
-    ...summary ? { summary: clip(summary.trim(), PENDING_LIMIT.prompt) } : {},
-    ...createdAt ? { createdAt: clip(createdAt, PENDING_LIMIT.time) } : {},
-    ...questions.length ? { questions } : {},
-    ...options.length ? { options } : {} }
-}
-/** The question a person reads for the pending requests: a `question` kind first, then its prompt or summary, plus a count. */
-function pendingRequestQuestion(requests: readonly PendingProcessRequest[]): string | undefined {
-  if (!requests.length) return undefined
-  const first = [...requests].sort((left, right) => (left.kind === 'question' ? 0 : 1) - (right.kind === 'question' ? 0 : 1))[0]!
-  const text = (first.questions?.[0]?.question ?? first.prompt ?? first.summary)?.trim()
-  if (!text) return undefined
-  const total = requests.reduce((sum, request) => sum + (request.questions?.length || 1), 0)
-  return total > 1 ? `${text} (+${total - 1} more)` : text
-}
-/** Whether two pending-request lists say the same thing, so a quiet poll never writes the Assignment again for nothing. */
-export function samePendingRequests(left: readonly PendingProcessRequest[] | undefined, right: readonly PendingProcessRequest[] | undefined): boolean {
-  return sameValue(left ?? [], right ?? [])
-}
-
 /**
  * Read a gateway JSON body. Real fields win: `executionStatus`, `businessAcceptance`, `result`, then `delegationMirror`.
  * A mirror review is used only when it names the same frozen revision and digest as the body, so a stale `accepted`
@@ -775,7 +419,6 @@ export function gatewayRun(body: unknown, fallbackJobId?: string, now = new Date
   const count = record.pendingProposalCount ?? record.pending_proposal_count
   const rawStatus = record.executionStatus ?? record.status
   const status = toL0ExecutionStatus(rawStatus)
-  const outcome = parseExecutionOutcome(record, status)
   const jobId = pickString(record, 'jobId', 'job_id') ?? fallbackJobId
   if (!jobId) throw new GatewayProtocolError('a2a-gateway returned no job id')
   const rawMirror = isRecord(record.delegationMirror) ? record.delegationMirror : undefined
@@ -788,7 +431,6 @@ export function gatewayRun(body: unknown, fallbackJobId?: string, now = new Date
   const mirrorMatches = !!mirror?.review_status && (!revision || mirror.result_revision === revision) && (!digest || mirror.result_digest === digest)
   const review = normalizeReview(acceptance?.reviewStatus ?? record.review_status ?? record.reviewStatus ?? (mirrorMatches ? mirror?.review_status : undefined))
   const attemptId = pickString(record, 'attemptId', 'attempt_id') ?? mirror?.attempt_id ?? undefined
-  const pendingRequests = parsePendingProcessRequests(record, jobId, attemptId)
   return {
     jobId,
     ...attemptId ? { attemptId } : {},
@@ -813,8 +455,6 @@ export function gatewayRun(body: unknown, fallbackJobId?: string, now = new Date
       ...record.escalated_to_human === true || record.escalatedToHuman === true ? { escalated_to_human: true } : {},
       ...pickString(record, 'requires_user_action', 'requiresUserAction') ? { requires_user_action: pickString(record, 'requires_user_action', 'requiresUserAction') } : {},
       ...pickString(record, 'summary') ?? pickString(record, 'resultSummary') ? { summary: pickString(record, 'summary') ?? pickString(record, 'resultSummary') } : {},
-      ...outcome ? { outcome } : {},
-      ...pendingRequests !== undefined ? { pending_requests: pendingRequests } : {},
     },
   }
 }
@@ -831,27 +471,17 @@ function gatewayFailure(response: Response, body: unknown, method: string): Erro
   return undefined
 }
 /**
- * Whether a Workbench answer body names an idempotent `already_decided` outcome. The live gateway reports it either as a
- * `status`/`code`, or inside an `error` string, and may use HTTP 200 or 409; all of them mean the request is settled.
- */
-function alreadyDecidedAnswer(status: number, body: unknown): boolean {
-  if (status !== 200 && status !== 409) return false
-  if (!isRecord(body)) return false
-  const signals = [body.status, body.code, body.error, body.message, body.reason]
-  return signals.some(value => typeof value === 'string' && value.includes('already_decided'))
-}
-/**
  * POST `{baseUrl}/invoke` with `{ method, params }` and no `service_id`. Defaults to `http://127.0.0.1:36814`.
  * `execution_get` sends `includeDelegationMirror: true` first and, if that gateway is still `.strict()` on the 1.1.4
  * shape, retries once without it.
  *
- * `workbenchToken` (or `A2A_WORKBENCH_TOKEN` in the environment) is the optional Workbench bearer token. It is only attached
- * to {@link A2AGatewayClient.answerProcessRequest}: a human answer is a page relay, never an `execution_process_answer` RPC.
+ * This client does not answer process requests: that is a person's action, relayed to the Workbench answers route by
+ * `workbench-client.ts` with the `decidedBy: { kind: 'person' }` contract and the page-relay secret. Keeping the two apart is
+ * what stops an agent's verdict from travelling as a human one.
  */
-export function createLoopbackGateway(options: { baseUrl?: string; fetch?: typeof fetch; signal?: () => AbortSignal | undefined
-  workbenchToken?: string } = {}): A2AGatewayClient {
+export function createLoopbackGateway(options: { baseUrl?: string; fetch?: typeof fetch
+  signal?: () => AbortSignal | undefined } = {}): A2AGatewayClient {
   const baseUrl = (options.baseUrl ?? A2A_GATEWAY_URL).replace(/\/$/, '')
-  const workbenchToken = options.workbenchToken?.trim() || process.env.A2A_WORKBENCH_TOKEN?.trim() || ''
   const fetchImpl = options.fetch ?? globalThis.fetch
   const post = async (method: string, params: unknown, fallbackJobId?: string): Promise<GatewayRun> => {
     const response = await fetchImpl(`${baseUrl}/invoke`, {
@@ -897,37 +527,6 @@ export function createLoopbackGateway(options: { baseUrl?: string; fetch?: typeo
       if (failure) throw failure
       return body
     },
-    /**
-     * The trusted same-origin page relay. It posts a person's answer to the Workbench answers route, never to
-     * `execution_process_answer` (whose contract forbids a human verdict), and treats `already_decided` as success.
-     */
-    async answerProcessRequest(request) {
-      const url = `${baseUrl}/workbench/tasks/${encodeURIComponent(request.sourceJobId)}`
-        + `/process-requests/${encodeURIComponent(request.requestId)}/answers`
-      const response = await fetchImpl(url, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', ...workbenchToken ? { authorization: `Bearer ${workbenchToken}` } : {} },
-        body: JSON.stringify({
-          clientRequestId: request.clientRequestId ?? `sa-answer-${randomUUID()}`,
-          outcome: request.outcome,
-          ...request.answers ? { answers: request.answers } : {},
-          ...request.note ? { note: request.note } : {},
-          // The exact human-only contract: never `human`, never a coach or agent actor.
-          decidedBy: { kind: 'person' },
-          ...request.expectedAttemptId ? { expectedAttemptId: request.expectedAttemptId } : {},
-        }),
-        ...options.signal?.() ? { signal: options.signal() } : {},
-      })
-      const body = await response.json().catch(() => ({})) as unknown
-      if (alreadyDecidedAnswer(response.status, body)) return { ok: true, alreadyDecided: true, requestId: request.requestId }
-      if (!response.ok) {
-        const message = isRecord(body) && typeof body.error === 'string' ? body.error : ''
-        throw new GatewayHttpError(response.status, message || `a2a-gateway workbench answer failed: ${response.status}`)
-      }
-      return { ok: true, alreadyDecided: false, requestId: request.requestId }
-    },
-    // The same trusted relay under the name the route contract uses.
-    async workbenchAnswerProcessRequest(request) { return this.answerProcessRequest!(request) },
   }
 }
 
@@ -1054,14 +653,7 @@ export function mirrorFrom(jobId: string, attemptId: string | undefined, run: Ga
   carryReviewMeta(fallback, run.snapshot)
   return fallback
 }
-/**
- * Bind a compact Stage 1 outcome to the job and attempt that reported it, so a later poll can tell whether it still
- * describes the current attempt. The mirror's ids are the authority: an outcome never names its own.
- */
-function bindOutcome(outcome: ExecutionOutcome, mirror: DelegationMirror): ExecutionOutcome {
-  return { ...outcome, jobId: mirror.job_id, ...mirror.attempt_id ? { attemptId: mirror.attempt_id } : {} }
-}
-/** Same mirror aside from `updated_at`, which a quiet poll refreshes on every read. */
+/** Same mirror aside from `updated_at`, which a refresh touches on every read. */
 function mirrorUnchanged(previous: DelegationMirror | undefined, next: DelegationMirror): boolean {
   if (!previous) return false
   const left = { ...previous } as Record<string, unknown>
@@ -1072,44 +664,6 @@ function mirrorUnchanged(previous: DelegationMirror | undefined, next: Delegatio
   for (const key of keys) if (!Object.is(left[key], right[key])) return false
   return true
 }
-/** Whether two compact Stage 1 outcomes say the same thing, so a quiet poll never writes the mirror again for nothing. */
-function sameOutcome(left: ExecutionOutcome | undefined, right: ExecutionOutcome | undefined): boolean {
-  return sameValue(left, right)
-}
-function sameValue(left: unknown, right: unknown): boolean {
-  if (Object.is(left, right)) return true
-  if (Array.isArray(left) || Array.isArray(right)) {
-    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false
-    return left.every((item, index) => sameValue(item, right[index]))
-  }
-  if (!isRecord(left) || !isRecord(right)) return false
-  const keys = new Set([...Object.keys(left), ...Object.keys(right)])
-  for (const key of keys) if (!sameValue(left[key], right[key])) return false
-  return true
-}
-/**
- * A compact suffix for a Report summary built from the Stage 1 outcome: the gate verdict, the atomic task id and how many
- * checks passed, how many artifacts there are, and up to three suggested task ids, but only for a completed execution
- * whose atomic task passed. It never carries logs, artifact bodies or a suggestion the invariant forbids.
- */
-function outcomeSuffix(outcome: ExecutionOutcome | undefined, status: ExecutionStatus | undefined): string {
-  if (!outcome) return ''
-  const parts: string[] = []
-  const receipt = outcome.atomicTaskReceipt
-  if (receipt) {
-    const passed = receipt.checks.filter(check => check.ok).length
-    parts.push(`atomic task ${receipt.ok ? 'PASS' : 'FAIL'} ${receipt.atomicTaskId} (${passed}/${receipt.checks.length} checks)`)
-  }
-  if (outcome.artifactLinks?.length) {
-    parts.push(`${outcome.artifactLinks.length} artifact${outcome.artifactLinks.length === 1 ? '' : 's'}`)
-  }
-  if (status === 'completed' && receipt?.ok === true) {
-    const steps = (outcome.suggestedNextSteps ?? []).slice(0, 3).map(step => step.taskId).filter(Boolean)
-    if (steps.length) parts.push(`next: ${steps.join(', ')}`)
-  }
-  return parts.length ? ` · ${parts.join(' · ')}` : ''
-}
-
 const TARGET_CACHE_TTL_MS = 60_000
 
 /**
@@ -1117,13 +671,16 @@ const TARGET_CACHE_TTL_MS = 60_000
  * for work its Ticket already accepted. `resume` reads each running A2A job with `execution_get` and never interrupts one;
  * the only Assignment it interrupts is a historical `dsh` one, which this executor never ran and which would otherwise stay
  * `working` forever.
+ *
+ * Step 1 removed the five-second polling loop that used to mirror remote progress into this plugin's store: a person's tasks,
+ * approvals and events now come straight from the `:36814` Workbench (`workbench-client.ts`). What remains here is the thin
+ * external-source path — a Feishu or GitHub `Eval` whose mandate basis is not `team` — which launches a job, delivers inputs
+ * and reads a job back when startup reconciles it.
  */
 export class A2AExecutor {
   private tail: Promise<void> = Promise.resolve()
-  /** Set only when `pollIntervalMs > 0`. `shutdown` and `dispose` both clear it. */
-  private pollTimer?: ReturnType<typeof setInterval>
-  /** A poll that is still reading the gateway. The next tick waits instead of overlapping it. */
-  private pollInFlight = false
+  /** A reconcile pass still reading the gateway. A second call waits instead of overlapping it. */
+  private passInFlight = false
   /** Per-targetId cache of fixed-role status with a short TTL. Errors are never cached; cleared on `dispose()`. */
   private readonly targetRoleCache = new Map<string, { fixedRole: boolean; expiresAt: number }>()
   constructor(private readonly host: A2AExecutorHost) {
@@ -1173,42 +730,26 @@ export class A2AExecutor {
         else this.host.engine.assignmentInterrupted(ticket.id, running.id)
       } else if (latest?.state === 'pending' && latest.executor === 'a2a' && !waitsForPerson(ticket)) this.start(ticket, latest)
     }
-    this.armPolling()
   }
   /**
-   * Read every running A2A assignment once. A tick skips itself when the host is paused or closing, or when the previous
-   * poll has not finished. Tests call this directly instead of waiting for the interval.
+   * Read every running A2A assignment once, on demand: startup reconciliation, a launch, and an operator's refresh call this.
+   * Nothing arms a timer, so `:3082` never holds a five-second poll open against the gateway. A pass skips itself when the
+   * host is paused or closing, or when the previous one has not finished.
    */
   pollOnce(): Promise<void> {
-    if (this.pollInFlight || this.host.paused() || this.host.closing()) return Promise.resolve()
-    this.pollInFlight = true
-    const work = this.pollRunning().then(() => {}, () => {}).finally(() => { this.pollInFlight = false })
+    if (this.passInFlight || this.host.paused() || this.host.closing()) return Promise.resolve()
+    this.passInFlight = true
+    const work = this.pollRunning().then(() => {}, () => {}).finally(() => { this.passInFlight = false })
     this.track(work)
     return work
   }
-  async shutdown(): Promise<void> {
-    this.stopPolling()
-    await this.settled()
-  }
-  dispose(): void {
-    this.stopPolling()
-    this.targetRoleCache.clear()
-  }
+  async shutdown(): Promise<void> { await this.settled() }
+  dispose(): void { this.targetRoleCache.clear() }
   activeCount(): number {
     return this.host.store.tickets.open().filter(ticket => runningAssignment(ticket)?.executor === 'a2a').length
   }
   /** Resolves when resume reconciliations started so far have finished. */
   settled(): Promise<void> { return this.tail }
-  private armPolling(): void {
-    const interval = this.host.pollIntervalMs
-    if (this.pollTimer !== undefined || interval === undefined || !(interval > 0)) return
-    this.pollTimer = setInterval(() => { void this.pollOnce() }, interval)
-  }
-  private stopPolling(): void {
-    if (this.pollTimer === undefined) return
-    clearInterval(this.pollTimer)
-    this.pollTimer = undefined
-  }
   /** Running A2A assignments only. A job that is pending, local, or already ended is left for `resume` and delivery. */
   private async pollRunning(): Promise<void> {
     const tickets = this.host.store.tickets.open().slice().sort((left, right) => left.createdAt.localeCompare(right.createdAt))
@@ -1251,51 +792,11 @@ export class A2AExecutor {
     return configured
   }
   /**
-   * Write the mirror before any later await, so `session_id` is durable as soon as the gateway returns it.
-   * `outcome` is the effective compact Stage 1 outcome: `null` clears the stored one, `undefined` leaves it untouched.
-   * `pendingRequests` follows the same rule, and `clearAttention` dismisses the question a resolved request raised.
+   * Write the mirror before any later await, so `session_id` is durable as soon as the gateway returns it. A compact Stage 1
+   * outcome and the open process requests are not written here any more: they are read live from the `:36814` Workbench.
    */
-  private writeMirror(ticketId: string, assignmentId: string, mirror: DelegationMirror, submissionUnknownFlag: boolean,
-    outcome?: ExecutionOutcome | null, pendingRequests?: PendingProcessRequest[], clearAttention = false): void {
-    this.host.engine.assignmentDelegation(ticketId, assignmentId, mirror, {
-      submissionUnknown: submissionUnknownFlag,
-      ...(outcome !== undefined ? { outcome } : {}),
-      ...(pendingRequests !== undefined ? { pendingRequests } : {}),
-      ...(clearAttention ? { clearAttention: true } : {}),
-    })
-  }
-  /**
-   * The pending requests an Assignment keeps after a snapshot. A snapshot that carries the field wins, including `[]`.
-   * A quiet poll keeps the stored list, unless the job or attempt moved, or the L0 status is terminal: nothing a previous
-   * attempt asked can still be pending then.
-   */
-  private pendingRequestsOf(assignment: Assignment | undefined, previous: DelegationMirror | undefined,
-    mirror: DelegationMirror, snapshot: ExecutionSnapshot): PendingProcessRequest[] | undefined {
-    if (snapshot.pending_requests !== undefined) return snapshot.pending_requests
-    const jobMoved = previous?.job_id !== mirror.job_id
-    const attemptMoved = previous?.attempt_id !== mirror.attempt_id
-    const terminal = mirror.status === 'completed' || mirror.status === 'failed' || mirror.status === 'canceled'
-    if (jobMoved || attemptMoved || terminal) return []
-    return assignment?.pendingRequests
-  }
-  /**
-   * The compact outcome this Assignment keeps for the attempt the mirror now names, bound to that job and attempt.
-   *
-   * A snapshot that carries one always wins. Otherwise the outcome already stored is kept, and only while it still describes
-   * this job and this attempt: a new job (a sealed attempt replaced through `replacesJobRef`) or a new `attempt_id` opens a
-   * fresh attempt, whose stored predecessor must be deleted rather than shown as the current one. `clear` says exactly that:
-   * a stored outcome belongs to a previous attempt, so the write deletes it and nothing is projected.
-   */
-  private outcomeOf(ticket: Ticket, assignment: Assignment, mirror: DelegationMirror, snapshot?: ExecutionSnapshot):
-    { outcome?: ExecutionOutcome; clear: boolean } {
-    if (snapshot?.outcome) return { outcome: bindOutcome(snapshot.outcome, mirror), clear: false }
-    const stored = this.host.store.tickets.get(ticket.id)?.assignments.find(item => item.id === assignment.id)?.outcome
-      ?? assignment.outcome
-    if (!stored) return { outcome: undefined, clear: false }
-    // An unbound outcome (stored before outcomes were bound) is adopted by this attempt; a mismatched one is not kept at all.
-    return outcomeMatchesDelegation(stored, mirror)
-      ? { outcome: bindOutcome(stored, mirror), clear: false }
-      : { outcome: undefined, clear: true }
+  private writeMirror(ticketId: string, assignmentId: string, mirror: DelegationMirror, submissionUnknownFlag: boolean): void {
+    this.host.engine.assignmentDelegation(ticketId, assignmentId, mirror, { submissionUnknown: submissionUnknownFlag })
   }
   private boundaryFor(ticket: Ticket, assignment: Assignment, previous: Assignment | undefined): JobBoundary {
     return jobBoundary({
@@ -1423,17 +924,14 @@ export class A2AExecutor {
     const spec = this.spec(ticket)
     const stored = this.host.store.tickets.get(ticket.id)?.assignments.find(item => item.id === assignment.id)
     const previous = stored?.delegation ?? assignment.delegation
-    const previousOutcome = stored?.outcome ?? assignment.outcome
     const mirror = mirrorFrom(continuedJobId ?? run.jobId, run.attemptId, run, spec, this.now(), previous)
-    const resolved = this.outcomeOf(ticket, assignment, mirror, run.snapshot)
-    const pending = this.pendingRequestsOf(stored ?? assignment, previous, mirror, run.snapshot)
-    this.writeMirror(ticket.id, assignment.id, mirror, run.submissionUnknown, resolved.clear ? null : resolved.outcome, pending)
+    this.writeMirror(ticket.id, assignment.id, mirror, run.submissionUnknown)
     const current = this.host.store.tickets.get(ticket.id)
     const fresh = current?.assignments.find(item => item.id === assignment.id)
     if (current && fresh && fresh.state !== 'running' && fresh.state !== 'ended') {
       this.host.engine.assignmentStarted(ticket.id, assignment.id, { executor: 'a2a', delegation: mirror })
     }
-    this.apply(ticket.id, assignment.id, run.snapshot, previous, previousOutcome, resolved.outcome)
+    this.apply(ticket.id, assignment.id, run.snapshot, previous)
   }
   /**
    * Record a Report and steer it to the main Session. A team Ticket reports inside its team, which wakes the delegating
@@ -1451,56 +949,46 @@ export class A2AExecutor {
   /**
    * Turn a snapshot into a team report. `previous` is the delegation from before `writeMirror`: that write has already
    * copied this snapshot onto `assignment.delegation`, so reading the stored mirror would compare the result with itself.
-   * `effectiveOutcome` is the same compact outcome {@link outcomeOf} decided to keep, so the change detection, the write gate
-   * and the summary suffix can never disagree about what "the outcome" is. Comparing the stored outcome with a raw snapshot
-   * that omitted the receipt would read every quiet poll as a change, re-emit the same Report and drop its Stage 1 suffix.
    */
-  private apply(ticketId: string, assignmentId: string, snapshot: ExecutionSnapshot, previous?: DelegationMirror,
-    previousOutcome?: ExecutionOutcome, effectiveOutcome?: ExecutionOutcome): void {
+  private apply(ticketId: string, assignmentId: string, snapshot: ExecutionSnapshot, previous?: DelegationMirror): void {
     const mapped = mapExecutionToReport(snapshot)
     if (mapped.mirrorOnly) return
     const ticket = this.host.store.tickets.get(ticketId)
     const assignment = ticket?.assignments.find(item => item.id === assignmentId)
     if (!ticket || !liveTicket(ticket) || !assignment || assignment.state === 'ended') return
-    // A newly reported compact outcome updates the Report exactly once, even when the status and frozen result did not move.
-    const outcomeChanged = !sameOutcome(previousOutcome, effectiveOutcome)
-    // A compact Stage 1 receipt is appended to the summary, never dumped: a gate verdict, the atomic task id, how many
-    // checks passed, how many artifacts there are, and the next steps a passed task suggests.
-    const suffix = outcomeSuffix(effectiveOutcome, snapshot.status ?? previous?.status ?? undefined)
-    const summaryWith = (fallback: string) => `${snapshot.summary?.trim() || fallback}${suffix}`
+    const summary = (fallback: string) => snapshot.summary?.trim() || fallback
     if (mapped.state === 'ready') {
       const same = assignment.report?.state === 'ready' && previous?.result_revision === snapshot.result_revision
-        && previous?.result_digest === snapshot.result_digest && !outcomeChanged
+        && previous?.result_digest === snapshot.result_digest
       if (same) return
-      this.report(ticketId, { state: 'ready', summary: summaryWith('The remote result was accepted.') })
+      this.report(ticketId, { state: 'ready', summary: summary('The remote result was accepted.') })
       return
     }
     if (mapped.state === 'blocked') {
-      if (assignment.report?.state === 'blocked' && ticket.attention?.question === mapped.question && !outcomeChanged) return
-      this.report(ticketId, { state: 'blocked', summary: summaryWith(mapped.question || 'A person must decide.'), question: mapped.question })
+      if (assignment.report?.state === 'blocked' && ticket.attention?.question === mapped.question) return
+      this.report(ticketId, { state: 'blocked', summary: summary(mapped.question || 'A person must decide.'), question: mapped.question })
       return
     }
     if (mapped.state === 'waiting') {
       const newResult = !!snapshot.result_revision && !!snapshot.result_digest
         && (previous?.result_revision !== snapshot.result_revision || previous?.result_digest !== snapshot.result_digest)
       // A `waiting` mapping that asks nothing means "the remote job is still busy, nobody is owed an answer". When the
-      // Assignment already reports `progress`, that mapping is the leftover of a question a person just dismissed (here or
-      // in the Workbench): re-raising it would carry no question, leave `ticket.attention` empty and knock `ticketStage`
-      // from `working` back to `idle`, so the person would be asked the same question again.
-      const asksNothing = !mapped.question && !assignment.pendingRequests?.length && !ticket.attention
-      if (asksNothing && assignment.report?.state === 'progress' && !newResult && !outcomeChanged) return
-      if (assignment.report?.state === 'waiting' && (!mapped.question || ticket.attention?.question === mapped.question) && !newResult
-        && !outcomeChanged) return
-      this.report(ticketId, { state: 'waiting', summary: summaryWith(mapped.question || 'The remote execution is waiting.'),
+      // Assignment already reports `progress`, that mapping is the leftover of a question a person just dismissed in the
+      // Workbench: re-raising it would carry no question, leave `ticket.attention` empty and knock `ticketStage` from
+      // `working` back to `idle`, so the person would be asked the same question again.
+      const asksNothing = !mapped.question && !ticket.attention
+      if (asksNothing && assignment.report?.state === 'progress' && !newResult) return
+      if (assignment.report?.state === 'waiting' && (!mapped.question || ticket.attention?.question === mapped.question) && !newResult) return
+      this.report(ticketId, { state: 'waiting', summary: summary(mapped.question || 'The remote execution is waiting.'),
         ...(mapped.question ? { question: mapped.question } : {}) })
       return
     }
-    if (assignment.report?.state === mapped.state && !outcomeChanged) return
+    if (assignment.report?.state === mapped.state) return
     if (mapped.state === 'failed') {
-      this.report(ticketId, { state: 'failed', summary: summaryWith('The remote execution failed.') })
+      this.report(ticketId, { state: 'failed', summary: summary('The remote execution failed.') })
       return
     }
-    if (mapped.state === 'dropped') this.report(ticketId, { state: 'dropped', summary: summaryWith('The remote execution was canceled.') })
+    if (mapped.state === 'dropped') this.report(ticketId, { state: 'dropped', summary: summary('The remote execution was canceled.') })
   }
   /**
    * Continue the running job with each Input that still waits on the Ticket. A launch marks the Inputs its prompt rendered
@@ -1526,11 +1014,9 @@ export class A2AExecutor {
           ? await this.continueJob(ticket, assignment, boundary.jobId, text, inputId)
           : await this.submitJob(ticket, assignment, spec, text || workText(ticket), boundary, inputId)
         const next = mirrorFrom(boundary.kind === 'continue' ? boundary.jobId : run.jobId, run.attemptId, run, spec, this.now(), mirror)
-        const resolved = this.outcomeOf(ticket, assignment, next, run.snapshot)
-        const pending = this.pendingRequestsOf(assignment, mirror, next, run.snapshot)
-        this.writeMirror(ticketId, assignment.id, next, run.submissionUnknown, resolved.clear ? null : resolved.outcome, pending)
+        this.writeMirror(ticketId, assignment.id, next, run.submissionUnknown)
         this.host.engine.inputsDelivered(ticketId, assignment.id, [inputId])
-        this.apply(ticketId, assignment.id, run.snapshot, mirror, assignment.outcome, resolved.outcome)
+        this.apply(ticketId, assignment.id, run.snapshot, mirror)
       }
     } catch (error) {
       if (this.host.closing() || error instanceof Later) throw error
@@ -1554,27 +1040,10 @@ export class A2AExecutor {
       const previous = assignment.delegation
       const mirror = mirrorFrom(jobId, run.attemptId ?? (previous?.attempt_id ?? undefined), run, spec, this.now(), previous)
       const unknown = assignment.a2aSubmissionUnknown === true
-      const resolved = this.outcomeOf(ticket, assignment, mirror, run.snapshot)
-      const previousPending = assignment.pendingRequests
-      const pending = this.pendingRequestsOf(assignment, previous, mirror, run.snapshot)
-      const nextPending = pending ?? previousPending ?? []
-      // A person may have answered in the A2A Workbench: the gateway then reports no pending request while the job is
-      // still live. Dismiss the local card and clear `attention` in the same pass, so the two entries cannot disagree.
-      // `mirror.status` is not the evidence here: the normal window between "the person answered" and "the gateway resumed
-      // the job" is still `waiting_for_user`. "Nothing is pending any more" is the evidence, so every non-terminal status
-      // counts; a terminal one already clears the requests through `pendingRequestsOf`.
-      const answeredElsewhere = ((previousPending?.length ?? 0) > 0 || (!!ticket.attention && !!previous?.pending_approval_id))
-        && nextPending.length === 0 && !mirror.pending_approval_id
-        && mirror.status !== 'completed' && mirror.status !== 'failed' && mirror.status !== 'canceled'
-      const pendingChanged = !samePendingRequests(previousPending, nextPending)
-      // A new or updated compact outcome must be written even when the mirror itself did not move: the receipt lives
-      // beside the mirror, not inside it. A prior attempt's outcome is deleted the same way.
-      if (!mirrorUnchanged(previous, mirror) || unknown !== run.submissionUnknown || resolved.clear
-        || !sameOutcome(assignment.outcome, resolved.outcome) || pendingChanged || answeredElsewhere) {
-        this.writeMirror(ticket.id, assignment.id, mirror, run.submissionUnknown, resolved.clear ? null : resolved.outcome,
-          pending, answeredElsewhere)
+      if (!mirrorUnchanged(previous, mirror) || unknown !== run.submissionUnknown) {
+        this.writeMirror(ticket.id, assignment.id, mirror, run.submissionUnknown)
       }
-      this.apply(ticket.id, assignment.id, run.snapshot, previous, assignment.outcome, resolved.outcome)
+      this.apply(ticket.id, assignment.id, run.snapshot, previous)
     } catch {
       // The assignment stays running. Interrupting it would discard a job the gateway may still be executing.
     }

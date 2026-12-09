@@ -52,8 +52,7 @@ import { mainTools, type MainToolsHost } from './tools/main.ts'
 import { Profiles } from './profiles.ts'
 import { superagentTools } from './tools/superagent.ts'
 import { companionSessionId, ensureCompanionSession } from './companion.ts'
-import { COACH_GATEWAY_ORIGIN, coachTools, HttpCoachGateway } from './tools/coach.ts'
-import { COACH_GATEWAY_SERVICE_ID, DEFAULT_NODE_MANIFEST_URL } from './tools/gateway-manifest.ts'
+import { WorkbenchClient } from './workbench-client.ts'
 import { promoteSuperagent, type PromoteRequest, type PromoteResult } from './promote.ts'
 import { AcpMcpServer, registerAcpMcpProvider } from './acp-mcp.ts'
 import type { Tool } from './tools/tool.ts'
@@ -71,10 +70,10 @@ export interface RuntimeOptions {
   a2aGateway?: A2AGatewayClient
   /** Registered gateway target used when a delegation names none. Defaults to `DSH_A2A_TARGET_ID`. */
   defaultA2ATargetId?: string
-  /** How often running A2A jobs are re-read; 0 disables the timer. Defaults to 5000. */
-  a2aPollIntervalMs?: number
-  /** Optional Workbench bearer token for the trusted `:3082` answer relay. Defaults to `A2A_WORKBENCH_TOKEN`. */
-  workbenchToken?: string
+  /** The `:36814` Workbench client the `a2a/*` routes use. A fixture injects one instead of calling a real gateway. */
+  workbench?: WorkbenchClient
+  /** Host name `session_bind` records in the Workbench. Defaults to `DSH_A2A_SESSION_HOST`, then `dsh-superagent`. */
+  workbenchSessionHost?: string
 }
 
 /**
@@ -113,17 +112,17 @@ export class Runtime extends Service implements SourceHost {
   private stopping?: Promise<void>
   private readonly sourceDeps: SourceContextDeps
   private readonly toolHost: MainToolsHost
-  /** Coach and `session_bind` share this client. A2A execution uses the loopback gateway beside it. */
-  private readonly coachGateway: HttpCoachGateway
-  /** The same A2A client the executor uses, also serving the trusted `:3082` Workbench answer relay. */
+  /** Direct `:36814` Workbench client: the `a2a/*` routes and the automatic `session_bind` both use it. */
+  readonly workbench: WorkbenchClient
+  /** The host name every automatic `session_bind` records. */
+  private readonly workbenchSessionHost: string
+  /** The A2A client the executor launches, reads and cancels jobs with. */
   readonly a2aGateway: A2AGatewayClient
   /**
    * The Streamable HTTP MCP endpoint an external ACP superagent Session uses. It serves the very same tools the native
    * superagent Session registers, without spawning a subprocess.
    */
   readonly acpMcp: AcpMcpServer
-  /** Specialist sessions already accepted by `session_bind`. A failed bind is left out so the next ensure can retry. */
-  private readonly boundSessions = new Set<string>()
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
   /** Renders a Trigger with its source link, for an A2A prompt or a candidate card. */
@@ -162,19 +161,17 @@ export class Runtime extends Service implements SourceHost {
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
-      // Checked against the L0 manifest on the first Coach call. Construction itself does not dial the network.
-      // `DSH_A2A_GATEWAY_URL`, when set, is both the invoke origin and the first manifest URL.
+      // A2A execution and the Workbench read the same origin: `DSH_A2A_GATEWAY_URL`, else the loopback gateway. The Workbench
+      // client reads its bearer token and page-relay secret from the gateway config file, best effort, and never exposes one.
       const configuredGateway = process.env.DSH_A2A_GATEWAY_URL?.trim().replace(/\/+$/, '') || undefined
-      const gatewayOrigin = configuredGateway ?? COACH_GATEWAY_ORIGIN
-      const nodeManifest = process.env.DSH_NODE_MANIFEST_URL?.trim() || DEFAULT_NODE_MANIFEST_URL
-      const gateway = this.coachGateway = new HttpCoachGateway(configuredGateway, undefined, {
-        manifestUrls: [`${gatewayOrigin}/manifest`, nodeManifest],
-        requireManifest: true,
-        serviceId: COACH_GATEWAY_SERVICE_ID,
-      })
+      const workbench = this.workbench = options.workbench
+        ?? new WorkbenchClient({ ...configuredGateway ? { baseUrl: configuredGateway } : {} })
+      const sessionHost = this.workbenchSessionHost = options.workbenchSessionHost?.trim()
+        || process.env.DSH_A2A_SESSION_HOST?.trim() || 'dsh-superagent'
       const sessions = this.sessions = new Sessions({ context: ctx, workingDirectory: ctx.workingDirectory, store, prompts, effects, health: board.claim('models'), masterId,
         lifetime: this.lifetime,
         closing: () => this.closing(),
+        bindSession: sessionId => workbench.sessionBind({ originSessionId: sessionId, host: sessionHost, sessionId }),
         tools: (agent, target) => target.superagent ? this.specialistTools(target.superagent) : mainTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
@@ -182,12 +179,10 @@ export class Runtime extends Service implements SourceHost {
       // The gateway target is a configured one first, then the environment; a delegation may still name its own.
       const defaultTargetId = options.defaultA2ATargetId?.trim() || process.env.DSH_A2A_TARGET_ID?.trim() || undefined
       const a2aGateway = this.a2aGateway = options.a2aGateway ?? createLoopbackGateway({
-        ...configuredGateway ? { baseUrl: configuredGateway } : {}, signal: () => runtime.lifetime,
-        ...options.workbenchToken?.trim() ? { workbenchToken: options.workbenchToken.trim() } : {},
-      })
+        ...configuredGateway ? { baseUrl: configuredGateway } : {}, signal: () => runtime.lifetime })
+      // A2A execution reads a job when something asks it to (a launch, a delivery, or startup reconciliation); no timer polls it.
       this.executor = new A2AExecutor({ get engine() { return runtime.engine }, store, effects,
         gateway: a2aGateway,
-        pollIntervalMs: options.a2aPollIntervalMs ?? 5000,
         paused: () => runtime.paused(), closing: () => runtime.closing(), superagent: id => runtime.engine.superagent(id),
         originSessionId: ticket => workerParentSessionId(ticket, runtime.masterId, id => runtime.store.team.superagents.get(id)),
         relay: (ticketId, text) => sessions.relay(ticketId, text),
@@ -251,7 +246,7 @@ export class Runtime extends Service implements SourceHost {
         ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       // One builder for a specialist's tools, shared by its native DSH Session and the ACP MCP endpoint, so both surfaces
-      // always offer exactly the same team and coach tools.
+      // always offer exactly the same org and group tools.
       this.acpMcp = new AcpMcpServer({
         superagents: () => this.store.team.superagents.list(),
         port: () => ctx.webServer.port,
@@ -318,16 +313,9 @@ export class Runtime extends Service implements SourceHost {
     if (!this.configured() || this.closing()) return
     const workspace = superagentRoleDirectory(superagent, this.machine.stateDir)
     const sid = sessionIdOfSuperagent(superagent)
+    // `Sessions.ensure` binds the Session in the Workbench `session_bindings` table as part of provisioning it, so every
+    // resident Session on `:3082` is discoverable from `:36814` without waiting for a manual `session_bind`.
     await this.sessions.ensure(sid, workspace, superagent.name, 'superagent')
-    const host = process.env.DSH_A2A_SESSION_HOST?.trim()
-    if (!host || !this.coachGateway.sessionBind || this.boundSessions.has(sid)) return
-    try {
-      await this.coachGateway.sessionBind({ originSessionId: sid, host, sessionId: sid })
-      this.boundSessions.add(sid)
-    } catch (error) {
-      // The Session is already open. A bind failure must not undo it or stop startup.
-      this.ctx.logger.warn('dsh-superagent could not bind superagent session %s: %s', sid, String(error))
-    }
   }
   /**
    * Promote an ordinary Session into a business superagent: fork it (the default) or bind it, record the Session on the
@@ -337,6 +325,8 @@ export class Runtime extends Service implements SourceHost {
   promote(request: PromoteRequest): Promise<PromoteResult> {
     return promoteSuperagent({ context: this.ctx, store: this.store, engine: this.engine, machine: this.machine, masterId: this.masterId,
       ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
+      // A promoted Session is bound in the Workbench as soon as it addresses a superagent, so `:36814` can route to it.
+      bindSession: sessionId => this.workbench.sessionBind({ originSessionId: sessionId, host: this.workbenchSessionHost, sessionId }),
       releaseSession: sessionId => this.releaseSession(sessionId) }, request)
   }
   /**
@@ -415,22 +405,18 @@ export class Runtime extends Service implements SourceHost {
     this.runtimeHealth.set({ state: 'ready', detail: 'Orchestrator is ready', at: now() })
   }
   /**
-   * The one builder of a specialist's tool surface: its team tools and its coach tools, exactly as its native DSH Session
-   * registers them. The ACP MCP endpoint calls this too, so an external agent and a native Session never diverge.
+   * The one builder of a specialist's tool surface: its org and group tools, exactly as its native DSH Session registers
+   * them. Dispatch, review and approval are 1ACP's own Layer B tools (`task_dispatch`, `task_review`, `approval_list`, …), so
+   * no per-specialist proxy glue is built here. The ACP MCP endpoint calls this too, so an external agent and a native
+   * Session never diverge.
    */
   private specialistTools(superagent: Superagent): Tool[] {
-    return [...superagentTools({
+    return superagentTools({
       engine: this.toolHost.engine as unknown as Parameters<typeof superagentTools>[0]['engine'],
       store: this.toolHost.store,
       superagent,
       ensureSuperagentSession: target => this.ensureSuperagentSession(target),
-    }), ...coachTools({
-      superagent,
-      store: this.store,
-      engine: this.engine,
-      gateway: this.coachGateway,
-      deliver: { prompt: (sessionId, requestId, text, mode) => this.sessions.prompt(sessionId, requestId, text, mode) },
-    })]
+    })
   }
   private httpHost(): HttpHost {
     const runtime = this
@@ -449,41 +435,10 @@ export class Runtime extends Service implements SourceHost {
       releaseSession: (sessionId, options) => runtime.releaseSession(sessionId, options),
       promote: request => runtime.promote(request),
       delivery: runtime.delivery,
-      answerProcessRequest: request => runtime.answerProcessRequest(request),
+      workbench: runtime.workbench,
+      get lifetime() { return runtime.lifetime },
       acpMcp: (req, res) => runtime.acpMcp.handle(req, res),
       models: () => this.ctx.sessionController.modelCatalog() }
-  }
-  /**
-   * Relay a person's answer to the Workbench answers route, dismiss the local pending request, and re-read the job without
-   * blocking the response. The trusted `:3082` route has already authorized it with the same-origin fence and bound it to
-   * this Ticket's stored request; this method never calls `execution_process_answer`.
-   */
-  async answerProcessRequest(request: {
-    ticketId: string
-    requestId: string
-    /** The Assignment the `:3082` route authorized the answer against; the dismissal lands on that same one. */
-    assignmentId: string
-    sourceJobId: string
-    outcome: 'accepted' | 'approved' | 'rejected' | 'abandoned' | 'cancelled'
-    answers?: Record<string, string>
-    note?: string
-    expectedAttemptId?: string
-    clientRequestId?: string
-  }): Promise<{ ok: true; requestId: string; alreadyDecided: boolean }> {
-    const answer = this.a2aGateway.answerProcessRequest ?? this.a2aGateway.workbenchAnswerProcessRequest
-    if (!answer) throw new Error('The configured A2A gateway does not support Workbench process answers')
-    const result = await answer.call(this.a2aGateway, {
-      sourceJobId: request.sourceJobId,
-      requestId: request.requestId,
-      outcome: request.outcome,
-      ...request.answers ? { answers: request.answers } : {},
-      ...request.note ? { note: request.note } : {},
-      ...request.expectedAttemptId ? { expectedAttemptId: request.expectedAttemptId } : {},
-      ...request.clientRequestId ? { clientRequestId: request.clientRequestId } : {},
-    })
-    this.engine.resolveProcessRequest(request.ticketId, request.requestId, request.assignmentId)
-    void this.executor.pollOnce()
-    return { ok: true, requestId: request.requestId, alreadyDecided: result.alreadyDecided }
   }
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }

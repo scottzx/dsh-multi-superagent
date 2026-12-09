@@ -1,0 +1,692 @@
+/**
+ * Direct HTTP client for 1ACP's `:36814` Workbench surface: the tasks, approvals, answer relay, `session_bind` and the
+ * Server-Sent Events stream.
+ *
+ * dsh-superagent no longer mirrors A2A progress in its own executor: the panel and the group chat read the Workbench
+ * directly through `:3082` (see `src/app/http.ts`), which keeps `:3082` usable even when `:36814` is momentarily down and
+ * removes the 5-second polling proxy that used to duplicate every fact.
+ *
+ * Secrets. The Workbench bearer token and the `X-Workbench-Page-Relay` secret are read from the gateway config file
+ * (`~/.config/1agents/a2a-gateway.json`, mode `0600`) or from the environment. They are attached to the server-to-server
+ * answer relay only, are never logged, and are never projected into any view or the browser.
+ */
+import { randomUUID } from 'node:crypto'
+import { readFileSync, statSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { join } from 'node:path'
+import type { ProcessQuestionItem, ProcessQuestionOption, ProcessRequestKind } from '../core/model.ts'
+
+/** The loopback Workbench origin 1ACP serves when nothing configures another one. */
+export const WORKBENCH_DEFAULT_URL = 'http://127.0.0.1:36814'
+/** The file 1ACP writes its gateway credentials to; `0600`, so only this account can read it. */
+export const WORKBENCH_CONFIG_FILE = join('.config', '1agents', 'a2a-gateway.json')
+/** The task filters the Workbench list accepts. */
+export const WORKBENCH_TASK_FILTERS = ['all', 'pending', 'working', 'failed'] as const
+export type WorkbenchTaskFilter = typeof WORKBENCH_TASK_FILTERS[number]
+/** The process-request kinds a person answers. */
+export type WorkbenchRequestKind = ProcessRequestKind
+/** Every outcome the Workbench answers route accepts, with the protocol's double-l spelling of a cancel. */
+export type WorkbenchAnswerOutcome = 'accepted' | 'approved' | 'rejected' | 'abandoned' | 'cancelled'
+/** What a caller may send; `canceled` is normalized to `cancelled` before it leaves this client. */
+export type WorkbenchAnswerOutcomeInput = WorkbenchAnswerOutcome | 'canceled'
+
+/** One artifact a job reported, either a durable URL or a path inside the worker's workspace. */
+export interface WorkbenchArtifactLink {
+  path?: string
+  url?: string
+  label?: string
+  kind?: string
+}
+/** One atomic-task rubric dimension a receipt carries. */
+export interface WorkbenchRubricDimension {
+  id?: string
+  name?: string
+  score?: number
+  pass?: boolean
+  note?: string
+}
+/** The rubric an atomic task enforces, with its dimensions and threshold. */
+export interface WorkbenchRubric {
+  enforcement?: string
+  threshold?: number
+  dimensions?: WorkbenchRubricDimension[]
+}
+/** One check of an atomic-task receipt. */
+export interface WorkbenchAtomicTaskCheck {
+  id: string
+  ok: boolean
+  detail?: string
+}
+/**
+ * The compact Stage 1 receipt a job may report. `schemaVersion` must be exactly `1`: anything else is a vocabulary this
+ * deployment cannot trust, so the field is dropped rather than half-read.
+ */
+export interface WorkbenchAtomicTaskReceipt {
+  schemaVersion: 1
+  atomicTaskId: string
+  ok: boolean
+  checks: WorkbenchAtomicTaskCheck[]
+  rubric?: WorkbenchRubric
+}
+/** The gate verdict the Workbench computed for a receipt. */
+export interface WorkbenchAtomicTaskGate {
+  ok?: boolean
+  reason?: string
+  passed?: number
+  total?: number
+}
+/** One suggested follow-up task. Surrendered only for a completed execution whose receipt passed. */
+export interface WorkbenchSuggestedNextStep {
+  taskId: string
+  when?: string
+  inputsHint?: string[]
+}
+/** One open process request as the task detail embeds it. */
+export interface WorkbenchPendingRequest {
+  requestId: string
+  sourceJobId?: string
+  jobId?: string
+  attemptId?: string
+  kind: WorkbenchRequestKind
+  escalation?: string
+  toolTitle?: string
+  toolDetail?: string
+  question?: string
+  questions?: ProcessQuestionItem[]
+  options?: ProcessQuestionOption[]
+  createdAt?: string
+  deadlineAt?: string
+  canAnswer?: boolean
+}
+
+/** A task as `GET /workbench/tasks` summarizes it. */
+export interface WorkbenchTaskSummary {
+  jobId: string
+  originSessionId?: string
+  targetId?: string
+  roleId?: string
+  title?: string
+  executionStatus?: string
+  reviewStatus?: string
+  lifecycleMode?: string
+  updatedAt?: string
+  createdAt?: string
+  resultSummary?: string
+  atomicTaskId?: string
+  atomicTaskOk?: boolean
+  pendingProcessRequestCount?: number
+  pendingApprovalId?: string
+  canAnswer?: boolean
+}
+
+/**
+ * A task as `GET /workbench/tasks/:jobId` reports it. `suggestedNextSteps` is sanitized by this client: it survives only
+ * when the execution is `completed` and its atomic-task receipt passed, so no consumer can offer a step the gate forbade.
+ */
+export interface WorkbenchTaskDetail extends WorkbenchTaskSummary {
+  resultArtifacts?: WorkbenchArtifactLink[]
+  artifactLinks?: WorkbenchArtifactLink[]
+  validation?: Record<string, unknown>
+  atomicTaskReceipt?: WorkbenchAtomicTaskReceipt
+  atomicTaskGate?: WorkbenchAtomicTaskGate
+  suggestedNextSteps?: WorkbenchSuggestedNextStep[]
+  pendingProcessRequest?: WorkbenchPendingRequest
+}
+
+/** One approval row as `GET /workbench/approvals` reports it. `toolTitle`/`toolDetail` are what a permission asks about. */
+export interface WorkbenchApprovalItem {
+  requestId: string
+  sourceJobId?: string
+  jobId?: string
+  attemptId?: string
+  kind: WorkbenchRequestKind
+  status?: string
+  escalation?: string
+  toolTitle?: string
+  toolDetail?: string
+  question?: string
+  questions?: ProcessQuestionItem[]
+  options?: ProcessQuestionOption[]
+  createdAt?: string
+  deadlineAt?: string
+  canAnswer?: boolean
+}
+
+/** One page of tasks. */
+export interface WorkbenchTaskPage { tasks: WorkbenchTaskSummary[]; total: number }
+/** One page of approvals. */
+export interface WorkbenchApprovalPage { items: WorkbenchApprovalItem[]; total: number }
+
+/** A person's answer, as the Workbench answers route accepts it. */
+export interface WorkbenchAnswerRequest {
+  /** The job that actually raised the request (a child job under a multi-hop delegation). */
+  sourceJobId: string
+  requestId: string
+  outcome: WorkbenchAnswerOutcomeInput
+  answers?: Record<string, string>
+  note?: string
+  expectedAttemptId?: string
+  clientRequestId?: string
+}
+/** The idempotent result of an answer: `already_decided` is a success, not an error. */
+export interface WorkbenchAnswerResult { ok: true; requestId: string; alreadyDecided: boolean }
+
+/** What `session_bind` is called with once a resident Session is ready. */
+export interface WorkbenchSessionBindRequest { originSessionId: string; host: string; sessionId: string }
+
+/** The gateway answered with an HTTP status, or refused the request. `status` is `0` when it never answered. */
+export class WorkbenchHttpError extends Error {
+  constructor(message: string, readonly status: number, readonly code?: string) {
+    super(message)
+    this.name = 'WorkbenchHttpError'
+  }
+}
+/** The Workbench could not be reached at all (connection refused, DNS, timeout). Routes turn this into an empty payload. */
+export class WorkbenchUnavailableError extends Error {
+  constructor(readonly cause: unknown) {
+    super(`The A2A Workbench is unreachable: ${cause instanceof Error ? cause.message : String(cause)}`)
+    this.name = 'WorkbenchUnavailableError'
+  }
+}
+
+/** One call's transport options: the fetch implementation and the signal that aborts it. */
+export interface WorkbenchCallOptions { signal?: AbortSignal }
+
+/** Everything the client reads from the environment and the gateway config file. */
+export interface WorkbenchClientOptions {
+  /** `DSH_A2A_GATEWAY_URL`, else `http://127.0.0.1:36814`. */
+  baseUrl?: string
+  /** Injected transport, for tests. Defaults to `globalThis.fetch`. */
+  fetch?: typeof fetch
+  /** `DSH_A2A_GATEWAY_CONFIG_FILE`, else `~/.config/1agents/a2a-gateway.json`. */
+  configFile?: string
+  /** Environment overrides, for tests. Defaults to `process.env`. */
+  env?: Record<string, string | undefined>
+  /** Read the config file at all. Tests that never touch secrets turn this off. */
+  readConfig?: boolean
+  /** The Workbench bearer token, overriding the environment and the config file. */
+  token?: string
+  /** The `X-Workbench-Page-Relay` secret, overriding the environment and the config file. */
+  pageRelaySecret?: string
+}
+
+interface Credentials { token?: string; pageRelaySecret?: string }
+
+/** A trimmed non-empty string, or undefined. */
+function text(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined
+}
+function record(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined
+}
+function pick(row: Record<string, unknown> | undefined, ...keys: string[]): string | undefined {
+  for (const key of keys) {
+    const found = text(row?.[key])
+    if (found) return found
+  }
+  return undefined
+}
+/**
+ * Read `workbench.token` and `workbench.pageRelaySecret` from the gateway config file, best effort: a missing, unreadable or
+ * malformed file leaves both unset and never fails a call. Only a regular file is read, and only strings are accepted.
+ */
+export function readWorkbenchCredentials(file: string): Credentials {
+  try {
+    if (!statSync(file).isFile()) return {}
+    const parsed = record(JSON.parse(readFileSync(file, 'utf8')) as unknown)
+    const workbench = record(parsed?.workbench)
+    return {
+      ...text(workbench?.token) ? { token: text(workbench?.token) } : {},
+      ...text(workbench?.pageRelaySecret) ? { pageRelaySecret: text(workbench?.pageRelaySecret) } : {},
+    }
+  } catch { return {} }
+}
+
+/** A JSON body, or `{}` for an empty or unreadable one. */
+async function jsonBody(response: Response): Promise<unknown> {
+  try { return await response.json() as unknown } catch { return {} }
+}
+
+/** The error message a refused body names, if any. */
+function errorOf(body: unknown): string | undefined {
+  const row = record(body)
+  return text(row?.error) ?? text(row?.message)
+}
+/**
+ * Whether a body names the idempotent `already_decided` outcome. The live Workbench reports it as a `status`, `code`, or
+ * inside an `error`/`message`/`reason` string, on HTTP 200 or 409; all of them mean the request is already settled.
+ */
+export function alreadyDecided(status: number, body: unknown): boolean {
+  if (status !== 200 && status !== 409) return false
+  const row = record(body)
+  if (!row) return false
+  return [row.status, row.code, row.error, row.message, row.reason]
+    .some(value => typeof value === 'string' && value.includes('already_decided'))
+}
+
+const QUESTION_LIMIT = { questions: 16, options: 16, text: 2000, label: 300, id: 200 } as const
+function clip(value: string, max: number): string {
+  const chars = Array.from(value)
+  return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : value
+}
+function options(value: unknown): ProcessQuestionOption[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item): ProcessQuestionOption[] => {
+    const row = record(item)
+    const label = pick(row, 'label', 'text', 'title', 'value')
+    if (!label) return []
+    const description = pick(row, 'description', 'detail', 'hint')
+    return [{ label: clip(label, QUESTION_LIMIT.label), ...description ? { description: clip(description, QUESTION_LIMIT.text) } : {} }]
+  }).slice(0, QUESTION_LIMIT.options)
+}
+/** The structured questions of a request, each guaranteed an id and question text. */
+export function parseQuestions(value: unknown): ProcessQuestionItem[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item, index): ProcessQuestionItem[] => {
+    const row = record(item)
+    const question = pick(row, 'question', 'text', 'prompt', 'title')
+    if (!row || !question) return []
+    const id = pick(row, 'id', 'questionId', 'question_id') ?? `q${index + 1}`
+    const header = pick(row, 'header', 'label')
+    const parsed = options(row.options)
+    const multiSelect = row.multiSelect === true || row.multi_select === true || row.multiple === true || row.allowMultiple === true
+    return [{ id: clip(id, QUESTION_LIMIT.id), question: clip(question, QUESTION_LIMIT.text),
+      ...header ? { header: clip(header, QUESTION_LIMIT.label) } : {},
+      ...parsed.length ? { options: parsed } : {}, ...multiSelect ? { multiSelect: true } : {} }]
+  }).slice(0, QUESTION_LIMIT.questions)
+}
+/** A named kind, or `question` when a row carries human-facing text and no kind at all. */
+function kindOf(row: Record<string, unknown>, fallbackText: string | undefined, fallbackQuestions: ProcessQuestionItem[]): WorkbenchRequestKind {
+  const named = pick(row, 'kind', 'request_kind', 'requestKind', 'type')
+  if (named === 'question' || named === 'permission' || named === 'plan') return named
+  return fallbackQuestions.length || fallbackText ? 'question' : 'permission'
+}
+
+const ARTIFACT_LIMIT = 20
+const STEPS_LIMIT = 3
+const URI_SCHEME = /^[a-z][a-z0-9+.-]+:/i
+/** An `http(s)` URL, the only scheme an artifact link may carry out of the Workbench. */
+function httpUrl(value: string): string | undefined {
+  try {
+    const url = new URL(value)
+    return url.protocol === 'http:' || url.protocol === 'https:' ? value : undefined
+  } catch { return undefined }
+}
+/** A bounded artifact link list: a bare string is a path or an `http(s)` URL, and any other scheme is dropped whole. */
+export function parseArtifacts(value: unknown): WorkbenchArtifactLink[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item): WorkbenchArtifactLink[] => {
+    if (typeof item === 'string') {
+      const bare = item.trim()
+      if (!bare) return []
+      const url = httpUrl(bare)
+      if (url) return [{ url }]
+      return URI_SCHEME.test(bare) ? [] : [{ path: bare }]
+    }
+    const row = record(item)
+    if (!row) return []
+    const rawUrl = pick(row, 'url')
+    const url = rawUrl ? httpUrl(rawUrl) : undefined
+    const path = pick(row, 'path', 'file')
+    if (!url && !path) return []
+    const label = pick(row, 'label', 'title'), kind = pick(row, 'kind')
+    return [{ ...label ? { label } : {}, ...path ? { path } : {}, ...url ? { url } : {}, ...kind ? { kind } : {} }]
+  }).slice(0, ARTIFACT_LIMIT)
+}
+/** The receipt of a task, or nothing when it is not one this deployment can trust (`schemaVersion` exactly `1`). */
+export function parseReceipt(value: unknown): WorkbenchAtomicTaskReceipt | undefined {
+  const row = record(value)
+  if (!row || row.schemaVersion !== 1 || typeof row.ok !== 'boolean') return undefined
+  const atomicTaskId = pick(row, 'atomicTaskId', 'taskId')
+  if (!atomicTaskId) return undefined
+  const checks = (Array.isArray(row.checks) ? row.checks : []).flatMap((item): WorkbenchAtomicTaskCheck[] => {
+    const check = record(item)
+    const id = pick(check, 'id')
+    if (!check || !id || typeof check.ok !== 'boolean') return []
+    const detail = pick(check, 'detail')
+    return [{ id, ok: check.ok, ...detail ? { detail } : {} }]
+  })
+  const rubric = record(row.rubric)
+  const dimensions = (Array.isArray(rubric?.dimensions) ? rubric!.dimensions : []).flatMap((item): WorkbenchRubricDimension[] => {
+    const dimension = record(item)
+    if (!dimension) return []
+    const id = pick(dimension, 'id'), name = pick(dimension, 'name'), note = pick(dimension, 'note')
+    const score = dimension.score
+    const pass = dimension.pass
+    return [{
+      ...id ? { id } : {}, ...name ? { name } : {},
+      ...typeof score === 'number' && Number.isFinite(score) ? { score } : {},
+      ...typeof pass === 'boolean' ? { pass } : {}, ...note ? { note } : {},
+    }]
+  })
+  return { schemaVersion: 1, atomicTaskId, ok: row.ok, checks,
+    ...rubric ? { ...pick(rubric, 'enforcement') ? { enforcement: pick(rubric, 'enforcement') } : {},
+      ...typeof rubric.threshold === 'number' ? { threshold: rubric.threshold } : {},
+      ...dimensions.length ? { dimensions } : {} } : {} }
+}
+/** Bounded suggested next steps, each with a task id. */
+export function parseSuggestedNextSteps(value: unknown): WorkbenchSuggestedNextStep[] {
+  if (!Array.isArray(value)) return []
+  return value.flatMap((item): WorkbenchSuggestedNextStep[] => {
+    const row = record(item)
+    const taskId = pick(row, 'taskId', 'task_id')
+    if (!row || !taskId) return []
+    const when = pick(row, 'when')
+    const hints = (Array.isArray(row.inputsHint) ? row.inputsHint : []).flatMap((hint): string[] => text(hint) ? [text(hint)!] : [])
+    return [{ taskId, ...when ? { when } : {}, ...hints.length ? { inputsHint: hints } : {} }]
+  }).slice(0, STEPS_LIMIT)
+}
+/**
+ * The consumer-side hard invariant: a suggested next step is surfaced only for a `completed` execution whose atomic-task
+ * receipt passed. A run that is unfinished, failed, or gated keeps `suggestedNextSteps: []`, so no view can offer one.
+ */
+export function gateSuggestedNextSteps(steps: WorkbenchSuggestedNextStep[],
+  executionStatus: string | undefined, receipt: WorkbenchAtomicTaskReceipt | undefined): WorkbenchSuggestedNextStep[] {
+  return executionStatus === 'completed' && receipt?.ok === true ? steps.slice(0, STEPS_LIMIT) : []
+}
+
+/** One task summary, normalized: a missing `jobId` means the row cannot be shown at all. */
+function taskSummary(raw: unknown): WorkbenchTaskSummary | undefined {
+  const row = record(raw)
+  const jobId = pick(row, 'jobId', 'job_id', 'id')
+  if (!row || !jobId) return undefined
+  const count = row.pendingProcessRequestCount ?? row.pending_process_request_count
+  return {
+    jobId,
+    ...pick(row, 'originSessionId', 'origin_session_id') ? { originSessionId: pick(row, 'originSessionId', 'origin_session_id') } : {},
+    ...pick(row, 'targetId', 'target_id') ? { targetId: pick(row, 'targetId', 'target_id') } : {},
+    ...pick(row, 'roleId', 'role_id') ? { roleId: pick(row, 'roleId', 'role_id') } : {},
+    ...pick(row, 'title') ? { title: pick(row, 'title') } : {},
+    ...pick(row, 'executionStatus', 'execution_status', 'status') ? { executionStatus: pick(row, 'executionStatus', 'execution_status', 'status') } : {},
+    ...pick(row, 'reviewStatus', 'review_status') ? { reviewStatus: pick(row, 'reviewStatus', 'review_status') } : {},
+    ...pick(row, 'lifecycleMode', 'lifecycle_mode') ? { lifecycleMode: pick(row, 'lifecycleMode', 'lifecycle_mode') } : {},
+    ...pick(row, 'updatedAt', 'updated_at') ? { updatedAt: pick(row, 'updatedAt', 'updated_at') } : {},
+    ...pick(row, 'createdAt', 'created_at') ? { createdAt: pick(row, 'createdAt', 'created_at') } : {},
+    ...pick(row, 'resultSummary', 'result_summary', 'summary') ? { resultSummary: pick(row, 'resultSummary', 'result_summary', 'summary') } : {},
+    ...pick(row, 'atomicTaskId', 'atomic_task_id') ? { atomicTaskId: pick(row, 'atomicTaskId', 'atomic_task_id') } : {},
+    ...typeof (row.atomicTaskOk ?? row.atomic_task_ok) === 'boolean' ? { atomicTaskOk: (row.atomicTaskOk ?? row.atomic_task_ok) as boolean } : {},
+    ...typeof count === 'number' ? { pendingProcessRequestCount: count } : {},
+    ...pick(row, 'pendingApprovalId', 'pending_approval_id') ? { pendingApprovalId: pick(row, 'pendingApprovalId', 'pending_approval_id') } : {},
+    ...typeof row.canAnswer === 'boolean' ? { canAnswer: row.canAnswer } : {},
+  }
+}
+/** One open process request, normalized, or nothing when it names no request id. */
+function pendingRequest(raw: unknown): WorkbenchPendingRequest | undefined {
+  const row = record(raw)
+  const requestId = pick(row, 'requestId', 'request_id', 'id')
+  if (!row || !requestId) return undefined
+  const questions = parseQuestions(row.questions)
+  const question = pick(row, 'question')
+  const parsed = options(row.options)
+  return {
+    requestId,
+    ...pick(row, 'sourceJobId', 'source_job_id') ? { sourceJobId: pick(row, 'sourceJobId', 'source_job_id') } : {},
+    ...pick(row, 'jobId', 'job_id') ? { jobId: pick(row, 'jobId', 'job_id') } : {},
+    ...pick(row, 'attemptId', 'attempt_id') ? { attemptId: pick(row, 'attemptId', 'attempt_id') } : {},
+    kind: kindOf(row, question, questions),
+    ...pick(row, 'escalation', 'escalated_to') ? { escalation: pick(row, 'escalation', 'escalated_to') } : {},
+    ...pick(row, 'toolTitle', 'tool_title', 'toolName', 'tool_name') ? { toolTitle: pick(row, 'toolTitle', 'tool_title', 'toolName', 'tool_name') } : {},
+    ...pick(row, 'toolDetail', 'tool_detail', 'toolInput', 'tool_input') ? { toolDetail: pick(row, 'toolDetail', 'tool_detail', 'toolInput', 'tool_input') } : {},
+    ...question ? { question } : {},
+    ...questions.length ? { questions } : {},
+    ...parsed.length ? { options: parsed } : {},
+    ...pick(row, 'createdAt', 'created_at') ? { createdAt: pick(row, 'createdAt', 'created_at') } : {},
+    ...pick(row, 'deadlineAt', 'deadline_at') ? { deadlineAt: pick(row, 'deadlineAt', 'deadline_at') } : {},
+    ...typeof row.canAnswer === 'boolean' ? { canAnswer: row.canAnswer } : {},
+  }
+}
+/** One approval row, or nothing when it names no request id. */
+function approvalItem(raw: unknown): WorkbenchApprovalItem | undefined {
+  const row = record(raw)
+  const requestId = pick(row, 'requestId', 'request_id', 'id')
+  if (!row || !requestId) return undefined
+  const questions = parseQuestions(row.questions)
+  const question = pick(row, 'question')
+  const parsed = options(row.options)
+  return {
+    requestId,
+    ...pick(row, 'sourceJobId', 'source_job_id') ? { sourceJobId: pick(row, 'sourceJobId', 'source_job_id') } : {},
+    ...pick(row, 'jobId', 'job_id') ? { jobId: pick(row, 'jobId', 'job_id') } : {},
+    ...pick(row, 'attemptId', 'attempt_id') ? { attemptId: pick(row, 'attemptId', 'attempt_id') } : {},
+    kind: kindOf(row, question, questions),
+    ...pick(row, 'status', 'state') ? { status: pick(row, 'status', 'state') } : {},
+    ...pick(row, 'escalation', 'escalated_to') ? { escalation: pick(row, 'escalation', 'escalated_to') } : {},
+    ...pick(row, 'toolTitle', 'tool_title', 'toolName', 'tool_name') ? { toolTitle: pick(row, 'toolTitle', 'tool_title', 'toolName', 'tool_name') } : {},
+    ...pick(row, 'toolDetail', 'tool_detail', 'toolInput', 'tool_input') ? { toolDetail: pick(row, 'toolDetail', 'tool_detail', 'toolInput', 'tool_input') } : {},
+    ...question ? { question } : {},
+    ...questions.length ? { questions } : {},
+    ...parsed.length ? { options: parsed } : {},
+    ...pick(row, 'createdAt', 'created_at') ? { createdAt: pick(row, 'createdAt', 'created_at') } : {},
+    ...pick(row, 'deadlineAt', 'deadline_at') ? { deadlineAt: pick(row, 'deadlineAt', 'deadline_at') } : {},
+    ...typeof row.canAnswer === 'boolean' ? { canAnswer: row.canAnswer } : {},
+  }
+}
+/** The rows a list response carries: the array itself, or `tasks`/`items`/`approvals` inside a body or its envelope. */
+function rowsOf(body: unknown, ...keys: string[]): unknown[] {
+  if (Array.isArray(body)) return body
+  const row = record(body)
+  if (!row) return []
+  for (const key of keys) if (Array.isArray(row[key])) return row[key] as unknown[]
+  for (const nested of [row.result, row.data]) {
+    for (const key of keys) if (record(nested) && Array.isArray((nested as Record<string, unknown>)[key])) {
+      return (nested as Record<string, unknown[]>)[key]!
+    }
+  }
+  return []
+}
+/** The `total` a page reports, or the number of rows it carried. */
+function totalOf(body: unknown, rows: readonly unknown[]): number {
+  const row = record(body)
+  const total = row?.total ?? record(row?.result)?.total ?? record(row?.data)?.total
+  return typeof total === 'number' && Number.isFinite(total) ? total : rows.length
+}
+
+/**
+ * The `:36814` Workbench client. Every method takes an optional `signal`, and the transport is injectable, so a route or a
+ * test can abort a call and never touches a real gateway.
+ */
+export class WorkbenchClient {
+  /** The Workbench origin, without a trailing slash. */
+  readonly baseUrl: string
+  private readonly fetchImpl: typeof fetch
+  /**
+   * The two relay secrets. True ECMAScript private fields, not TypeScript `private`: `private` is erased at compile time and
+   * an own enumerable property would print in clear text through `JSON.stringify` or a console dump.
+   */
+  readonly #token?: string
+  readonly #pageRelaySecret?: string
+  /**
+   * Sessions already accepted by `session_bind`, so a repeated `ensure` is a no-op. A session is added only after a `2xx`,
+   * so a transient failure is retried by the next call instead of being remembered as bound.
+   */
+  private readonly boundSessions = new Set<string>()
+  constructor(options: WorkbenchClientOptions = {}) {
+    const env = options.env ?? process.env
+    this.baseUrl = (options.baseUrl ?? env.DSH_A2A_GATEWAY_URL?.trim() ?? WORKBENCH_DEFAULT_URL).replace(/\/+$/, '')
+    this.fetchImpl = options.fetch ?? globalThis.fetch
+    const home = env.HOME?.trim() || homedir()
+    const file = options.configFile ?? (env.DSH_A2A_GATEWAY_CONFIG_FILE?.trim() || (home ? join(home, WORKBENCH_CONFIG_FILE) : ''))
+    const fromFile = options.readConfig === false || !file ? {} : readWorkbenchCredentials(file)
+    const token = options.token?.trim() || env.A2A_WORKBENCH_TOKEN?.trim() || fromFile.token
+    const pageRelaySecret = options.pageRelaySecret?.trim() || env.A2A_WORKBENCH_PAGE_RELAY_SECRET?.trim() || fromFile.pageRelaySecret
+    this.#token = token || undefined
+    this.#pageRelaySecret = pageRelaySecret || undefined
+  }
+  /** Whether a Workbench bearer token is configured. The token itself is never exposed. */
+  get hasToken(): boolean { return this.#token !== undefined }
+  /** Whether the page-relay secret is configured. The secret itself is never exposed. */
+  get hasPageRelaySecret(): boolean { return this.#pageRelaySecret !== undefined }
+  /** One `GET` call, with a transport failure separated from an HTTP one. */
+  private async get(path: string, options: WorkbenchCallOptions = {}): Promise<{ response: Response; body: unknown }> {
+    let response: Response
+    try {
+      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        method: 'GET', headers: { accept: 'application/json' },
+        ...options.signal ? { signal: options.signal } : {},
+      })
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') throw error
+      throw new WorkbenchUnavailableError(error)
+    }
+    return { response, body: await jsonBody(response) }
+  }
+  /** Every task the Workbench lists for an origin Session (or every task when none is named). */
+  async listTasks(input: { originSessionId?: string; filter?: WorkbenchTaskFilter; limit?: number; offset?: number } = {},
+    options: WorkbenchCallOptions = {}): Promise<WorkbenchTaskPage> {
+    const query = new URLSearchParams()
+    if (input.originSessionId?.trim()) query.set('originSessionId', input.originSessionId.trim())
+    if (input.filter && input.filter !== 'all') query.set('filter', input.filter)
+    if (input.limit !== undefined) query.set('limit', String(Math.max(1, Math.min(200, Math.floor(input.limit)))))
+    if (input.offset !== undefined) query.set('offset', String(Math.max(0, Math.floor(input.offset))))
+    const suffix = query.toString()
+    const { response, body } = await this.get(`/workbench/tasks${suffix ? `?${suffix}` : ''}`, options)
+    if (response.status === 404) return { tasks: [], total: 0 }
+    if (!response.ok) throw new WorkbenchHttpError(errorOf(body) ?? `The A2A Workbench refused the task list (${response.status})`, response.status, errorOf(body))
+    const rows = rowsOf(body, 'tasks', 'items')
+    return { tasks: rows.flatMap(row => taskSummary(row) ?? []), total: totalOf(body, rows) }
+  }
+  /**
+   * One task in full. The result is sanitized for the panel: `artifactLinks` falls back to `resultArtifacts` so a job's
+   * deliverables always show, `suggestedNextSteps` obeys the completion gate, and the pending process request keeps the
+   * `toolTitle`/`toolDetail` a permission asks about.
+   */
+  async getTask(jobId: string, options: WorkbenchCallOptions = {}): Promise<WorkbenchTaskDetail> {
+    const { response, body } = await this.get(`/workbench/tasks/${encodeURIComponent(jobId)}`, options)
+    if (response.status === 404) throw new WorkbenchHttpError('The A2A Workbench has no such task', 404, 'not_found')
+    if (!response.ok) throw new WorkbenchHttpError(errorOf(body) ?? `The A2A Workbench refused the task (${response.status})`, response.status, errorOf(body))
+    const outer = record(body) ?? {}
+    const inner = record(outer.task) ?? record(outer.result) ?? record(outer.data) ?? outer
+    const base = taskSummary(inner) ?? { jobId }
+    const receipt = parseReceipt(inner.atomicTaskReceipt ?? inner.atomic_task_receipt)
+    const artifactLinks = parseArtifacts(inner.artifactLinks ?? inner.artifact_links ?? inner.resultArtifacts ?? inner.result_artifacts)
+    const gate = record(inner.atomicTaskGate ?? inner.atomic_task_gate)
+    const request = pendingRequest(inner.pendingProcessRequest ?? inner.pending_process_request)
+    const validation = record(inner.validation)
+    return {
+      ...base,
+      ...artifactLinks.length ? { artifactLinks, resultArtifacts: artifactLinks } : {},
+      ...validation ? { validation } : {},
+      ...receipt ? { atomicTaskReceipt: receipt, atomicTaskOk: receipt.ok, atomicTaskId: base.atomicTaskId ?? receipt.atomicTaskId } : {},
+      ...gate ? { atomicTaskGate: {
+        ...typeof gate.ok === 'boolean' ? { ok: gate.ok } : {},
+        ...pick(gate, 'reason') ? { reason: pick(gate, 'reason') } : {},
+        ...typeof gate.passed === 'number' ? { passed: gate.passed } : {},
+        ...typeof gate.total === 'number' ? { total: gate.total } : {},
+      } } : {},
+      suggestedNextSteps: gateSuggestedNextSteps(parseSuggestedNextSteps(inner.suggestedNextSteps ?? inner.suggested_next_steps),
+        base.executionStatus, receipt),
+      ...request ? { pendingProcessRequest: request, pendingProcessRequestCount: base.pendingProcessRequestCount ?? 1 } : {},
+    }
+  }
+  /** Every approval the Workbench lists for an origin Session, open or settled. */
+  async listApprovals(input: { originSessionId?: string; summary?: boolean } = {},
+    options: WorkbenchCallOptions = {}): Promise<WorkbenchApprovalPage> {
+    const query = new URLSearchParams()
+    if (input.originSessionId?.trim()) query.set('originSessionId', input.originSessionId.trim())
+    if (input.summary !== false) query.set('summary', '1')
+    const suffix = query.toString()
+    const { response, body } = await this.get(`/workbench/approvals${suffix ? `?${suffix}` : ''}`, options)
+    if (response.status === 404) return { items: [], total: 0 }
+    if (!response.ok) throw new WorkbenchHttpError(errorOf(body) ?? `The A2A Workbench refused the approvals (${response.status})`, response.status, errorOf(body))
+    const rows = rowsOf(body, 'items', 'approvals', 'tasks')
+    return { items: rows.flatMap(row => approvalItem(row) ?? []), total: totalOf(body, rows) }
+  }
+  /**
+   * Relay a person's answer. The page relay is the only writer: it posts to the Workbench answers route with
+   * `decidedBy: { kind: 'person' }`, attaches the bearer token and the `X-Workbench-Page-Relay` secret when configured, and
+   * treats `already_decided` (HTTP 200 or 409) as an idempotent success. Any other `409` (an `attempt_mismatch`, for
+   * instance) stays an error, so a stale page cannot believe it settled someone else's request.
+   */
+  async answerProcessRequest(input: WorkbenchAnswerRequest, options: WorkbenchCallOptions = {}): Promise<WorkbenchAnswerResult> {
+    const url = `${this.baseUrl}/workbench/tasks/${encodeURIComponent(input.sourceJobId)}`
+      + `/process-requests/${encodeURIComponent(input.requestId)}/answers`
+    const headers: Record<string, string> = { 'content-type': 'application/json' }
+    if (this.#token) headers.authorization = `Bearer ${this.#token}`
+    if (this.#pageRelaySecret) headers['x-workbench-page-relay'] = this.#pageRelaySecret
+    const outcome: WorkbenchAnswerOutcome = input.outcome === 'canceled' ? 'cancelled' : input.outcome
+    let response: Response
+    try {
+      response = await this.fetchImpl(url, {
+        method: 'POST', headers,
+        body: JSON.stringify({
+          clientRequestId: input.clientRequestId ?? `sa-answer-${randomUUID()}`,
+          outcome,
+          ...input.answers ? { answers: input.answers } : {},
+          ...input.note ? { note: input.note } : {},
+          // The exact human-only contract: never `human`, never a coach or an agent actor.
+          decidedBy: { kind: 'person' },
+          ...input.expectedAttemptId ? { expectedAttemptId: input.expectedAttemptId } : {},
+        }),
+        ...options.signal ? { signal: options.signal } : {},
+      })
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') throw error
+      throw new WorkbenchUnavailableError(error)
+    }
+    const body = await jsonBody(response)
+    if (alreadyDecided(response.status, body)) return { ok: true, requestId: input.requestId, alreadyDecided: true }
+    if (!response.ok) {
+      throw new WorkbenchHttpError(errorOf(body) ?? `The A2A Workbench refused the answer (${response.status})`,
+        response.status, pick(record(body), 'code', 'status'))
+    }
+    return { ok: true, requestId: input.requestId, alreadyDecided: false }
+  }
+  /**
+   * Bind a resident Session in the Workbench `session_bindings` table under `host`. The per-session cache makes a repeated
+   * `ensure` free, and a failed bind is not cached, so the next call retries it.
+   */
+  async sessionBind(input: WorkbenchSessionBindRequest, options: WorkbenchCallOptions = {}): Promise<void> {
+    if (this.boundSessions.has(input.sessionId)) return
+    let response: Response
+    try {
+      response = await this.fetchImpl(`${this.baseUrl}/invoke`, {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ method: 'session_bind', params: {
+          originSessionId: input.originSessionId, host: input.host, sessionId: input.sessionId } }),
+        ...options.signal ? { signal: options.signal } : {},
+      })
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') throw error
+      throw new WorkbenchUnavailableError(error)
+    }
+    const body = await jsonBody(response)
+    if (!response.ok || (record(body) && typeof record(body)!.error === 'string' && record(body)!.error)) {
+      throw new WorkbenchHttpError(errorOf(body) ?? `The A2A Workbench refused session_bind (${response.status})`, response.status, errorOf(body))
+    }
+    this.boundSessions.add(input.sessionId)
+  }
+  /** Whether `sessionId` was already accepted by `session_bind` and its bind is known to have succeeded. */
+  bound(sessionId: string): boolean { return this.boundSessions.has(sessionId) }
+  /** Forget every bound Session, so the next `ensure` binds again (used when the gateway restarts). */
+  resetBindings(): void { this.boundSessions.clear() }
+  /**
+   * Open the Workbench Server-Sent Events stream and hand back the streaming `Response`. The caller owns the
+   * `AbortController`: aborting its signal cancels the upstream request, which is what the `:3082` proxy does when the
+   * browser closes the connection.
+   */
+  async openEventStream(input: { originSessionId?: string; jobId?: string; afterEventId?: number; includeSnapshot?: boolean
+    lastEventId?: string } = {}, options: WorkbenchCallOptions = {}): Promise<Response> {
+    const query = new URLSearchParams()
+    if (input.originSessionId?.trim()) query.set('originSessionId', input.originSessionId.trim())
+    if (input.jobId?.trim()) query.set('jobId', input.jobId.trim())
+    if (input.afterEventId !== undefined && Number.isFinite(input.afterEventId)) query.set('afterEventId', String(Math.max(0, Math.floor(input.afterEventId))))
+    if (input.includeSnapshot !== undefined) query.set('includeSnapshot', input.includeSnapshot ? '1' : '0')
+    const suffix = query.toString()
+    const headers: Record<string, string> = { accept: 'text/event-stream' }
+    if (input.lastEventId?.trim()) headers['last-event-id'] = input.lastEventId.trim()
+    try {
+      return await this.fetchImpl(`${this.baseUrl}/workbench/events${suffix ? `?${suffix}` : ''}`, {
+        method: 'GET', headers, ...options.signal ? { signal: options.signal } : {},
+      })
+    } catch (error) {
+      if (error instanceof Error && error.name === 'AbortError') throw error
+      throw new WorkbenchUnavailableError(error)
+    }
+  }
+}
+
+/**
+ * The Workbench origin the panel renders a read-only link against: `DSH_A2A_GATEWAY_URL` when set. Kept for the views that
+ * project a Workbench URL, and shared by the client so a link and a call agree on the origin.
+ */
+export const workbenchOrigin = (): string | undefined => process.env.DSH_A2A_GATEWAY_URL?.trim().replace(/\/+$/, '') || undefined

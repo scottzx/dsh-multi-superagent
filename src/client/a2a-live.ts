@@ -1,0 +1,157 @@
+/**
+ * Live A2A state for the `:3082` panel: tasks and approvals read straight from 1ACP's Workbench, refreshed by the
+ * Server-Sent Events proxy instead of a polling interval.
+ *
+ * The Workbench is the only source. This hook never mirrors A2A progress into the panel's own store, and there is no
+ * interval polling: the routes are read once on mount, on every manual reload, and whenever the stream says something
+ * changed. When the Workbench is unreachable the routes answer with an empty payload plus an `unavailable` reason, so the
+ * group chat and the inspector keep rendering and simply say why they are empty.
+ */
+import { useCallback, useEffect, useRef, useState } from 'react'
+import type { WorkbenchApprovalItem, WorkbenchTaskSummary } from '../app/workbench-client.ts'
+import { ApiError } from './api.ts'
+import { usePanel } from './provider.tsx'
+
+export interface A2ALiveState {
+  tasks: WorkbenchTaskSummary[]
+  approvals: WorkbenchApprovalItem[]
+  /** The Workbench was unreachable; the payload is empty and the panel says why instead of failing. */
+  unavailable?: string
+  loading: boolean
+  error?: Error
+  /** Whether an EventSource is currently open. */
+  connected: boolean
+  reload: () => void
+}
+
+/** A burst of Workbench events collapses into one refresh. There is no interval polling anywhere in this hook. */
+const REFRESH_DEBOUNCE_MS = 200
+/** Every event the Workbench pushes only means "something changed, read it again". */
+const LIVE_EVENTS = ['task_updated', 'process_request', 'process_request_resolved', 'resync_required'] as const
+
+/**
+ * The same-origin SSE URL for one Session's Workbench stream. The proxy accepts a single `originSessionId`, so callers
+ * pass one; `includeSnapshot=1` asks the Workbench for the current state as the first event, which is what makes the very
+ * first paint authoritative instead of waiting for the next change.
+ */
+export function eventStreamUrl(originSessionId: string, includeSnapshot = true): string {
+  const query = new URLSearchParams({ originSessionId, includeSnapshot: includeSnapshot ? '1' : '0' })
+  return `/orchestrator/api/a2a/events?${query.toString()}`
+}
+
+/** The reason an unreachable answer names, so the panel can say why its list is empty. */
+function unreachableReason(failure: unknown): string | undefined {
+  if (!(failure instanceof ApiError)) return undefined
+  return failure.details.unreachable || /unreachable/i.test(failure.message) ? failure.message : undefined
+}
+
+/**
+ * Read the live Workbench tasks and approvals for a set of origin Sessions (the bots of a group chat, or one specialist)
+ * and resubscribe them from the SSE proxy.
+ *
+ * The last good payload is kept while a reload is in flight: a refresh never empties the panel first. A load that fails
+ * sets `error` and leaves `loading` false, so a caller may show the failure without an error boundary or a retry loop.
+ */
+export function useA2ALive(input: { originSessionIds: readonly string[]; enabled?: boolean }): A2ALiveState {
+  const { call } = usePanel()
+  const enabled = input.enabled !== false
+  // One canonical key drives both the query and the stream, so a render cannot ask about one set of Sessions and listen to
+  // another. Repeated ids collapse, and the empty string means "nothing to read" rather than "every Session".
+  const key = [...new Set(input.originSessionIds.map(id => id.trim()).filter(Boolean))].join(',')
+  const [tasks, setTasks] = useState<WorkbenchTaskSummary[]>([])
+  const [approvals, setApprovals] = useState<WorkbenchApprovalItem[]>([])
+  const [unavailable, setUnavailable] = useState<string>()
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<Error>()
+  const [connected, setConnected] = useState(false)
+  // A stable `reload` backed by whichever subscription is current, following the same shape as `usePoll`.
+  const refresh = useRef<() => void>(() => {})
+  const reload = useCallback(() => refresh.current(), [])
+
+  useEffect(() => {
+    let active = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    let stream: EventSource | undefined
+    // The in-flight marker: a refresh that arrives while one load runs asks for exactly one more, never a second request.
+    let inFlight = false
+    let again = false
+
+    // A different set of Sessions is a different list: the previous rows must not linger while the new ones load.
+    setTasks([])
+    setApprovals([])
+    setUnavailable(undefined)
+    setError(undefined)
+    setConnected(false)
+    setLoading(enabled && !!key)
+
+    const once = async () => {
+      if (!active || !key || !enabled) return
+      if (inFlight) { again = true; return }
+      inFlight = true
+      try {
+        const [taskPage, approvalPage] = await Promise.all([
+          call('GET a2a/tasks', { query: { originSessionIds: key } }),
+          call('GET a2a/approvals', { query: { originSessionIds: key } }),
+        ])
+        if (!active) return
+        // A payload without its list field is treated as empty rather than as `undefined`: a malformed answer must never
+        // hand `undefined` to a list component that would then crash the whole conversation.
+        setTasks(Array.isArray(taskPage?.tasks) ? taskPage.tasks : [])
+        setApprovals(Array.isArray(approvalPage?.items) ? approvalPage.items : [])
+        // The Workbench itself reported why it is empty; the panel repeats that reason instead of pretending there is nothing.
+        setUnavailable(taskPage.unavailable ?? approvalPage.unavailable)
+        setError(undefined)
+      } catch (failure) {
+        if (!active) return
+        // The hook never throws: the last good payload stays on screen and the caller shows the failure it was handed.
+        setError(failure instanceof Error ? failure : new Error(String(failure)))
+        setUnavailable(unreachableReason(failure))
+      } finally {
+        inFlight = false
+        if (active) setLoading(false)
+        if (active && again) { again = false; schedule() }
+      }
+    }
+    /** Debounced refresh: a storm of events (and a resync) still costs exactly one read. */
+    const schedule = () => {
+      clearTimeout(timer)
+      timer = setTimeout(() => { timer = undefined; void once() }, REFRESH_DEBOUNCE_MS)
+    }
+
+    if (!enabled || !key) {
+      refresh.current = () => {}
+      return () => { active = false; clearTimeout(timer); inFlight = false; refresh.current = () => {} }
+    }
+    // A person-driven reload (after answering, say) is not a storm: it cancels a pending debounce and reads at once.
+    refresh.current = () => { clearTimeout(timer); timer = undefined; void once() }
+    void once()
+    // The stream follows the first id only: the proxy accepts one Session, while the queries above merge every Session.
+    if (typeof EventSource === 'function') {
+      const first = key.split(',')[0]!
+      try {
+        const source = new EventSource(eventStreamUrl(first))
+        stream = source
+        for (const name of LIVE_EVENTS) source.addEventListener(name, schedule)
+        source.onopen = () => { if (active) setConnected(true) }
+        // A dropped stream reconnects on its own; the panel just stops claiming to be live until it has.
+        source.onerror = () => { if (active) setConnected(false) }
+      } catch { if (active) setConnected(false) }
+    }
+
+    return () => {
+      active = false
+      // Drop a pending debounce and the in-flight marker: a remounted hook starts from a clean slate, not a queued read.
+      clearTimeout(timer)
+      timer = undefined
+      inFlight = false
+      again = false
+      refresh.current = () => {}
+      if (stream) { stream.close(); stream = undefined }
+      setConnected(false)
+    }
+  }, [call, enabled, key])
+
+  return {
+    tasks, approvals, ...unavailable ? { unavailable } : {}, loading, ...error ? { error } : {}, connected, reload,
+  }
+}

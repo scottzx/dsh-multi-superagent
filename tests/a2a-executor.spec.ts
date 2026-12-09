@@ -34,7 +34,7 @@ function run(overrides: Partial<GatewayRun> & { jobId?: string } = {}): GatewayR
 }
 
 function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}, defaultTargetId?: string,
-  options: { pollIntervalMs?: number; paused?: () => boolean; closing?: () => boolean; directories?: Record<string, string>;
+  options: { paused?: () => boolean; closing?: () => boolean; directories?: Record<string, string>;
     formatInput?: A2AExecutorHost['formatInput']; defaultDirectory?: string; relay?: A2AExecutorHost['relay'] } = {}) {
   const repo = new MemoryRepositories()
   const executor: Executor = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }
@@ -53,7 +53,6 @@ function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}, 
     },
     originSessionId: current => current.mandate.basis.via === 'team' && current.mandate.basis.delegator ? `superagent-${current.mandate.basis.delegator}` : 'master',
     ...defaultTargetId ? { defaultTargetId } : {},
-    ...options.pollIntervalMs !== undefined ? { pollIntervalMs: options.pollIntervalMs } : {},
     ...options.formatInput ? { formatInput: options.formatInput } : {},
     ...options.defaultDirectory !== undefined ? { defaultDirectory: () => options.defaultDirectory } : {},
     ...options.relay ? { relay: options.relay } : {},
@@ -469,19 +468,21 @@ describe('A2A executor', () => {
     expect(box.repo.tickets.get('t1')!.updatedAt).toBe(updatedAt)
     expect(box.repo.tickets.get('t1')!.assignments[0]!.delegation?.status).toBe('running')
   })
-  it('does not arm a timer unless pollIntervalMs is positive', () => {
+  it('arms no interval at all: a resume reads once and schedules nothing', () => {
+    // The five-second poll is gone for good, so the executor must never touch `setInterval` — not on resume, not on dispose.
     const spy = vi.spyOn(globalThis, 'setInterval')
     const gateway: A2AGatewayClient = { execution_submit: vi.fn(), execution_continue: vi.fn(), execution_get: vi.fn(), execution_cancel: vi.fn(async () => {}) }
     const plain = harness(gateway)
-    const zero = harness(gateway, {}, undefined, { pollIntervalMs: 0 })
     plain.a2a.resume()
-    zero.a2a.resume()
+    expect(spy).not.toHaveBeenCalled()
+    plain.a2a.pollOnce()
     expect(spy).not.toHaveBeenCalled()
     spy.mockRestore()
     plain.a2a.dispose()
-    zero.a2a.dispose()
   })
-  it('polls running jobs onto the ticket and shutdown clears the timer', async () => {
+  it('reads running jobs on demand, and holds no timer at all', async () => {
+    // Step 1 removed the five-second poll: a running job is read when startup reconciles it (or when an operator asks), never
+    // by an interval. This test pins both halves — the reconcile itself still lands the report, and nothing fires on its own.
     vi.useFakeTimers()
     try {
       let phase: 'quiet' | 'live' = 'quiet'
@@ -493,34 +494,37 @@ describe('A2A executor', () => {
       }
       const running = (id: string, jobId: string) => ticket({ id, assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a' as const,
         delegation: mirror({ job_id: jobId, status: 'running' }) }] })
-      const box = harness(gateway, {}, undefined, { pollIntervalMs: 5000 })
+      const box = harness(gateway, {})
       box.repo.tickets.save(running('tw', 'job-wait'))
       box.repo.tickets.save(running('ta', 'job-ok'))
+      // A resumed executor reconciles what is already running, and reads every open job once.
       box.a2a.resume()
       await box.a2a.settled()
       expect(box.repo.tickets.get('tw')!.assignments[0]!.report).toBeUndefined()
       expect(gateway.execution_get).toHaveBeenCalledTimes(2)
+      // Time passing on its own changes nothing: there is no interval to advance into.
+      await vi.advanceTimersByTimeAsync(60_000)
+      expect(gateway.execution_get).toHaveBeenCalledTimes(2)
+      expect(box.repo.tickets.get('tw')!.assignments[0]!.report).toBeUndefined()
+      // An explicit pass — the on-demand read the panel and the startup path use — lands the current state.
       phase = 'live'
-      await vi.advanceTimersByTimeAsync(5000)
+      await box.a2a.pollOnce()
       await box.a2a.settled()
       expect(box.repo.tickets.get('tw')!.assignments[0]!.report?.state).toBe('waiting')
       expect(box.repo.tickets.get('tw')!.attention?.question).toBe('Pick one')
       expect(box.repo.tickets.get('ta')!.ended?.outcome).toBe('completed')
       const calls = vi.mocked(gateway.execution_get).mock.calls.length
       await box.a2a.shutdown()
-      await vi.advanceTimersByTimeAsync(20_000)
+      await vi.advanceTimersByTimeAsync(60_000)
       expect(gateway.execution_get).toHaveBeenCalledTimes(calls)
-      phase = 'quiet'
-      const disposed = harness(gateway, {}, undefined, { pollIntervalMs: 5000 })
+      const disposed = harness(gateway, {})
       disposed.repo.tickets.save(running('td', 'job-wait'))
       disposed.a2a.resume()
       await disposed.a2a.settled()
       const beforeDispose = vi.mocked(gateway.execution_get).mock.calls.length
       disposed.a2a.dispose()
-      phase = 'live'
       await vi.advanceTimersByTimeAsync(20_000)
       expect(gateway.execution_get).toHaveBeenCalledTimes(beforeDispose)
-      expect(disposed.repo.tickets.get('td')!.assignments[0]!.report).toBeUndefined()
     } finally { vi.useRealTimers() }
   })
   it('does not overlap a poll that is still reading, and skips one while paused', async () => {

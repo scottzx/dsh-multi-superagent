@@ -4,8 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Store } from '../src/app/store.ts'
-import { Engine, type Assessor, type Executor, type OutboundMessage, type Policy } from '../src/core/index.ts'
-import { coachTools, type CoachGatewayPort } from '../src/app/tools/coach.ts'
+import { Engine, type Assessor, type DeliveryReviewVerdict, type Executor, type OutboundMessage, type Policy } from '../src/core/index.ts'
 import { gatewayRun, mirrorFrom } from '../src/executor/a2a.ts'
 import { registerHttp, type HttpHost } from '../src/app/http.ts'
 import { SettingsSchema } from '../src/policy.ts'
@@ -276,30 +275,16 @@ describe('real delivery review writers', () => {
     store.tickets.save(ticket)
     return { engine, ticketId, assignmentId: assignment.id }
   }
-  function gateway(): CoachGatewayPort {
-    return {
-      executionGet: vi.fn(async () => ({})),
-      approvalsList: vi.fn(async () => []),
-      ticketGet: vi.fn(async () => ({})),
-      processAnswer: vi.fn(async () => ({})),
-      executionReview: vi.fn(async input => ({ review_status: input.reviewStatus, result_revision: input.resultRevision,
-        result_digest: input.resultDigest, attempt_id: input.attemptId })),
-      executionContinue: vi.fn(async () => ({})),
-      executionCancel: vi.fn(async () => ({})),
-      sessionMessageSend: vi.fn(async () => ({})),
-    }
-  }
-  function tools(world: ReturnType<typeof harness>) {
-    return coachTools({ superagent: world.engine.superagent('owner-1')!, store, engine: world.engine, gateway: gateway() })
-  }
-  const call = (all: ReturnType<typeof coachTools>, name: string, args: unknown) =>
-    all.find(tool => tool.name === name)!.execute(args, new AbortController().signal)
+  /**
+   * The delivery-review writer itself. The coach tools that used to call it are gone: in Step 1 a review is 1ACP's
+   * `task_review`, so the projection is what this suite still pins, not the deleted proxy.
+   */
+  const write = (world: ReturnType<typeof harness>, verdict: DeliveryReviewVerdict, note: string) =>
+    world.engine.deliveryReview(world.ticketId, { verdict, reviewer: 'owner-1', note, jobId: 'job-real', targetId: 'legacy:dsh' })
 
-  it('projects a real Coach final accept as an exact accepted review row', async () => {
+  it('projects an accepted delivery review as an exact accepted review row', () => {
     const world = harness()
-    const result = await call(tools(world), 'superagent_ticket_approve',
-      { ticket_id: world.ticketId, result_revision: 'rev-2', result_digest: 'dig-2', note: 'Looks right.' }) as { approved: string }
-    expect(result.approved).toBe('final')
+    write(world, 'accepted', 'Looks right.')
     const stored = store.tickets.get(world.ticketId)!
     const review = stored.reviews![0]!
     expect(review).toMatchObject({ verdict: 'accepted', reviewer: 'owner-1', note: 'Looks right.', jobId: 'job-real', targetId: 'legacy:dsh' })
@@ -311,11 +296,9 @@ describe('real delivery review writers', () => {
     ])
   })
 
-  it('projects a real Coach send-back as an exact changes_requested review row', async () => {
+  it('projects a send-back as an exact changes_requested review row', () => {
     const world = harness()
-    const result = await call(tools(world), 'superagent_ticket_reopen',
-      { ticket_id: world.ticketId, feedback: 'Needs another pass.' }) as { state: string }
-    expect(result.state).toBe('progress')
+    write(world, 'changes_requested', 'Needs another pass.')
     const stored = store.tickets.get(world.ticketId)!
     const review = stored.reviews![0]!
     expect(review).toMatchObject({ verdict: 'changes_requested', reviewer: 'owner-1', note: 'Needs another pass.', jobId: 'job-real' })
@@ -327,11 +310,9 @@ describe('real delivery review writers', () => {
     ])
   })
 
-  it('projects a real Coach stop as an exact stopped review row, once', async () => {
+  it('projects a stop as an exact stopped review row, once', () => {
     const world = harness()
-    const result = await call(tools(world), 'superagent_ticket_stop_or_escalate',
-      { ticket_id: world.ticketId, action: 'stop', reason: 'Out of scope.' }) as { action: string }
-    expect(result.action).toBe('stop')
+    write(world, 'stopped', 'Out of scope.')
     const stored = store.tickets.get(world.ticketId)!
     const review = stored.reviews![0]!
     expect(review).toMatchObject({ verdict: 'stopped', reviewer: 'owner-1', note: 'Out of scope.', jobId: 'job-real' })

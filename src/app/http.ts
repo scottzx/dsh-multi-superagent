@@ -3,8 +3,11 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { Readable } from 'node:stream'
 import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
+import { WORKBENCH_TASK_FILTERS, WorkbenchHttpError, WorkbenchUnavailableError, type WorkbenchApprovalItem,
+  type WorkbenchClient, type WorkbenchTaskFilter, type WorkbenchTaskSummary } from './workbench-client.ts'
 import { sourceSkills } from './context.ts'
 import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
@@ -12,7 +15,7 @@ import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, b
 import { policyVersion } from '../policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
-import { HUMAN_ID, UserError, liveTicket, sessionIdOfSuperagent, superagentActive, type EngineForPeople, type EngineForTeamPanel,
+import { HUMAN_ID, UserError, sessionIdOfSuperagent, superagentActive, type EngineForPeople, type EngineForTeamPanel,
   type Superagent, type Ticket } from '../core/index.ts'
 import { KV } from '../kv.ts'
 import { clashesWithCompanion } from './companion.ts'
@@ -23,7 +26,7 @@ import type { SourceRegistry } from '../sources/registry.ts'
 import type { Sessions } from './sessions.ts'
 import type { Store } from './store.ts'
 import type { TextCache } from './cache.ts'
-import { latestA2AAssignment, type LinkTarget, type ViewHost } from './views/records.ts'
+import type { LinkTarget, ViewHost } from './views/records.ts'
 import type { Variable } from './execution-environment.ts'
 import { policyHistory } from './settings-history.ts'
 import { overview } from './views/overview.ts'
@@ -53,21 +56,12 @@ export interface HttpHost {
   readonly executor: Pick<A2AExecutor, 'activeCount' | 'pollOnce'>
   readonly health: Record<string, Health>
   /**
-   * Relay a person's answer to an open A2A process request through the trusted Workbench route, then dismiss the local
-   * pending request and re-read the job without blocking the response. The `:3082` route validates and authorizes it first.
-   * `assignmentId` is the Assignment the route matched the request on, so the dismissal acts on the same one.
+   * Direct client for 1ACP's `:36814` Workbench. The `a2a/*` routes read tasks and approvals straight from it and relay a
+   * person's answer to it, so `:3082` never mirrors A2A progress in its own store.
    */
-  answerProcessRequest?(request: {
-    ticketId: string
-    requestId: string
-    assignmentId: string
-    sourceJobId: string
-    outcome: 'accepted' | 'approved' | 'rejected' | 'abandoned' | 'cancelled'
-    answers?: Record<string, string>
-    note?: string
-    expectedAttemptId?: string
-    clientRequestId?: string
-  }): Promise<{ ok: true; requestId: string; alreadyDecided: boolean }>
+  readonly workbench: WorkbenchClient
+  /** Aborted when dsh-superagent stops; the SSE proxy cancels its upstream request with it. */
+  readonly lifetime: AbortSignal
   readonly machine: Machine
   readonly masterId: string
   /** Resolves once startup finishes or setup determines what is still missing. */
@@ -104,7 +98,7 @@ export interface HttpHost {
  * Represents a client-facing 400 or 404 error raised during management route parsing or lookup.
  * Route handlers throw it when request bodies are malformed or target records are missing, and registerHttp serializes its status and message in the HTTP response.
  */
-class RouteError extends Error { constructor(readonly status: 400 | 404 | 409 | 500 | 501, message: string) { super(message) } }
+class RouteError extends Error { constructor(readonly status: 400 | 404 | 409 | 500 | 501 | 502, message: string) { super(message) } }
 async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<unknown> {
   let size = 0; const chunks: Buffer[] = []
   for await (const chunk of req) {
@@ -119,8 +113,12 @@ function json(res: ServerResponse, status: number, value: unknown): void {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }); res.end(JSON.stringify(value))
 }
 const TAILNET_HOST = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net(?::\d+)?$/i
-export function sameOrigin(req: Pick<IncomingMessage, 'headers'>, port: number): boolean {
-  if (req.headers['x-orchestrator-request'] !== '1') return false
+/**
+ * Whether the request came from this loopback or tailnet page at all: the `Host` header must be the loopback address (or a
+ * Tailscale hostname carrying its own auth headers), and an `Origin`, when the browser sends one, must match it. This is the
+ * fence a browser `EventSource` can satisfy: it is a GET with no custom headers, so it cannot send `x-orchestrator-request`.
+ */
+export function samePageOrigin(req: Pick<IncomingMessage, 'headers'>, port: number): boolean {
   const host = req.headers.host
   if (!host) return false
   const origin = req.headers.origin
@@ -131,6 +129,11 @@ export function sameOrigin(req: Pick<IncomingMessage, 'headers'>, port: number):
     return origin === undefined || origin === `https://${host}`
   }
   return false
+}
+/** A page request from this panel: the same host/origin fence, plus the header only this page's own fetches set. */
+export function sameOrigin(req: Pick<IncomingMessage, 'headers'>, port: number): boolean {
+  if (req.headers['x-orchestrator-request'] !== '1') return false
+  return samePageOrigin(req, port)
 }
 /** Maps errors to HTTP status codes and structured payloads that the panel localizes in the interface language. */
 function failure(error: unknown): [number, Record<string, unknown>] {
@@ -218,24 +221,58 @@ const SaveRequest = z.object({ value: z.unknown(), revision: z.number().int().no
  */
 const AnswerOutcome = z.enum(['accepted', 'canceled', 'cancelled', 'approved', 'rejected', 'abandoned'])
   .transform(value => (value === 'canceled' ? 'cancelled' as const : value))
-/** The trusted `:3082` answer body. Every string is bounded, and the outcome is checked against the request's kind below. */
-const AnswerRequest = z.object({
+/**
+ * The trusted `:3082` answer body for a live A2A request. Every string is bounded, and the outcome is narrowed to the
+ * request's kind below. `kind` is optional: a caller that names none is held to the safest outcomes only.
+ */
+const A2AAnswerRequest = z.object({
   outcome: AnswerOutcome,
   answers: z.record(z.string().min(1).max(200), z.string().trim().min(1).max(4000)).optional(),
   note: z.string().trim().min(1).max(4000).optional(),
-  sourceJobId: z.string().trim().min(1).max(200).optional(),
   expectedAttemptId: z.string().trim().min(1).max(200).optional(),
   clientRequestId: z.string().trim().min(1).max(200).optional(),
+  kind: z.enum(['question', 'permission', 'plan']).optional(),
 }).strict()
 /**
- * The outcomes each process-request kind accepts. A request known only by a mirror `pending_approval_id` has no kind, so
- * the route allows it nothing but a cancel: every other outcome means something for a specific kind, and guessing is worse
- * than refusing.
+ * The outcomes each process-request kind accepts. A request whose kind the page did not name gets nothing but a cancel:
+ * every other outcome means something for a specific kind, and guessing is worse than refusing.
  */
 const ANSWER_OUTCOMES: Readonly<Record<'question' | 'permission' | 'plan', readonly string[]>> = {
   question: ['accepted', 'cancelled'],
   permission: ['approved', 'rejected', 'cancelled'],
   plan: ['approved', 'rejected', 'abandoned', 'cancelled'],
+}
+/** Process-request kinds whose `cancelled` outcome is accepted even when the page named the kind loosely. */
+const CANCEL_ONLY: readonly string[] = ['cancelled']
+/** The origin Sessions an `a2a/*` query names: one `originSessionId`, a comma-separated `originSessionIds`, or both. */
+function originSessionIds(query: Record<string, string>): string[] {
+  const single = query.originSessionId?.trim()
+  const many = (query.originSessionIds ?? '').split(',').map(item => item.trim()).filter(Boolean)
+  return [...new Set([...single ? [single] : [], ...many])].slice(0, 32)
+}
+/** The task filter an `a2a/tasks` query names, defaulting to `all` for anything unrecognized. */
+function taskFilter(value: string | undefined): WorkbenchTaskFilter {
+  return (WORKBENCH_TASK_FILTERS as readonly string[]).includes(value ?? '') ? value as WorkbenchTaskFilter : 'all'
+}
+/** The message an unreachable or refusing Workbench leaves for the panel: the view stays usable and says why it is empty. */
+function workbenchProblem(error: unknown): string | undefined {
+  if (error instanceof WorkbenchUnavailableError) return error.message
+  if (error instanceof WorkbenchHttpError) return error.message
+  return undefined
+}
+/** Merge per-Session task pages into one list, newest first, without duplicate jobs. */
+function mergeTasks(pages: { tasks: WorkbenchTaskSummary[]; total: number }[]): { tasks: WorkbenchTaskSummary[]; total: number } {
+  const seen = new Map<string, WorkbenchTaskSummary>()
+  for (const page of pages) for (const task of page.tasks) if (!seen.has(task.jobId)) seen.set(task.jobId, task)
+  const tasks = [...seen.values()].sort((left, right) => (right.updatedAt ?? '').localeCompare(left.updatedAt ?? ''))
+  return { tasks, total: tasks.length }
+}
+/** Merge approval pages into one list, newest first, without duplicate request ids. */
+function mergeApprovals(pages: { items: WorkbenchApprovalItem[]; total: number }[]): { items: WorkbenchApprovalItem[]; total: number } {
+  const seen = new Map<string, WorkbenchApprovalItem>()
+  for (const page of pages) for (const item of page.items) if (!seen.has(item.requestId)) seen.set(item.requestId, item)
+  const items = [...seen.values()].sort((left, right) => (right.createdAt ?? '').localeCompare(left.createdAt ?? ''))
+  return { items, total: items.length }
 }
 
 function routes(runtime: HttpHost): Routes {
@@ -295,60 +332,82 @@ function routes(runtime: HttpHost): Routes {
       return { ticketId: id, archived }
     },
     /**
-     * The trusted same-origin page relay for a person's answer. It matches the request against what the Ticket actually has
-     * pending (never trusting the path or body), refuses a `sourceJobId` this delegation does not own, narrows the outcome
-     * to the request's kind, and hands the answer to the Workbench route. It never calls `execution_process_answer`.
+     * Live A2A tasks, read straight from 1ACP's `:36814` Workbench. Several origin Sessions (the members of a group chat) are
+     * queried in parallel and merged; a Workbench that is momentarily down leaves an empty list with `unavailable`, so the
+     * panel and the group chat keep working instead of showing an error page.
      */
-    'POST tickets/:id/requests/:requestId/answer': async ({ params, body }) => {
-      const id = ticket(params.id)
-      const request = AnswerRequest.parse(await body())
-      const current = store.tickets.get(id)!
-      // An ended Ticket is a historical record: its stale request stays a fact, but it is not answerable, and relaying an
-      // answer would rewrite the attention and report of a Ticket (and an Assignment) that already ended.
-      if (!liveTicket(current)) throw new RouteError(409, 'This Ticket has ended')
-      const assignment = latestA2AAssignment(current)
-      if (!assignment || assignment.state === 'ended') {
-        throw new RouteError(409, 'This Ticket has no live A2A delegation to answer')
+    'GET a2a/tasks': async ({ query }) => {
+      const ids = originSessionIds(query)
+      const filter = taskFilter(query.filter), max = Math.max(1, Math.min(200, Number(query.limit) || 50)), from = Math.max(0, Number(query.offset) || 0)
+      try {
+        const pages = await Promise.all((ids.length ? ids : [undefined]).map(originSessionId =>
+          runtime.workbench.listTasks({ ...originSessionId ? { originSessionId } : {}, filter, limit: max, offset: from },
+            { signal: runtime.lifetime })))
+        const merged = mergeTasks(pages)
+        return { tasks: merged.tasks.slice(0, max), total: merged.total }
+      } catch (error) {
+        const unavailable = workbenchProblem(error)
+        if (unavailable === undefined) throw error
+        return { tasks: [], total: 0, unavailable }
       }
-      const jobId = assignment.delegation?.job_id
-      if (!jobId) throw new RouteError(409, 'This Ticket has no A2A delegation to answer')
-      const pending = assignment.pendingRequests?.find(item => item.requestId === params.requestId)
-      if (!pending && assignment.delegation?.pending_approval_id !== params.requestId) {
-        throw new RouteError(409, 'That process request is not pending on this Ticket')
+    },
+    /** One A2A task in full: its receipt, gate, artifacts, suggested steps and any pending request. */
+    'GET a2a/tasks/:jobId': async ({ params }) => {
+      try {
+        return await runtime.workbench.getTask(params.jobId, { signal: runtime.lifetime })
+      } catch (error) {
+        if (error instanceof WorkbenchHttpError && error.status === 404) throw new RouteError(404, 'A2A task not found')
+        if (error instanceof WorkbenchHttpError) throw new RouteError(502, error.message)
+        if (error instanceof WorkbenchUnavailableError) throw new RouteError(502, error.message)
+        throw error
       }
-      // `sourceJobId` may name the child job that asked; it may never point at another delegation (SSRF / cross-job spoofing).
-      if (request.sourceJobId && request.sourceJobId !== pending?.sourceJobId && request.sourceJobId !== jobId) {
-        throw new RouteError(400, 'sourceJobId does not belong to this delegation')
+    },
+    /** Live A2A approvals, merged across the origin Sessions named and empty when the Workbench is unreachable. */
+    'GET a2a/approvals': async ({ query }) => {
+      const ids = originSessionIds(query)
+      const summary = query.summary !== '0'
+      try {
+        const pages = await Promise.all((ids.length ? ids : [undefined]).map(originSessionId =>
+          runtime.workbench.listApprovals({ ...originSessionId ? { originSessionId } : {}, summary }, { signal: runtime.lifetime })))
+        const merged = mergeApprovals(pages)
+        return { items: merged.items, total: merged.total }
+      } catch (error) {
+        const unavailable = workbenchProblem(error)
+        if (unavailable === undefined) throw error
+        return { items: [], total: 0, unavailable }
       }
-      const kind = pending?.kind
-      // Without a stored request the kind is unknown (only a mirror `pending_approval_id`): cancelling is the one outcome
-      // that is safe whatever the request turned out to be, so anything else fails closed instead of being guessed.
-      if (!kind && request.outcome !== 'cancelled') {
-        throw new RouteError(400, 'This request has no structured kind; only cancelling is allowed')
+    },
+    /**
+     * The trusted same-origin page relay for one A2A process request. It narrows the outcome to the request's kind (a
+     * request whose kind the page did not name may only be cancelled) and posts the answer to the Workbench answers route as
+     * `decidedBy: { kind: 'person' }`. The relay secrets stay on this side: they never reach the browser.
+     */
+    'POST a2a/tasks/:sourceJobId/requests/:requestId/answer': async ({ params, body }) => {
+      const request = A2AAnswerRequest.parse(await body())
+      const allowed = request.kind ? ANSWER_OUTCOMES[request.kind] : CANCEL_ONLY
+      if (!allowed.includes(request.outcome)) {
+        throw new RouteError(400, request.kind
+          ? `A ${request.kind} request does not accept the outcome '${request.outcome}'`
+          : `A request of unknown kind may only be cancelled, not '${request.outcome}'`)
       }
-      if (kind && !ANSWER_OUTCOMES[kind].includes(request.outcome)) {
-        throw new RouteError(400, `A ${kind} request does not accept the outcome '${request.outcome}'`)
-      }
-      if (kind === 'question' && request.outcome === 'accepted' && !Object.keys(request.answers ?? {}).length) {
+      if (request.kind === 'question' && request.outcome === 'accepted' && !Object.keys(request.answers ?? {}).length) {
         throw new RouteError(400, 'An accepted question needs at least one answer')
       }
-      const answer = runtime.answerProcessRequest
-      if (!answer) throw new RouteError(501, 'This deployment cannot relay a Workbench answer')
-      const expectedAttemptId = request.expectedAttemptId ?? pending?.attemptId
-        ?? (typeof assignment.delegation?.attempt_id === 'string' ? assignment.delegation.attempt_id : undefined)
-      const result = await answer.call(runtime, {
-        ticketId: id,
-        requestId: params.requestId,
-        // The exact Assignment this route matched the request on, so the dismissal cannot land on a different one.
-        assignmentId: assignment.id,
-        sourceJobId: pending?.sourceJobId ?? jobId,
-        outcome: request.outcome,
-        ...request.answers ? { answers: request.answers } : {},
-        ...request.note ? { note: request.note } : {},
-        ...expectedAttemptId ? { expectedAttemptId } : {},
-        clientRequestId: request.clientRequestId ?? `sa-answer:${id}:${params.requestId}:${randomUUID()}`,
-      })
-      return { ok: true as const, requestId: params.requestId, alreadyDecided: result.alreadyDecided }
+      try {
+        return await runtime.workbench.answerProcessRequest({
+          sourceJobId: params.sourceJobId,
+          requestId: params.requestId,
+          outcome: request.outcome,
+          ...request.answers ? { answers: request.answers } : {},
+          ...request.note ? { note: request.note } : {},
+          ...request.expectedAttemptId ? { expectedAttemptId: request.expectedAttemptId } : {},
+          clientRequestId: request.clientRequestId ?? `sa-answer:${params.sourceJobId}:${params.requestId}:${randomUUID()}`,
+        }, { signal: runtime.lifetime })
+      } catch (error) {
+        if (error instanceof WorkbenchHttpError) throw new RouteError(error.status === 409 ? 409 : 502, error.message)
+        if (error instanceof WorkbenchUnavailableError) throw new RouteError(502, error.message)
+        throw error
+      }
     },
     'GET teams': () => teamList(store),
     'GET teams/:id': ({ params }) => {
@@ -604,6 +663,70 @@ function match(table: Routes, method: string, segments: string[]) {
   }
   return undefined
 }
+/**
+ * The query keys the SSE proxy forwards. Anything else is refused, so the route cannot be used to smuggle a Workbench call
+ * this deployment's tokens should not make.
+ */
+const EVENT_QUERY_KEYS = new Set(['originSessionId', 'jobId', 'afterEventId', 'includeSnapshot'])
+/**
+ * Proxy `GET /orchestrator/api/a2a/events` to the Workbench event stream.
+ *
+ * A browser `EventSource` is a GET that cannot set a custom header, so this route is fenced on the loopback/tailnet
+ * `Host` and `Origin` alone (`samePageOrigin`) instead of requiring `x-orchestrator-request`. The upstream body is streamed
+ * verbatim with the headers a proxy must not let anything buffer, and the upstream request is aborted both when the page
+ * closes the connection and when the plugin shuts down (`runtime.lifetime`).
+ */
+async function a2aEvents(runtime: HttpHost, req: IncomingMessage, res: ServerResponse, url: URL, port: number): Promise<void> {
+  if (req.method !== 'GET') { json(res, 405, { error: 'The A2A event stream is a GET' }); return }
+  if (!samePageOrigin(req, port)) { json(res, 403, { error: 'Same-origin event request required' }); return }
+  for (const key of url.searchParams.keys()) {
+    if (!EVENT_QUERY_KEYS.has(key)) { json(res, 400, { error: `Unknown event query parameter: ${key}` }); return }
+  }
+  const afterEventId = url.searchParams.get('afterEventId')
+  const includeSnapshot = url.searchParams.get('includeSnapshot')
+  if (afterEventId !== null && !/^\d+$/.test(afterEventId)) { json(res, 400, { error: 'afterEventId must be a non-negative integer' }); return }
+  if (includeSnapshot !== null && includeSnapshot !== '0' && includeSnapshot !== '1') {
+    json(res, 400, { error: 'includeSnapshot must be 0 or 1' }); return
+  }
+  // One cleanup for both ends: the page closing and the plugin shutting down cancel the same upstream request, and the
+  // shutdown listener is removed with it rather than when this function returns — the stream outlives the return.
+  const upstreamAbort = new AbortController()
+  const cleanup = () => {
+    upstreamAbort.abort()
+    runtime.lifetime.removeEventListener('abort', cleanup)
+  }
+  res.on('close', cleanup)
+  runtime.lifetime.addEventListener('abort', cleanup, { once: true })
+  try {
+    const upstream = await runtime.workbench.openEventStream({
+      ...url.searchParams.get('originSessionId') ? { originSessionId: url.searchParams.get('originSessionId')! } : {},
+      ...url.searchParams.get('jobId') ? { jobId: url.searchParams.get('jobId')! } : {},
+      ...afterEventId !== null ? { afterEventId: Number(afterEventId) } : {},
+      ...includeSnapshot !== null ? { includeSnapshot: includeSnapshot === '1' } : {},
+      ...typeof req.headers['last-event-id'] === 'string' ? { lastEventId: req.headers['last-event-id'] } : {},
+    }, { signal: upstreamAbort.signal })
+    if (!upstream.ok || !upstream.body) {
+      json(res, upstream.status === 404 ? 404 : 502, { error: `The A2A Workbench event stream failed (${upstream.status})` })
+      return
+    }
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache, no-transform',
+      connection: 'keep-alive',
+      'x-accel-buffering': 'no',
+      'x-content-type-options': 'nosniff',
+    })
+    if (typeof res.flushHeaders === 'function') res.flushHeaders()
+    const body = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0])
+    body.on('error', cleanup)
+    body.pipe(res)
+    res.on('close', () => body.destroy())
+  } catch (error) {
+    cleanup()
+    if (res.headersSent) { res.end(); return }
+    json(res, 502, { error: workbenchProblem(error) ?? (error instanceof Error ? error.message : String(error)) })
+  }
+}
 export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
   const table = routes(runtime)
@@ -616,6 +739,13 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
       if (url.pathname === '/orchestrator/mcp' && runtime.acpMcp) {
         await runtime.ready.catch(() => {})
         await runtime.acpMcp(req, res)
+        return
+      }
+      // The Server-Sent Events relay is a browser `EventSource` request: fenced on the page origin alone, and streamed
+      // before the JSON API handler so it never waits for `readBody`.
+      if (url.pathname === '/orchestrator/api/a2a/events') {
+        await runtime.ready.catch(() => {})
+        await a2aEvents(runtime, req, res, url, ctx.webServer.port)
         return
       }
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }

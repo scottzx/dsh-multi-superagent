@@ -13,6 +13,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { StatusSource } from './roster.tsx'
 import type { SuperagentRow } from '../app/views/teams.ts'
 import { openKnownSession, SessionNavigationError } from '../navigation.ts'
+import { useA2ALive } from './a2a-live.ts'
 import { App } from './app.tsx'
 import { Button, Input } from './controls.tsx'
 import { PluginConfig, usePageForm } from './deployment.tsx'
@@ -155,12 +156,15 @@ function SessionInspectorBody({ sessionId, sessions, status }: { sessionId?: str
   const { members } = useSuperagents(call, state, !!sessionId)
   const member = superagentOfSession(sessionId, members)
   const presence = useSessionPresence(sessions, status, member ? member.sessionId || defaultSuperagentSessionId(member.id) : undefined)
+  // Live A2A facts for this specialist, read straight from the Workbench. The hook stays unconditional; it reads nothing
+  // until the Session resolves to a superagent.
+  const live = useA2ALive({ originSessionIds: member ? [member.sessionId || defaultSuperagentSessionId(member.id)] : [] })
   if (!member) return null
   return <div className="dt-session-inspector">
     <style>{sidebarStyles}</style>
     <ConversationRightSidebar mode={{ kind: 'specialist', member, presence,
       tasks: liveSidebarTasks(member.workers), outcomes: liveSidebarOutcomes(member.workers) }}
-      gatewayUrl={state?.a2aWorkbenchUrl}
+      gatewayUrl={state?.a2aWorkbenchUrl} a2aTasks={live.tasks} onA2AReload={live.reload}
       onOpenTicket={ticketId => navigate({ page: 'execution', id: ticketId })} />
   </div>
 }

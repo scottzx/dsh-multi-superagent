@@ -9,7 +9,6 @@ import { dirname } from 'node:path'
 import { z } from 'zod'
 import { key, liveTicket, superagentActive, type Superagent, type Ticket } from '../core/index.ts'
 import { pmOfCompanionSession } from './companion.ts'
-import { COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, EXEMPLAR_CAPTURE_TOOL, EXEMPLARS_TOOL, TARGETS_TOOL } from './tools/coach.ts'
 import { findSuperagentBySession } from '../executor/superagent.ts'
 import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
@@ -53,6 +52,8 @@ export interface SessionsHost {
   readonly masterId: string
   readonly lifetime: AbortSignal
   closing(): boolean
+  /** Bind a resident Session in 1ACP's Workbench `session_bindings` table so `:36814` can route to it. */
+  bindSession?(sessionId: string): Promise<void>
   /** Tools to register on the main Session or on `superagent`'s specialist Session. */
   tools(agent: Agent, target: { superagent?: Superagent }): Tool[]
 }
@@ -78,18 +79,32 @@ const DISPATCH_ONLY = 'Bob has no execution tools; dispatch work through a ticke
 
 /**
  * The two memory search tools inherited from the tdai-memory profile plugin. Memory is written per agent but readable
- * across every specialist's store, so Bob and each specialist may call them with `scope: all`; they are the only
- * inherited tools either role gets.
+ * across every specialist's store, so Bob and each specialist may call them with `scope: all`; they are the only inherited
+ * tools Bob gets, while a specialist also inherits 1ACP's coordinator tools below.
  */
 const MEMORY_TOOLS = ['tdai_memory_search', 'tdai_conversation_search']
 const MEMORY_TOOL_SET = new Set<string>(MEMORY_TOOLS)
 /**
- * Tools a resident superagent may call: orchestration, group chat, delegation, coach review, the companion note, and the
- * inherited cross-agent memory search. It has no file, shell, or research tools. Those stay on temporary workers.
+ * The frozen 1ACP Step 1 Layer A coordinator tools: who this Session is, binding it in the Workbench, talking across
+ * Sessions, and the role rules it runs under. `oneagents-acp` registers them on DSH `ctx.tools` (and on `/1agents-acp/mcp`),
+ * so a resident specialist calls them directly instead of going through proxy glue that this plugin used to own.
  */
-const SUPERAGENT_TOOLS = ['superagent_team_report', 'superagent_team_message', 'superagent_team_read', 'superagent_delegate',
-  'superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent', 'superagent_team_propose',
-  'superagent_team_dispatch', ...COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, TARGETS_TOOL, EXEMPLAR_CAPTURE_TOOL, EXEMPLARS_TOOL, ...MEMORY_TOOLS]
+export const ONEAGENTS_LAYER_A_TOOLS = ['session_identity', 'session_bind', 'conversation_send', 'conversation_reply',
+  'conversation_inbox', 'role_rules_get'] as const
+/**
+ * The frozen 1ACP Step 1 Layer B coordinator tools: dispatch and task traffic, approvals, execution templates, exemplars, and
+ * telemetry. `oneagents-acp` registers them on DSH `ctx.tools` (and on `/1agents-acp/mcp`) as well, so a resident specialist
+ * dispatches, reviews and approves through them instead of a proxy tool of this plugin.
+ */
+export const ONEAGENTS_LAYER_B_TOOLS = ['task_dispatch', 'task_get', 'task_list', 'task_continue', 'task_cancel', 'task_review',
+  'approval_list', 'approval_answer', 'target_list', 'exemplar_capture', 'telemetry_read'] as const
+/**
+ * Tools a resident superagent may call: its org and group tools, the inherited cross-agent memory search, and 1ACP's Layer A
+ * and Layer B coordinator tools. It has no file, shell, or research tools. Those stay on temporary workers.
+ */
+const SUPERAGENT_TOOLS = ['superagent_team_report', 'superagent_team_message', 'superagent_team_read', 'superagent_team_add_member',
+  'superagent_team_remove_member', 'superagent_team_spawn_subagent', 'superagent_team_propose', 'superagent_team_dispatch',
+  ...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]
 const SUPERAGENT_TOOL_SET = new Set<string>(SUPERAGENT_TOOLS)
 /** Read-only tools for a companion Session. It does not get a shell or file writes. */
 const COMPANION_TOOLS = ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'skill']
@@ -97,7 +112,7 @@ const COMPANION_TOOL_SET = new Set<string>(COMPANION_TOOLS)
 /** Returned by the hard guard. `restrict` hides inherited tools; this still refuses one that a preset registers later. */
 const COMPANION_READ_ONLY = 'This companion Session is read-only. It cannot run commands or write files.'
 const SUPERAGENT_DISABLED = 'This superagent is disabled; new work waits until it is enabled'
-const SUPERAGENT_DELEGATE_ONLY = 'A resident superagent does not run commands, edit files, or research locally. Delegate implementation and research with superagent_delegate to a temporary worker, which keeps this context clean.'
+const SUPERAGENT_DELEGATE_ONLY = 'A resident superagent does not run commands, edit files, or research locally. Dispatch implementation and research with task_dispatch to a temporary worker, review its report with task_review, and answer approvals with approval_list or approval_answer; that keeps this context clean.'
 
 /**
  * Whether `superagentId` still has an open team Ticket it delegated. A `waiting` team task does not clear this:
@@ -109,9 +124,9 @@ export function hasOpenDelegatedTicket(tickets: readonly Ticket[], superagentId:
 
 /**
  * Why a superagent tool call is refused, or undefined when it may run.
- * Orchestration, delegation, coach, companion-note, and memory search tools need no working task. Coach tools still check
- * ownership themselves. Every other tool, including the shell, file edits, and local research, is refused: a resident
- * superagent delegates that work.
+ * Its org and group tools, the inherited memory search, and 1ACP's Layer A and Layer B coordinator tools need no working task.
+ * Every other tool, including the shell, file edits, and local research, is refused: a resident superagent dispatches that
+ * work with `task_dispatch`.
  */
 export function superagentToolGuard(input: { member: Pick<Superagent, 'disabled'> | undefined; tool: string; working: boolean; openDelegated: boolean }): string | undefined {
   if (!input.member || !superagentActive(input.member)) return SUPERAGENT_DISABLED
@@ -220,6 +235,12 @@ export class Sessions {
     // A companion and a resident superagent stay on the preset's own permission. They never receive `danger-full-access`.
     if (role === 'orchestrator') ctx.permissionPresets.set(agent.session, 'danger-full-access')
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
+    // A resident specialist session is bound in the Workbench `session_bindings` table as soon as it exists, so `:36814`
+    // can route to it without waiting for a manual `session_bind`. A failed bind never breaks provisioning.
+    if (role === 'superagent') {
+      void this.host.bindSession?.(id).catch(error => this.ctx.logger.warn(
+        'dsh-superagent could not bind superagent session %s: %s', id, String(error)))
+    }
     return agent
   }
   /**
@@ -418,7 +439,7 @@ export class Sessions {
       // Mask every inherited/preset execution tool (shell, files, jobs, skills, web, subagent, ...) even on pre-existing sessions;
       // tools registered directly above on agent.ctx.tools (orchestrator_* and lead_team_*) remain available, and so do the
       // inherited memory search tools. Bob has no local execution tools either way.
-      binding.disposers.push(agent.ctx.tools.restrict({ allow: this.inheritedMemoryTools(agent) }),
+      binding.disposers.push(agent.ctx.tools.restrict({ allow: this.inheritedTools(agent, MEMORY_TOOLS) }),
         agent.ctx.tools.guard(execution => ownTools.has(execution.name) || MEMORY_TOOL_SET.has(execution.name) ? undefined : DISPATCH_ONLY))
     } else if (superagent) {
       binding.disposers.push(...this.superagentOnly(agent, superagent.id))
@@ -449,23 +470,31 @@ export class Sessions {
     return findSuperagentBySession(agent.id, this.host.store.team.superagents.list())
   }
   /**
-   * The memory search tools this Session actually inherits. `restrict()` refuses an unknown tool name, so a profile
-   * without the tdai-memory plugin keeps an empty allow-list instead of failing to decorate the Session.
+   * The tools among `names` this Session actually inherits, in their given order. `restrict()` refuses an unknown tool name,
+   * so a profile without the plugin that registers one keeps an allow-list of only the names that exist.
    */
-  private inheritedMemoryTools(agent: Agent): string[] {
+  private inheritedTools(agent: Agent, names: readonly string[]): string[] {
     const parent = scopeParentOf(agent)
-    return MEMORY_TOOLS.filter(name => agent.ctx.tools.get(name) !== undefined || agent.ctx.tools.get(name, parent) !== undefined)
+    return names.filter(name => agent.ctx.tools.get(name) !== undefined || agent.ctx.tools.get(name, parent) !== undefined)
   }
   /**
-   * A superagent Session's tools: orchestration, delegation, coach review, the companion note, and the inherited memory
-   * search. Those are registered on this Session or inherited and stay visible. `restrict` only names inherited tools, so
-   * an empty allow list hides every preset and global tool — including one that reuses an orchestration name — the same
-   * way Bob's Session does. The guard still refuses a shell, file, or research call, even while a team task is working,
-   * so implementation goes to a worker.
+   * The inherited tools a resident superagent keeps visible: the cross-agent memory search, then 1ACP's Layer A coordinator
+   * tools (identity, binding, cross-session talk, role rules) and its Layer B tools (dispatch, tasks, approvals, templates,
+   * exemplars, telemetry), skipping any name this profile does not register.
+   */
+  private inheritedSuperagentTools(agent: Agent): string[] {
+    return this.inheritedTools(agent, [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS])
+  }
+  /**
+   * A superagent Session's tools: its org and group tools, the inherited memory search, and 1ACP's Layer A and Layer B
+   * coordinator tools. Those are registered on this Session or inherited and stay visible. `restrict` only names inherited
+   * tools, so an empty allow list hides every preset and global tool — including one that reuses an orchestration name — the
+   * same way Bob's Session does. `bash`, `read`, `write`, `edit`, `glob`, `grep`, `web_search`, `web_fetch` and `skill` stay
+   * stripped, and the guard still refuses them, so implementation and research go to a dispatched worker.
    */
   private superagentOnly(agent: Agent, superagentId: string): (() => void)[] {
     const store = this.host.store
-    return [agent.ctx.tools.restrict({ allow: this.inheritedMemoryTools(agent) }), agent.ctx.tools.guard(execution =>
+    return [agent.ctx.tools.restrict({ allow: this.inheritedSuperagentTools(agent) }), agent.ctx.tools.guard(execution =>
       // The ACP MCP endpoint runs the very same guard, so an external agent is refused exactly what a native Session is.
       superagentToolRefusal(store, superagentId, execution.name))]
   }

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
 import { clashesWithCompanion, companionPrompt, companionSessionId, ensureCompanionSession, pmOfCompanionSession } from '../src/app/companion.ts'
-import { COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, EXEMPLAR_CAPTURE_TOOL, EXEMPLARS_TOOL, TARGETS_TOOL } from '../src/app/tools/coach.ts'
+import { ONEAGENTS_LAYER_A_TOOLS, ONEAGENTS_LAYER_B_TOOLS } from '../src/app/sessions.ts'
 import { Sessions, type SessionsHost } from '../src/app/sessions.ts'
 import { builtInParts, defaultPrompts } from '../src/app/prompts.ts'
 import { Store } from '../src/app/store.ts'
@@ -121,7 +121,7 @@ describe('companion session guard', () => {
     expect(allows.get('superagent-companion-pm')).toEqual(['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'skill'])
     const guard = guards.get('superagent-companion-pm')!
     for (const name of ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'skill']) expect(guard({ name }), name).toBeUndefined()
-    for (const name of ['bash', 'pwsh', 'write', 'edit', TARGETS_TOOL, EXEMPLAR_CAPTURE_TOOL, EXEMPLARS_TOOL]) expect(guard({ name }), name).toMatch(/read-only/)
+    for (const name of ['bash', 'pwsh', 'write', 'edit', 'task_dispatch', 'exemplar_capture']) expect(guard({ name }), name).toMatch(/read-only/)
     await sessions.ensure(host.masterId, '/state', 'Bob', 'orchestrator')
     expect(presets).toEqual([{ id: host.masterId, preset: 'danger-full-access' }])
     sessions.dispose()
@@ -132,9 +132,11 @@ describe('companion session guard', () => {
     const guards = new Map<string, (execution: { name: string }) => string | undefined>()
     const allows = new Map<string, string[]>()
     const agents = new Map<string, { id: string; status: string; ctx: Context; session: { id: string; snapshotEvents: () => [] } }>()
-    const orchestration = ['superagent_team_report', 'superagent_team_message', 'superagent_team_read', 'superagent_delegate',
+    // The org/group tools plus 1ACP's frozen Layer A + Layer B coordinator tools, which `oneagents-acp` registers on the
+    // very same Session; the retired delegation/coach proxies are gone.
+    const orchestration = ['superagent_team_report', 'superagent_team_message', 'superagent_team_read',
       'superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent', 'superagent_team_propose',
-      'superagent_team_dispatch', ...COACH_TOOL_NAMES, COMPANION_NOTE_TOOL, TARGETS_TOOL, EXEMPLAR_CAPTURE_TOOL, EXEMPLARS_TOOL]
+      'superagent_team_dispatch', ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]
     const known = [...orchestration, 'read', 'grep', 'glob', 'bash', 'write', 'edit', 'web_search', 'web_fetch']
     let registrations = 0
     const ctx = new Context()
@@ -185,10 +187,11 @@ describe('companion session guard', () => {
     const sessions = new Sessions(host)
     await sessions.ensure('superagent-pm', '/srv/pm', 'PM', 'superagent')
     expect(presets).toEqual([])
-    // Scoped orchestration tools stay visible. restrict({ allow: [] }) hides inherited and preset tools only.
-    expect(allows.get('superagent-pm')).toEqual([])
+    // Scoped orchestration tools stay visible, and so do the inherited 1ACP Layer A + Layer B coordinator tools, which
+    // `oneagents-acp` registers on the same `ctx.tools`; nothing outside that list survives.
+    expect(allows.get('superagent-pm')).toEqual([...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS])
     const guard = guards.get('superagent-pm')!
-    for (const name of ['read', 'grep', 'glob', 'bash', 'write', 'edit', 'web_search', 'web_fetch']) expect(guard({ name }), name).toMatch(/superagent_delegate/)
+    for (const name of ['read', 'grep', 'glob', 'bash', 'write', 'edit', 'web_search', 'web_fetch']) expect(guard({ name }), name).toMatch(/task_dispatch/)
     for (const name of orchestration) expect(guard({ name }), name).toBeUndefined()
     expect(identity).toContain('Skills in your scope (assign to delegated workers as needed): review')
     expect(identity).toContain('GitHub repository you watch: acme/widgets')

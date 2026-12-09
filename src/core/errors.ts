@@ -70,7 +70,7 @@ export const USER_ERRORS = {
   superagentDisabled: ['refused', 'This superagent is disabled; enable it before it can take a turn or a message'],
   subagentCannotSpawn: ['refused', 'A dynamically spawned subagent cannot spawn its own subagents'],
   ticketNotYours: ['refused', 'This ticket is not a team ticket you delegated, and you are not in its open group'],
-  dualKeyBlocked: ['refused', 'A dual-key proposal is still open ({kind}). Do not approve it yourself; escalate it to a person with superagent_ticket_stop_or_escalate'],
+  dualKeyBlocked: ['refused', 'A dual-key proposal is still open ({kind}). Do not approve it yourself; list it with approval_list and let a person decide it'],
   reviewLockRequired: ['refused', 'Accepting a result needs result_revision and result_digest, so a newer submission is not overwritten'],
   reviewConflict: ['refused', 'The gateway refused the review ({error}). The ticket was not advanced'],
   delegationMissing: ['refused', 'This ticket has no delegation job to review on the gateway'],

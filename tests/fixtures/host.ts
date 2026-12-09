@@ -406,7 +406,7 @@ export async function startRuntime(seed?: (store: Store) => void, options: Runti
   seeded.close()
   const gateway = fakeA2AGateway()
   const runtime = new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn(),
-    { a2aGateway: gateway.client, defaultA2ATargetId: options.defaultA2ATargetId ?? 'test:a2a-target', a2aPollIntervalMs: 0 })
+    { a2aGateway: gateway.client, defaultA2ATargetId: options.defaultA2ATargetId ?? 'test:a2a-target' })
   await runtime.ready
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
   const settings = runtime.store.settings()

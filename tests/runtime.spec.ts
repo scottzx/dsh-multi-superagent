@@ -133,7 +133,7 @@ async function restart(machine: Partial<Machine> = {}, accounts: Accounts = {}):
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   runtime = new Runtime(ctx, testMachine({ stateDir: directory, ...machine }), restarts,
-    { a2aGateway: a2a.client, defaultA2ATargetId: 'test:a2a-target', a2aPollIntervalMs: 0 })
+    { a2aGateway: a2a.client, defaultA2ATargetId: 'test:a2a-target' })
   return runtime
 }
 let deliveries: ReturnType<typeof vi.fn<(request: { sessionId: string; mode: 'queue' | 'steer'; id: string; text: string }) => void>>
@@ -238,7 +238,7 @@ beforeEach(async () => {
   for (const cli of [AGENT(), OTHER(), BOT()]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
   const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store); store.close()
   runtime = new Runtime(ctx, testMachine({ stateDir: directory }), restarts,
-    { a2aGateway: a2a.client, defaultA2ATargetId: 'test:a2a-target', a2aPollIntervalMs: 0 })
+    { a2aGateway: a2a.client, defaultA2ATargetId: 'test:a2a-target' })
   await runtime.ready
   // Source kinds are normally registered by plugins that are not loaded in unit tests.
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)

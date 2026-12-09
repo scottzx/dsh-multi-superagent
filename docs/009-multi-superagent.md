@@ -32,7 +32,7 @@ audit that Triggers and Tickets have apply to team talk.
 | Role | What it is | Where it runs | Decides |
 | --- | --- | --- | --- |
 | Lead | The admission authority: admits candidates, proposes and dispatches a division, relays results, closes rounds | The main Session (`orchestrator`), extended with team tools | Accept, attach, stop, ignore; who does what |
-| Specialist | A professional superagent with its own Session, domain and conversation | A `superagent-<id>` Session under a new preset | Its own task, its messages, and what it delegates to a worker |
+| Specialist | A professional superagent with its own Session, domain and conversation | A `superagent-<id>` Session under a new preset | Its own task, its messages, and what it dispatches to a worker |
 | Worker | The concrete executor for a Ticket | A `worker-<ticket>` Session, unchanged | Implementation within its Ticket's Mandate |
 
 The lead **is** the main Session. Specialists are new Sessions. Workers are unchanged.
@@ -53,7 +53,7 @@ A first-class agent identity in the domain: `{ id, name, role: 'lead' | 'special
 - `directory` optionally names the project the superagent is **responsible for**, so a specialist can be pointed at
   its own checkout or module (one directory per superagent). It is not where the superagent's Session works: every
   specialist runs in its own directory under the state directory, so it never reads the project's `AGENTS.md`. The
-  bound path is used by the panel and as the working directory of a remote worker the specialist delegates to. The
+  bound path is used by the panel and as the working directory of a remote worker the specialist dispatches to. The
   lead sets it through `lead_team_create_superagent`; the panel shows it on the team's detail page.
 - `persona` is prompt text injected into that superagent's Session, after the shared superagent prompt, so a
   product manager starts knowing it is a product manager. `capabilities` are named in the same section. The core
@@ -139,7 +139,7 @@ A cycle in `after` fails at dispatch, with a notice, rather than waiting forever
 
 ### Team mandate
 
-A Ticket created by a specialist's delegation carries a mandate whose basis is `{ via: 'team' }`, naming
+A Ticket created by a specialist's dispatch carries a mandate whose basis is `{ via: 'team' }`, naming
 the team, the task and the lead who authorized it. It is revalidated by whether the team is still open and
 the task belongs to it; it does not depend on the admission table, because the lead — not a Source sender —
 granted it. This is the one new mandate basis; every other basis is unchanged.
@@ -154,8 +154,8 @@ flowchart TB
   T -->|dispatch| S2[Specialist B]
   S1 -->|task reports| T
   S2 -->|task reports| T
-  S1 -->|delegate| W[Worker ticket]
-  S2 -->|delegate| W
+  S1 -->|dispatch| W[Worker ticket]
+  S2 -->|dispatch| W
   W -->|ready / blocked| S1
   S1 -->|close: 定| T
   T -->|result| L
@@ -172,8 +172,8 @@ flowchart TB
    the cycle at once.
 4. **Work.** A specialist reads its task and the team's messages, does the work, and reports with
    `superagent_team_report`: `done` with its outputs, or `failed` with a reason. It may send messages with
-   `superagent_team_message` (group or direct) and delegate concrete implementation to a worker with
-   `superagent_delegate`, which creates a Ticket under a team mandate.
+   `superagent_team_message` (group or direct) and dispatch concrete implementation to a worker with
+   `task_dispatch`, which creates a Ticket under a team mandate.
 5. **Close.** Dispatch returns as soon as the turns are started. The lead acknowledges the person in that same
    turn and ends it; it does not wait for the specialists. When a task is done or failed, a `team_report` is
    steered into the lead's Session, the same way a worker report is. The lead relays only once every task of the
@@ -184,7 +184,7 @@ flowchart TB
 6. **Deliver.** The lead relays the result to the source conversation, exactly as a worker's result is
    relayed today.
 
-A specialist does not admit new work: it can only decide its own task, answer its messages, and delegate
+A specialist does not admit new work: it can only decide its own task, answer its messages, and dispatch
 within its task. New admission stays with the lead.
 
 ## Where it lives in the code
@@ -199,10 +199,18 @@ within its task. New admission stays with the lead.
 | Sessions | `src/app/sessions.ts` | The `superagent` role, its preset, its prompt and tools |
 | Runtime | `src/app/runtime.ts` | Registers the main Session's lead identity and the all-hands group at startup |
 | Lead tools | `src/app/tools/main.ts` (and `src/app/tools/superagent.ts`) | `lead_team_create_superagent` (including its `directory`, `persona` and `skills`), `lead_team_list_superagents`, `lead_team_update_superagent`, `lead_team_create`, `lead_team_propose`, `lead_team_dispatch`, `lead_team_message`, `lead_team_close`, `lead_team_read`, `lead_team_wait` |
-| Specialist tools | `src/app/tools/superagent.ts` | `superagent_team_report`, `superagent_team_message`, `superagent_delegate` |
+| Specialist tools | `src/app/tools/superagent.ts` | `superagent_team_report`, `superagent_team_message`, and the rest of the `superagent_team_*` tools; 1ACP's `task_dispatch`, `task_review`, `approval_list` and `approval_answer` are registered beside them by `oneagents-acp` |
 | Prompts | `prompts/` | `lead.md`, `superagent.md`, and the team-communication section |
 | Store | `src/app/store.ts`, `src/app/migration.ts` | The `team`, `superagent`, `team_message`, `team_task`, `team_inbox` and `team_cursor` tables, schema 13 |
 | Effects | `src/app/effects.ts` | `superagent-launch` and `superagent-delivery` |
+
+The specialist's coordinator surface is not declared in this repository. `oneagents-acp` registers 1ACP's
+Layer A (`session_identity`, `session_bind`, `conversation_send`, `conversation_reply`, `conversation_inbox`,
+`role_rules_get`) and Layer B (`task_dispatch`, `task_get`, `task_list`, `task_continue`, `task_cancel`,
+`task_review`, `approval_list`, `approval_answer`, `target_list`, `exemplar_capture`, `telemetry_read`) on the
+Session's DSH `ctx.tools` and on `/1agents-acp/mcp`. Dispatch, review, approval, target discovery, exemplar
+capture and telemetry are therefore 1ACP's: a worker job is opened by `task_dispatch`, not by this plugin.
+The group chat (`superagent_team_*`) stays in this plugin, and a later step migrates it to 1ACP's `room_*`.
 
 ### Dependency rules kept
 
@@ -214,7 +222,7 @@ within its task. New admission stays with the lead.
 - **Team talk is not a Source.** A team's messages never become Triggers, and a team never enters Eval.
   The lead is the only path from a team to a Ticket.
 - **The lead stays the admission authority.** Specialists have no `orchestrator_route`, and no tool of
-  theirs creates a Ticket except through delegation under a team mandate.
+  theirs creates a Ticket except through a dispatch under a team mandate.
 
 ## Persistence and migration
 
@@ -270,7 +278,7 @@ each superagent runs in its own directory: `<stateDir>/.agents/role/<id>/`, alwa
 superagent the same brief, and the project a superagent is responsible for would give it that project's rules instead of its
 own.
 
-The directory a superagent is responsible for (`directory`) is a separate thing: the panel shows it, and a delegation to a
+The directory a superagent is responsible for (`directory`) is a separate thing: the panel shows it, and a dispatch to a
 remote worker inherits it as the worker's working directory. It never becomes the specialist's own working directory.
 
 `profiles.ts` reads and writes that file, refusing a save over a version it did not read, and lists the skills a superagent can
@@ -308,12 +316,12 @@ Deferred to a later change, and not claimed by the skeleton:
 
 - team-aware Source admission (a team still receives work only through the lead);
 - automatic division (the lead still proposes explicitly);
-- direct superagent-to-superagent ticket hand-off beyond delegation under a team mandate.
+- direct superagent-to-superagent ticket hand-off beyond a dispatch under a team mandate.
 
 ## Risks
 
 - **Two admission paths.** Delegation creates a Ticket without a Source Trigger. The team mandate is the
-  safeguard; a closed team cannot authorize new work, and a specialist cannot delegate outside its task.
+  safeguard; a closed team cannot authorize new work, and a specialist cannot dispatch outside its task.
 - **Superagent turns are long.** A specialist turn can run far longer than a worker's. The runner bounds it
   and reports a failure rather than hanging, and a turn is stopped when its task ends.
 - **Group noise.** The philosophy of [000](000-philosophy.md) still governs: team talk is internal unless a

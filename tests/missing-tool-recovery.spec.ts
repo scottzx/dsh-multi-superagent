@@ -6,7 +6,7 @@ import { MISSING_TOOL_PLACEHOLDER, missingToolRecoveryText, type RecoveryRole } 
 import { Sessions, type SessionsHost } from '../src/app/sessions.ts'
 import { workingDirectoryFake } from './fixtures/working-directory.ts'
 
-const SUPERAGENT = 'Your previous turn stopped because you attempted to call a local tool (such as bash, grep, read, write, edit, glob, or skill) that this resident PM session does not have. Never call or test local file/shell/research tools. You have ONLY your orchestration tools (such as superagent_delegate, superagent_team_message, superagent_team_read, superagent_team_report, superagent_ticket_*, superagent_companion_note, and group owner tools). Continue handling the pending request now: delegate research or implementation via superagent_delegate (omit task_id and cwd), or reply in the group with superagent_team_message.'
+const SUPERAGENT = 'Your previous turn stopped because you attempted to call a local tool (such as bash, grep, read, write, edit, glob, or skill) that this resident PM session does not have. Never call or test local file/shell/research tools. You have ONLY your org and group tools (such as superagent_team_message, superagent_team_read, superagent_team_report, and the owner-only group tools) plus 1ACP\'s coordinator tools: dispatch work with task_dispatch, read tasks with task_get or task_list, continue with task_continue, cancel with task_cancel, review with task_review, handle approvals with approval_list or approval_answer, and speak in a group with superagent_team_message. Continue handling the pending request now: dispatch the research or implementation with task_dispatch, or reply in the group with superagent_team_message.'
 const MASTER = 'Your previous turn stopped because you attempted to call an execution tool that Bob does not have. Never call local file/shell/research tools. Use only your orchestrator_* and lead_team_* tools to route or dispatch work, and continue now.'
 const COMPANION = 'Your previous turn stopped because you attempted to call a tool that this read-only companion session does not have. Continue using only read-only tools or reply directly.'
 const EXPECTED: Record<RecoveryRole, string> = { superagent: SUPERAGENT, master: MASTER, companion: COMPANION }
@@ -115,7 +115,8 @@ describe('missing-tool recovery', () => {
     expect(missingToolRecoveryText('companion')).toBe(COMPANION)
     expect(superagentPrompt).toContain('Do not probe or call bash, read, grep, glob, write, edit, web_search, web_fetch, or skill.')
     expect(superagentPrompt).toContain('calling any local tool aborts the turn.')
-    expect(superagentPrompt).toContain('superagent_delegate')
+    expect(superagentPrompt).toContain('task_dispatch')
+    expect(superagentPrompt).not.toContain('superagent_delegate')
     const warning = 'calling any local tool aborts the turn.'
     // The composed prompt carries the warning from prompts/superagent.md once, not again from persona text.
     expect(h.identity().split(warning)).toHaveLength(2)

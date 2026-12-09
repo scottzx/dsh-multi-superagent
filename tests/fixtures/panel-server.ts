@@ -6,6 +6,7 @@ import { afterEach, beforeEach, expect, vi } from 'vitest'
 import { z } from 'zod'
 import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
 import type { Api, ApiResponse, RouteParams } from '../../src/app/api.ts'
+import type { WorkbenchApprovalItem, WorkbenchTaskDetail, WorkbenchTaskSummary } from '../../src/app/workbench-client.ts'
 import { SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInPart, builtInParts, composePrompt, composeSkill, defaultPrompts,
   environmentSection, policySection, promptParts } from '../../src/app/prompts.ts'
 import type { DroppedReply, HistoryView, Problem, PromptsView, ReviewRow, SetupView, SourceStatusRow, SourceView, StateView, ThreadPageView,
@@ -138,8 +139,13 @@ export interface PanelServer {
   opened: string[]
   /** Gateway base the state view advertises, used for Workbench links. */
   a2aWorkbenchUrl?: string
-  /** Every answer the panel relayed to `POST tickets/:id/requests/:requestId/answer`. */
-  answers: { ticketId: string; requestId: string; body: Record<string, unknown> }[]
+  /** Every answer the panel relayed to `POST a2a/tasks/:sourceJobId/requests/:requestId/answer`. */
+  answers: { sourceJobId: string; requestId: string; body: Record<string, unknown> }[]
+  /** The live A2A tasks and approvals the Workbench routes project. */
+  a2aTasks: WorkbenchTaskSummary[]
+  a2aApprovals: WorkbenchApprovalItem[]
+  /** Full task views by job id, for the inline A2A job detail. */
+  a2aTaskDetails: Record<string, WorkbenchTaskDetail>
   /** When true, the next answer reports the request as already decided in the Workbench. */
   alreadyDecided: boolean
   dropped: DroppedReply[]
@@ -284,7 +290,8 @@ function initial(): PanelServer {
     en: 'Feishu message' } }
   const defaults = { revision: 0, previousRevision: null, savedAt: '', source: 'defaults' }
   return {
-    health: {}, down: false, pending: 0, promoted: [], opened: [], answers: [], alreadyDecided: false, requests: [], misuse: [],
+    health: {}, down: false, pending: 0, promoted: [], opened: [], answers: [], a2aTasks: [], a2aApprovals: [], a2aTaskDetails: {},
+    alreadyDecided: false, requests: [], misuse: [],
     queued: new Set(), dropped: [], failing: [], profiles: {},
     setup: { machine: MACHINE, problem: null, feishuProblem: null,
       accounts: { repository: 'acme/widgets', agent: 'agent-bot', feishu: { appId: 'cli_bot', brand: 'feishu', botId: 'ou_bot',
@@ -395,9 +402,16 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     server.tickets.open = []; server.person = server.person.filter(ticket => ticket.id !== params.id)
     return { stopped: true }
   } },
-  'POST tickets/:id/requests/:requestId/answer': { body: true, answer: ({ params, body }) => {
-    if (!ticketOf(params.id)) return refuse(404, 'Ticket not found')
-    server.answers.push({ ticketId: params.id, requestId: params.requestId, body })
+  'GET a2a/tasks': { query: ['originSessionId', 'originSessionIds', 'filter', 'limit', 'offset'], answer: ({ query }) => {
+    const ids = (query.originSessionIds ?? query.originSessionId ?? '').split(',').map(item => item.trim()).filter(Boolean)
+    const tasks = ids.length ? server.a2aTasks.filter(task => !task.originSessionId || ids.includes(task.originSessionId)) : server.a2aTasks
+    return { tasks, total: tasks.length }
+  } },
+  'GET a2a/tasks/:jobId': { answer: ({ params }) => server.a2aTaskDetails[params.jobId] ?? refuse(404, 'A2A task not found') },
+  'GET a2a/approvals': { query: ['originSessionId', 'originSessionIds', 'summary'], answer: () => ({
+    items: server.a2aApprovals, total: server.a2aApprovals.length }) },
+  'POST a2a/tasks/:sourceJobId/requests/:requestId/answer': { body: true, answer: ({ params, body }) => {
+    server.answers.push({ sourceJobId: params.sourceJobId, requestId: params.requestId, body })
     return { ok: true as const, requestId: params.requestId, alreadyDecided: server.alreadyDecided }
   } },
   'GET teams': { answer: () => server.teams },

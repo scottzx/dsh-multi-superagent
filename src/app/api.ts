@@ -11,6 +11,8 @@ import type { ProfileView, AgentsMdWrite } from './profiles.ts'
 import type { DirectMessagesView, TeamDetailView, TeamListView, TeamMessagesView } from './views/teams.ts'
 import type { TicketListView } from './views/tickets.ts'
 import type { ReviewListView, ReviewVerdict } from './views/reviews.ts'
+import type { WorkbenchAnswerOutcomeInput, WorkbenchAnswerResult, WorkbenchApprovalItem, WorkbenchTaskDetail,
+  WorkbenchTaskFilter, WorkbenchTaskSummary } from './workbench-client.ts'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
@@ -34,26 +36,43 @@ export interface Api {
   'GET decisions': { query?: Paged & { kind?: string; window?: '24h' }; response: DecisionListView }
   'GET reviews': { query?: Paged & { verdict?: 'all' | ReviewVerdict; window?: '24h' }; response: ReviewListView }
   'POST decisions/:id/dismiss': { response: { dismissed: true } }
+  /**
+   * Live A2A tasks, read straight from 1ACP's `:36814` Workbench. `originSessionIds` queries several Sessions (the members of a
+   * group chat) in parallel and merges them. When the Workbench is unreachable the list is empty and `unavailable` says so,
+   * so the panel and the group chat stay usable instead of failing.
+   */
+  'GET a2a/tasks': {
+    query?: { originSessionId?: string; originSessionIds?: string; filter?: WorkbenchTaskFilter; limit?: number; offset?: number }
+    response: { tasks: WorkbenchTaskSummary[]; total: number; unavailable?: string }
+  }
+  /** One A2A task in full, with its receipt, gate, artifacts and the pending request a person may answer. */
+  'GET a2a/tasks/:jobId': { response: WorkbenchTaskDetail }
+  /** Live A2A approvals, read straight from the Workbench and merged the same way as `a2a/tasks`. */
+  'GET a2a/approvals': {
+    query?: { originSessionId?: string; originSessionIds?: string; summary?: number | string }
+    response: { items: WorkbenchApprovalItem[]; total: number; unavailable?: string }
+  }
+  /**
+   * Relay a person's answer for one A2A process request straight to the Workbench. The route is same-origin fenced and
+   * narrows the outcome to the request's kind; the Workbench relay headers never reach the browser.
+   */
+  'POST a2a/tasks/:sourceJobId/requests/:requestId/answer': {
+    body: {
+      outcome: WorkbenchAnswerOutcomeInput
+      answers?: Record<string, string>
+      note?: string
+      expectedAttemptId?: string
+      clientRequestId?: string
+      /** The request's kind, so the route can refuse an outcome that kind does not accept. */
+      kind?: 'question' | 'permission' | 'plan'
+    }
+    response: WorkbenchAnswerResult
+  }
   'GET tickets': { query?: Paged & { state?: TicketFilter; superagent?: string; executor?: 'dsh' | 'a2a' }; response: TicketListView }
   'GET tickets/:id': { response: TicketPageView }
   'POST tickets/:id/retry': { response: { retried: true } }
   'POST tickets/:id/stop': { response: { stopped: true } }
   'POST tickets/:id/archive': { body: { archived: boolean }; response: { ticketId: string; archived: boolean } }
-  /**
-   * Relay a person's answer to an open A2A process request through the trusted Workbench route. The host validates the
-   * request against the Ticket's stored pending requests and never forwards it to `execution_process_answer`.
-   */
-  'POST tickets/:id/requests/:requestId/answer': {
-    body: {
-      outcome: 'accepted' | 'cancelled' | 'canceled' | 'approved' | 'rejected' | 'abandoned'
-      answers?: Record<string, string>
-      note?: string
-      sourceJobId?: string
-      expectedAttemptId?: string
-      clientRequestId?: string
-    }
-    response: { ok: true; requestId: string; alreadyDecided: boolean }
-  }
   'GET teams': { response: TeamListView }
   'GET teams/:id': { response: TeamDetailView }
   'POST teams/:id/close': { body: { summary: string }; response: { closed: boolean } }

@@ -496,3 +496,11 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-pr-input { width: 100%; box-sizing: border-box; padding: 6px 10px; border: 0.5px solid var(--dsw-alias-border-l3); border-radius: 8px; background: var(--dsw-alias-bg-base); color: var(--dsw-alias-label-primary); font: inherit; font-size: 13px; }
 .dt-pr-input:focus-visible { outline: 2px solid var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)); outline-offset: 1px; }
 .dt-pr-actions { display: flex; align-items: center; gap: 8px; }
+
+/* An A2A permission or plan: the concrete tool call a person is deciding about, shown before the prompt. */
+.dt-pr-tool { display: flex; flex-direction: column; gap: 2px; padding: 8px 10px; border-left: 3px solid color-mix(in srgb, var(--dsw-alias-state-error-primary, #c4382e) 55%, transparent); border-radius: 6px; background: var(--dsw-alias-bg-module-platform, rgba(0, 0, 0, 0.04)); }
+.dt-pr-tool[data-kind='plan'] { border-left-color: color-mix(in srgb, var(--dsw-alias-brand-primary, #2f6feb) 55%, transparent); }
+.dt-pr-tool-label { font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-caption, #6B7075); }
+.dt-pr-tool-title { font-size: 13px; line-height: 20px; color: var(--dsw-alias-label-primary); overflow-wrap: anywhere; }
+.dt-pr-tool-detail { margin: 0; max-height: 160px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font-family: var(--ds-font-family-code, Menlo, monospace); font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-secondary); }
+.dt-pr-deadline { display: inline-flex; align-items: baseline; gap: 4px; }

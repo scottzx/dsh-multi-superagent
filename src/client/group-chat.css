@@ -142,3 +142,6 @@
 /* PR 23: open process requests docked above the composer. */
 .dt-gc-requests { margin: 0 16px 8px; max-height: 42vh; overflow: auto; }
 .dt-gc-requests .dt-pr-card { background: var(--dsw-alias-bg-layer-1); }
+
+/* A Workbench that is momentarily unreachable says so once, without replacing the conversation or the composer. */
+.dt-gc-requests-note { margin: 0 16px 8px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }

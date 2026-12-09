@@ -34,6 +34,13 @@ beforeEach(() => {
       return new Response(JSON.stringify({ load: { running: 0, queued: 0, maxWorkers: 2 } }),
         { status: 200, headers: { 'content-type': 'application/json' } })
     }
+    // The live A2A routes are read by the group chat and the inspector: answer them with an empty page, never `{}`.
+    if (/\/orchestrator\/api\/a2a\/tasks$/.test(url.pathname)) {
+      return new Response(JSON.stringify({ tasks: [], total: 0 }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (/\/orchestrator\/api\/a2a\/approvals$/.test(url.pathname)) {
+      return new Response(JSON.stringify({ items: [], total: 0 }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
     const match = /\/orchestrator\/api\/superagents\/([^/]+)\/profile$/.exec(url.pathname)
     if (!match) return new Response('{}', { status: 200, headers: { 'content-type': 'application/json' } })
     const id = decodeURIComponent(match[1]!)

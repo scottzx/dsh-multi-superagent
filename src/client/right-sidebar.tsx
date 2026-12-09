@@ -1,8 +1,10 @@
 /** Compact Muse-inspired conversation inspector: delegated tasks, live status, and read-only memory. */
 import { useEffect, useId, useMemo, useState } from 'react'
 import type { MemberStatusRow, RosterWorkerRow, SuperagentRow } from '../app/views/teams.ts'
+import type { WorkbenchTaskDetail, WorkbenchTaskSummary } from '../app/workbench-client.ts'
 import { usePoll } from './api.ts'
 import { Dot, Icon, Tag } from './controls.tsx'
+import { PendingRequestCard } from './pending-request-card.tsx'
 import type { Presence } from './presence.ts'
 import { usePanel } from './provider.tsx'
 import sidebarCss from './right-sidebar.css?raw'
@@ -62,6 +64,10 @@ export interface ConversationRightSidebarProps {
   onOpenGroupChat?: (teamId: string) => void
   /** A2A gateway base from the host's real state view, preferred over legacy window globals for Workbench links. */
   gatewayUrl?: string
+  /** Live A2A tasks read straight from the Workbench, rendered above the delegated ticket rows. */
+  a2aTasks?: WorkbenchTaskSummary[]
+  /** Refresh the live A2A rows after an approval was answered from the inline job detail. */
+  onA2AReload?: () => void
   className?: string
 }
 
@@ -233,6 +239,159 @@ function TaskRows({ tasks, onOpenTicket, compact, gatewayUrl }: { tasks: readonl
   </ul>
 }
 
+/** Whether the Workbench reported this task as read-only. Only facts it actually sent are read; no field is invented. */
+function readOnlyTask(task: WorkbenchTaskSummary): boolean {
+  return [task.lifecycleMode, task.roleId, task.targetId]
+    .some(value => typeof value === 'string' && /read[-_ ]?only/i.test(value))
+}
+
+/**
+ * One job in full, read lazily from `GET a2a/tasks/:jobId` when its row is opened: the execution status, the result and its
+ * deliverables, the atomic-task receipt with its per-check marks, the gate verdict, and — only when the server already
+ * gated it behind a completed, passing execution — the suggested next steps. An open request is answerable right here.
+ */
+function A2AJobDetail({ jobId, gatewayUrl, onClose, onReload }: { jobId: string; gatewayUrl?: string
+  onClose: () => void; onReload?: () => void }) {
+  const { t, call } = usePanel()
+  const [detail, setDetail] = useState<WorkbenchTaskDetail>()
+  const [error, setError] = useState<Error>()
+  const [loading, setLoading] = useState(true)
+  // Re-reads the task after its pending request was answered, so the card disappears with the server's own verdict.
+  const [attempt, setAttempt] = useState(0)
+  useEffect(() => {
+    let active = true
+    setLoading(true)
+    setError(undefined)
+    setDetail(undefined)
+    void call('GET a2a/tasks/:jobId', { jobId }).then(value => {
+      if (!active) return
+      setDetail(value)
+      setLoading(false)
+    }).catch((failure: unknown) => {
+      if (!active) return
+      setError(failure instanceof Error ? failure : new Error(String(failure)))
+      setLoading(false)
+    })
+    return () => { active = false }
+  }, [call, jobId, attempt])
+  const receipt = detail?.atomicTaskReceipt
+  const gate = detail?.atomicTaskGate
+  const artifacts = detail?.artifactLinks ?? detail?.resultArtifacts ?? []
+  const steps = detail?.suggestedNextSteps ?? []
+  const workbench = a2aWorkbenchUrl(gatewayUrl ?? configuredGateway(), jobId)
+  return <section className="dt-rsb-a2a-detail" aria-label={t('a2aJobDetail')}>
+    <header className="dt-rsb-a2a-detail-head">
+      <strong className="dt-rsb-a2a-detail-title">{t('a2aJobDetail')}</strong>
+      <span className="dt-rsb-mono" title={jobId}>{jobId}</span>
+      <span className="dt-rsb-a2a-detail-actions">
+        {workbench ? <a className="dt-rsb-action" href={workbench} target="_blank" rel="noopener noreferrer">{t('a2aOpenWorkbench')}</a> : null}
+        <button type="button" className="dt-rsb-action" onClick={onClose}>{t('a2aCloseJobDetail')}</button>
+      </span>
+    </header>
+    {loading ? <p className="dt-rsb-hint">{t('a2aJobDetailLoading')}</p> : null}
+    {error ? <p className="dt-rsb-error dt-error" role="alert">{t('a2aJobDetailError')} {error.message}</p> : null}
+    {detail ? <div className="dt-rsb-a2a-detail-body">
+      <div className="dt-rsb-kv">
+        <span className="dt-rsb-kv-label">{t('a2aStatusLabel')}</span>
+        <span className="dt-rsb-kv-value">{detail.executionStatus ?? t('none')}</span>
+      </div>
+      {detail.resultSummary ? <p className="dt-rsb-a2a-summary">{detail.resultSummary}</p> : null}
+      {artifacts.length ? <section className="dt-rsb-section">
+        <h4 className="dt-rsb-section-title">{t('a2aResultArtifacts')}</h4>
+        <ul className="dt-rsb-a2a-list">
+          {artifacts.map((artifact, index) => <li key={artifact.url ?? artifact.path ?? index} className="dt-rsb-a2a-line">
+            {artifact.url
+              ? <a className="dt-rsb-action" href={artifact.url} target="_blank" rel="noopener noreferrer">{artifact.label ?? artifact.url}</a>
+              : <span className="dt-rsb-mono" title={artifact.path}>{artifact.path ?? artifact.label}</span>}
+          </li>)}
+        </ul>
+      </section> : null}
+      {receipt ? <section className="dt-rsb-section">
+        <h4 className="dt-rsb-section-title">{t('a2aReceiptChecks')}</h4>
+        <div className="dt-rsb-task-meta">
+          <span className="dt-rsb-meta-item"><span className="dt-rsb-meta-label">{t('atomicTaskLabel')}</span>
+            <span className="dt-rsb-mono" title={receipt.atomicTaskId}>{receipt.atomicTaskId}</span></span>
+          <Tag tone={receipt.ok ? 'success' : 'danger'}>{t(receipt.ok ? 'a2aTaskReceiptPass' : 'a2aTaskReceiptFail')}</Tag>
+        </div>
+        <ul className="dt-rsb-a2a-checks">
+          {receipt.checks.map(check => <li key={check.id} className="dt-rsb-a2a-check" data-ok={check.ok ? 'true' : 'false'}>
+            <span className="dt-rsb-a2a-mark" title={t(check.ok ? 'atomicCheckOk' : 'atomicCheckFail')}
+              aria-label={t(check.ok ? 'atomicCheckOk' : 'atomicCheckFail')}>{check.ok ? '✓' : '✗'}</span>
+            <span className="dt-rsb-mono">{check.id}</span>
+            {check.detail ? <span className="dt-rsb-hint">{check.detail}</span> : null}
+          </li>)}
+        </ul>
+      </section> : null}
+      {gate ? <section className="dt-rsb-section">
+        <h4 className="dt-rsb-section-title">{t('a2aGateVerdict')}</h4>
+        <div className="dt-rsb-task-meta">
+          {typeof gate.ok === 'boolean'
+            ? <Tag tone={gate.ok ? 'success' : 'danger'}>{t(gate.ok ? 'atomicGatePass' : 'atomicGateFail')}</Tag> : null}
+          {typeof gate.passed === 'number' && typeof gate.total === 'number'
+            ? <span className="dt-rsb-meta-item">{t('atomicChecksSummary', { passed: String(gate.passed), total: String(gate.total) })}</span>
+            : null}
+        </div>
+        {gate.reason ? <p className="dt-rsb-hint">{gate.reason}</p> : null}
+      </section> : null}
+      {/* The server already keeps this empty unless the execution completed and its receipt passed; an empty list renders nothing. */}
+      {steps.length ? <section className="dt-rsb-section">
+        <h4 className="dt-rsb-section-title">{t('a2aSuggestedNextSteps')}</h4>
+        <ul className="dt-rsb-a2a-list">
+          {steps.map(step => <li key={step.taskId} className="dt-rsb-a2a-line">
+            <span className="dt-rsb-mono" title={step.taskId}>{step.taskId}</span>
+            {step.when ? <span className="dt-rsb-hint">{step.when}</span> : null}
+            {step.inputsHint?.length ? <span className="dt-rsb-hint">{step.inputsHint.join(', ')}</span> : null}
+          </li>)}
+        </ul>
+      </section> : null}
+      {detail.pendingProcessRequest ? <PendingRequestCard approval={detail.pendingProcessRequest} workbenchBase={gatewayUrl}
+        title={detail.title} onResolved={() => { onReload?.(); setAttempt(value => value + 1) }} /> : null}
+    </div> : null}
+  </section>
+}
+
+/**
+ * The live A2A tasks above the delegated ticket rows. Each row is one Workbench task: what it is doing, whether it waits on
+ * a person, its receipt verdict, and the Workbench link. Opening a row reads that job's detail lazily into the same rail.
+ */
+function A2ATaskSection({ tasks, gatewayUrl, onReload }: { tasks?: WorkbenchTaskSummary[]; gatewayUrl?: string
+  onReload?: () => void }) {
+  const { t } = usePanel()
+  const [open, setOpen] = useState<string>()
+  if (!tasks?.length) return null
+  return <section className="dt-rsb-section dt-rsb-a2a">
+    <h3 className="dt-rsb-section-title">{t('a2aTasksSection')}<span className="dt-count">{tasks.length}</span>
+      <Tag tone="quiet">{t('a2aLive')}</Tag></h3>
+    <ul className="dt-rsb-a2a-list">
+      {tasks.map(task => {
+        const workbench = a2aWorkbenchUrl(gatewayUrl ?? configuredGateway(), task.jobId)
+        return <li key={task.jobId} className="dt-rsb-a2a-row">
+          <button type="button" className="dt-rsb-a2a-open" aria-expanded={open === task.jobId} title={t('a2aOpenJobDetail')}
+            onClick={() => setOpen(current => current === task.jobId ? undefined : task.jobId)}>
+            <span className="dt-rsb-a2a-title">{task.title ?? task.resultSummary ?? task.jobId}</span>
+          </button>
+          <div className="dt-rsb-task-meta">
+            {task.executionStatus ? <span className="dt-rsb-stage">{task.executionStatus}</span> : null}
+            {(task.pendingProcessRequestCount ?? 0) > 0 ? <Tag tone="warning">{t('a2aTaskNeedsAnswer')}</Tag>
+              : task.pendingApprovalId ? <Tag tone="warning" title={task.pendingApprovalId}>{t('a2aTaskPendingApproval')}</Tag> : null}
+            {readOnlyTask(task) ? <Tag tone="neutral">{t('a2aTaskReadOnly')}</Tag> : null}
+            {task.atomicTaskId ? <span className="dt-rsb-meta-item"><span className="dt-rsb-meta-label">{t('atomicTaskLabel')}</span>
+              <span className="dt-rsb-meta-value" title={task.atomicTaskId}>{task.atomicTaskId}</span></span> : null}
+            {typeof task.atomicTaskOk === 'boolean' ? <Tag tone={task.atomicTaskOk ? 'success' : 'danger'}>
+              {t(task.atomicTaskOk ? 'a2aTaskReceiptPass' : 'a2aTaskReceiptFail')}</Tag> : null}
+          </div>
+          {workbench ? <div className="dt-rsb-task-actions">
+            <a className="dt-rsb-action" href={workbench} target="_blank" rel="noopener noreferrer"
+              title={t('a2aOpenWorkbench')}>{t('a2aOpenWorkbench')}</a>
+          </div> : null}
+          {open === task.jobId ? <A2AJobDetail jobId={task.jobId} gatewayUrl={gatewayUrl} onClose={() => setOpen(undefined)}
+            onReload={onReload} /> : null}
+        </li>
+      })}
+    </ul>
+  </section>
+}
+
 type TaskFilter = 'all' | 'pending' | 'active'
 /** Which filter bucket a stage falls into: awaiting a person (a failed Ticket is the most urgent todo), executing, or neither. */
 function taskBucket(stage: string): TaskFilter | 'other' {
@@ -240,27 +399,31 @@ function taskBucket(stage: string): TaskFilter | 'other' {
   if (stage === 'working') return 'active'
   return 'other'
 }
-function TasksPanel({ tasks, mode, onOpenTicket, gatewayUrl }: { tasks?: SidebarTask[]; mode: ConversationSidebarMode;
-  onOpenTicket?: (id: string) => void; gatewayUrl?: string }) {
+function TasksPanel({ tasks, mode, onOpenTicket, gatewayUrl, a2aTasks, onA2AReload }: { tasks?: SidebarTask[]
+  mode: ConversationSidebarMode; onOpenTicket?: (id: string) => void; gatewayUrl?: string
+  a2aTasks?: WorkbenchTaskSummary[]; onA2AReload?: () => void }) {
   const { t, navigate } = usePanel()
   const [filter, setFilter] = useState<TaskFilter>('all')
-  if (!tasks?.length) return <div className="dt-rsb-empty-block">
-    <p className="dt-rsb-empty">{t('sidebarTasksEmpty')}</p>
-    <p className="dt-rsb-hint">{t('sidebarTasksHint')}</p>
-    {mode.kind === 'specialist' && <button type="button" className="dt-rsb-open-all"
-      onClick={() => navigate({ page: 'execution', query: { superagent: mode.member.id } })}>{t('sidebarOpenAllTickets')}</button>}
-  </div>
-  const shown = filter === 'all' ? tasks : tasks.filter(task => taskBucket(task.stage) === filter)
+  // The live A2A rows sit above the Tickets in both modes, and never replace the panel's own empty states.
+  const openAll = mode.kind === 'specialist' && <button type="button" className="dt-rsb-open-all"
+    onClick={() => navigate({ page: 'execution', query: { superagent: mode.member.id } })}>{t('sidebarOpenAllTickets')}</button>
+  const shown = tasks?.length ? (filter === 'all' ? tasks : tasks.filter(task => taskBucket(task.stage) === filter)) : []
   return <div className="dt-rsb-tasks-wrap">
-    {tasks.length > 1 && <div className="dt-rsb-filter" role="group" aria-label={t('sidebarFilterLabel')}>
-      {(['all', 'pending', 'active'] as const).map(key => <button key={key} type="button" className="dt-rsb-filter-btn"
-        aria-pressed={filter === key} data-active={filter === key ? 'true' : undefined}
-        onClick={() => setFilter(key)}>{t(`sidebarFilter.${key}`)}</button>)}
-    </div>}
-    {shown.length ? <TaskRows tasks={shown} onOpenTicket={onOpenTicket} gatewayUrl={gatewayUrl} />
-      : <p className="dt-rsb-empty">{t('sidebarFilterEmpty')}</p>}
-    {mode.kind === 'specialist' && <button type="button" className="dt-rsb-open-all"
-      onClick={() => navigate({ page: 'execution', query: { superagent: mode.member.id } })}>{t('sidebarOpenAllTickets')}</button>}
+    <A2ATaskSection tasks={a2aTasks} gatewayUrl={gatewayUrl} onReload={onA2AReload} />
+    {!tasks?.length ? <div className="dt-rsb-empty-block">
+      <p className="dt-rsb-empty">{t('sidebarTasksEmpty')}</p>
+      <p className="dt-rsb-hint">{t('sidebarTasksHint')}</p>
+      {openAll}
+    </div> : <>
+      {tasks.length > 1 && <div className="dt-rsb-filter" role="group" aria-label={t('sidebarFilterLabel')}>
+        {(['all', 'pending', 'active'] as const).map(key => <button key={key} type="button" className="dt-rsb-filter-btn"
+          aria-pressed={filter === key} data-active={filter === key ? 'true' : undefined}
+          onClick={() => setFilter(key)}>{t(`sidebarFilter.${key}`)}</button>)}
+      </div>}
+      {shown.length ? <TaskRows tasks={shown} onOpenTicket={onOpenTicket} gatewayUrl={gatewayUrl} />
+        : <p className="dt-rsb-empty">{t('sidebarFilterEmpty')}</p>}
+      {openAll}
+    </>}
   </div>
 }
 
@@ -380,7 +543,7 @@ function MemoryPanel({ mode, onOpenTicket, gatewayUrl }: { mode: ConversationSid
  * and still notify the caller, while a changed prop resynchronizes the rail for callers that own the state.
  */
 export function ConversationRightSidebar({ mode, open, onToggle, onClose, onOpenManage, onOpenTicket, onOpenDirect,
-  onOpenGroupChat, gatewayUrl, className }: ConversationRightSidebarProps): JSX.Element {
+  onOpenGroupChat, gatewayUrl, a2aTasks, onA2AReload, className }: ConversationRightSidebarProps): JSX.Element {
   const { t } = usePanel()
   const [shown, setShown] = useState(open ?? true)
   const [tab, setTab] = useState<TabKey>('tasks')
@@ -436,7 +599,8 @@ export function ConversationRightSidebar({ mode, open, onToggle, onClose, onOpen
         </div>
         <div role="tabpanel" id={`${uid}-panel-${tab}`} aria-labelledby={`${uid}-tab-${tab}`}
           className="dt-rsb-panel" tabIndex={0}>
-          {tab === 'tasks' ? <TasksPanel tasks={tasks} mode={mode} onOpenTicket={onOpenTicket} gatewayUrl={gatewayUrl} />
+          {tab === 'tasks' ? <TasksPanel tasks={tasks} mode={mode} onOpenTicket={onOpenTicket} gatewayUrl={gatewayUrl}
+            a2aTasks={a2aTasks} onA2AReload={onA2AReload} />
             : tab === 'status' ? mode.kind === 'group'
               ? <GroupStatus mode={mode} onOpenDirect={onOpenDirect} onOpenManage={onOpenManage} onOpenGroupChat={onOpenGroupChat} />
               : <SpecialistStatus mode={mode} onOpenDirect={onOpenDirect} />

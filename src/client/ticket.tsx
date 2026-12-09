@@ -1,5 +1,7 @@
 /** Ticket detail page: stage and actions, Mandate details, undelivered/delivered Inputs, subscribed Threads, and Assignments. */
 import { useState, type ReactNode } from 'react'
+import type { WorkbenchApprovalItem } from '../app/workbench-client.ts'
+import type { PendingProcessRequest } from '../core/model.ts'
 import { ApiError, usePoll, type TicketPageView } from './api.ts'
 import { DisclosureRow, Dot, Icon, Tag, type IconName } from './controls.tsx'
 import { decisionMark, reportDot, ticketMark } from './marks.ts'
@@ -184,6 +186,17 @@ function MandateDetails({ ticket, actor }: { ticket: TicketPageView; actor: stri
   </Section>
 }
 
+/** The delegation mirror's stored request, shaped as the live Workbench approval the answer card now renders. */
+function mirrorApproval(request: PendingProcessRequest, jobId: string | undefined): WorkbenchApprovalItem {
+  return { requestId: request.requestId, kind: request.kind,
+    ...request.sourceJobId ? { sourceJobId: request.sourceJobId } : {}, ...jobId ? { jobId } : {},
+    ...request.attemptId ? { attemptId: request.attemptId } : {},
+    ...request.prompt ? { question: request.prompt } : {},
+    ...request.questions?.length ? { questions: request.questions } : {},
+    ...request.options?.length ? { options: request.options } : {},
+    ...request.createdAt ? { createdAt: request.createdAt } : {} }
+}
+
 export function TicketPage({ id }: { id: string }) {
   const { t, call } = usePanel()
   const { state } = usePanelData()
@@ -230,8 +243,8 @@ export function TicketPage({ id }: { id: string }) {
     {ended && <Hint>{ended}</Hint>}
     {/* A structured request gets the inline answer card; the bare approval banner survives only for a mirror-only id. */}
     {(data.delegation?.pendingRequests?.length ?? 0) > 0
-      ? <PendingRequestList entries={data.delegation!.pendingRequests!.map(request => ({ ticketId: data.id, request,
-          jobId: data.delegation?.jobId }))} workbenchBase={state?.a2aWorkbenchUrl} onResolved={() => { void reload() }} />
+      ? <PendingRequestList approvals={data.delegation!.pendingRequests!.map(request => mirrorApproval(request, data.delegation?.jobId))}
+          title={data.title} workbenchBase={state?.a2aWorkbenchUrl} onResolved={() => { void reload() }} />
       : data.delegation?.pendingApprovalId && <div className="dt-banner dt-approval-banner" role="status">
         <span className="dt-banner-label">{t('ticketPendingApprovalPrefix')}</span>
         <span className="dt-mono">{data.delegation.pendingApprovalId}</span>

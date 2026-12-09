@@ -4,7 +4,7 @@
  * variables, glossary rules (`docs/001`), and size budgets.
  */
 import { Context } from '@deepseek-ai/cordis'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterAll, beforeAll, expect, it, vi } from 'vitest'
@@ -163,7 +163,7 @@ async function start() {
   // The only executor a ticket can run on: an in-memory gateway whose polling timer is off, so nothing leaks.
   const gateway = fakeA2AGateway()
   const runtime = new Runtime(ctx, testMachine({ stateDir: directory }), () => {},
-    { a2aGateway: gateway.client, defaultA2ATargetId: 'test:a2a-target', a2aPollIntervalMs: 0 })
+    { a2aGateway: gateway.client, defaultA2ATargetId: 'test:a2a-target' })
   await runtime.ready
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
   const settings = runtime.store.settings()
@@ -407,9 +407,14 @@ it('collects both roles\' tools, prompts and inputs, and the prompt a ticket run
   for (const name of ['orchestrator_ticket_accept', 'orchestrator_ticket_attach', 'orchestrator_ticket_stop', 'orchestrator_trigger_ignore']) {
     expect(toolsOf('orchestrator').has(name)).toBe(false)
   }
-  // A resident specialist orchestrates and delegates; it has no execution tools and does not route for the main Session.
+  // A resident specialist orchestrates its group and dispatches with 1ACP's own coordinator tools; it has no execution
+  // tools itself and does not route for the main Session. The retired proxy tools must not reappear on this surface.
   expect([...toolsOf('superagent').keys()]).toEqual(expect.arrayContaining(['superagent_team_report', 'superagent_team_read',
-    'superagent_team_message', 'superagent_delegate', 'superagent_team_propose', 'superagent_team_dispatch']))
+    'superagent_team_message', 'superagent_team_propose', 'superagent_team_dispatch']))
+  for (const name of ['superagent_delegate', 'superagent_ticket_inspect', 'superagent_ticket_approve', 'superagent_targets',
+    'superagent_exemplar_capture', 'superagent_exemplars', 'superagent_companion_note']) {
+    expect(toolsOf('superagent').has(name), name).toBe(false)
+  }
   for (const name of ['orchestrator_route', 'orchestrator_reply', 'orchestrator_report']) {
     expect(toolsOf('superagent').has(name)).toBe(false)
   }
@@ -421,6 +426,34 @@ it('collects both roles\' tools, prompts and inputs, and the prompt a ticket run
     'worker input a2a continue (note)', 'worker input a2a continue (policy-changed)', 'worker input a2a continue (status)',
     'orchestrator tool orchestrator_reply error']) expect(wheres).toContain(where)
   expect(sessions.refusal).not.toBe('')
+})
+
+/**
+ * The retired specialist proxy tools. Step 1 deleted them: a specialist dispatches with 1ACP's `task_dispatch`, reviews with
+ * `task_review`, answers approvals with `approval_list` / `approval_answer`, lists targets with `target_list` and captures
+ * exemplars with `exemplar_capture`. No prompt, skill, document or source file may name one again, because naming a tool no
+ * Session has is exactly the drift that makes a model call it and lose its turn.
+ */
+const RETIRED_PROXY_TOOLS = ['superagent_delegate', 'superagent_ticket_inspect', 'superagent_ticket_approve', 'superagent_ticket_reopen',
+  'superagent_ticket_stop_or_escalate', 'superagent_targets', 'superagent_exemplar_capture', 'superagent_exemplars',
+  'superagent_companion_note'] as const
+/** Every text file under the model-facing and documentation roots, relative to the project root. */
+function repositoryText(root: string, directory: string): string[] {
+  return readdirSync(join(root, directory), { withFileTypes: true }).flatMap(entry => {
+    const path = `${directory}/${entry.name}`
+    if (entry.isDirectory()) return repositoryText(root, path)
+    return /\.(?:ts|tsx|md|json)$/.test(entry.name) ? [path] : []
+  })
+}
+
+it('never names a retired specialist proxy tool in src, prompts, skills or docs', () => {
+  const root = process.cwd()
+  const hits = ['src', 'prompts', 'skills', 'docs'].flatMap(directory => repositoryText(root, directory))
+    .flatMap(file => {
+      const text = readFileSync(join(root, file), 'utf8')
+      return RETIRED_PROXY_TOOLS.filter(name => text.includes(name)).map(name => `${file}: ${name}`)
+    })
+  expect(hits, 'a retired specialist proxy tool is still named; use the 1ACP Layer B tool instead').toEqual([])
 })
 
 it('names only registered tools, schema options, environment variables and glossary words, with the enforced word limits', () => {

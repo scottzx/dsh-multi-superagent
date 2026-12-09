@@ -5,7 +5,7 @@
  *
  * The host half covers the `oneagentsAcpMcp` provider (who is offered the endpoint and who is not), the request fence
  * (`405`/`403`/`401` and the zero-residue rule when a superagent is disabled or rebound), and the full JSON-RPC loop on a
- * running Runtime — including a real `superagent_team_message` and a real `superagent_delegate` that reaches the gateway.
+ * running Runtime — including a real `superagent_team_message` and the retired `superagent_delegate` being refused.
  */
 import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
@@ -275,9 +275,16 @@ describe('the Streamable HTTP MCP surface', () => {
       const body = (await rpc('tools/list')).body as { result: { tools: { name: string; description: string; inputSchema: Record<string, unknown> }[] } }
       const tools = body.result.tools
       const names = tools.map(tool => tool.name)
-      for (const name of ['superagent_team_message', 'superagent_team_read', 'superagent_team_report', 'superagent_delegate',
-        'superagent_ticket_inspect', 'superagent_ticket_approve', 'superagent_ticket_reopen', 'superagent_ticket_stop_or_escalate']) {
+      // The org/group tools are this plugin's; dispatch, review and approvals belong to 1ACP's Layer B and are never
+      // duplicated here, and the retired delegation/coach proxies must not come back.
+      for (const name of ['superagent_team_message', 'superagent_team_read', 'superagent_team_report', 'superagent_team_add_member',
+        'superagent_team_remove_member', 'superagent_team_spawn_subagent', 'superagent_team_propose', 'superagent_team_dispatch']) {
         expect(names, name).toContain(name)
+      }
+      for (const name of ['superagent_delegate', 'superagent_ticket_inspect', 'superagent_ticket_approve', 'superagent_ticket_reopen',
+        'superagent_ticket_stop_or_escalate', 'superagent_targets', 'superagent_exemplar_capture', 'superagent_exemplars',
+        'superagent_companion_note', 'task_dispatch', 'task_review', 'approval_list']) {
+        expect(names, name).not.toContain(name)
       }
       // The native Session registers the same builder, so the two surfaces cannot drift.
       const native = [...(host.tools.get(FORKED)?.keys() ?? [])].sort()
@@ -296,7 +303,7 @@ describe('the Streamable HTTP MCP surface', () => {
     } finally { await host.stop() }
   })
 
-  it('speaks as the superagent, not as the person, and delegates under its own Session', async () => {
+  it('speaks as the superagent, not as the person, and no longer delegates through a proxy tool', async () => {
     const { host, rpc } = await mcpHost()
     try {
       // A real message in a real group: its sender is the superagent that owns this Session, never `me`.
@@ -306,16 +313,14 @@ describe('the Streamable HTTP MCP surface', () => {
       expect(message).toMatchObject({ from: 'acp-pm', text: 'ACP here.' })
       expect(message.from).not.toBe('me')
 
-      // A real delegation: the Ticket is filed in the Store and reaches the gateway with the promoted Session as origin.
+      // Delegation is 1ACP's own `task_dispatch` on the same Session, so this endpoint has no delegation tool at all: calling
+      // the retired proxy is an unknown method, and nothing is filed or submitted behind the caller's back.
       const delegated = await rpc('tools/call', { name: 'superagent_delegate',
         arguments: { team_id: 'acp-group', text: 'Add the ACP filter', name: 'acp-filter' } })
-      const result = JSON.parse((delegated.body as { result: { content: { text: string }[] } }).result.content[0]!.text) as { ticket_id: string }
+      expect(delegated.body).toMatchObject({ error: { code: -32602, message: expect.stringContaining('superagent_delegate') } })
       await host.runtime.effects.idle()
-      const ticket = host.runtime.store.tickets.get(result.ticket_id)!
-      expect(ticket.mandate.basis).toMatchObject({ via: 'team', team: 'acp-group', delegator: 'acp-pm', direct: true })
-      expect(host.a2a.submits).toHaveLength(1)
-      expect(host.a2a.submits[0]!.originSessionId).toBe(FORKED)
-      expect(host.a2a.submits[0]!.originSessionId).not.toBe('superagent-acp-pm')
+      expect(host.runtime.store.tickets.open()).toHaveLength(0)
+      expect(host.a2a.submits).toHaveLength(0)
     } finally { await host.stop() }
   })
 
@@ -399,7 +404,7 @@ describe('the ACP MCP server as a tool runner', () => {
       host.runtime.engine.addSuperagent({ id: 'acp-pm', name: 'ACP PM', role: 'specialist', sessionId: FORKED, createdAt: '' })
       // An active superagent may call its orchestration tools and is steered to delegate anything else.
       expect(superagentToolRefusal(host.runtime.store, 'acp-pm', 'superagent_team_message')).toBeUndefined()
-      expect(superagentToolRefusal(host.runtime.store, 'acp-pm', 'bash')).toMatch(/superagent_delegate/)
+      expect(superagentToolRefusal(host.runtime.store, 'acp-pm', 'bash')).toMatch(/task_dispatch/)
       // Disabling it refuses everything, which is the same answer its native Session's `tools.guard` gives.
       host.runtime.engine.updateSuperagent('acp-pm', { disabled: { at: '2026-12-01T00:00:00Z', by: 'panel' } })
       expect(superagentToolRefusal(host.runtime.store, 'acp-pm', 'superagent_team_message')).toMatch(/disabled/)

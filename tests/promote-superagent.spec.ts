@@ -490,15 +490,20 @@ describe('a promotion on a running Runtime', () => {
       // The fork was decorated as a standard superagent: its own role directory, its tools, its guard, and its prompt.
       expect(workingDirectory.current.get(child)).toContain('/.agents/role/pm-1acp')
       const registered = [...(tools.get(child)?.keys() ?? [])]
-      expect(registered).toContain('superagent_delegate')
-      expect(registered).toContain('superagent_ticket_approve')
-      expect(registered).toContain('superagent_companion_note')
+      // The org/group tools are this plugin's; dispatch, review and approvals are 1ACP's Layer B on the same Session, so
+      // the retired proxy tools must be absent from the promoted Session too.
+      expect(registered).toContain('superagent_team_message')
+      expect(registered).toContain('superagent_team_report')
+      expect(registered).not.toContain('superagent_delegate')
+      expect(registered).not.toContain('superagent_ticket_approve')
+      expect(registered).not.toContain('superagent_companion_note')
       // The memory tools are inherited, so they are allowed rather than registered on the Session.
       expect(allows.get(child)).toEqual(expect.arrayContaining(['tdai_memory_search', 'tdai_conversation_search']))
       const guard = guards.get(child)!
-      expect(guard({ name: 'superagent_delegate' })).toBeUndefined()
-      expect(guard({ name: 'bash' })).toContain('superagent_delegate')
-      expect(guard({ name: 'read' })).toContain('superagent_delegate')
+      expect(guard({ name: 'superagent_team_message' })).toBeUndefined()
+      expect(guard({ name: 'task_dispatch' })).toBeUndefined()
+      expect(guard({ name: 'bash' })).toContain('task_dispatch')
+      expect(guard({ name: 'read' })).toContain('task_dispatch')
       expect(sections.get(child)?.({})).toContain('1ACP PM')
       // It is renamed to the superagent's name, so the conversation it opens is titled as the business member.
       expect(renames.filter(entry => entry.sessionId === child).map(entry => entry.title)).toEqual(['1ACP PM'])
@@ -571,14 +576,14 @@ describe('a promotion on a running Runtime', () => {
       runtime.engine.addSuperagent({ id: 'pm-1acp', name: '1ACP PM', role: 'specialist', createdAt: '' })
       const first = await api('POST', 'superagents/promote', { sourceSessionId: 'session-first', targetSuperagentId: 'pm-1acp' })
       const firstChild = (first.body as { sessionId: string }).sessionId
-      expect([...(tools.get(firstChild)?.keys() ?? [])]).toContain('superagent_delegate')
+      expect([...(tools.get(firstChild)?.keys() ?? [])]).toContain('superagent_team_message')
       // Promoting into the same superagent again moves it off the first fork, which stops acting as that superagent.
       const second = await api('POST', 'superagents/promote', { sourceSessionId: 'session-second', targetSuperagentId: 'pm-1acp' })
       const secondChild = (second.body as { sessionId: string }).sessionId
       expect(secondChild).not.toBe(firstChild)
       expect([...(tools.get(firstChild)?.keys() ?? [])]).toEqual([])
       expect(agents.get(firstChild)?.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: true })
-      expect([...(tools.get(secondChild)?.keys() ?? [])]).toContain('superagent_delegate')
+      expect([...(tools.get(secondChild)?.keys() ?? [])]).toContain('superagent_team_message')
       // Clearing the custom Session returns the superagent to its default one and releases the Session it left.
       const cleared = await api('POST', 'superagents/pm-1acp', { sessionId: null })
       expect(cleared.status).toBe(200)

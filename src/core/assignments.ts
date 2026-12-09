@@ -144,7 +144,7 @@ export class Assignments extends EnginePart {
    * Dismiss the question a process request raised: withdraw any unsent attention reply, delete `ticket.attention`, and turn a
    * `waiting` report back into `progress` without a report event, so the stage returns to `working` quietly.
    *
-   * A `blocked` report is left alone: a Coach escalation (`superagent_ticket_stop_or_escalate`) or a dual-key block raises
+   * A `blocked` report is left alone: a governance escalation (a dual-key proposal a person decides in the Workbench) or a dual-key block raises
    * it for the blocker, not for the process request being resolved, so its question and its report stay as the reason the
    * Ticket is stuck. Deleting them would leave a blocked stage with nothing to read.
    */

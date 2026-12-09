@@ -1,58 +1,46 @@
 /**
- * Inline answer card for an open A2A process request: a structured `question`, a `permission`, or a `plan`.
+ * Inline answer card for a live A2A approval: a structured `question`, a `permission`, or a `plan`, as 1ACP's Workbench
+ * reports it.
  *
- * The card is the `:3082` half of the dual-entry UX: a person answers here, and the trusted same-origin relay posts the
- * answer to the Workbench answers route as `decidedBy: { kind: 'person' }`. It never calls an agent RPC, and an
- * `already_decided` answer is treated as an idempotent success and dismissed at once.
+ * The card is the `:3082` half of the dual-entry UX: a person answers here, and the trusted same-origin route relays the
+ * answer to the Workbench answers route as `decidedBy: { kind: 'person' }`. There is no Ticket id anywhere: the approval
+ * names the job that asked (and, under a multi-hop delegation, the child job in `sourceJobId`), and an `already_decided`
+ * answer is treated as an idempotent success and dismissed at once.
  */
 import { useState } from 'react'
-import type { PendingProcessRequest, ProcessQuestionItem, ProcessRequestKind } from '../core/model.ts'
+import type { WorkbenchApprovalItem } from '../app/workbench-client.ts'
+import type { ProcessQuestionItem, ProcessRequestKind } from '../core/model.ts'
 import { Button, Tag, type TagTone } from './controls.tsx'
 import { usePanel } from './provider.tsx'
 import { errorText } from './text.ts'
-import { ExternalLink } from './widgets.tsx'
+import { ExternalLink, When } from './widgets.tsx'
 
 /** Tone of each kind's tag: a question is a person's warning, a permission the riskiest, a plan informational. */
 const KIND_TONE: Record<ProcessRequestKind, TagTone> = { question: 'warning', permission: 'danger', plan: 'info' }
+/** How much of a tool payload is shown before it is truncated; the rest stays in the Workbench. */
+const TOOL_DETAIL_LIMIT = 800
 
-/** One request to render, with the Ticket and job facts a cross-Ticket list (the group chat) needs. */
-export interface PendingRequestEntry {
-  ticketId: string
-  request: PendingProcessRequest
-  /** The Ticket's delegation job, used for the Workbench link when the request names no `sourceJobId`. */
-  jobId?: string
-  /** The Workbench link the server already projected for the job that asked; preferred over a locally built one. */
-  workbenchUrl?: string
-  /** Shown above the request in a cross-Ticket list. */
+export interface PendingRequestCardProps {
+  approval: WorkbenchApprovalItem
+  /** Gateway base for the dual-entry Workbench link. Only an http(s) value produces a link. */
+  workbenchBase?: string
+  /** Shown above the request in a cross-Ticket list (group chat). */
   title?: string
   delegatorName?: string
-}
-
-export interface PendingRequestCardProps extends PendingRequestEntry {
-  /** Gateway base for the dual-entry Workbench link. Only an `http(s)` value produces a link. */
-  workbenchBase?: string
-  /** Reload the surrounding view and dismiss the card once the answer was accepted or already decided. */
   onResolved?: () => void
 }
 
 export interface PendingRequestListProps {
-  entries: readonly PendingRequestEntry[]
+  approvals: readonly WorkbenchApprovalItem[]
   workbenchBase?: string
+  title?: string
+  delegatorName?: string
   onResolved?: () => void
   className?: string
 }
 
-/** A link the page may render: an `http(s)` URL and nothing else, whatever the caller supplied. */
-function httpLink(href: string | undefined): string | undefined {
-  if (!href?.trim()) return undefined
-  try {
-    const url = new URL(href)
-    return url.protocol === 'http:' || url.protocol === 'https:' ? href : undefined
-  } catch { return undefined }
-}
-
 /**
- * `<gateway>/workbench?job=<encoded job>` for the job that asked, or nothing. Only `http(s)` escapes the page: the same
+ * `<gateway>/workbench?job=<encoded job>` for the job that asked, or nothing. Only `http(s)` escapes the page, the same
  * rule the server's `a2aWorkbenchLink` applies, so a `javascript:` base can never become an anchor. The URL is rebuilt from
  * the parsed origin and path, never by interpolating the raw `base`, so a quote or a query in the configured base cannot
  * reach the attribute.
@@ -65,17 +53,23 @@ function workbenchLink(base: string | undefined, jobId: string | undefined): str
   return `${url.origin}${url.pathname.replace(/\/+$/, '')}/workbench?job=${encodeURIComponent(jobId)}`
 }
 
-/** The questions to render: the gateway's structured list, or one free-text question derived from the prompt. */
-function questionsOf(request: PendingProcessRequest, fallback: string): ProcessQuestionItem[] {
-  if (request.questions?.length) return request.questions
-  if (request.kind !== 'question') return []
-  return [{ id: 'answer', question: request.prompt ?? request.summary ?? fallback }]
+/** Bounded text: a tool payload is untrusted, and it is rendered as text (never HTML), so it can never reach the DOM. */
+function clip(value: string, max = TOOL_DETAIL_LIMIT): string {
+  const chars = Array.from(value)
+  return chars.length > max ? `${chars.slice(0, max - 1).join('')}…` : value
+}
+
+/** The questions to render: the Workbench's structured list, or one free-text question derived from the prompt. */
+function questionsOf(approval: WorkbenchApprovalItem, fallback: string): ProcessQuestionItem[] {
+  if (approval.questions?.length) return approval.questions
+  if (approval.kind !== 'question') return []
+  return [{ id: 'answer', question: approval.question ?? fallback }]
 }
 
 /**
  * The answer map a question submission sends: a multi-select joins its labels with any custom text, while a single-select
- * sends exactly one of the two — the card clears the picked option as soon as custom text is typed (and the text as soon as
- * an option is picked), so the visible state and the submitted answer can never say different things.
+ * sends exactly one of the two — the card clears the picked option as soon as custom text is typed (and the text as soon
+ * as an option is picked), so the visible state and the submitted answer can never say different things.
  */
 function answersOf(questions: readonly ProcessQuestionItem[], picks: Record<string, string[]>,
   customs: Record<string, string>): Record<string, string> {
@@ -90,10 +84,12 @@ function answersOf(questions: readonly ProcessQuestionItem[], picks: Record<stri
 }
 
 /**
- * One pending request. Submitting an answer calls the `:3082` relay, shows a bilingual confirmation (an `already_decided`
- * result gets its own "already settled in the Workbench" notice), and hides the card immediately while the view reloads.
+ * One pending request. A permission (or plan) leads with the tool the remote job wants to use, so the person judges the
+ * actual call rather than a summary of it. Submitting an answer calls the `:3082` relay, shows a bilingual confirmation
+ * (an `already_decided` result gets its own "already settled in the Workbench" notice), and hides the card immediately
+ * while the view reloads.
  */
-export function PendingRequestCard({ ticketId, request, jobId, workbenchUrl, title, delegatorName, workbenchBase, onResolved }: PendingRequestCardProps) {
+export function PendingRequestCard({ approval, workbenchBase, title, delegatorName, onResolved }: PendingRequestCardProps) {
   const { t, call, notify } = usePanel()
   const [busy, setBusy] = useState(false)
   const [dismissed, setDismissed] = useState(false)
@@ -102,10 +98,14 @@ export function PendingRequestCard({ ticketId, request, jobId, workbenchUrl, tit
   const [note, setNote] = useState('')
   if (dismissed) return null
 
-  const questions = questionsOf(request, t('pendingRequestQuestionFallback'))
+  const questions = questionsOf(approval, t('pendingRequestQuestionFallback'))
   const answers = answersOf(questions, picks, customs)
-  // The server's link already names the job that asked; the local one is only the fallback when it projected none.
-  const workbench = httpLink(workbenchUrl) ?? workbenchLink(workbenchBase, request.sourceJobId ?? jobId)
+  // The Workbench stays one click away for the job that actually asked; the answer itself still goes through this card.
+  const workbench = workbenchLink(workbenchBase, approval.sourceJobId ?? approval.jobId)
+  const blocked = approval.canAnswer === false
+  // A permission or plan is about a concrete call: show the tool and its input before the prompt, truncated but legible.
+  const tool = approval.kind === 'permission' || approval.kind === 'plan' ? approval : undefined
+  const questionName = `${approval.sourceJobId ?? approval.jobId ?? ''}:${approval.requestId}`
   const toggle = (question: ProcessQuestionItem, value: string) => {
     // A single-select question sends one value: picking an option drops the typed text so the field shows what is sent.
     if (!question.multiSelect) setCustoms(previous => (previous[question.id] ? { ...previous, [question.id]: '' } : previous))
@@ -121,20 +121,21 @@ export function PendingRequestCard({ ticketId, request, jobId, workbenchUrl, tit
     if (!question.multiSelect && value.trim()) setPicks(previous => (previous[question.id]?.length ? { ...previous, [question.id]: [] } : previous))
   }
   const submit = async (outcome: 'accepted' | 'cancelled' | 'approved' | 'rejected') => {
-    if (busy) return
-    const answered = request.kind === 'question' && outcome === 'accepted'
+    if (busy || blocked) return
+    const answered = approval.kind === 'question' && outcome === 'accepted'
     // An accepted question always carries at least one answer; the route refuses one that does not.
     if (answered && !Object.keys(answers).length) return
     setBusy(true)
     try {
-      const result = await call('POST tickets/:id/requests/:requestId/answer', {
-        id: ticketId, requestId: request.requestId,
+      const result = await call('POST a2a/tasks/:sourceJobId/requests/:requestId/answer', {
+        sourceJobId: approval.sourceJobId ?? approval.jobId ?? '', requestId: approval.requestId,
         body: {
           outcome,
           ...answered ? { answers } : {},
           ...note.trim() ? { note: note.trim() } : {},
-          // The child job that actually asked, so the relay posts to its Workbench task rather than the parent's.
-          ...request.sourceJobId ? { sourceJobId: request.sourceJobId } : {},
+          // The attempt that raised the request: the Workbench refuses a stale page's answer with an `attempt_mismatch`.
+          expectedAttemptId: approval.attemptId,
+          kind: approval.kind,
         },
       })
       notify(result.alreadyDecided ? t('pendingRequestAlreadyDecided') : t('pendingRequestSubmitted'))
@@ -144,19 +145,31 @@ export function PendingRequestCard({ ticketId, request, jobId, workbenchUrl, tit
     finally { setBusy(false) }
   }
 
-  return <article className="dt-pr-card" data-kind={request.kind} role="group" aria-label={t(`pendingRequestKind.${request.kind}`)}>
+  return <article className="dt-pr-card" data-kind={approval.kind} role="group" aria-label={t(`pendingRequestKind.${approval.kind}`)}>
     <header className="dt-pr-head">
-      <Tag tone={KIND_TONE[request.kind]}>{t(`pendingRequestKind.${request.kind}`)}</Tag>
-      {request.sourceJobId && request.sourceJobId !== jobId
-        ? <Tag tone="outline" title={request.sourceJobId}>{t('pendingRequestSourceJob', { job: request.sourceJobId })}</Tag>
+      <Tag tone={KIND_TONE[approval.kind]}>{t(`pendingRequestKind.${approval.kind}`)}</Tag>
+      {approval.escalation
+        ? <Tag tone="danger" title={approval.escalation}>{t('pendingRequestEscalated', { to: approval.escalation })}</Tag>
+        : null}
+      {approval.sourceJobId && approval.sourceJobId !== approval.jobId
+        ? <Tag tone="outline" title={approval.sourceJobId}>{t('pendingRequestSourceJob', { job: approval.sourceJobId })}</Tag>
         : null}
       {title ? <span className="dt-pr-ticket" title={title}>{t('pendingRequestForTicket', { title })}</span> : null}
       {delegatorName ? <span className="dt-pr-by">{t('pendingRequestBy', { name: delegatorName })}</span> : null}
+      {approval.deadlineAt ? <span className="dt-pr-deadline">{t('a2aDeadline')} <When at={approval.deadlineAt} /></span> : null}
       {workbench ? <ExternalLink href={workbench}>{t('pendingRequestOpenWorkbench')}</ExternalLink> : null}
     </header>
-    {request.kind !== 'question' && (request.prompt ?? request.summary)
-      ? <p className="dt-pr-prompt">{request.prompt ?? request.summary}</p>
-      : null}
+    {tool && (tool.toolTitle || tool.toolDetail) ? <div className="dt-pr-tool" data-kind={tool.kind}>
+      {tool.toolTitle ? <>
+        <span className="dt-pr-tool-label">{t('a2aToolTitle')}</span>
+        <strong className="dt-pr-tool-title" title={tool.toolTitle}>{clip(tool.toolTitle, 200)}</strong>
+      </> : null}
+      {tool.toolDetail ? <>
+        <span className="dt-pr-tool-label">{t('a2aToolDetail')}</span>
+        <pre className="dt-pr-tool-detail" title={tool.toolDetail}>{clip(tool.toolDetail)}</pre>
+      </> : null}
+    </div> : null}
+    {approval.kind !== 'question' && approval.question ? <p className="dt-pr-prompt">{approval.question}</p> : null}
     {questions.map(question => <fieldset key={question.id} className="dt-pr-question">
       <legend>{question.header ?? question.question}</legend>
       {question.header ? <p className="dt-pr-question-text">{question.question}</p> : null}
@@ -164,43 +177,44 @@ export function PendingRequestCard({ ticketId, request, jobId, workbenchUrl, tit
         {question.options.map(option => {
           const checked = (picks[question.id] ?? []).includes(option.label)
           return <label key={option.label} className="dt-pr-option">
-            {/* Scoped by Ticket as well as request: two Tickets may carry the same request id, and both cards share one page. */}
-            <input type={question.multiSelect ? 'checkbox' : 'radio'} name={`${ticketId}:${request.requestId}:${question.id}`}
-              checked={checked} onChange={() => toggle(question, option.label)} />
+            {/* Scoped by request: two requests may reuse a question id, and both cards share one page. */}
+            <input type={question.multiSelect ? 'checkbox' : 'radio'} name={`${questionName}:${question.id}`}
+              checked={checked} disabled={blocked} onChange={() => toggle(question, option.label)} />
             <span>{option.label}</span>
             {option.description ? <span className="dt-hint">{option.description}</span> : null}
           </label>
         })}
       </div> : null}
-      <input className="dt-pr-input" aria-label={t('pendingRequestCustomAnswer')}
+      <input className="dt-pr-input" aria-label={t('pendingRequestCustomAnswer')} disabled={blocked}
         placeholder={t('pendingRequestCustomPlaceholder')} maxLength={4000} value={customs[question.id] ?? ''}
         onChange={event => typeCustom(question, event.target.value)} />
     </fieldset>)}
-    {request.kind !== 'question' ? <input className="dt-pr-input" aria-label={t('pendingRequestNote')}
-      placeholder={t('pendingRequestNote')} maxLength={4000} value={note}
+    {approval.kind !== 'question' ? <input className="dt-pr-input" aria-label={t('pendingRequestNote')}
+      placeholder={t('pendingRequestNote')} maxLength={4000} value={note} disabled={blocked}
       onChange={event => setNote(event.target.value)} /> : null}
+    {blocked ? <p className="dt-hint">{t('pendingRequestCannotAnswer')}</p> : null}
     <footer className="dt-pr-actions">
-      {request.kind === 'question' ? <>
-        <Button variant="primary" size="sm" disabled={busy || !Object.keys(answers).length}
+      {approval.kind === 'question' ? <>
+        <Button variant="primary" size="sm" disabled={busy || blocked || !Object.keys(answers).length}
           onClick={() => { void submit('accepted') }}>{t('pendingRequestSubmit')}</Button>
-        <Button variant="outline" size="sm" disabled={busy}
+        <Button variant="outline" size="sm" disabled={busy || blocked}
           onClick={() => { void submit('cancelled') }}>{t('pendingRequestCancel')}</Button>
       </> : <>
-        <Button variant="primary" size="sm" disabled={busy}
+        <Button variant="primary" size="sm" disabled={busy || blocked}
           onClick={() => { void submit('approved') }}>{t('pendingRequestApprove')}</Button>
-        <Button variant="outline" size="sm" disabled={busy}
+        <Button variant="outline" size="sm" disabled={busy || blocked}
           onClick={() => { void submit('rejected') }}>{t('pendingRequestReject')}</Button>
       </>}
     </footer>
   </article>
 }
 
-/** Every open request of one Ticket, or of a whole group chat, docked inline above its composer. */
-export function PendingRequestList({ entries, workbenchBase, onResolved, className }: PendingRequestListProps) {
+/** Every open approval of one group chat (or of one job), docked inline above its composer. */
+export function PendingRequestList({ approvals, workbenchBase, title, delegatorName, onResolved, className }: PendingRequestListProps) {
   const { t } = usePanel()
-  if (!entries.length) return null
+  if (!approvals.length) return null
   return <div className={className ? `dt-pr-list ${className}` : 'dt-pr-list'} role="region" aria-label={t('pendingRequestRegion')}>
-    {entries.map(entry => <PendingRequestCard key={`${entry.ticketId}:${entry.request.requestId}`} {...entry}
-      workbenchBase={workbenchBase} onResolved={onResolved} />)}
+    {approvals.map(approval => <PendingRequestCard key={`${approval.sourceJobId ?? approval.jobId ?? ''}:${approval.requestId}`}
+      approval={approval} workbenchBase={workbenchBase} title={title} delegatorName={delegatorName} onResolved={onResolved} />)}
   </div>
 }

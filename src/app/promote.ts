@@ -58,6 +58,8 @@ export interface PromoteHost {
   /** The main Session: it cannot itself be promoted, since Bob is not a business superagent. */
   readonly masterId: string
   ensureSuperagentSession(superagent: Superagent): Promise<void>
+  /** Bind a resident Session in 1ACP's Workbench `session_bindings` table so `:36814` can route to it. */
+  bindSession?(sessionId: string): Promise<void>
   /**
    * Cancels a turn still running in a Session this plugin no longer owns, then releases whatever it registered there: the
    * prompt section, the tools and the `superagentOnly` guard. Called when a promotion moves a superagent to a different
@@ -282,5 +284,8 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
   const updated = commitPromotion(host, request, target, childId, directory)
   if (previousSessionId && previousSessionId !== childId) releasePromotedSession(host, previousSessionId)
   await host.ensureSuperagentSession(updated)
+  if (host.bindSession) {
+    try { await host.bindSession(childId) } catch { /* The Session exists; a bind failure is retried by the next ensure. */ }
+  }
   return { id: updated.id, sessionId: childId, sourceSessionId, mode, ...(updated.directory ? { directory: updated.directory } : {}) }
 }

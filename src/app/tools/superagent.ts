@@ -1,7 +1,6 @@
 /** Team tools: the lead proposes, dispatches and closes a division; a specialist reports, talks and delegates. */
 import { z } from 'zod'
 import { ALICE_ID, ALL_HANDS_ID, UserError, superagentActive, type EngineForLead, type EngineForSpecialist, type Superagent } from '../../core/index.ts'
-import { isGatewayTargetId } from '../../executor/a2a.ts'
 import type { Store } from '../store.ts'
 import { tool, type Tool } from './tool.ts'
 
@@ -167,8 +166,12 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
 }
 
 /**
- * A specialist superagent's tools for its team: report its task, talk to the team or its other superagent, delegate concrete
- * implementation to a worker under the team mandate, and read the team's state.
+ * A specialist superagent's org and group tools: report its task, talk to the team or its other superagent, manage the group
+ * it owns, and read the team's state.
+ *
+ * Delegating work is not one of them. A specialist dispatches, continues, cancels and reviews work with 1ACP's own coordinator
+ * tools (`task_dispatch`, `task_continue`, `task_cancel`, `task_review`, `approval_list`, `approval_answer`, …), which
+ * `oneagents-acp` registers on the very same Session, so this file builds no proxy for them.
  */
 export function superagentTools(host: SuperagentToolsHost): Tool[] {
   const { engine, store, superagent } = host
@@ -190,55 +193,6 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
       execute: async args => {
         const message = engine.sendTeamMessage(args.team_id, superagent.id, args.text, 'discussion', { ...args.at ? { mentions: args.at } : {} })
         return { team_id: args.team_id, message_id: message.id, woke: message.mentions ?? [] }
-      },
-    }),
-    tool({
-      name: 'superagent_delegate',
-      description: 'Delegate implementation or research to a temporary worker. Pass task_id to attach the Ticket to that working team task. Omit task_id to delegate directly in an open group, with no task proposed or dispatched first.',
-      schema: z.object({
-        team_id: MemberSchema,
-        task_id: MemberSchema.optional().describe('Working team task to attach this Ticket to. Omit it to delegate directly as yourself, with no task proposed first.'),
-        text: z.string().trim().min(1).max(4000),
-        name: z.string().trim().min(1).max(160).describe('A short English worktree name for the worker.'),
-        outputs: z.array(z.string().trim().min(1).max(500)).max(32).optional(),
-        target_id: MemberSchema.optional().describe('Optional ACP/A2A target worker identifier.'),
-        role_id: MemberSchema.optional().describe('Optional ACP/A2A role identifier.'),
-        checks: z.array(z.string().trim().min(1).max(500)).max(32).optional().describe('Optional acceptance checks for the delegated ticket.'),
-        peer_job_id: MemberSchema.optional().describe('Optional peer job the gateway checks for a different model family.'),
-        replaces_job_id: MemberSchema.optional().describe('Optional job this delegation replaces.'),
-        case_id: MemberSchema.optional().describe('Optional case id forwarded to the gateway.'),
-        cwd: z.string().trim().min(1).max(1000).regex(/^\//, 'cwd must be an absolute path').optional()
-          .describe('Absolute working directory override for an A2A delegation. It does not by itself route the Ticket to A2A. Omit it to inherit the project directory you are responsible for.'),
-        sandbox_mode: z.literal('read-only').optional()
-          .describe('Stage 1 sandbox for the delegation. Only "read-only" is accepted: the worker may inspect and report, but not write.'),
-        atomic_task_id: MemberSchema.optional()
-          .describe('Stage 1 atomic task template id, referencing .1agents/tasks/<atomic_task_id>/task.json. This is NOT task_id, the team task this Ticket attaches to.'),
-        skill_pack: z.union([SkillSchema, z.array(SkillSchema).min(1).max(16)]).optional()
-          .describe('Stage 1 skill pack, or up to 16 of them, the worker registers for this delegation.'),
-      }).strict(),
-      execute: async args => {
-        // A prefixed acpRoleId names a gateway target, not an ACP role. An explicit target_id always wins; the executor's
-        // `delegationOf` applies the same rule when it resolves the saved mandate for the launch.
-        const acpRoleId = superagent.acpRoleId?.trim()
-        const targetId = args.target_id ?? (acpRoleId && isGatewayTargetId(acpRoleId) ? acpRoleId : undefined)
-        const a2a = args.target_id || args.role_id || args.checks?.length || args.peer_job_id || args.replaces_job_id || args.case_id || acpRoleId
-          || args.sandbox_mode || args.atomic_task_id || args.skill_pack
-          ? {
-              ...targetId ? { targetId } : {},
-              ...args.role_id ? { roleId: args.role_id } : {},
-              ...args.checks?.length ? { checks: args.checks } : {},
-              ...args.peer_job_id ? { peerJobId: args.peer_job_id } : {},
-              ...args.replaces_job_id ? { replacesJobId: args.replaces_job_id } : {},
-              ...args.case_id ? { caseId: args.case_id } : {},
-              ...args.cwd ? { cwd: args.cwd } : {},
-              ...args.sandbox_mode ? { sandboxMode: args.sandbox_mode } : {},
-              ...args.atomic_task_id ? { atomicTaskId: args.atomic_task_id } : {},
-              // Clone a list so a later mutation of the tool arguments cannot reach the saved mandate.
-              ...args.skill_pack ? { skillPack: Array.isArray(args.skill_pack) ? [...args.skill_pack] : args.skill_pack } : {},
-            }
-          : undefined
-        const result = engine.delegateTeamWork(args.team_id, args.task_id, args.text, args.name, args.outputs, a2a, superagent.id)
-        return { ticket_id: result.ticketId, outputs: result.outputs, ...a2a ? { a2a } : {} }
       },
     }),
     tool({

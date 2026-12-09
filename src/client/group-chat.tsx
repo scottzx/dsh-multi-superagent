@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent }
 import type { MemberStatusRow, SuperagentRow, TeamDetailView, TeamListView } from '../app/views/teams.ts'
 import { ALL_HANDS_ID } from '../core/model.ts'
 import { SessionNavigationError } from '../navigation.ts'
+import { useA2ALive } from './a2a-live.ts'
 import { usePoll } from './api.ts'
 import { ProfileForm } from './chat.tsx'
 import { Button, Dot, Icon, Tag } from './controls.tsx'
@@ -431,6 +432,10 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
   const activeId = teamId ?? fallbackId
   const detail = usePoll<TeamDetailView | undefined>(() => activeId ? call('GET teams/:id', { id: activeId }) : Promise.resolve(undefined),
     [activeId], 2500)
+  // Live A2A facts come straight from 1ACP's Workbench for the bots of the open group. The hook stays unconditional so the
+  // "no team" and "still loading" returns below never skip a hook; it reads nothing until a team's members are known.
+  const liveBots = detail.data?.team.members.filter(member => member.role !== 'human') ?? []
+  const live = useA2ALive({ originSessionIds: liveBots.map(bot => bot.sessionId || `superagent-${bot.id}`), enabled: true })
 
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [inspectorOpen, setInspectorOpen] = useState(() => typeof window === 'undefined' ? false : window.innerWidth >= 1200)
@@ -604,13 +609,13 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
           <Icon name="arrow-down" size={13} /><span>{t('groupScrollBottom')}</span>
         </button>}
 
-        {/* Docked above the composer: the group's open process requests, answerable without leaving the conversation. */}
-        {data.pendingRequests?.length > 0 && <PendingRequestList className="dt-gc-requests"
-          entries={data.pendingRequests!.map(row => ({ ticketId: row.ticketId, request: row.request, jobId: row.jobId,
-            ...row.workbenchUrl ? { workbenchUrl: row.workbenchUrl } : {},
-            title: row.ticketTitle, delegatorName: row.delegatorName }))}
+        {/* Docked above the composer: the group's live A2A approvals, answerable without leaving the conversation. */}
+        <PendingRequestList className="dt-gc-requests" approvals={live.approvals}
           workbenchBase={state?.a2aWorkbenchUrl}
-          onResolved={() => { detail.reload(); directory.reload() }} />}
+          onResolved={() => { live.reload(); detail.reload(); directory.reload() }} />
+        {live.unavailable && !live.approvals.length ? <p className="dt-gc-requests-note" role="status">
+          {t('a2aUnavailable', { reason: live.unavailable })}
+        </p> : null}
 
         <GroupComposer team={team} statuses={statuses} replying={replying}
           pendingMention={pendingMention} onConsumeMention={consumeMention}
@@ -629,7 +634,7 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
         <style>{sidebarStyles}</style>
         <ConversationRightSidebar mode={{ kind: 'group', teamId: team.id, teamName: title, ownerId: team.leadId, ownerName,
           members: team.members, statuses, tasks: sidebarTasks, outcomes: sidebarOutcomes, closed: !!team.closed, paused: !!team.paused }}
-          gatewayUrl={state?.a2aWorkbenchUrl}
+          gatewayUrl={state?.a2aWorkbenchUrl} a2aTasks={live.tasks} onA2AReload={live.reload}
           open={inspectorOpen} onToggle={setInspectorOpen} onClose={() => setInspectorOpen(false)} onOpenManage={onOpenManage}
           onOpenTicket={id => navigate({ page: 'execution', id })}
           onOpenDirect={member => { void openSession(member.sessionId || `superagent-${member.id}`).catch(error => notify(errorText(error))) }} />
