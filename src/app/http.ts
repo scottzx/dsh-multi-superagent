@@ -3,6 +3,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
+import { isAbsolute } from 'node:path'
 import { Readable } from 'node:stream'
 import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
@@ -17,8 +18,8 @@ import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, b
 import { policyVersion } from '../policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
-import { HUMAN_ID, UserError, sessionIdOfSuperagent, superagentActive, type EngineForPeople, type EngineForTeamPanel,
-  type Superagent, type Ticket } from '../core/index.ts'
+import { HUMAN_ID, UserError, sessionIdOfSuperagent, superagentActive, type ChiefAssistant, type EngineForPeople,
+  type EngineForTeamPanel, type Superagent, type Ticket } from '../core/index.ts'
 import { KV } from '../kv.ts'
 import { clashesWithCompanion } from './companion.ts'
 import type { Deployment, Machine } from '../deployment.ts'
@@ -66,6 +67,8 @@ export interface HttpHost {
   readonly lifetime: AbortSignal
   readonly machine: Machine
   readonly masterId: string
+  /** Chief is the level-0 orchestrator identity, not a member of the superagent roster. */
+  readonly chief: ChiefAssistant
   /** Resolves once startup finishes or setup determines what is still missing. */
   readonly ready: Promise<void>
   /** Resolved deployment; throws if read while waiting for setup (`!configured()`). */
@@ -167,7 +170,7 @@ export function stateView(runtime: HttpHost) {
   const workbench = workbenchOrigin()
   return { setup: setupView(runtime), load: { ...executorLoad(runtime.store, runtime.executor.activeCount()),
     maxWorkers: settings.executor.maxWorkers },
-    masterId: runtime.masterId, paused: settings.paused, health: runtime.health, a2aWorkbenchUrl: workbench,
+    masterId: runtime.masterId, chief: runtime.chief, paused: settings.paused, health: runtime.health, a2aWorkbenchUrl: workbench,
     superagents: superagentList(runtime.store, workbench).superagents }
 }
 const views = (runtime: HttpHost): ViewHost => ({ store: runtime.store, sources: runtime.sources, links: runtime.links(),
@@ -209,6 +212,13 @@ const DecisionsQuery = z.object({ kind: z.string().default(''), window: z.litera
 const ReviewsQuery = z.object({ verdict: z.enum(['all', 'accepted', 'changes_requested', 'stopped']).catch('all'),
   window: z.literal('24h').optional().catch(undefined), offset, limit: limit(30, 200) })
 const count = z.coerce.number().int().nonnegative()
+const SuperagentLayerSchema = z.enum(['pm', 'specialist'])
+const SuperagentLevelSchema = z.number().int().positive()
+const SessionCapabilitiesSchema = z.object({
+  pm: z.boolean(),
+  resident: z.boolean(),
+  homeCwd: z.string().trim().min(1).max(1000).refine(isAbsolute, 'homeCwd must be an absolute path'),
+}).strict()
 const PromptsQuery = z.object({ revision: count.optional(), offset: count.default(0) })
 const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-9-]*$/)])
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
@@ -617,12 +627,16 @@ function routes(runtime: HttpHost): Routes {
     },
     'POST superagents': async ({ body }) => {
       const args = z.object({ id: z.string().trim().min(1).max(200), name: z.string().trim().min(1).max(160),
+        layer: SuperagentLayerSchema.optional(), level: SuperagentLevelSchema.optional(),
+        sessionCapabilities: SessionCapabilitiesSchema.optional(),
         capabilities: z.array(z.string().trim().min(1).max(200)).max(16).optional(), persona: z.string().trim().min(1).max(4000).optional(),
         directory: z.string().trim().min(1).max(1000).optional(), repository: z.string().trim().max(200).optional(),
         feishuCli: z.string().trim().max(1000).optional(),
         acpRoleId: z.string().trim().min(1).max(200).optional(), companionRoleId: z.string().trim().min(1).max(200).optional() }).parse(await body())
       if (clashesWithCompanion(args.id)) throw new UserError('companionIdReserved', { id: args.id })
       const superagent = runtime.engine.addSuperagent({ id: args.id, name: args.name, role: 'specialist', createdAt: '',
+        ...args.layer !== undefined ? { layer: args.layer } : {}, ...args.level !== undefined ? { level: args.level } : {},
+        ...args.sessionCapabilities ? { sessionCapabilities: args.sessionCapabilities } : {},
         ...args.capabilities ? { capabilities: args.capabilities } : {}, ...args.persona ? { persona: args.persona } : {},
         ...args.directory ? { directory: args.directory } : {}, ...args.repository ? { repository: args.repository } : {},
         ...args.feishuCli ? { feishuCli: args.feishuCli } : {},
@@ -638,6 +652,9 @@ function routes(runtime: HttpHost): Routes {
         targetSuperagentId: z.string().trim().min(1).max(200).optional(),
         id: z.string().trim().min(1).max(200).optional(),
         name: z.string().trim().min(1).max(160).optional(),
+        layer: SuperagentLayerSchema.optional(),
+        level: SuperagentLevelSchema.optional(),
+        sessionCapabilities: SessionCapabilitiesSchema.optional(),
         capabilities: z.array(z.string().trim().min(1).max(200)).max(16).optional(),
         persona: z.string().trim().min(1).max(4000).optional(),
         directory: z.string().trim().min(1).max(1000).optional(),
@@ -656,6 +673,8 @@ function routes(runtime: HttpHost): Routes {
         return await runtime.promote({ sourceSessionId: args.sourceSessionId, ...args.mode ? { mode: args.mode } : {},
           ...args.targetSuperagentId ? { targetSuperagentId: args.targetSuperagentId } : {},
           ...args.targetSuperagentId ? {} : { newSuperagent: { id: args.id ?? '', name: args.name ?? '',
+            ...args.layer !== undefined ? { layer: args.layer } : {}, ...args.level !== undefined ? { level: args.level } : {},
+            ...args.sessionCapabilities ? { sessionCapabilities: args.sessionCapabilities } : {},
             ...args.capabilities ? { capabilities: args.capabilities } : {}, ...args.persona ? { persona: args.persona } : {},
             ...args.repository ? { repository: args.repository } : {}, ...args.feishuCli ? { feishuCli: args.feishuCli } : {},
             ...args.acpRoleId ? { acpRoleId: args.acpRoleId } : {}, ...args.companionRoleId ? { companionRoleId: args.companionRoleId } : {} } },
@@ -668,6 +687,8 @@ function routes(runtime: HttpHost): Routes {
     },
     'POST superagents/:id': async ({ params, body }) => {
       const args = z.object({ name: z.string().trim().min(1).max(160).optional(),
+        layer: SuperagentLayerSchema.optional(), level: SuperagentLevelSchema.optional(),
+        sessionCapabilities: SessionCapabilitiesSchema.nullable().optional(),
         capabilities: z.array(z.string().trim().min(1).max(200)).max(16).nullable().optional(),
         persona: z.string().trim().min(1).max(4000).nullable().optional(), directory: z.string().trim().min(1).max(1000).nullable().optional(),
         repository: z.string().trim().max(200).nullable().optional(), feishuCli: z.string().trim().max(1000).nullable().optional(),
@@ -678,6 +699,8 @@ function routes(runtime: HttpHost): Routes {
       // The Session this superagent addressed before the change, when it already had one.
       const previousSessionId = previous && previous.role !== 'human' ? sessionIdOfSuperagent(previous) : undefined
       const superagent = runtime.engine.updateSuperagent(params.id, { ...args.name !== undefined ? { name: args.name } : {},
+        ...args.layer !== undefined ? { layer: args.layer } : {}, ...args.level !== undefined ? { level: args.level } : {},
+        ...args.sessionCapabilities !== undefined ? { sessionCapabilities: args.sessionCapabilities } : {},
         ...args.capabilities !== undefined ? { capabilities: args.capabilities } : {},
         ...args.persona !== undefined ? { persona: args.persona } : {},
         ...args.directory !== undefined ? { directory: args.directory ?? null } : {},

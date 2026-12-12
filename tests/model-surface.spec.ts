@@ -44,11 +44,13 @@ interface Skill { name: string; description: string; content: string }
  * add about 1.9k characters of tool schema to the main Session's surface.
  * It rose again for the all-hands group: one line in the lead's prompt names the group the lead dispatches in, and two tool
  * descriptions name it too. The surface was already about 80 characters over the old limit before that change.
+ * Stage 1 role fields add about 728 characters of create/update/spawn schema; the measured orchestrator surface is 63,928,
+ * so 64,500 keeps the same roughly 1% headroom instead of hiding the intentional increase.
  * The worker budget became the resident specialist's when the local executor was deleted: a specialist kept the orchestration,
  * delegation and coach tools that the lead and its temporary workers used to split, and has no execution tools of its own.
  * Its prompt and tool schema measure 37,151 characters (24,443 + 12,708), so 39,000 leaves the same ~5% headroom.
  */
-const BUDGET: Record<Role, number> = { orchestrator: 63_200, superagent: 39_000 }
+const BUDGET: Record<Role, number> = { orchestrator: 64_500, superagent: 39_000 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts'
 const EXECUTOR = 'src/executor/a2a.ts', ERRORS = 'src/core/errors.ts'

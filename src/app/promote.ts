@@ -5,8 +5,8 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
-import { checkedSessionId, sessionIdOfSuperagent, superagentActive, UserError, type EngineForTeamPanel, type Superagent }
-  from '../core/index.ts'
+import { checkedSessionId, sessionIdOfSuperagent, superagentActive, superagentSessionCapabilities, UserError,
+  type EngineForTeamPanel, type SessionCapabilities, type Superagent, type SuperagentLayer } from '../core/index.ts'
 import type { Store } from './store.ts'
 
 /** How a promoted Session becomes the superagent's: a new fork of it, or the Session itself. */
@@ -19,6 +19,9 @@ export class PromoteError extends Error {
 export interface PromoteNewSuperagent {
   id: string
   name: string
+  layer?: SuperagentLayer
+  level?: number
+  sessionCapabilities?: SessionCapabilities
   capabilities?: string[]
   persona?: string
   repository?: string
@@ -58,8 +61,8 @@ export interface PromoteHost {
   /** The main Session: it cannot itself be promoted, since Bob is not a business superagent. */
   readonly masterId: string
   ensureSuperagentSession(superagent: Superagent): Promise<void>
-  /** Bind a resident Session in 1ACP's Workbench `session_bindings` table so `:36814` can route to it. */
-  bindSession?(sessionId: string): Promise<void>
+  /** Bind a resident Session in 1ACP's Workbench and declare its frozen Session capabilities. */
+  bindSession?(sessionId: string, capabilities: SessionCapabilities): Promise<void>
   /**
    * Cancels a turn still running in a Session this plugin no longer owns, then releases whatever it registered there: the
    * prompt section, the tools and the `superagentOnly` guard. Called when a promotion moves a superagent to a different
@@ -157,6 +160,9 @@ export function commitPromotion(host: Pick<PromoteHost, 'engine'>, request: Prom
   }
   const created = target as PromoteNewSuperagent
   return host.engine.addSuperagent({ id: created.id, name: created.name, role: 'specialist', createdAt: '', sessionId,
+    ...(created.layer !== undefined ? { layer: created.layer } : {}),
+    ...(created.level !== undefined ? { level: created.level } : {}),
+    ...(created.sessionCapabilities !== undefined ? { sessionCapabilities: created.sessionCapabilities } : {}),
     ...(directory ? { directory } : {}),
     ...created.capabilities?.length ? { capabilities: created.capabilities } : {},
     ...created.persona ? { persona: created.persona } : {},
@@ -218,6 +224,19 @@ function forkFailure(host: Pick<PromoteHost, 'context' | 'releaseSession'>, erro
   throw new PromoteError(500, message)
 }
 
+/** Prove a promotion's frozen capability stamp agrees with its layer and effective project before a fork is created. */
+function assertPromotionCapabilities(target: Superagent | PromoteNewSuperagent, existing: Superagent | undefined,
+  directory: string | undefined): void {
+  const layer = target.layer ?? existing?.layer ?? 'pm'
+  const capabilities = target.sessionCapabilities ?? existing?.sessionCapabilities
+  if (!capabilities) return
+  if (typeof capabilities.homeCwd !== 'string' || !isAbsolute(capabilities.homeCwd)
+    || capabilities.pm !== (layer === 'pm')
+    || (directory !== undefined && directory.trim() !== capabilities.homeCwd.trim())) {
+    throw new PromoteError(400, 'Session capabilities must match the role layer and the promoted project directory')
+  }
+}
+
 /**
  * Promote `request.sourceSessionId` into a business superagent.
  *
@@ -262,6 +281,9 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
     }
   }
   const inherited = liveDirectory(host, sourceSessionId)
+  const intendedDirectory = effectiveDirectory(request.directory, existing, inherited)
+  // Validate frozen capabilities before creating anything. A mismatch would otherwise fail only after the fork exists.
+  assertPromotionCapabilities(target, existing, intendedDirectory)
 
   // 2. Fork now that the target is known to be legal: a refused target never leaves an orphan Session behind.
   let childId = sourceSessionId
@@ -277,17 +299,30 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
   }
 
   // 3. The project directory the fork inherited from the Session it was cut from, when it is a real project.
-  const directory = effectiveDirectory(request.directory, existing, mode === 'fork' ? liveDirectory(host, childId) ?? inherited : inherited)
+  let directory = intendedDirectory
+  if (mode === 'fork') {
+    directory = effectiveDirectory(request.directory, existing, liveDirectory(host, childId) ?? inherited)
+    try { assertPromotionCapabilities(target, existing, directory) } catch (error) {
+      // The fork exists now, so a capability mismatch discovered from its actual workspace must not leave it orphaned.
+      releasePromotedSession(host, childId, false)
+      throw error
+    }
+  }
   // 4. Record the promotion, then 5. decorate the Session as a standard superagent: role directory, tools, guard, rename, bind.
   // A rebind moves the superagent off the Session it addressed before; that Session stops acting as this superagent.
   const previousSessionId = existing ? sessionIdOfSuperagent(existing) : undefined
-  const updated = commitPromotion(host, request, target, childId, directory)
+  let updated: Superagent
+  try { updated = commitPromotion(host, request, target, childId, directory) } catch (error) {
+    // Only a fork created a new Session. A failed bind commit must never cancel the person's original Session.
+    if (mode === 'fork') releasePromotedSession(host, childId, false)
+    throw error
+  }
   if (previousSessionId && previousSessionId !== childId) releasePromotedSession(host, previousSessionId)
   await host.ensureSuperagentSession(updated)
   // Bind after the promotion is already durable, and never wait for it: `ensure` above binds the same Session, so this is a
   // belt-and-braces call whose failure (or slow Workbench) must not hold the promotion open. The next `ensure` retries it.
   if (host.bindSession) {
-    void host.bindSession(childId).catch(() => { /* retried by the next ensure */ })
+    void host.bindSession(childId, superagentSessionCapabilities(updated, host.machine.stateDir)).catch(() => { /* retried by the next ensure */ })
   }
   return { id: updated.id, sessionId: childId, sourceSessionId, mode, ...(updated.directory ? { directory: updated.directory } : {}) }
 }

@@ -58,6 +58,8 @@ function harness() {
   const host = {
     context: ctx,
     workingDirectory,
+    stateDir: '/state',
+    chief: { layer: 'chief', level: 0, sessionCapabilities: { pm: true, resident: true, homeCwd: '/state' } },
     store: { tickets: { get: (id: string) => id === 't1' ? ticket : undefined, list: () => [ticket] },
       settings: () => ({ eval: { model: null }, executor: { model: null } }),
       team: { superagents: { get: (id: string) => id === 'pm' ? pm : undefined, list: () => [pm] },

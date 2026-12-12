@@ -6,7 +6,7 @@ import { Writable } from 'node:stream'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { registerHttp, type HttpHost } from '../src/app/http.ts'
 import { readWorkbenchCredentials, WorkbenchClient, WorkbenchHttpError, WorkbenchUnavailableError,
-  type WorkbenchClientOptions } from '../src/app/workbench-client.ts'
+  type WorkbenchClientOptions, type WorkbenchSessionCapabilityDeclareRequest } from '../src/app/workbench-client.ts'
 
 type Call = { url: string; init: RequestInit }
 type Handler = (req: unknown, res: unknown) => Promise<void>
@@ -29,6 +29,11 @@ const client = (stub: typeof fetch, options: Partial<WorkbenchClientOptions> = {
   baseUrl: 'http://gw.test:36814', fetch: stub, readConfig: false, env: {}, ...options })
 const headersOf = (call: Call): Record<string, string> => (call.init.headers ?? {}) as Record<string, string>
 const bodyOf = (call: Call): Record<string, unknown> => JSON.parse(String(call.init.body)) as Record<string, unknown>
+const capabilityInput: WorkbenchSessionCapabilityDeclareRequest = {
+  originSessionId: 'origin-1', host: '127.0.0.1', sessionId: 'sess-1',
+  capabilities: { pm: true, resident: true, homeCwd: '/workspace/project' },
+}
+const capabilityResult = { originSessionId: capabilityInput.originSessionId, capabilities: capabilityInput.capabilities }
 /** The value a call rejected with, so the exact error class and status can be asserted. */
 const rejection = (run: Promise<unknown>): Promise<unknown> => run.catch((error: unknown) => error)
 /** Fail with `message` when `promise` has not settled within a second, instead of timing out the whole test. */
@@ -368,13 +373,123 @@ describe('WorkbenchClient transport', () => {
     expect(workbench.bound('another-session')).toBe(false)
   })
 
+  it('reads the SuperAgent token from the environment or options and sends the exact declaration', async () => {
+    const fromEnv = transport(() => json(200, { jsonrpc: '2.0', id: 1, result: capabilityResult }))
+    const envClient = client(fromEnv.stub, { env: { ONEAGENTS_SUPERAGENT_TOKEN: ' env-token ' } })
+    expect(envClient.hasSuperAgentToken).toBe(true)
+    expect(await envClient.sessionCapabilityDeclare(capabilityInput)).toBeUndefined()
+    expect(fromEnv.calls[0]!.url).toBe('http://gw.test:36814/invoke')
+    expect(fromEnv.calls[0]!.init.method).toBe('POST')
+    expect(fromEnv.calls[0]!.init.redirect).toBe('error')
+    expect(headersOf(fromEnv.calls[0]!)).toEqual({ 'content-type': 'application/json',
+      'x-1agents-superagent-token': 'env-token' })
+    expect(bodyOf(fromEnv.calls[0]!)).toEqual({ method: 'session_capability_declare', params: capabilityInput })
+    // The token is never an enumerable client property, so serializing the client cannot disclose it.
+    expect(JSON.stringify(envClient)).not.toContain('env-token')
+
+    const fromOptions = transport(() => json(200, { result: capabilityResult }))
+    const optionClient = client(fromOptions.stub, { superAgentToken: ' option-token ',
+      env: { ONEAGENTS_SUPERAGENT_TOKEN: 'env-token' } })
+    expect(optionClient.hasSuperAgentToken).toBe(true)
+    await optionClient.sessionCapabilityDeclare(capabilityInput)
+    expect(headersOf(fromOptions.calls[0]!)['x-1agents-superagent-token']).toBe('option-token')
+    expect(JSON.stringify(optionClient)).not.toContain('option-token')
+  })
+
+  it('fails closed without a SuperAgent token and does not send a request', async () => {
+    const { stub, calls } = transport(() => json(200, { result: { ok: true } }))
+    const workbench = client(stub)
+    expect(workbench.hasSuperAgentToken).toBe(false)
+    const failure = await rejection(workbench.sessionCapabilityDeclare(capabilityInput))
+    expect(failure).toBeInstanceOf(WorkbenchHttpError)
+    expect(failure).toMatchObject({ status: 0, code: 'missing_super_agent_token' })
+    expect(calls).toHaveLength(0)
+  })
+
+  it('does not follow a redirect while carrying the SuperAgent token', async () => {
+    const { stub, calls } = transport(() => json(302, { error: 'redirect refused' }))
+    const workbench = client(stub, { superAgentToken: 'stamp-token' })
+    const failure = await rejection(workbench.sessionCapabilityDeclare(capabilityInput))
+    expect(failure).toBeInstanceOf(WorkbenchHttpError)
+    expect(failure).toMatchObject({ status: 302 })
+    expect(calls).toHaveLength(1)
+    expect(calls[0]!.init.redirect).toBe('error')
+  })
+
+  it('caches a successful declaration per Session and freezes different values locally', async () => {
+    const { stub, calls } = transport(() => json(200, { result: capabilityResult }))
+    const workbench = client(stub, { superAgentToken: 'stamp-token' })
+    await workbench.sessionCapabilityDeclare(capabilityInput)
+    await workbench.sessionCapabilityDeclare(structuredClone(capabilityInput))
+    expect(calls).toHaveLength(1)
+
+    const frozen = await rejection(workbench.sessionCapabilityDeclare({ ...capabilityInput,
+      capabilities: { ...capabilityInput.capabilities, pm: false } }))
+    expect(frozen).toBeInstanceOf(WorkbenchHttpError)
+    expect(frozen).toMatchObject({ status: 409, code: 'session_capabilities_frozen',
+      message: 'Session capabilities are frozen; a different declaration requires a new session binding' })
+    expect(calls).toHaveLength(1)
+
+    // The cache is per Session, and a fresh client declares again so the gateway can accept the replay idempotently.
+    await workbench.sessionCapabilityDeclare({ ...capabilityInput, sessionId: 'sess-2' })
+    expect(calls).toHaveLength(2)
+    await client(stub, { superAgentToken: 'stamp-token' }).sessionCapabilityDeclare(capabilityInput)
+    expect(calls).toHaveLength(3)
+  })
+
+  it('surfaces HTTP and JSON-RPC errors and retries every failed declaration', async () => {
+    const replies = [
+      () => json(503, { error: 'gateway restarting' }),
+      () => json(200, { jsonrpc: '2.0', id: 2, error: { code: -32600, message: 'invalid declaration' } }),
+      () => json(200, { jsonrpc: '2.0', id: 3, result: capabilityResult }),
+    ]
+    let index = 0
+    const { stub, calls } = transport(() => replies[index++]!())
+    const workbench = client(stub, { superAgentToken: 'stamp-token' })
+    const httpFailure = await rejection(workbench.sessionCapabilityDeclare(capabilityInput))
+    expect(httpFailure).toBeInstanceOf(WorkbenchHttpError)
+    expect(httpFailure).toMatchObject({ status: 503, message: 'gateway restarting' })
+    const rpcFailure = await rejection(workbench.sessionCapabilityDeclare(capabilityInput))
+    expect(rpcFailure).toBeInstanceOf(WorkbenchHttpError)
+    expect(rpcFailure).toMatchObject({ status: 200, message: 'invalid declaration' })
+    await workbench.sessionCapabilityDeclare(capabilityInput)
+    await workbench.sessionCapabilityDeclare(capabilityInput)
+    expect(calls).toHaveLength(3)
+  })
+
+  it('rejects a success response that does not echo the exact declaration and retries it', async () => {
+    const invalid = [
+      { result: { capabilities: capabilityInput.capabilities } },
+      { result: { originSessionId: 'another-origin', capabilities: capabilityInput.capabilities } },
+      { result: { originSessionId: capabilityInput.originSessionId } },
+      { result: { originSessionId: capabilityInput.originSessionId,
+        capabilities: { ...capabilityInput.capabilities, pm: false } } },
+      { result: { originSessionId: capabilityInput.originSessionId,
+        capabilities: { ...capabilityInput.capabilities, extra: true } } },
+    ]
+    const replies = [...invalid, { result: capabilityResult }]
+    let index = 0
+    const { stub, calls } = transport(() => json(200, replies[index++]!))
+    const workbench = client(stub, { superAgentToken: 'stamp-token' })
+    for (const _body of invalid) {
+      const failure = await rejection(workbench.sessionCapabilityDeclare(capabilityInput))
+      expect(failure).toBeInstanceOf(WorkbenchHttpError)
+      expect(failure).toMatchObject({ status: 200, code: 'invalid_session_capability_declaration_response' })
+    }
+    // Invalid echoes are never cached, so the next call retries and only the valid response is remembered.
+    await workbench.sessionCapabilityDeclare(capabilityInput)
+    await workbench.sessionCapabilityDeclare(capabilityInput)
+    expect(calls).toHaveLength(invalid.length + 1)
+  })
+
   it('surfaces a transport failure as WorkbenchUnavailableError so a route can degrade', async () => {
     const { stub } = transport(() => { throw new TypeError('fetch failed') })
-    const workbench = client(stub)
+    const workbench = client(stub, { superAgentToken: 'stamp-token' })
     for (const run of [
       () => workbench.listTasks({ originSessionId: 's1' }),
       () => workbench.listApprovals({ originSessionId: 's1' }),
       () => workbench.answerProcessRequest({ sourceJobId: 'job-1', requestId: 'req-1', outcome: 'cancelled' }),
+      () => workbench.sessionCapabilityDeclare(capabilityInput),
     ]) {
       const failure = await rejection(run())
       expect(failure).toBeInstanceOf(WorkbenchUnavailableError)
@@ -387,15 +502,22 @@ describe('WorkbenchClient transport', () => {
     const hanging = (async (_input: string | URL | Request, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
       init?.signal?.addEventListener('abort', () => reject(Object.assign(new Error('aborted'), { name: 'AbortError' })))
     })) as unknown as typeof fetch
-    const workbench = client(hanging, { timeoutMs: 25 })
+    const workbench = client(hanging, { timeoutMs: 25, superAgentToken: 'stamp-token' })
     const failure = await rejection(workbench.listTasks({ originSessionId: 's1' }))
     expect(failure).toBeInstanceOf(WorkbenchUnavailableError)
     expect((failure as WorkbenchUnavailableError).cause).toBeInstanceOf(Error)
+    const declarationTimeout = await rejection(workbench.sessionCapabilityDeclare(capabilityInput))
+    expect(declarationTimeout).toBeInstanceOf(WorkbenchUnavailableError)
     // A caller's own abort stays an abort: it is not the Workbench being unreachable.
     const controller = new AbortController()
     const caller = rejection(workbench.listTasks({}, { signal: controller.signal }))
     controller.abort()
     expect(await caller).not.toBeInstanceOf(WorkbenchUnavailableError)
+    const declarationAbort = new AbortController()
+    const callerDeclaration = rejection(workbench.sessionCapabilityDeclare(capabilityInput,
+      { signal: declarationAbort.signal }))
+    declarationAbort.abort()
+    expect(await callerDeclaration).not.toBeInstanceOf(WorkbenchUnavailableError)
   })
 
   it('keeps the per-call timeout armed while a REST body is still reading', async () => {
@@ -409,13 +531,14 @@ describe('WorkbenchClient transport', () => {
         init?.signal?.addEventListener('abort', () => controller.error(Object.assign(new Error('aborted'), { name: 'AbortError' })))
       },
     }), { status: 200, headers: { 'content-type': 'application/json' } })) as unknown as typeof fetch
-    const workbench = client(headersThenStall, { timeoutMs: 25 })
+    const workbench = client(headersThenStall, { timeoutMs: 25, superAgentToken: 'stamp-token' })
     for (const run of [
       () => workbench.listTasks({ originSessionId: 's1' }),
       () => workbench.getTask('job-1'),
       () => workbench.listApprovals({ originSessionId: 's1' }),
       () => workbench.answerProcessRequest({ sourceJobId: 'job-1', requestId: 'req-1', outcome: 'cancelled' }),
       () => workbench.sessionBind({ originSessionId: 's1', host: '127.0.0.1', sessionId: 'sess-stall' }),
+      () => workbench.sessionCapabilityDeclare({ ...capabilityInput, sessionId: 'sess-stall' }),
     ]) {
       const failure = await rejection(run())
       expect(failure).toBeInstanceOf(WorkbenchUnavailableError)

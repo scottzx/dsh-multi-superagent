@@ -1,6 +1,7 @@
 /** Team tools: the lead proposes, dispatches and closes a division; a specialist reports, talks and delegates. */
+import { isAbsolute } from 'node:path'
 import { z } from 'zod'
-import { ALICE_ID, ALL_HANDS_ID, UserError, superagentActive, type EngineForLead, type EngineForSpecialist, type Superagent } from '../../core/index.ts'
+import { ALICE_ID, ALL_HANDS_ID, UserError, superagentActive, superagentLayerOf, type EngineForLead, type EngineForSpecialist, type Superagent } from '../../core/index.ts'
 import type { Store } from '../store.ts'
 import { tool, type Tool } from './tool.ts'
 
@@ -29,13 +30,22 @@ const CapabilitySchema = z.string().trim().min(1).max(200)
 const TeamNameSchema = z.string().trim().min(1).max(160)
 /**
  * A superagent's project directory: an absolute path the lead binds to it, so it is responsible for that project. It is not the
- * specialist's Session working directory, which is always its own role directory under the state directory.
+ * project root's own `AGENTS.md` that the Session reads: the Session works in `<project-root>/.1agents/roles/<id>`, or
+ * `<stateDir>/.1agents/roles/<id>` when no project is bound.
  */
 const DirectorySchema = z.string().trim().min(1).max(1000).optional()
   .describe('The absolute path of the project this specialist is responsible for. It does not change where its Session works.')
 const RepoSchema = z.string().trim().regex(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?$/)
 const PersonaSchema = z.string().trim().min(1).max(4000)
 const SkillSchema = z.string().trim().min(1).max(80)
+const LayerSchema = z.enum(['pm', 'specialist'])
+const LevelSchema = z.number().int().positive()
+const NON_PM_GROUP_TOOLS = new Set(['superagent_team_report', 'superagent_team_message', 'superagent_team_read'])
+const SessionCapabilitiesSchema = z.object({
+  pm: z.boolean(),
+  resident: z.boolean(),
+  homeCwd: z.string().trim().min(1).max(4096).refine(isAbsolute, 'homeCwd must be an absolute path'),
+}).strict()
 /** The superagents a message wakes: a structured list, never a text search, so at most five of them. */
 const MentionSchema = z.array(MemberSchema).min(1).max(5).describe('The superagents who should answer.')
 const TaskSpecSchema = z.object({
@@ -66,15 +76,19 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
   return [
     tool({
       name: 'lead_team_create_superagent',
-      description: 'Hire a business superagent. It joins the all-hands group. Alice already exists; do not hire her again. Its directory names the project it is responsible for; its Session always works in its own directory under the state directory.',
+      description: 'Hire a business superagent. It joins the all-hands group. Alice already exists; do not hire her again. Its directory names the project it is responsible for; its Session works in `<project-root>/.1agents/roles/<id>`, or `<stateDir>/.1agents/roles/<id>` when no project is bound.',
       schema: z.object({ id: MemberSchema, name: z.string().trim().min(1).max(160),
+        layer: LayerSchema.optional(), level: LevelSchema.optional(), session_capabilities: SessionCapabilitiesSchema.optional(),
         capabilities: z.array(CapabilitySchema).max(16).optional(), persona: PersonaSchema.optional(),
         skills: z.array(SkillSchema).max(16).optional(), directory: DirectorySchema,
         repository: RepoSchema.optional(), feishu_cli: z.string().trim().max(1000).optional(),
         acp_role_id: MemberSchema.optional(), companion_role_id: MemberSchema.optional() }).strict(),
       execute: async args => {
         if (args.id === ALICE_ID) throw new UserError('builtinProtected')
-        const superagent = engine.addSuperagent({ id: args.id, name: args.name, role: 'specialist', ...args.capabilities ? { capabilities: args.capabilities } : {},
+        const superagent = engine.addSuperagent({ id: args.id, name: args.name, role: 'specialist',
+          ...args.layer !== undefined ? { layer: args.layer } : {}, ...args.level !== undefined ? { level: args.level } : {},
+          ...args.session_capabilities ? { sessionCapabilities: args.session_capabilities } : {},
+          ...args.capabilities ? { capabilities: args.capabilities } : {},
           ...args.persona ? { persona: args.persona } : {}, ...args.skills ? { skills: args.skills } : {},
           ...args.directory ? { directory: args.directory } : {}, ...args.repository ? { repository: args.repository } : {},
           ...args.feishu_cli ? { feishuCli: args.feishu_cli } : {},
@@ -93,8 +107,10 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
     }),
     tool({
       name: 'lead_team_update_superagent',
-      description: 'Change a superagent. A field left out is kept; null clears an optional one. Its directory names the project it is responsible for; its Session always works in its own directory under the state directory.',
+      description: 'Change a superagent. A field left out is kept; null clears an optional one. Its directory names the project it is responsible for; its Session works in `<project-root>/.1agents/roles/<id>`, or `<stateDir>/.1agents/roles/<id>` when no project is bound.',
       schema: z.object({ id: MemberSchema, name: z.string().trim().min(1).max(160).optional(),
+        layer: LayerSchema.optional(), level: LevelSchema.optional(),
+        session_capabilities: SessionCapabilitiesSchema.nullable().optional(),
         capabilities: z.array(CapabilitySchema).max(16).nullable().optional(), persona: PersonaSchema.nullable().optional(),
         skills: z.array(SkillSchema).max(16).nullable().optional(), directory: z.string().trim().min(1).max(1000).nullable().optional(),
         repository: RepoSchema.nullable().optional(), feishu_cli: z.string().trim().max(1000).nullable().optional(),
@@ -102,6 +118,8 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
         disabled: z.boolean().optional() }).strict(),
       execute: async args => {
         const superagent = engine.updateSuperagent(args.id, { ...args.name !== undefined ? { name: args.name } : {},
+          ...args.layer !== undefined ? { layer: args.layer } : {}, ...args.level !== undefined ? { level: args.level } : {},
+          ...args.session_capabilities !== undefined ? { sessionCapabilities: args.session_capabilities } : {},
           ...args.capabilities !== undefined ? { capabilities: args.capabilities } : {},
           ...args.persona !== undefined ? { persona: args.persona } : {},
           ...args.skills !== undefined ? { skills: args.skills } : {},
@@ -175,7 +193,7 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
  */
 export function superagentTools(host: SuperagentToolsHost): Tool[] {
   const { engine, store, superagent } = host
-  return [
+  const tools: Tool[] = [
     tool({
       name: 'superagent_team_report',
       description: 'Report your task once: done with the deliverables it declared, failed with the reason, or waiting while you continue. This is the handoff to the lead.',
@@ -209,11 +227,14 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
     }),
     tool({
       name: 'superagent_team_spawn_subagent',
-      description: 'As this group\'s owner, spawn a new specialist subagent and add it directly to this group. Dynamically spawned subagents cannot spawn further subagents. Its directory names the project it is responsible for; its Session always works in its own directory under the state directory.',
+      description: 'As this group\'s owner, spawn a new specialist subagent and add it directly to this group. Dynamically spawned subagents cannot spawn further subagents. Its directory names the project it is responsible for; its Session works in `<project-root>/.1agents/roles/<id>`, or `<stateDir>/.1agents/roles/<id>` when no project is bound.',
       schema: z.object({
         team_id: MemberSchema,
         id: MemberSchema,
         name: z.string().trim().min(1).max(160),
+        layer: LayerSchema.optional(),
+        level: LevelSchema.optional(),
+        session_capabilities: SessionCapabilitiesSchema.optional(),
         persona: PersonaSchema.optional(),
         capabilities: z.array(CapabilitySchema).max(16).optional(),
         skills: z.array(SkillSchema).max(16).optional(),
@@ -225,6 +246,9 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
         const { superagent: created, team } = engine.spawnTeamSubagent(args.team_id, superagent.id, {
           id: args.id,
           name: args.name,
+          ...args.layer !== undefined ? { layer: args.layer } : {},
+          ...args.level !== undefined ? { level: args.level } : {},
+          ...args.session_capabilities ? { sessionCapabilities: args.session_capabilities } : {},
           ...args.persona ? { persona: args.persona } : {},
           ...args.capabilities ? { capabilities: args.capabilities } : {},
           ...args.skills ? { skills: args.skills } : {},
@@ -291,4 +315,7 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
       },
     })] : [],
   ]
+  // PMs keep the existing eight group tools (nine with group creation). Non-PMs are dedicated roles and receive only
+  // report/message/read; local execution arrives in PR-1b. Layer A/B are inherited from 1ACP and never registered here.
+  return superagentLayerOf(superagent) === 'pm' ? tools : tools.filter(tool => NON_PM_GROUP_TOOLS.has(tool.name))
 }

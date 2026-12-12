@@ -9,8 +9,12 @@
   "rosterArchive": "归档",
   "rosterUnarchive": "取消归档",
   "rosterArchived": "已归档 {count} 条（点击展开）",
+  "invalidSuperagentId": "业务主理 id 必须是单个非空路径段，不能是 . 或 ..，也不能包含 /、反斜杠或 NUL。",
+  "invalidSuperagentLevel": "业务主理层级必须是正的安全整数。",
   "superagentAcpRole": "ACP 角色（可选）",
   "superagentCompanionRole": "伴生角色（可选）",
+  "invalidSessionCapabilities": "会话能力需要布尔类型的 pm 和 resident，以及绝对路径 homeCwd，并且 pm 必须与角色层级一致、绑定的 directory 必须与 homeCwd 相同。",
+  "sessionCapabilitiesFrozen": "会话能力一旦声明即冻结，不能为业务主理 {superagent} 修改。",
   "superagentAcpTag": "ACP {role}",
   "superagentCompanionTag": "伴生 {role}"
 }

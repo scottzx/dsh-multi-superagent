@@ -5,7 +5,7 @@
  */
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { legacySuperagentDirectories, superagentRoleDirectory, type Superagent } from '../core/index.ts'
+import { legacySuperagentDirectories, sessionWorkingDirectory, type Superagent } from '../core/index.ts'
 
 /** The most `AGENTS.md` may hold; a brief longer than this is a document, not a briefing. */
 export const AGENTS_MD_LIMIT = 64 * 1024
@@ -45,7 +45,8 @@ const splitFrontMatter = (text: string): { name?: string; description?: string }
 
 /**
  * Reads and writes a superagent's profile. The directory is the role directory its Session runs in, so the file this edits is
- * the file DSH injects: `<stateDir>/.agents/role/<id>`, never the project the specialist is responsible for.
+ * the file DSH injects: `<project-root>/.1agents/roles/<id>`, or `<stateDir>/.1agents/roles/<id>` when no project is bound.
+ * The bound project's own `AGENTS.md` is never used as the role brief.
  */
 export class Profiles {
   /**
@@ -56,7 +57,7 @@ export class Profiles {
 
   /** The directory a superagent runs in, created when missing so its `AGENTS.md` can be written. */
   workspace(superagent: Superagent): string {
-    const directory = superagentRoleDirectory(superagent, this.stateDir)
+    const directory = sessionWorkingDirectory(superagent, this.stateDir)
     if (!existsSync(directory)) mkdirSync(directory, { recursive: true })
     return directory
   }
@@ -79,7 +80,10 @@ export class Profiles {
    * The copy happens only while the role directory has none, so it repeats safely on every startup.
    */
   private carryOver(superagent: Superagent, directory: string): void {
-    const legacy = legacySuperagentDirectories(superagent.id, this.stateDir)
+    // `.agents/role/<id>` was the previous role directory; the older state-local `superagents/` and `specialists/`
+    // directories remain fallbacks for deployments that predate it.
+    const legacy = [join(this.stateDir, '.agents', 'role', superagent.id),
+      ...legacySuperagentDirectories(superagent.id, this.stateDir)]
     const path = join(directory, AGENTS_MD)
     if (!existsSync(path)) {
       for (const old of legacy) {

@@ -1,9 +1,10 @@
 /** Teams: the team of superagents — identities, conversations, tasks, and the dispatch state machine. */
+import { isAbsolute } from 'node:path'
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
-import { ALICE_ID, ALL_HANDS_ID, TEAM_BOT_LIMIT, TEAM_HOP_LIMIT, TEAM_MENTION_LIMIT, latestAssignment, openTeam, sessionIdOfSuperagent,
+import { ALICE_ID, ALL_HANDS_ID, TEAM_BOT_LIMIT, TEAM_HOP_LIMIT, TEAM_MENTION_LIMIT, checkedSuperagentId, latestAssignment, openTeam, sessionIdOfSuperagent,
   superagentActive } from './model.ts'
-import type { A2ADelegationSpec, InboxItem, Superagent, SuperagentTurn, Team, TeamKind, TeamMandateBasis, TeamMessage, TeamMessageKind,
+import type { A2ADelegationSpec, InboxItem, SessionCapabilities, Superagent, SuperagentLayer, SuperagentTurn, Team, TeamKind, TeamMandateBasis, TeamMessage, TeamMessageKind,
   TeamTask, Ticket } from './model.ts'
 import type { Reason } from './reasons.ts'
 import type { WorkerReport } from './assignments.ts'
@@ -42,11 +43,27 @@ export class Teams extends EnginePart {
    */
   addSuperagent(superagent: Superagent): Superagent {
     const at = this.now()
-    if (clashesWithCompanion(superagent.id)) throw new UserError('companionIdReserved', { id: superagent.id })
-    if (this.repo.team.superagents.get(superagent.id)) throw new UserError('superagentExists')
+    const id = checkedSuperagentId(superagent.id)
+    if (clashesWithCompanion(id)) throw new UserError('companionIdReserved', { id })
+    if (this.repo.team.superagents.get(id)) throw new UserError('superagentExists')
     const sessionId = superagent.sessionId === undefined ? undefined
       : checkedSessionId(superagent.sessionId, { role: superagent.role, superagents: this.repo.team.superagents.list() })
-    const value = { ...superagent, ...sessionId ? { sessionId } : {}, createdAt: superagent.createdAt || at }
+    const value: Superagent = { ...superagent, id, ...sessionId ? { sessionId } : {}, createdAt: superagent.createdAt || at }
+    if (value.role === 'human') {
+      // The person is a chat identity, not a PM or specialist; organization fields never belong to this roster row.
+      delete value.layer
+      delete value.level
+      delete value.sessionCapabilities
+    } else {
+      const layer = value.layer ?? 'pm'
+      const level = checkedSuperagentLevel(value.level ?? 1)
+      const sessionCapabilities = value.sessionCapabilities === undefined ? undefined
+        : checkedSessionCapabilities(value.sessionCapabilities, layer)
+      checkedCapabilityProjectRoot(value.directory, sessionCapabilities)
+      value.layer = layer
+      value.level = level
+      if (sessionCapabilities) value.sessionCapabilities = sessionCapabilities
+    }
     if (sessionId === undefined) delete value.sessionId
     this.repo.team.superagents.save(value)
     this.emit('superagent.added', { superagentId: value.id })
@@ -103,7 +120,30 @@ export class Teams extends EnginePart {
   updateSuperagent(id: string, change: SuperagentChange): Superagent {
     const current = this.repo.team.superagents.get(id)
     if (!current) throw new UserError('unknownSuperagent', { superagent: id })
-    const next = { ...current }
+    const next: Superagent = { ...current }
+    if (next.role === 'human') {
+      // Updating the person's display fields must not introduce or retain organization-level metadata.
+      delete next.layer
+      delete next.level
+      delete next.sessionCapabilities
+    } else {
+      next.layer = current.layer ?? 'pm'
+      next.level = checkedSuperagentLevel(current.level ?? 1)
+      if (change.layer !== undefined) next.layer = change.layer
+      if (change.level !== undefined) next.level = checkedSuperagentLevel(change.level)
+      if (change.sessionCapabilities === null) {
+        if (current.sessionCapabilities !== undefined) throw new UserError('sessionCapabilitiesFrozen', { superagent: id })
+        delete next.sessionCapabilities
+      } else if (change.sessionCapabilities !== undefined) {
+        const checked = checkedSessionCapabilities(change.sessionCapabilities, next.layer ?? 'pm')
+        if (current.sessionCapabilities !== undefined && !sameSessionCapabilities(current.sessionCapabilities, checked)) {
+          throw new UserError('sessionCapabilitiesFrozen', { superagent: id })
+        }
+        // A same-value update is a no-op: keep the original object rather than re-signing the frozen declaration.
+        if (current.sessionCapabilities === undefined) next.sessionCapabilities = checked
+      }
+      if (next.sessionCapabilities !== undefined) checkedSessionCapabilities(next.sessionCapabilities, next.layer ?? 'pm')
+    }
     if (change.sessionId === null) delete next.sessionId
     else if (change.sessionId !== undefined) {
       next.sessionId = checkedSessionId(change.sessionId, { role: current.role, selfId: id, superagents: this.repo.team.superagents.list() })
@@ -128,6 +168,7 @@ export class Teams extends EnginePart {
     else if (change.acpRoleId !== undefined) next.acpRoleId = change.acpRoleId
     if (change.companionRoleId === null) delete next.companionRoleId
     else if (change.companionRoleId !== undefined) next.companionRoleId = change.companionRoleId
+    checkedCapabilityProjectRoot(next.directory, next.sessionCapabilities)
     this.repo.team.superagents.save(next)
     this.emit('superagent.updated', { superagentId: id })
     return next
@@ -204,6 +245,9 @@ export class Teams extends EnginePart {
       id: spec.id,
       name: spec.name,
       role: 'specialist',
+      ...(spec.layer !== undefined ? { layer: spec.layer } : {}),
+      ...(spec.level !== undefined ? { level: spec.level } : {}),
+      ...(spec.sessionCapabilities !== undefined ? { sessionCapabilities: spec.sessionCapabilities } : {}),
       ...(spec.persona ? { persona: spec.persona } : {}),
       ...(spec.capabilities?.length ? { capabilities: [...spec.capabilities] } : {}),
       ...(spec.skills?.length ? { skills: [...spec.skills] } : {}),
@@ -279,7 +323,19 @@ export class Teams extends EnginePart {
    */
   ensureHuman(): Superagent {
     const existing = this.repo.team.superagents.get(HUMAN_ID)
-    if (existing) { this.joinTeams(existing.id); return existing }
+    if (existing) {
+      if (existing.layer !== undefined || existing.level !== undefined || existing.sessionCapabilities !== undefined) {
+        const next: Superagent = { ...existing }
+        delete next.layer
+        delete next.level
+        delete next.sessionCapabilities
+        this.repo.team.superagents.save(next)
+        this.joinTeams(next.id)
+        return next
+      }
+      this.joinTeams(existing.id)
+      return existing
+    }
     const at = this.now()
     const human: Superagent = { id: HUMAN_ID, name: 'You', role: 'human', createdAt: at }
     this.repo.team.superagents.save(human)
@@ -910,10 +966,37 @@ export function checkedSessionId(sessionId: string, options: { role?: Superagent
   if (taken) throw new UserError('sessionIdTaken', { sessionId: value })
   return value
 }
+/** Capability levels are positive safe integers at every write boundary, not only in HTTP and tool schemas. */
+function checkedSuperagentLevel(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new UserError('invalidSuperagentLevel')
+  return value
+}
+/** Validate and copy an explicit Session capability declaration, including its layer invariant. */
+function checkedSessionCapabilities(value: unknown, layer: SuperagentLayer): SessionCapabilities {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new UserError('invalidSessionCapabilities')
+  const capabilities = value as Record<string, unknown>
+  if (typeof capabilities.pm !== 'boolean' || typeof capabilities.resident !== 'boolean'
+    || typeof capabilities.homeCwd !== 'string' || !isAbsolute(capabilities.homeCwd)) {
+    throw new UserError('invalidSessionCapabilities')
+  }
+  if (capabilities.pm !== (layer === 'pm')) throw new UserError('invalidSessionCapabilities')
+  return { pm: capabilities.pm, resident: capabilities.resident, homeCwd: capabilities.homeCwd }
+}
+/** A bound project and a frozen capability stamp must name the same project root. */
+function checkedCapabilityProjectRoot(directory: string | undefined, capabilities: SessionCapabilities | undefined): void {
+  if (directory !== undefined && capabilities !== undefined && directory.trim() !== capabilities.homeCwd.trim()) {
+    throw new UserError('invalidSessionCapabilities')
+  }
+}
+/** Frozen declarations compare by value; key order and object identity are irrelevant. */
+function sameSessionCapabilities(left: SessionCapabilities, right: SessionCapabilities): boolean {
+  return left.pm === right.pm && left.resident === right.resident && left.homeCwd === right.homeCwd
+}
 /** A change to a superagent: a field left out is kept, and `null` clears an optional one. */
 export interface SuperagentChange { name?: string; capabilities?: string[] | null; persona?: string | null;
   skills?: string[] | null; directory?: string | null; repository?: string | null; feishuCli?: string | null;
   disabled?: { at: string; by: string } | null; acpRoleId?: string | null; companionRoleId?: string | null;
+  layer?: SuperagentLayer; level?: number; sessionCapabilities?: SessionCapabilities | null;
   /** The Session this superagent addresses; `null` goes back to `superagent-<id>`. */
   sessionId?: string | null }
 /** What a `sendMessage` may carry besides its text and kind. */
@@ -943,6 +1026,9 @@ export interface TeamEventResult {
 export interface SubagentSpawnSpec {
   id: string
   name: string
+  layer?: SuperagentLayer
+  level?: number
+  sessionCapabilities?: SessionCapabilities
   persona?: string
   capabilities?: string[]
   skills?: string[]

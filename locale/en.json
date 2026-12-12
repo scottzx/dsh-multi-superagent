@@ -9,8 +9,12 @@
   "rosterArchive": "Archive",
   "rosterUnarchive": "Unarchive",
   "rosterArchived": "{count} archived (show)",
+  "invalidSuperagentId": "A superagent id must be one non-empty path segment: dot segments, /, backslash and NUL are not allowed.",
+  "invalidSuperagentLevel": "A superagent level must be a positive safe integer.",
   "superagentAcpRole": "ACP role (optional)",
   "superagentCompanionRole": "Companion role (optional)",
+  "invalidSessionCapabilities": "Session capabilities need boolean pm and resident fields and an absolute homeCwd, with pm matching the superagent layer and any bound directory matching homeCwd.",
+  "sessionCapabilitiesFrozen": "Session capabilities are frozen once declared and cannot be changed for {superagent}.",
   "superagentAcpTag": "ACP {role}",
   "superagentCompanionTag": "Companion {role}"
 }

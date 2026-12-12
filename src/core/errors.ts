@@ -45,6 +45,8 @@ export const USER_ERRORS = {
   noLabels: ['refused', 'This Source has no names to refresh'],
   nothingToSync: ['refused', 'The {source} Source\'s part of the Policy has nothing to sync from, or the Source is off or waiting for setup'],
   unknownSuperagent: ['missing', 'Unknown superagent {superagent}'],
+  invalidSuperagentId: ['refused', 'A superagent id must be one non-empty path segment: dot segments, /, backslash and NUL are not allowed'],
+  invalidSuperagentLevel: ['refused', 'A superagent level must be a positive safe integer'],
   humanNotRoutable: ['refused', 'The person in the team chat ({superagent}) cannot be a routing target; name a Business Lead'],
   targetOnNonAccept: ['refused', 'target_superagent_id routes an accepted candidate; omit it on ignore or unavailable'],
   unknownTeam: ['missing', 'Unknown team {team}'],
@@ -79,6 +81,8 @@ export const USER_ERRORS = {
   invalidSessionId: ['refused', 'A Session id must be non-empty and must not start with superagent-companion-, worker- or orchestrator-: {sessionId}'],
   humanHasNoSession: ['refused', 'The person in the team chat runs no Session, so it cannot be given one'],
   sessionIdTaken: ['refused', 'Another superagent already addresses Session {sessionId}'],
+  invalidSessionCapabilities: ['refused', 'Session capabilities need boolean pm and resident fields and an absolute homeCwd, with pm matching the superagent layer and any bound directory matching homeCwd'],
+  sessionCapabilitiesFrozen: ['refused', 'Session capabilities are frozen once declared and cannot be changed for superagent {superagent}'],
   sourceSessionNotPromotable: ['refused', 'That Session cannot be promoted: it is the orchestrator\'s, a companion\'s or a worker\'s ({sessionId})'],
 } as const satisfies Record<string, readonly ['missing' | 'refused', string]>
 export type UserErrorCode = keyof typeof USER_ERRORS

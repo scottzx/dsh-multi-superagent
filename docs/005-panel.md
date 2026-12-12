@@ -26,10 +26,10 @@ The tabs follow the workflow: **Overview**, **Source**, **Trigger**, **Eval**, *
 
 ### Superagents
 
-A specialist's card shows the project it is **responsible for**, not the directory its Session works in. Every specialist works in
-its own directory, `<stateDir>/.agents/role/<id>`, and never loads the `AGENTS.md` of the project it owns. Its **Brief &
-skills** dialog opens that directory: the `AGENTS.md` DSH injects into every request of that specialist, and the skills it can
-read.
+A specialist's card shows the project it is **responsible for**, not the directory its Session works in. Every PM and non-PM works in
+its own role directory, `<project-root>/.1agents/roles/<id>` (or `<stateDir>/.1agents/roles/<id>` when unbound), and never loads the
+project root's `AGENTS.md`. Its **Brief & skills** dialog opens that directory: the `AGENTS.md` DSH injects into every request of that
+specialist, and the skills it can read.
 
 ### Reading individual records
 

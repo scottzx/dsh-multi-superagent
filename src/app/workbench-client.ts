@@ -8,7 +8,8 @@
  *
  * Secrets. The Workbench bearer token and the `X-Workbench-Page-Relay` secret are read from the gateway config file
  * (`~/.config/1agents/a2a-gateway.json`, mode `0600`) or from the environment. They are attached to the server-to-server
- * answer relay only, are never logged, and are never projected into any view or the browser.
+ * answer relay only. The 1ACP SuperAgent token is read from `ONEAGENTS_SUPERAGENT_TOKEN` and is attached only to
+ * `session_capability_declare`. None is ever logged or projected into any view or the browser.
  */
 import { randomUUID } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
@@ -188,6 +189,14 @@ export interface WorkbenchAnswerResult { ok: true; requestId: string; alreadyDec
 /** What `session_bind` is called with once a resident Session is ready. */
 export interface WorkbenchSessionBindRequest { originSessionId: string; host: string; sessionId: string }
 
+/** The PM stamp declared for one Session binding. All three capability fields are required by 1ACP. */
+export interface WorkbenchSessionCapabilityDeclareRequest {
+  originSessionId: string
+  host: string
+  sessionId: string
+  capabilities: { pm: boolean; resident: boolean; homeCwd: string }
+}
+
 /** The gateway answered with an HTTP status, or refused the request. `status` is `0` when it never answered. */
 export class WorkbenchHttpError extends Error {
   constructor(message: string, readonly status: number, readonly code?: string) {
@@ -222,6 +231,8 @@ export interface WorkbenchClientOptions {
   token?: string
   /** The `X-Workbench-Page-Relay` secret, overriding the environment and the config file. */
   pageRelaySecret?: string
+  /** The 1ACP SuperAgent token, overriding `ONEAGENTS_SUPERAGENT_TOKEN`. */
+  superAgentToken?: string
   /** Per-call ceiling in milliseconds: the whole of a REST exchange (body included), and only the handshake of the stream. */
   timeoutMs?: number
 }
@@ -263,10 +274,11 @@ async function jsonBody(response: Response): Promise<unknown> {
   try { return await response.json() as unknown } catch { return {} }
 }
 
-/** The error message a refused body names, if any. */
+/** The error message a refused body names, if any. JSON-RPC puts it under `error.message`. */
 function errorOf(body: unknown): string | undefined {
   const row = record(body)
-  return text(row?.error) ?? text(row?.message)
+  const nested = record(row?.error)
+  return text(row?.error) ?? text(nested?.message) ?? text(row?.message) ?? text(nested?.code)
 }
 /**
  * Whether a body names the idempotent `already_decided` outcome. The live Workbench reports it as a `status`, `code`, or
@@ -623,16 +635,20 @@ export class WorkbenchClient {
   /** The ceiling one call may take, before it is abandoned as an unreachable Workbench. */
   private readonly timeoutMs: number
   /**
-   * The two relay secrets. True ECMAScript private fields, not TypeScript `private`: `private` is erased at compile time and
-   * an own enumerable property would print in clear text through `JSON.stringify` or a console dump.
+   * The relay secrets and 1ACP SuperAgent token. True ECMAScript private fields, not TypeScript `private`: `private` is
+   * erased at compile time and an own enumerable property would print in clear text through `JSON.stringify` or a console
+   * dump.
    */
   readonly #token?: string
   readonly #pageRelaySecret?: string
+  readonly #superAgentToken?: string
   /**
    * Sessions already accepted by `session_bind`, so a repeated `ensure` is a no-op. A session is added only after a `2xx`,
    * so a transient failure is retried by the next call instead of being remembered as bound.
    */
   private readonly boundSessions = new Set<string>()
+  /** Successful capability declarations, keyed by Session id. The value is the exact frozen declaration. */
+  private readonly capabilityDeclarations = new Map<string, string>()
   constructor(options: WorkbenchClientOptions = {}) {
     const env = options.env ?? process.env
     this.baseUrl = (options.baseUrl ?? env.DSH_A2A_GATEWAY_URL?.trim() ?? WORKBENCH_DEFAULT_URL).replace(/\/+$/, '')
@@ -643,13 +659,17 @@ export class WorkbenchClient {
     const fromFile = options.readConfig === false || !file ? {} : readWorkbenchCredentials(file)
     const token = options.token?.trim() || env.A2A_WORKBENCH_TOKEN?.trim() || fromFile.token
     const pageRelaySecret = options.pageRelaySecret?.trim() || env.A2A_WORKBENCH_PAGE_RELAY_SECRET?.trim() || fromFile.pageRelaySecret
+    const superAgentToken = options.superAgentToken?.trim() || env.ONEAGENTS_SUPERAGENT_TOKEN?.trim()
     this.#token = token || undefined
     this.#pageRelaySecret = pageRelaySecret || undefined
+    this.#superAgentToken = superAgentToken || undefined
   }
   /** Whether a Workbench bearer token is configured. The token itself is never exposed. */
   get hasToken(): boolean { return this.#token !== undefined }
   /** Whether the page-relay secret is configured. The secret itself is never exposed. */
   get hasPageRelaySecret(): boolean { return this.#pageRelaySecret !== undefined }
+  /** Whether the 1ACP SuperAgent token is configured. The token itself is never exposed. */
+  get hasSuperAgentToken(): boolean { return this.#superAgentToken !== undefined }
   /**
    * One transport call, under the caller's signal and this client's per-call timeout, with `read` resolving the part of the
    * answer the caller actually needs.
@@ -837,6 +857,57 @@ export class WorkbenchClient {
   bound(sessionId: string): boolean { return this.boundSessions.has(sessionId) }
   /** Forget every bound Session, so the next `ensure` binds again (used when the gateway restarts). */
   resetBindings(): void { this.boundSessions.clear() }
+  /**
+   * Declare the PM stamp for a Session binding. The SuperAgent token is mandatory and fail-closed; a successful declaration
+   * must echo the origin Session and exact capabilities, and is then frozen for the lifetime of this client. Every failed
+   * attempt remains retryable.
+   */
+  async sessionCapabilityDeclare(input: WorkbenchSessionCapabilityDeclareRequest,
+    options: WorkbenchCallOptions = {}): Promise<void> {
+    if (!this.#superAgentToken) {
+      throw new WorkbenchHttpError('Declaring Session capabilities requires ONEAGENTS_SUPERAGENT_TOKEN',
+        0, 'missing_super_agent_token')
+    }
+    const params = {
+      originSessionId: input.originSessionId,
+      host: input.host,
+      sessionId: input.sessionId,
+      capabilities: {
+        pm: input.capabilities.pm,
+        resident: input.capabilities.resident,
+        homeCwd: input.capabilities.homeCwd,
+      },
+    }
+    const declaration = JSON.stringify(params)
+    const previous = this.capabilityDeclarations.get(input.sessionId)
+    if (previous !== undefined) {
+      if (previous === declaration) return
+      throw new WorkbenchHttpError('Session capabilities are frozen; a different declaration requires a new session binding',
+        409, 'session_capabilities_frozen')
+    }
+    const { response, body } = await this.send(`${this.baseUrl}/invoke`, {
+      method: 'POST',
+      redirect: 'error',
+      headers: { 'content-type': 'application/json', 'x-1agents-superagent-token': this.#superAgentToken },
+      body: JSON.stringify({ method: 'session_capability_declare', params }),
+    }, jsonBody, options)
+    const error = errorOf(body)
+    if (!response.ok || Boolean(record(body)?.error)) {
+      throw new WorkbenchHttpError(error ?? `The A2A Workbench refused session_capability_declare (${response.status})`,
+        response.status, error)
+    }
+    const echoed = record(record(body)?.result) ?? record(body)
+    const capabilities = record(echoed?.capabilities)
+    if (echoed?.originSessionId !== params.originSessionId || !capabilities
+      || Object.keys(capabilities).length !== 3
+      || capabilities.pm !== params.capabilities.pm
+      || capabilities.resident !== params.capabilities.resident
+      || capabilities.homeCwd !== params.capabilities.homeCwd) {
+      throw new WorkbenchHttpError('The A2A Workbench returned an invalid session_capability_declare response',
+        response.status, 'invalid_session_capability_declaration_response')
+    }
+    this.capabilityDeclarations.set(input.sessionId, declaration)
+  }
   /**
    * Open the Workbench Server-Sent Events stream and hand back the streaming `Response`. The caller owns the
    * `AbortController`: aborting its signal cancels the upstream request, which is what the `:3082` proxy does when the

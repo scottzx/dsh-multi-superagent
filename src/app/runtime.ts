@@ -12,9 +12,11 @@ import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import type {} from '@deepseek-ai/dsh-working-directory'
 import { mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, key, legacySuperagentDirectories, reasonText, sessionIdOfSuperagent, superagentActive, superagentRoleDirectory, type EngineForSettings, type ReceiveResult, type Superagent, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, chiefSessionCapabilities, key, legacySuperagentDirectories, reasonText, sessionIdOfSuperagent, sessionWorkingDirectory,
+  superagentActive, superagentLayerOf, superagentSessionCapabilities, type ChiefAssistant, type EngineForSettings,
+  type ReceiveResult, type SessionCapabilities, type Superagent, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -101,6 +103,8 @@ export class Runtime extends Service implements SourceHost {
   readonly engine: Engine
   readonly passes: Passes
   readonly ready: Promise<void>
+  /** Chief is the level-0 orchestrator identity, separate from the business superagent roster. */
+  readonly chief: ChiefAssistant
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
   readonly masterId: string
@@ -132,6 +136,7 @@ export class Runtime extends Service implements SourceHost {
     const runtime = this
     // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
     mkdirSync(machine.stateDir, { recursive: true, mode: 0o700 })
+    this.chief = { layer: 'chief', level: 0, sessionCapabilities: chiefSessionCapabilities(machine.stateDir) }
     const compromised = (error: Error) => { this.runtimeHealth.set({ state: 'error', detail: error.message }); this.stopped.abort() }
     const release = lockSync(machine.stateDir, { stale: 30_000, onCompromised: compromised })
     this.releaseLock = async () => { release() }
@@ -168,10 +173,11 @@ export class Runtime extends Service implements SourceHost {
         ?? new WorkbenchClient({ ...configuredGateway ? { baseUrl: configuredGateway } : {} })
       const sessionHost = this.workbenchSessionHost = options.workbenchSessionHost?.trim()
         || process.env.DSH_A2A_SESSION_HOST?.trim() || 'dsh-superagent'
-      const sessions = this.sessions = new Sessions({ context: ctx, workingDirectory: ctx.workingDirectory, store, prompts, effects, health: board.claim('models'), masterId,
+      const sessions = this.sessions = new Sessions({ context: ctx, workingDirectory: ctx.workingDirectory, stateDir: machine.stateDir,
+        chief: this.chief, store, prompts, effects, health: board.claim('models'), masterId,
         lifetime: this.lifetime,
         closing: () => this.closing(),
-        bindSession: sessionId => workbench.sessionBind({ originSessionId: sessionId, host: sessionHost, sessionId }),
+        bindSession: (sessionId, capabilities) => this.bindSession(sessionId, capabilities),
         tools: (agent, target) => target.superagent ? this.specialistTools(target.superagent) : mainTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
@@ -311,13 +317,28 @@ export class Runtime extends Service implements SourceHost {
   /** Provision a specialist's workspace brief and DSH Session so it can open and receive messages immediately. */
   async ensureSuperagentSession(superagent: Superagent): Promise<void> {
     if (superagent.role === 'human' || !superagentActive(superagent)) return
+    // New API/tool-created roles do not pass through startup migration. Freeze their derived declaration before the first
+    // Session bind, and keep an already explicit stamp untouched.
+    if (superagent.sessionCapabilities === undefined) {
+      const directory = superagent.directory?.trim()
+      const clearRelativeDirectory = directory !== undefined && (!directory || !isAbsolute(directory))
+      const capabilities = superagentSessionCapabilities({ ...superagent, directory: clearRelativeDirectory ? undefined : directory }, this.machine.stateDir)
+      superagent = this.engine.updateSuperagent(superagent.id, { sessionCapabilities: capabilities,
+        ...clearRelativeDirectory ? { directory: null } : {} })
+    }
     this.profiles.read(superagent)
     if (!this.configured() || this.closing()) return
-    const workspace = superagentRoleDirectory(superagent, this.machine.stateDir)
+    const workspace = sessionWorkingDirectory(superagent, this.machine.stateDir)
     const sid = sessionIdOfSuperagent(superagent)
     // `Sessions.ensure` binds the Session in the Workbench `session_bindings` table as part of provisioning it, so every
     // resident Session on `:3082` is discoverable from `:36814` without waiting for a manual `session_bind`.
     await this.sessions.ensure(sid, workspace, superagent.name, 'superagent')
+  }
+  /** Bind first, then declare the frozen capability stamp; a non-PM explicitly declares `pm: false`. */
+  private async bindSession(sessionId: string, capabilities: SessionCapabilities): Promise<void> {
+    await this.workbench.sessionBind({ originSessionId: sessionId, host: this.workbenchSessionHost, sessionId })
+    await this.workbench.sessionCapabilityDeclare({ originSessionId: sessionId,
+      host: this.workbenchSessionHost, sessionId, capabilities })
   }
   /**
    * Promote an ordinary Session into a business superagent: fork it (the default) or bind it, record the Session on the
@@ -328,7 +349,7 @@ export class Runtime extends Service implements SourceHost {
     return promoteSuperagent({ context: this.ctx, store: this.store, engine: this.engine, machine: this.machine, masterId: this.masterId,
       ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
       // A promoted Session is bound in the Workbench as soon as it addresses a superagent, so `:36814` can route to it.
-      bindSession: sessionId => this.workbench.sessionBind({ originSessionId: sessionId, host: this.workbenchSessionHost, sessionId }),
+      bindSession: (sessionId, capabilities) => this.bindSession(sessionId, capabilities),
       releaseSession: sessionId => this.releaseSession(sessionId) }, request)
   }
   /**
@@ -356,10 +377,29 @@ export class Runtime extends Service implements SourceHost {
     if (superagent.role === 'human') return
     const directory = superagent.directory?.trim()
     if (!directory) return
-    if (!legacySuperagentDirectories(superagent.id, this.machine.stateDir).includes(directory)) return
+    if (!legacySuperagentDirectories(superagent.id, this.machine.stateDir).includes(directory)
+      && directory !== join(this.machine.stateDir, '.agents', 'role', superagent.id)) return
     this.engine.updateSuperagent(superagent.id, { directory: null })
   }
   private closing(): boolean { return this.closingFlag }
+  /** Backfill only missing Stage 1 role fields on historical roster entries; complete rows emit nothing. */
+  private backfillRosterCapabilities(): void {
+    for (const superagent of this.store.team.superagents.list()) {
+      if (superagent.role === 'human') continue
+      const layer = superagent.layer === undefined ? superagentLayerOf(superagent) : undefined
+      const level = superagent.level === undefined ? 1 : undefined
+      const directory = superagent.directory?.trim()
+      const clearRelativeDirectory = superagent.sessionCapabilities === undefined
+        && directory !== undefined && (!directory || !isAbsolute(directory))
+      const sessionCapabilities = superagent.sessionCapabilities === undefined
+        ? superagentSessionCapabilities({ ...superagent, directory: clearRelativeDirectory ? undefined : directory }, this.machine.stateDir)
+        : undefined
+      if (layer === undefined && level === undefined && sessionCapabilities === undefined) continue
+      this.engine.updateSuperagent(superagent.id, { ...layer !== undefined ? { layer } : {},
+        ...level !== undefined ? { level } : {}, ...sessionCapabilities !== undefined ? { sessionCapabilities } : {},
+        ...clearRelativeDirectory ? { directory: null } : {} })
+    }
+  }
   /** Hold evaluation, dispatch, and outbound delivery while paused or awaiting setup; sources still record incoming triggers. */
   private paused(): boolean { return !this.setup.configured() || this.store.settings().paused }
   private async initialize(): Promise<void> {
@@ -384,6 +424,8 @@ export class Runtime extends Service implements SourceHost {
     this.engine.ensureAlice()
     // A directory that names one of a specialist's own old Session directories is not a project it owns.
     for (const superagent of this.store.team.superagents.list()) this.clearLegacyDirectory(superagent)
+    // Derive stamps only after legacy own-directory values were cleared, so they can never become a frozen project root.
+    this.backfillRosterCapabilities()
     // A persona registered before AGENTS.md existed is that superagent's brief. Seed it once, so dropping it from the prompt
     // does not leave an existing superagent without the identity it was given.
     for (const superagent of this.store.team.superagents.list()) if (superagent.role !== 'human') this.profiles.read(superagent)
@@ -423,7 +465,7 @@ export class Runtime extends Service implements SourceHost {
   private httpHost(): HttpHost {
     const runtime = this
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, sourceLinks, setup, passes } = this
-    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, sourceLinks,
+    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, chief: this.chief, sourceLinks,
       // Read fresh, never captured: `httpHost()` runs from inside `initialize()`, before `this.ready` has been assigned,
       // so a snapshot taken here would be `undefined` and `await runtime.ready` would never wait for startup.
       get ready() { return runtime.ready },

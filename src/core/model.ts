@@ -1,6 +1,7 @@
-import { join } from 'node:path'
+import { isAbsolute, join } from 'node:path'
 /** Domain model of a proactive agent: the concepts and their invariants, independent of any source, policy, or executor. */
 import type { ActorRef as GovernanceActorRef, DelegationMirror, LifecycleMode } from '@1agents/dreammate-network'
+import { UserError } from './errors.ts'
 /**
  * L0 actor (`kind` / `id` / `agent` / `session_id`). Not the Source-domain {@link ActorRef} below.
  * Import it under this alias so the two never share a name.
@@ -513,12 +514,40 @@ export interface Execution { name: string; directory: string; assignment: string
  * person (`me`), and its messages are what wake the others.
  */
 export type SuperagentRole = 'specialist' | 'human'
+/** The explicit capability layer of a business superagent. Historical entries default to `pm`. */
+export type SuperagentLayer = 'pm' | 'specialist'
+/** The Session capabilities declared by a superagent; once stored, this value is frozen. */
+export interface SessionCapabilities { pm: boolean; resident: boolean; homeCwd: string }
+/**
+ * The Chief is the level-0 orchestrator assistant, not a roster member. It keeps an explicit capability declaration without
+ * widening `SuperagentLayer`, whose values describe only hired PM and specialist roles.
+ */
+export interface ChiefAssistant { layer: 'chief'; level: 0; sessionCapabilities: SessionCapabilities }
+/** The Chief's fixed Session capabilities. Its home is supplied by the orchestrator rather than a roster project binding. */
+export const chiefSessionCapabilities = (homeCwd: string): SessionCapabilities => ({ pm: true, resident: true, homeCwd })
 /** The id of Alice, the business superagent every deployment starts with. Her name can change; she cannot be removed. */
 export const ALICE_ID = 'alice'
+/**
+ * Validate the roster id before it is used in a Session name or filesystem path. IDs are one path segment: trimming is
+ * normalization, while dot segments, either separator and NUL are refused so no role can escape its role directory.
+ */
+export const checkedSuperagentId = (value: string): string => {
+  const id = typeof value === 'string' ? value.trim() : ''
+  if (!id || id === '.' || id === '..' || id.includes('/') || id.includes('\\') || id.includes('\0')) {
+    throw new UserError('invalidSuperagentId')
+  }
+  return id
+}
 export interface Superagent {
   id: string
   name: string
   role: SuperagentRole
+  /** Explicit capability layer. Absent on historical entries, which are PMs. */
+  layer?: SuperagentLayer
+  /** Explicit capability level. Absent on historical entries, which default to level 1. */
+  level?: number
+  /** Explicit Session capabilities. Absent means the compatibility defaults in `superagentSessionCapabilities`. */
+  sessionCapabilities?: SessionCapabilities
   /**
    * The default business superagent. Her name can change. She cannot be disabled or removed, and she is otherwise the
    * same kind of member as anyone hired later.
@@ -536,10 +565,10 @@ export interface Superagent {
   /** A person paused this superagent: it keeps its identity, but starts no turn and receives no message. Alice cannot be paused. */
   disabled?: { at: string; by: string }
   /**
-   * The project path this superagent is responsible for, when the lead bound one. It is not its Session's working
-   * directory: a specialist's Session always runs in its own directory under the state directory, so DSH never injects the
-   * project's `AGENTS.md` into its requests. The bound path is used for the panel and as the working directory of a remote
-   * worker this superagent delegates to.
+   * The project root this superagent is responsible for, when the lead bound one. It is not itself the Session's working
+   * directory: `sessionWorkingDirectory` derives `<project-root>/.1agents/roles/<id>` so DSH does not inject the project's
+   * top-level `AGENTS.md` into every request. The bound root is also used as the working directory of a remote worker this
+   * superagent delegates to. Historical relative values are not treated as project roots by the pure helpers.
    */
   directory?: string
   /**
@@ -574,13 +603,34 @@ export const sessionIdOfSuperagent = (superagent: Pick<Superagent, 'id' | 'sessi
   superagent.sessionId?.trim() || `superagent-${superagent.id}`
 /** Whether a superagent may take a turn or a message: it has not been disabled. */
 export const superagentActive = (superagent: Pick<Superagent, 'disabled'>): boolean => !superagent.disabled
+/** The explicit capability layer, with historical roster entries read as PMs. */
+export const superagentLayerOf = (superagent: Pick<Superagent, 'layer'>): SuperagentLayer => superagent.layer ?? 'pm'
 /**
  * The directory a superagent's own Session runs in: `<stateDir>/.agents/role/<id>`, always. It is deliberately not the
  * project directory the superagent is responsible for: DSH injects the `AGENTS.md` of the working directory into every
  * request, so a specialist bound to a checkout would read that checkout's rules instead of its own brief.
  */
 export const superagentRoleDirectory = (superagent: Superagent | undefined, stateDir: string): string =>
-  superagent === undefined ? stateDir : join(stateDir, '.agents', 'role', superagent.id)
+  superagent === undefined ? stateDir : join(stateDir, '.agents', 'role', checkedSuperagentId(superagent.id))
+/**
+ * The Session working directory shared by PMs and specialists: a project-bound role keeps its files under the project at
+ * `.1agents/roles/<id>`; a role with no project uses the state directory as its default root. Chief is not a roster entry
+ * and therefore never passes through this helper. The legacy `.agents/role/<id>` path is read only by migration helpers.
+ */
+export const sessionWorkingDirectory = (superagent: Superagent, stateDir: string): string => {
+  const stampedRoot = superagent.sessionCapabilities?.homeCwd
+  const projectRoot = stampedRoot && isAbsolute(stampedRoot) ? stampedRoot
+    : superagent.directory && isAbsolute(superagent.directory) ? superagent.directory : stateDir
+  return join(projectRoot, '.1agents', 'roles', checkedSuperagentId(superagent.id))
+}
+/**
+ * Explicit Session capabilities, or the compatibility declaration for an entry stored before the fields existed. The
+ * state directory is the default project root, so its homeCwd is the root itself rather than a legacy role directory. This
+ * helper is pure: it never writes the derived value back to the roster.
+ */
+export const superagentSessionCapabilities = (superagent: Superagent, stateDir: string): SessionCapabilities =>
+  superagent.sessionCapabilities ?? { pm: superagentLayerOf(superagent) === 'pm', resident: true,
+    homeCwd: superagent.directory && isAbsolute(superagent.directory) ? superagent.directory : stateDir }
 /**
  * The directories a superagent's own files lived in before the role directory existed, in the order they are tried: the
  * default one under `superagents/`, then the `specialists/` one Alice used. They hold the briefs of older deployments.

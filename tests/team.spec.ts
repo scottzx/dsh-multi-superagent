@@ -1,7 +1,18 @@
-import { describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { Engine, ALL_HANDS_ID, HUMAN_ID, MemoryRepositories, TEAM_BOT_LIMIT, TEAM_HOP_LIMIT, UserError, inCycle, superagentRoleDirectory,
   type Assessor, type EngineOptions, type Executor, type OutboundMessage, type Policy, type SuperagentRunner, type Team, type TeamTask } from '../src/core/index.ts'
 import { SuperagentRunnerImpl, type SuperagentRunnerHost } from '../src/executor/superagent.ts'
+
+const temporaryDirectories: string[] = []
+afterEach(() => { for (const directory of temporaryDirectories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
+const temporaryStateDir = (): string => {
+  const directory = mkdtempSync(join(tmpdir(), 'team-runner-'))
+  temporaryDirectories.push(directory)
+  return directory
+}
 
 /** A minimal Policy: the team's delegation only reads its version. */
 const policy = (): Policy => ({ version: 'v1', paused: false, evalTimeoutMs: 60_000, gate: () => ({ admissible: false, reason: 'n/a' }),
@@ -771,7 +782,7 @@ describe('superagent turn delivery', () => {
       store: world.repo,
       effects: { enqueue: vi.fn(), handle: (kind: string, fn: (payload: { teamId: string; taskId: string; botId: string }) => Promise<void>) => { handlers.set(kind, fn) } },
       sessions,
-      machine: { stateDir: '/state' },
+      machine: { stateDir: temporaryStateDir() },
       lifetime: new AbortController().signal,
       closing: () => false,
       paused: () => false,
@@ -782,7 +793,7 @@ describe('superagent turn delivery', () => {
   it('does not steer a superagent its own message, and skips a task that is no longer working', async () => {
     let now = '2026-09-23T00:00:00.000Z'
     const world = scenarioHarness(() => now)
-    world.engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', directory: '/srv/pm', createdAt: '' })
+    world.engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', directory: temporaryStateDir(), createdAt: '' })
     world.engine.addSuperagent({ id: 'dev', name: 'Dev', role: 'specialist', createdAt: '' })
     world.engine.addTeam(team('g', ['pm', 'dev']))
     const [task] = world.engine.proposeTeam('g', [{ assigneeId: 'pm', text: 'coordinate' }]) as [TeamTask]
@@ -849,7 +860,7 @@ describe('superagent turn delivery', () => {
         prompt,
         holds: vi.fn(async () => false),
       },
-      machine: { stateDir: '/state' },
+      machine: { stateDir: temporaryStateDir() },
       lifetime: new AbortController().signal,
       closing: () => false,
       paused: () => false,

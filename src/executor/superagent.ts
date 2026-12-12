@@ -1,7 +1,9 @@
 /** Superagent runner: one resident DSH Session per specialist, launched and delivered to like an Assignment. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
-import { sessionIdOfSuperagent, superagentRoleDirectory, type InboxBatch } from '../core/index.ts'
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
+import { sessionIdOfSuperagent, sessionWorkingDirectory, type InboxBatch } from '../core/index.ts'
 import type { EngineForSuperagentRunner, Superagent, SuperagentRunner, Team, TeamMessage, TeamTask } from '../core/index.ts'
 import type { Machine } from '../deployment.ts'
 import type { Store } from '../app/store.ts'
@@ -132,7 +134,9 @@ export class SuperagentRunnerImpl implements SuperagentRunner {
     }
     // The specialist's own role directory, which never holds the bound project's rules.
     const superagent = this.host.store.team.superagents.get(task.assigneeId)
-    const workspace = superagentRoleDirectory(superagent, this.host.machine.stateDir)
+    const workspace = superagent ? sessionWorkingDirectory(superagent, this.host.machine.stateDir)
+      : join(this.host.machine.stateDir, '.1agents', 'roles', task.assigneeId)
+    mkdirSync(workspace, { recursive: true })
     await this.host.sessions.ensure(sessionId, workspace, superagent?.name ?? task.assigneeId, 'superagent')
     const current = this.host.store.team.tasks.get(taskId)
     if (!current || current.teamId !== teamId || current.state !== 'working' || !current.turn || current.turn.state !== 'pending') return
@@ -159,8 +163,12 @@ export class SuperagentRunnerImpl implements SuperagentRunner {
     const sessionId = this.sessionIdOf(task.assigneeId)
     // A superagent keeps its role directory across deliveries, so it reads the same brief every time.
     const superagent = this.host.store.team.superagents.get(task.assigneeId)
-    const workspace = superagentRoleDirectory(superagent, this.host.machine.stateDir)
-    if (!this.host.context.agents.get(sessionId as SessionId)) await this.host.sessions.ensure(sessionId, workspace, superagent?.name ?? task.assigneeId, 'superagent')
+    const workspace = superagent ? sessionWorkingDirectory(superagent, this.host.machine.stateDir)
+      : join(this.host.machine.stateDir, '.1agents', 'roles', task.assigneeId)
+    if (!this.host.context.agents.get(sessionId as SessionId)) {
+      mkdirSync(workspace, { recursive: true })
+      await this.host.sessions.ensure(sessionId, workspace, superagent?.name ?? task.assigneeId, 'superagent')
+    }
     await this.host.sessions.prompt(sessionId, `superagent-deliver:${task.id}:${messages.at(-1)!.id}`,
       messages.map(message => `${message.from}: ${message.text}`).join('\n'), 'steer')
     this.host.engine.superagentDelivered(teamId, taskId)
@@ -185,7 +193,8 @@ export class SuperagentRunnerImpl implements SuperagentRunner {
     if (!batch) return
     const sessionId = this.sessionIdOf(botId)
     const requestId = `superagent-inbox:${batch.batchId}`
-    const workspace = superagentRoleDirectory(superagent, this.host.machine.stateDir)
+    const workspace = sessionWorkingDirectory(superagent, this.host.machine.stateDir)
+    mkdirSync(workspace, { recursive: true })
     await this.host.sessions.ensure(sessionId, workspace, superagent.name, 'superagent')
     // A prompt this session already holds is not sent again. A turn that started while the session was opening must not
     // swallow the batch: leave it pending and retry once that turn has ended.

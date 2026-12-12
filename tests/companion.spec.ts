@@ -10,12 +10,14 @@ import { Sessions, type SessionsHost } from '../src/app/sessions.ts'
 import { builtInParts, defaultPrompts } from '../src/app/prompts.ts'
 import { Store } from '../src/app/store.ts'
 import { superagentList } from '../src/app/views/teams.ts'
-import { ALL_HANDS_ID, Engine, MemoryRepositories, UserError, type Assessor, type Executor, type OutboundMessage, type Policy, type Ticket } from '../src/core/index.ts'
+import { ALL_HANDS_ID, Engine, MemoryRepositories, UserError, chiefSessionCapabilities, type Assessor, type Executor, type OutboundMessage, type Policy, type Ticket } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { workingDirectoryFake } from './fixtures/working-directory.ts'
 
 const policy = (): Policy => ({ version: 'v1', paused: false, evalTimeoutMs: 60_000, gate: () => ({ admissible: false, reason: 'n/a' }),
   revalidate: () => true, admitsInferred: () => false })
+const temporaryDirectories: string[] = []
+afterEach(() => { for (const directory of temporaryDirectories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
 
 it('names a companion session from its specialist and does not treat a specialist session as one', () => {
   expect(companionSessionId('pm')).toBe('superagent-companion-pm')
@@ -40,7 +42,7 @@ it('opens the companion session without adding it to the superagent table or all
   const opened: unknown[][] = []
   const id = await ensureCompanionSession(pm, { ensure: async (...args) => { opened.push(args); return {} } }, '/state')
   expect(id).toBe('superagent-companion-pm')
-  expect(opened).toEqual([['superagent-companion-pm', join('/state', '.agents', 'role', 'pm'), 'PM companion', 'companion']])
+  expect(opened).toEqual([['superagent-companion-pm', join('/state', '.1agents', 'roles', 'pm'), 'PM companion', 'companion']])
   expect(engine.superagents().map(superagent => superagent.id)).not.toContain('superagent-companion-pm')
   expect(engine.team(ALL_HANDS_ID)?.memberIds).toContain('pm')
   expect(engine.team(ALL_HANDS_ID)?.memberIds).not.toContain('superagent-companion-pm')
@@ -60,6 +62,8 @@ it('keeps the companion prompt quiet, read-only, and off the working session', (
 
 describe('companion session guard', () => {
   it('refuses writes and a shell, and does not grant danger-full-access', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'companion-guard-'))
+    temporaryDirectories.push(stateDir)
     const presets: { id: string; preset: string }[] = []
     const guards = new Map<string, (execution: { name: string }) => string | undefined>()
     const allows = new Map<string, string[]>()
@@ -101,6 +105,8 @@ describe('companion session guard', () => {
     const host = {
       context: ctx,
       workingDirectory,
+      stateDir,
+      chief: { layer: 'chief', level: 0, sessionCapabilities: chiefSessionCapabilities(stateDir) },
       store: { tickets: { get: () => undefined, list: () => [] }, settings: () => ({ eval: { model: null }, executor: { model: null } }),
         team: { superagents: { get: (id: string) => id === 'pm' ? pm : undefined, list: () => [pm] },
           teams: { list: () => [] }, tasks: { list: () => [] } },
@@ -111,7 +117,7 @@ describe('companion session guard', () => {
       masterId: 'master', lifetime: new AbortController().signal, closing: () => false, environment: () => [], tools: () => [],
     } as unknown as SessionsHost
     const sessions = new Sessions(host)
-    await sessions.ensure('superagent-companion-pm', '/state/superagents/pm', 'PM companion', 'companion')
+    await sessions.ensure('superagent-companion-pm', join(stateDir, '.1agents', 'roles', 'pm'), 'PM companion', 'companion')
     const section = sections.get('dsh-superagent-companion')!
     expect(section({})).toBe(companionPrompt(pm))
     // The section is read at each model request: a saved `runtime/companion` override reaches the next turn.
@@ -122,12 +128,14 @@ describe('companion session guard', () => {
     const guard = guards.get('superagent-companion-pm')!
     for (const name of ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'skill']) expect(guard({ name }), name).toBeUndefined()
     for (const name of ['bash', 'pwsh', 'write', 'edit', 'task_dispatch', 'exemplar_capture']) expect(guard({ name }), name).toMatch(/read-only/)
-    await sessions.ensure(host.masterId, '/state', 'Bob', 'orchestrator')
+    await sessions.ensure(host.masterId, stateDir, 'Bob', 'orchestrator')
     expect(presets).toEqual([{ id: host.masterId, preset: 'danger-full-access' }])
     sessions.dispose()
   })
 
   it('keeps a resident superagent on orchestration tools and off danger-full-access', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'companion-pm-'))
+    temporaryDirectories.push(stateDir)
     const presets: { id: string; preset: string }[] = []
     const guards = new Map<string, (execution: { name: string }) => string | undefined>()
     const allows = new Map<string, string[]>()
@@ -185,7 +193,7 @@ describe('companion session guard', () => {
       masterId: 'master', lifetime: new AbortController().signal, closing: () => false, environment: () => [], tools: () => [],
     } as unknown as SessionsHost
     const sessions = new Sessions(host)
-    await sessions.ensure('superagent-pm', '/srv/pm', 'PM', 'superagent')
+    await sessions.ensure('superagent-pm', join(stateDir, '.1agents', 'roles', 'pm'), 'PM', 'superagent')
     expect(presets).toEqual([])
     // Scoped orchestration tools stay visible, and so do the inherited 1ACP Layer A + Layer B coordinator tools, which
     // `oneagents-acp` registers on the same `ctx.tools`; nothing outside that list survives.

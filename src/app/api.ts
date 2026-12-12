@@ -13,6 +13,7 @@ import type { TicketListView } from './views/tickets.ts'
 import type { ReviewListView, ReviewVerdict } from './views/reviews.ts'
 import type { WorkbenchAnswerOutcomeInput, WorkbenchAnswerResult, WorkbenchApprovalItem, WorkbenchTaskDetail,
   WorkbenchTaskFilter, WorkbenchTaskSummary } from './workbench-client.ts'
+import type { SessionCapabilities, SuperagentLayer } from '../core/model.ts'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
@@ -114,7 +115,12 @@ export interface Api {
   'GET superagents/:id/profile': { response: ProfileView }
   'PUT superagents/:id/agents-md': { body: AgentsMdWrite; response: ProfileView }
   'GET superagents/:id/skills/:name': { response: { name: string; content: string } }
-  'POST superagents': { body: { id: string; name: string; capabilities?: string[]; persona?: string; directory?: string; repository?: string; feishuCli?: string; acpRoleId?: string; companionRoleId?: string }; response: { id: string } }
+  'POST superagents': {
+    body: { id: string; name: string; layer?: SuperagentLayer; level?: number; sessionCapabilities?: SessionCapabilities;
+      capabilities?: string[]; persona?: string; directory?: string; repository?: string; feishuCli?: string;
+      acpRoleId?: string; companionRoleId?: string }
+    response: { id: string }
+  }
   'POST superagents/promote': {
     body: {
       sourceSessionId: string
@@ -122,6 +128,9 @@ export interface Api {
       targetSuperagentId?: string
       id?: string
       name?: string
+      layer?: SuperagentLayer
+      level?: number
+      sessionCapabilities?: SessionCapabilities
       capabilities?: string[]
       persona?: string
       directory?: string
@@ -133,7 +142,12 @@ export interface Api {
     }
     response: { id: string; sessionId: string; sourceSessionId: string; mode: 'fork' | 'bind'; directory?: string }
   }
-  'POST superagents/:id': { body: { name?: string; capabilities?: string[] | null; persona?: string | null; directory?: string | null; repository?: string | null; feishuCli?: string | null; acpRoleId?: string | null; companionRoleId?: string | null; sessionId?: string | null; disabled?: boolean }; response: { id: string } }
+  'POST superagents/:id': {
+    body: { name?: string; layer?: SuperagentLayer; level?: number; sessionCapabilities?: SessionCapabilities | null;
+      capabilities?: string[] | null; persona?: string | null; directory?: string | null; repository?: string | null;
+      feishuCli?: string | null; acpRoleId?: string | null; companionRoleId?: string | null; sessionId?: string | null; disabled?: boolean }
+    response: { id: string }
+  }
   'POST executor/pause': { body: { paused: boolean }; response: { paused: boolean } }
   'PUT settings/:block': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }
   'GET policy/history': { response: HistoryView }

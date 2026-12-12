@@ -7,8 +7,11 @@
  * The panel tests cover the right column: an ordinary Session offers the fork, and a promoted `session-<uuid>` renders the
  * full inspector instead of the quick-launch panel.
  */
-import { describe, expect, it, vi } from 'vitest'
-import { ALL_HANDS_ID, MemoryRepositories, UserError, sessionIdOfSuperagent, type Policy, type Superagent } from '../src/core/index.ts'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { ALL_HANDS_ID, MemoryRepositories, UserError, sessionIdOfSuperagent, type Policy, type SessionCapabilities, type Superagent } from '../src/core/index.ts'
 import { Engine } from '../src/core/engine.ts'
 import { SuperagentRunnerImpl, findSuperagentBySession, resolveSuperagentSessionId, superagentOfSession,
   superagentSessionId } from '../src/executor/superagent.ts'
@@ -18,6 +21,9 @@ import { TeamMessageDelivery } from '../src/app/delivery.ts'
 import { superagentList, teamList } from '../src/app/views/teams.ts'
 import type { Team, TeamTask } from '../src/core/model.ts'
 import { startRuntime } from './fixtures/host.ts'
+
+const temporaryDirectories: string[] = []
+afterEach(() => { for (const directory of temporaryDirectories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
 
 /** A minimal Policy: the team's delegation only reads its version. */
 const policy = (): Policy => ({ version: 'v1', paused: false, evalTimeoutMs: 60_000, gate: () => ({ admissible: false, reason: 'n/a' }),
@@ -124,7 +130,7 @@ describe('the project directory a promoted Session inherited', () => {
  * `session/migration-required`, `gateway/bad-request`, or `session/workspace-attach-failed` with the child Session it created.
  */
 function promoteHarness(options: { fork?: boolean | { code: string; sessionId?: string }
-  bindSession?: (sessionId: string) => Promise<void> } = {}) {
+  bindSession?: (sessionId: string, capabilities: SessionCapabilities) => Promise<void> } = {}) {
   const repo = new MemoryRepositories()
   const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy,
     assessor: { request: vi.fn(), release: vi.fn() }, executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() },
@@ -264,6 +270,44 @@ describe('POST superagents/promote', () => {
     expect(ensured).toEqual([])
   })
 
+  it('refuses a capability/project mismatch before forking a new superagent', async () => {
+    const { host, engine, forks } = promoteHarness()
+    await expect(promoteSuperagent(host as never, { sourceSessionId: 'session-plain', directory: '/srv/other',
+      newSuperagent: { id: 'writer', name: 'Writer', layer: 'specialist', level: 2,
+        sessionCapabilities: { pm: false, resident: true, homeCwd: '/srv/project' } } }))
+      .rejects.toMatchObject({ status: 400, message: expect.stringContaining('capabilities') })
+    expect(forks).toEqual([])
+    expect(engine.superagent('writer')).toBeUndefined()
+  })
+
+  it('refuses to move a frozen role to a different project before forking', async () => {
+    const { host, engine, forks } = promoteHarness()
+    engine.updateSuperagent('pm-1acp', { directory: '/srv/project',
+      sessionCapabilities: { pm: true, resident: true, homeCwd: '/srv/project' } })
+    await expect(promoteSuperagent(host as never, { sourceSessionId: 'session-plain', targetSuperagentId: 'pm-1acp',
+      directory: '/srv/other' })).rejects.toMatchObject({ status: 400 })
+    expect(forks).toEqual([])
+  })
+
+  it('releases a newly created fork when recording the promotion fails', async () => {
+    const { host, engine, forks, released, cancelled } = promoteHarness()
+    vi.spyOn(engine, 'updateSuperagent').mockImplementationOnce(() => { throw new Error('commit failed') })
+    await expect(promoteSuperagent(host as never, { sourceSessionId: 'session-plain', targetSuperagentId: 'pm-1acp' }))
+      .rejects.toThrow('commit failed')
+    expect(forks).toHaveLength(1)
+    expect(released).toEqual(['session-fork-1'])
+    expect(cancelled).toEqual([{ id: 'session-fork-1', keepInbox: false }])
+  })
+
+  it('does not release the person\'s original Session when a bind commit fails', async () => {
+    const { host, engine, released, cancelled } = promoteHarness()
+    vi.spyOn(engine, 'updateSuperagent').mockImplementationOnce(() => { throw new Error('commit failed') })
+    await expect(promoteSuperagent(host as never, { sourceSessionId: 'session-plain', mode: 'bind', targetSuperagentId: 'pm-1acp' }))
+      .rejects.toThrow('commit failed')
+    expect(released).toEqual([])
+    expect(cancelled).toEqual([])
+  })
+
   it('maps each fork refusal onto its own status, including a fork that could not join its workspace', async () => {
     const statuses: [string, number][] = [['session/fork-unavailable', 409], ['session/migration-required', 409],
       ['gateway/bad-request', 400]]
@@ -300,10 +344,12 @@ describe('POST superagents/promote', () => {
   })
 
   it('does not wait for the Workbench bind: a bind that never settles still returns the promotion', async () => {
-    const bound: string[] = []
+    const bound: { sessionId: string; capabilities: SessionCapabilities }[] = []
     // A Workbench that accepts the request and never answers is what the per-call timeout exists for; the promotion itself
     // must already be durable, so this call cannot be what a person waits on.
-    const { host, engine } = promoteHarness({ bindSession: sessionId => { bound.push(sessionId); return new Promise<void>(() => {}) } })
+    const { host, engine } = promoteHarness({ bindSession: (sessionId, capabilities) => {
+      bound.push({ sessionId, capabilities }); return new Promise<void>(() => {})
+    } })
     let timer: ReturnType<typeof setTimeout> | undefined
     const promotion = await Promise.race([promoteSuperagent(host as never, { sourceSessionId: 'session-plain',
       targetSuperagentId: 'pm-1acp' }), new Promise<never>((_resolve, reject) => {
@@ -312,7 +358,8 @@ describe('POST superagents/promote', () => {
     expect(promotion.sessionId).toBe('session-fork-1')
     expect(engine.superagent('pm-1acp')?.sessionId).toBe('session-fork-1')
     // The bind was still attempted, fire-and-forget, for the Session the superagent now addresses.
-    expect(bound).toEqual(['session-fork-1'])
+    expect(bound).toEqual([{ sessionId: 'session-fork-1',
+      capabilities: { pm: true, resident: true, homeCwd: '/Users/scott/src/widgets' } }])
   })
 
   it('binds the superagent to the Session itself without forking it', async () => {
@@ -436,7 +483,7 @@ describe('every lookup addresses the Session the superagent actually runs in', (
       effects: { enqueue: vi.fn(), handle: (kind: string, fn: (payload: never) => Promise<void>) => { handlers.set(kind, fn) } },
       sessions: { ensure: vi.fn(async (sessionId: string) => { ensured.push(sessionId) }),
         prompt: vi.fn(async (sessionId: string) => { prompted.push(sessionId) }), holds: vi.fn(async () => false) },
-      machine: { stateDir: '/state' },
+      machine: { stateDir: (() => { const directory = mkdtempSync(join(tmpdir(), 'promote-runner-')); temporaryDirectories.push(directory); return directory })() },
       lifetime: new AbortController().signal,
       closing: () => false,
       paused: () => false,
@@ -506,7 +553,7 @@ describe('a promotion on a running Runtime', () => {
       expect(result.directory).toBe('/Users/scott/src/widgets')
 
       // The fork was decorated as a standard superagent: its own role directory, its tools, its guard, and its prompt.
-      expect(workingDirectory.current.get(child)).toContain('/.agents/role/pm-1acp')
+      expect(workingDirectory.current.get(child)).toContain('/.1agents/roles/pm-1acp')
       const registered = [...(tools.get(child)?.keys() ?? [])]
       // The org/group tools are this plugin's; dispatch, review and approvals are 1ACP's Layer B on the same Session, so
       // the retired proxy tools must be absent from the promoted Session too.

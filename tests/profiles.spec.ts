@@ -14,7 +14,7 @@ const member = (fields: Partial<Superagent> = {}): Superagent =>
   ({ id: 'writer', name: 'Writer', role: 'specialist', createdAt: '', ...fields })
 
 /** The directory a specialist's Session runs in. */
-const role = (id: string): string => join(stateDir, '.agents', 'role', id)
+const role = (id: string, projectRoot = stateDir): string => join(projectRoot, '.1agents', 'roles', id)
 
 it('gives each superagent its own role directory, so each has its own AGENTS.md', () => {
   const profiles = new Profiles(stateDir)
@@ -32,10 +32,10 @@ it('keeps the bound project out of the directory the Session runs in', () => {
   mkdirSync(project, { recursive: true })
   writeFileSync(join(project, 'AGENTS.md'), '# The project rules\n')
   const profile = profiles.read(member({ directory: project }))
-  // The project it is responsible for is not where its Session works: it never reads the project's rules.
-  expect(profile.directory).toBe(role('writer'))
+  // The project it is responsible for is not the project root where its Session works: it never reads the root rules.
+  expect(profile.directory).toBe(role('writer', project))
   expect(profile.agentsMd).toBeNull()
-  expect(existsSync(join(role('writer'), 'AGENTS.md'))).toBe(false)
+  expect(existsSync(join(role('writer', project), 'AGENTS.md'))).toBe(false)
 })
 
 it('writes and reads AGENTS.md as the file DSH injects from the working directory', () => {
@@ -111,6 +111,15 @@ it('carries the brief of the directory the specialist used before over, exactly 
   expect(profiles.read(member()).agentsMd?.content).toBe('# Writer\n\nThe old brief.\n')
 })
 
+it('carries the previous `.agents/role` brief into the shared project role directory', () => {
+  const legacy = join(stateDir, '.agents', 'role', 'writer')
+  mkdirSync(legacy, { recursive: true })
+  writeFileSync(join(legacy, 'AGENTS.md'), '# Writer\n\nThe previous role brief.\n')
+  const profiles = new Profiles(stateDir)
+  expect(profiles.read(member()).agentsMd?.content).toBe('# Writer\n\nThe previous role brief.\n')
+  expect(existsSync(join(role('writer'), 'AGENTS.md'))).toBe(true)
+})
+
 it('carries Alice\'s brief over from her own old directory', () => {
   const legacy = join(stateDir, 'specialists', 'alice')
   mkdirSync(legacy, { recursive: true })
@@ -126,7 +135,7 @@ it('does not carry a project AGENTS.md over: those are the project\'s rules', ()
   const profiles = new Profiles(stateDir)
   const profile = profiles.read(member({ directory: project }))
   expect(profile.agentsMd).toBeNull()
-  expect(profile.directory).toBe(role('writer'))
+  expect(profile.directory).toBe(role('writer', project))
 })
 
 it('carries the specialist\'s own skills over when the role directory has none', () => {

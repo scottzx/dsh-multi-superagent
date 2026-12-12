@@ -35,8 +35,11 @@ import { overview } from '../src/app/views/overview.ts'
 import { preview, readable } from '../src/app/views/text.ts'
 import { decisionList, search, threadDetail, threadList } from '../src/app/views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from '../src/app/views/tickets.ts'
+import { ONEAGENTS_LAYER_A_TOOLS, ONEAGENTS_LAYER_B_TOOLS } from '../src/app/sessions.ts'
 
 let runtime: Runtime
+const LOCAL_TOOLS = ['bash', 'pwsh', 'read', 'read_image', 'write', 'edit', 'glob', 'grep', 'web_search', 'web_fetch', 'skill',
+  'job_output', 'job_list', 'job_kill']
 const viewsOf = (value: Runtime) => ({ store: value.store, sources: value.sources, links: value.links() })
 const overviewOf = (value: Runtime) => overview(viewsOf(value), value.health, policyVersion(value.store.settings()), executorLoad(value.store, value.executor.activeCount()), value.setupProblem ?? value.feishuProblem)
 let directory: string
@@ -192,8 +195,9 @@ beforeEach(async () => {
       workingDirectory.current.set(sessionId, workspaceId)
       const agentCtx = new Context()
       const preset = {}
-      const inherited = ['bash', 'read', 'read_image', 'skill', 'job_output', 'job_list', 'job_kill', 'grep', 'web_search',
-        'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create', 'session_send_message', 'feishu_doc_edit']
+      const inherited = ['tdai_memory_search', 'tdai_conversation_search', ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS,
+        ...LOCAL_TOOLS, 'ask_user_question', 'plugin_manager', 'schedule_create', 'create_goal', 'session_create',
+        'session_send_message', 'feishu_doc_edit']
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
       agentCtx.reflect.provide('tools', { register: (tool: RegisteredTool) => { sessionTools.set(tool.name,
@@ -1370,12 +1374,21 @@ it('tells the conversation that the PR merged when work a restart recovered ends
   expect(next.store.replyStatus(id)).toBeDefined()
 })
 
+it('exposes Chief as a level-0 identity outside the superagent roster', async () => {
+  expect(runtime.chief).toEqual({ layer: 'chief', level: 0,
+    sessionCapabilities: { pm: true, resident: true, homeCwd: directory } })
+  expect(runtime.store.team.superagents.list().some(member => member.id === 'chief')).toBe(false)
+  expect((await api('GET', 'state')).body).toMatchObject({ chief: runtime.chief,
+    superagents: expect.not.arrayContaining([expect.objectContaining({ id: 'chief' })]) })
+})
+
 it('refuses the main Session every local execution tool regardless of preset, while allowing orchestration and team dispatch tools', async () => {
   const main = guards.get(runtime.masterId)!
   for (const name of ['bash', 'pwsh', 'read', 'write', 'edit', 'read_image', 'glob', 'grep', 'job_output', 'job_list', 'job_kill', 'skill', 'web_search']) {
     expect(main({ name, arguments: {} }), name).toMatch(/^Bob has no execution tools/)
   }
-  for (const name of ['orchestrator_route', 'orchestrator_read', 'orchestrator_reply', 'orchestrator_eval', 'lead_team_create', 'lead_team_create_superagent', 'lead_team_set_owner']) {
+  for (const name of ['orchestrator_route', 'orchestrator_read', 'orchestrator_reply', 'orchestrator_eval', 'lead_team_create', 'lead_team_create_superagent', 'lead_team_set_owner',
+    'tdai_memory_search', 'tdai_conversation_search', ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
     expect(main({ name, arguments: {} }), name).toBeUndefined()
   }
   // The main Session's role says so; the A2A executor needs no local Session to run the work.
@@ -1388,7 +1401,8 @@ it('masks every inherited tool on the main Session, so only its own orchestratio
   // Bob (main Session) masks all inherited/preset execution tools; only his own registered orchestration and team tools remain.
   // Accepting a ticket adds no Session to mask: the remote job runs outside this host.
   const { ticket } = await acceptedTicket()
-  expect(restricts.get(runtime.masterId)).toEqual([{ allow: [] }])
+  expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['tdai_memory_search', 'tdai_conversation_search',
+    ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS] }])
   expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.executor).toBe('a2a')
   expect(agents.has(`worker-${ticket.id}`)).toBe(false)
 })
@@ -1482,6 +1496,35 @@ it('keeps the Policy the main Session judges by in its prompt, after admission a
   expect(policy()).toContain('The accept mode and the rules decide proactive candidates only')
 })
 
+it('binds before declaring capabilities for both PM and non-PM Sessions', async () => {
+  const bind = vi.spyOn(runtime.workbench, 'sessionBind').mockResolvedValue()
+  const declare = vi.spyOn(runtime.workbench, 'sessionCapabilityDeclare').mockResolvedValue()
+  const pm = runtime.engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' })
+  await runtime.ensureSuperagentSession(pm)
+  expect(runtime.store.team.superagents.get('pm')?.sessionCapabilities).toEqual({ pm: true, resident: true, homeCwd: directory })
+  expect(bind).toHaveBeenNthCalledWith(1, { originSessionId: 'superagent-pm', host: 'dsh-superagent', sessionId: 'superagent-pm' })
+  expect(declare).toHaveBeenNthCalledWith(1, { originSessionId: 'superagent-pm', host: 'dsh-superagent', sessionId: 'superagent-pm',
+    capabilities: { pm: true, resident: true, homeCwd: directory } })
+  expect(bind.mock.invocationCallOrder[0]).toBeLessThan(declare.mock.invocationCallOrder[0]!)
+
+  const capabilities = { pm: false, resident: true, homeCwd: join(directory, 'project') }
+  const worker = runtime.engine.addSuperagent({ id: 'worker', name: 'Worker', role: 'specialist', layer: 'specialist', level: 2,
+    sessionCapabilities: capabilities, createdAt: '' })
+  await runtime.ensureSuperagentSession(worker)
+  expect(declare).toHaveBeenNthCalledWith(2, { originSessionId: 'superagent-worker', host: 'dsh-superagent', sessionId: 'superagent-worker',
+    capabilities })
+  expect(bind.mock.invocationCallOrder[1]).toBeLessThan(declare.mock.invocationCallOrder[1]!)
+})
+
+it('backfills historical role fields and clears a relative directory before freezing homeCwd', async () => {
+  runtime.store.team.superagents.save({ id: 'legacy', name: 'Legacy', role: 'specialist', directory: 'relative/project', createdAt: '' })
+  const next = await restart()
+  await next.ready
+  expect(next.store.team.superagents.get('legacy')).toMatchObject({ layer: 'pm', level: 1,
+    sessionCapabilities: { pm: true, resident: true, homeCwd: directory } })
+  expect(next.store.team.superagents.get('legacy')?.directory).toBeUndefined()
+})
+
 it('eagerly provisions specialist Sessions on startup and on creation, and falls back to the host default model when a role model is unavailable', async () => {
   // Alice's Session is already created on startup before any direct turn or group mention.
   expect(agents.has('superagent-alice')).toBe(true)
@@ -1519,9 +1562,9 @@ it('runs a specialist in its own role directory, and moves a live Session that s
     await http(req, { writeHead: (code: number) => { status = code }, end: (data: string) => { text = data } })
     return { status, body: JSON.parse(text) }
   }
-  // A specialist bound to a project still runs in its own role directory, so it never reads the project's rules.
+  // A specialist bound to a project works in that project's isolated role directory, never in the project root.
   await post('superagents', { id: 'design', name: 'Design', directory: project })
-  const role = join(directory, '.agents', 'role', 'design')
+  const role = join(project, '.1agents', 'roles', 'design')
   expect(workingDirectory.current.get('superagent-design')).toBe(role)
   expect(existsSync(join(role, 'AGENTS.md'))).toBe(false)
   expect(runtime.store.team.superagents.get('design')?.directory).toBe(project)

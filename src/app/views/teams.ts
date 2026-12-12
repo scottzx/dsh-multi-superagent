@@ -1,5 +1,6 @@
 /** Team views: the list of team conversations and one team's tasks and messages. */
-import { latestAssignment, liveTicket, outcomeMatchesDelegation, sessionIdOfSuperagent, ticketStage, type PendingProcessRequest, type Team,
+import { latestAssignment, liveTicket, outcomeMatchesDelegation, sessionIdOfSuperagent, superagentLayerOf, ticketStage,
+  type PendingProcessRequest, type SessionCapabilities, type SuperagentLayer, type Team,
   type TeamMessage, type TeamMessageKind, type TeamTask, type TeamTaskState, type Ticket } from '../../core/index.ts'
 import { companionSessionId } from '../companion.ts'
 import { KV } from '../../kv.ts'
@@ -45,6 +46,12 @@ export interface RosterWorkerRow {
 }
 /** A superagent identity as the panel shows it. */
 export interface SuperagentRow { id: string; name: string; role: string;
+  /** Explicit capability layer; historical entries read as PMs. */
+  layer?: SuperagentLayer
+  /** Explicit capability level; historical entries default to level 1. */
+  level?: number
+  /** Explicit Session capabilities, when the roster entry declared them. */
+  sessionCapabilities?: SessionCapabilities
   /** The DSH Session this superagent addresses: its own `sessionId` when one was set, `superagent-<id>` otherwise. */
   sessionId: string
   builtin?: boolean; /** The project path it is responsible for, when one was set. */ directory?: string;
@@ -193,6 +200,8 @@ function superagentRow(store: Store, id: string, a2aWorkbenchUrl?: string): Supe
   const superagent = store.team.superagents.get(id)
   const workers = workersOf(store, id, a2aWorkbenchUrl)
   return { id, name: name(store, id), role: superagent?.role ?? 'specialist',
+    ...superagent?.role === 'human' ? {} : { layer: superagent ? superagentLayerOf(superagent) : 'pm', level: superagent?.level ?? 1 },
+    ...superagent?.sessionCapabilities ? { sessionCapabilities: superagent.sessionCapabilities } : {},
     sessionId: superagent ? sessionIdOfSuperagent(superagent) : `superagent-${id}`, ...superagent?.builtin ? { builtin: true } : {},
     ...superagent?.directory ? { directory: superagent.directory } : {},
     ...superagent?.capabilities?.length ? { capabilities: superagent.capabilities } : {}, ...superagent?.persona ? { persona: superagent.persona } : {},

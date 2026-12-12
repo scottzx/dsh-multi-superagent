@@ -12,7 +12,7 @@ import { basisFacts, ticketDetail } from '../src/app/views/tickets.ts'
 import { workerSessionId } from '../src/executor/messages.ts'
 import { threadDetail } from '../src/app/views/threads.ts'
 import { droppedReplies, sourcesStatus } from '../src/app/views/sources.ts'
-import { teamDetail, teamList } from '../src/app/views/teams.ts'
+import { superagentList, teamDetail, teamList } from '../src/app/views/teams.ts'
 import { overview } from '../src/app/views/overview.ts'
 import { markdown, plain } from '../src/app/views/text.ts'
 import { policyHistory } from '../src/app/settings-history.ts'
@@ -75,12 +75,21 @@ it("carries each member's bound project directory into the team list and detail 
   store.team.teams.save({ id: 't1', name: 't1', kind: 'group', memberIds: ['lead', 'a', 'b'], leadId: 'lead', createdAt: '' })
   // A bound directory is shown; an unset one is left off the row. Every row carries the Session it addresses.
   expect(teamList(store).teams[0]!.members).toEqual([
-    { id: 'lead', name: 'Lead', role: 'specialist', sessionId: 'superagent-lead' },
-    { id: 'a', name: 'A', role: 'specialist', sessionId: 'superagent-a', directory: '/srv/copy' },
-    { id: 'b', name: 'B', role: 'specialist', sessionId: 'superagent-b' },
+    { id: 'lead', name: 'Lead', role: 'specialist', layer: 'pm', level: 1, sessionId: 'superagent-lead' },
+    { id: 'a', name: 'A', role: 'specialist', layer: 'pm', level: 1, sessionId: 'superagent-a', directory: '/srv/copy' },
+    { id: 'b', name: 'B', role: 'specialist', layer: 'pm', level: 1, sessionId: 'superagent-b' },
   ])
   expect(teamDetail(store, 't1')!.team.members.find(member => member.id === 'a')?.directory).toBe('/srv/copy')
   expect(teamDetail(store, 't1')!.team.members.find(member => member.id === 'b')?.directory).toBeUndefined()
+})
+
+it('omits PM organization fields from the human roster row', () => {
+  store.team.superagents.save({ id: 'me', name: 'You', role: 'human', createdAt: '' })
+  const human = superagentList(store).superagents.find(member => member.id === 'me')!
+  expect(human.role).toBe('human')
+  expect(human).not.toHaveProperty('layer')
+  expect(human).not.toHaveProperty('level')
+  expect(human).not.toHaveProperty('sessionCapabilities')
 })
 
 it('names each sender as the Policy lists it, by its id where the id is readable, and as its kind names one it does not list', () => {
