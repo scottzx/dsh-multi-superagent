@@ -27,7 +27,7 @@ export interface PendingRequestCardProps {
   /** Shown above the request in a cross-Ticket list (group chat). */
   title?: string
   delegatorName?: string
-  onResolved?: () => void
+  onResolved?: (approval: WorkbenchApprovalItem) => void
 }
 
 export interface PendingRequestListProps {
@@ -35,7 +35,7 @@ export interface PendingRequestListProps {
   workbenchBase?: string
   title?: string
   delegatorName?: string
-  onResolved?: () => void
+  onResolved?: (approval: WorkbenchApprovalItem) => void
   className?: string
 }
 
@@ -102,8 +102,8 @@ function allAnswered(questions: readonly ProcessQuestionItem[], answers: Record<
 /**
  * One pending request. A permission (or plan) leads with the tool the remote job wants to use, so the person judges the
  * actual call rather than a summary of it. Submitting an answer calls the `:3082` relay, shows a bilingual confirmation
- * (an `already_decided` result gets its own "already settled in the Workbench" notice), and hides the card immediately
- * while the view reloads.
+ * (an `already_decided` result gets its own "already settled in the Workbench" notice), and hides the card immediately.
+ * The caller dismisses its matching row locally; no conversation reload is required.
  */
 export function PendingRequestCard({ approval, workbenchBase, title, delegatorName, onResolved }: PendingRequestCardProps) {
   const { t, call, notify } = usePanel()
@@ -160,7 +160,7 @@ export function PendingRequestCard({ approval, workbenchBase, title, delegatorNa
       })
       notify(result.alreadyDecided ? t('pendingRequestAlreadyDecided') : t('pendingRequestSubmitted'))
       setDismissed(true)
-      onResolved?.()
+      onResolved?.(approval)
     } catch (error) { notify(errorText(error)) }
     finally { setBusy(false) }
   }

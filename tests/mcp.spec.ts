@@ -117,12 +117,6 @@ describe('SuperagentCommsMcp', () => {
         return {
           body: {
             team: { id: 'all-hands', name: 'All-hands', kind: 'group', members: [], counts: { proposed: 0, waiting: 0, working: 0, done: 0, failed: 0 } },
-            tasks: [],
-            statuses: [{ id: 'alice', state: 'idle', queued: 0 }],
-            messages: [
-              { id: 'm1', from: 'me', fromName: 'You', text: 'first', at: '2026-11-24T04:00:00Z', kind: 'discussion' },
-              { id: 'm2', from: 'alice', fromName: 'Alice', text: 'second', at: '2026-11-24T04:00:10Z', kind: 'discussion' },
-            ],
           },
         }
       }
@@ -182,7 +176,7 @@ describe('SuperagentCommsMcp', () => {
       params: { name: 'superagent_read_group', arguments: { team_id: 'all-hands', limit: 1 } },
     })
     expect((groupDetail?.result as { structuredContent: { messages: { id: string }[] } }).structuredContent.messages.map(m => m.id))
-      .toEqual(['m2'])
+      .toEqual(['gm-1'])
 
     const groupDelta = await mcp.handleMessage({
       jsonrpc: '2.0',

@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, expect, vi } from 'vitest'
 import { z } from 'zod'
 import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
-import type { Api, ApiResponse, RouteParams } from '../../src/app/api.ts'
+import type { Api, ApiResponse, RoomMessageView, RoomSnapshotView, RouteParams } from '../../src/app/api.ts'
 import type { WorkbenchApprovalItem, WorkbenchTaskDetail, WorkbenchTaskSummary } from '../../src/app/workbench-client.ts'
 import { SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInPart, builtInParts, composePrompt, composeSkill, defaultPrompts,
   environmentSection, policySection, promptParts } from '../../src/app/prompts.ts'
@@ -55,24 +55,27 @@ export const TEAM_SUMMARY = { id: 'team1', name: '文案团队', kind: 'group' a
   members: [{ id: 'lead', name: 'Lead', role: 'specialist', sessionId: 'superagent-lead' },
     { id: 'writer', name: 'Writer', role: 'specialist', sessionId: 'superagent-writer', directory: '/Users/scott/projects/copy' },
     { id: 'a', name: 'Researcher', role: 'specialist', sessionId: 'superagent-a' }],
-  counts: { proposed: 1, waiting: 1, working: 1, done: 0, failed: 0 } }
+  roomId: 'room-team1' }
 /** The team list the panel's team tab reads. */
 export const teamListView = (): ApiResponse<'GET teams'> => ({ teams: [TEAM_SUMMARY] })
-/** One team's detail: its tasks and messages, as the panel's team page reads them. */
-export const teamDetailView = (id = 'team1'): ApiResponse<'GET teams/:id'> => ({ team: { ...TEAM_SUMMARY, id },
-  tasks: [
-    { id: 'task1', assigneeId: 'writer', assigneeName: 'Writer', text: '改文案', state: 'working' as const, after: ['lead'],
-      outputs: ['copy.md'], createdAt: '2026-09-23T00:00:00Z', updatedAt: '2026-09-23T00:01:00Z' },
-    { id: 'task2', assigneeId: 'lead', assigneeName: 'Lead', text: '审阅', state: 'waiting' as const, after: [], outputs: [],
-      createdAt: '2026-09-23T00:00:00Z' },
-  ],
+/** One team's organization detail; room history is served by the room routes. */
+export const teamDetailView = (id = 'team1'): ApiResponse<'GET teams/:id'> => ({ team: { ...TEAM_SUMMARY, id } })
+/** The durable room behind the default group, with discussion-only messages and Session-based membership. */
+export const roomSnapshotView = (roomId = 'room-team1'): RoomSnapshotView => ({
+  roomId, title: '文案团队', createdAt: '2026-09-23T00:00:00Z', createdBySessionId: 'superagent-lead',
+  maxAutoHops: 3, autoHops: 0, memberCount: 4,
+  members: [{ kind: 'person', name: 'You' },
+    { kind: 'session', sessionId: 'superagent-lead', superagentId: 'lead', name: 'Lead', role: 'specialist' },
+    { kind: 'session', sessionId: 'superagent-writer', superagentId: 'writer', name: 'Writer', role: 'specialist' },
+    { kind: 'session', sessionId: 'superagent-a', superagentId: 'a', name: 'Researcher', role: 'specialist' }],
   messages: [
-    { id: 'm1', from: 'lead', fromName: 'Lead', text: '分一下工', at: '2026-09-23T00:00:00Z', kind: 'task' as const, taskId: 'task1' },
-    { id: 'm2', from: 'writer', fromName: 'Writer', text: '已开工', at: '2026-09-23T00:01:00Z', kind: 'report' as const, taskId: 'task1' },
+    { messageId: 'm1', seq: 1, roomId, sender: { kind: 'session', sessionId: 'superagent-lead', superagentId: 'lead', name: 'Lead' },
+      text: '分一下工', createdAt: '2026-09-23T00:00:00Z' },
+    { messageId: 'm2', seq: 2, roomId, sender: { kind: 'session', sessionId: 'superagent-writer', superagentId: 'writer', name: 'Writer' },
+      text: '已开工', createdAt: '2026-09-23T00:01:00Z' },
   ],
-  statuses: [{ id: 'lead', state: 'idle' as const, queued: 0 }, { id: 'writer', state: 'working' as const, queued: 0 },
-    { id: 'a', state: 'queued' as const, queued: 2 }],
-  pendingRequests: [] })
+  viewer: { kind: 'person', name: 'You' }, processRequests: [],
+})
 type TriggerFields = Partial<Omit<TriggerRow, 'disposition' | 'actions'>> & { disposition?: Partial<TriggerRow['disposition']> }
 /** Build a trigger row on the default thread and compute `actions.requeue` using the host's eligibility rules. */
 export function trigger(id: string, at: string, { disposition, ...fields }: TriggerFields = {}): TriggerRow {
@@ -116,6 +119,8 @@ export interface PanelServer {
   tickets: { open: TicketRow[]; ended: TicketRow[] }; ticketDetails: Record<string, TicketPageView>
   threads: ThreadRow[]
   teams: ApiResponse<'GET teams'>; teamDetails: Record<string, ApiResponse<'GET teams/:id'>>
+  /** Durable room snapshots and history read by the room-live hook and POST route. */
+  rooms: Record<string, RoomSnapshotView>
   superagents: ApiResponse<'GET superagents'>
   /** A superagent's own files, keyed by its id, so a profile read and its save see the same one. */
   profiles: Record<string, ApiResponse<'GET superagents/:id/profile'>>
@@ -305,7 +310,7 @@ function initial(): PanelServer {
       defaultChanged: [], revisions: [{ ...defaults, changed: [] }], sessions: [], notificationPending: false, next_offset: null },
     tickets: { open: [ticketSummary()], ended: [ended] }, ticketDetails: { t1: ticketDetail() },
     threads: [threadSummary()], threadPages: threadPage,
-    teams: teamListView(), teamDetails: { team1: teamDetailView() },
+    teams: teamListView(), teamDetails: { team1: teamDetailView() }, rooms: { 'room-team1': roomSnapshotView() },
     superagents: { superagents: TEAM_SUMMARY.members },
     person: [ticketSummary({ attention: { id: 'q1', question: '需要确认按钮颜色' }, note: { text: '需要确认按钮颜色', error: false }, reply },
       { stage: 'person', action: 'answer' }),
@@ -436,8 +441,15 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   } },
   'POST teams/:id/message': { body: true, answer: ({ params, body }) => server.teamDetails[params.id]
     ? { message_id: `m-${params.id}`, woke: body.at ?? [] } : refuse(404, 'Team not found') },
-  'GET teams/:id/messages': { answer: ({ params }) => server.teamDetails[params.id]
-    ? { messages: server.teamDetails[params.id]!.messages } : refuse(404, 'Team not found') },
+  'GET teams/:id/messages': { answer: ({ params }) => {
+    const detail = server.teamDetails[params.id]
+    if (!detail) return refuse(404, 'Team not found')
+    const room = detail.team.roomId ? server.rooms[detail.team.roomId] : undefined
+    return { messages: (room?.messages ?? []).map(message => ({ id: message.messageId,
+      from: message.sender.superagentId ?? (message.sender.kind === 'person' ? 'me' : message.sender.sessionId ?? 'unknown'),
+      fromName: message.sender.name ?? 'You', text: message.text, at: message.createdAt, kind: 'discussion' as const,
+      ...message.mentions?.length ? { mentions: message.mentions } : {} })) }
+  } },
   'POST teams/:id/pause': { body: true, answer: ({ params, body }) => server.teamDetails[params.id]
     ? { paused: body.paused } : refuse(404, 'Team not found') },
   'POST teams': { body: true, answer: ({ body }) => {
@@ -445,9 +457,9 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     const members = body.member_ids.map(memberId => server.superagents.superagents.find(row => row.id === memberId)
       ?? { id: memberId, name: memberId, role: 'specialist', sessionId: `superagent-${memberId}` })
     const summary = { id, name: body.name, kind: body.kind ?? 'group', members, ...body.lead_id ? { leadId: body.lead_id } : {},
-      counts: { proposed: 0, waiting: 0, working: 0, done: 0, failed: 0 } }
+      roomId: `room-${id}` }
     server.teams = { teams: [...server.teams.teams, summary] }
-    server.teamDetails[id] = { team: summary, tasks: [], messages: [], statuses: members.filter(m => m.role !== 'human').map(m => ({ id: m.id, state: 'idle', queued: 0 })), pendingRequests: [] }
+    server.teamDetails[id] = { team: summary }
     return { team_id: id }
   } },
   'POST events/notify': { body: true, answer: ({ body }) => ({
@@ -627,6 +639,31 @@ export function usePanelServer(cleanup: () => void) {
       const method = init?.method ?? 'GET'
       const body: unknown = init?.body ? JSON.parse(String(init.body)) : undefined
       server.requests.push({ path: decodeURIComponent(`${path}${address.search}`), method, ...body === undefined ? {} : { body } })
+      if (path.startsWith('rooms/')) {
+        const [, encodedRoomId, operation] = path.split('/')
+        const roomId = decodeURIComponent(encodedRoomId ?? '')
+        const snapshot = server.rooms[roomId]
+        if (!snapshot) return new Reply({ error: 'Room not found' }, 404)
+        if (method === 'GET' && !operation) return new Reply(snapshot, 200)
+        if (method === 'GET' && operation === 'messages') {
+          const after = Number(address.searchParams.get('after') ?? 0)
+          return new Reply({ messages: snapshot.messages.filter(message => message.seq > after) }, 200)
+        }
+        if (method === 'POST' && operation === 'posts') {
+          const input = body as { text?: unknown; messageId?: unknown } | undefined
+          if (typeof input?.text !== 'string') return new Reply({ error: 'Room post text is required' }, 400)
+          const seq = snapshot.messages.reduce((highest, message) => Math.max(highest, message.seq), 0) + 1
+          const mentions = [...new Set([...input.text.matchAll(/@([A-Za-z0-9._%+-]+)/g)].map(match => match[1]!))]
+            .filter(sessionId => snapshot.members.some(member => member.sessionId === sessionId))
+          const message: RoomMessageView = { messageId: typeof input.messageId === 'string' && input.messageId ? input.messageId : `room-${seq}`,
+            seq, roomId, sender: { kind: 'person', name: 'You' }, text: input.text,
+            ...mentions.length ? { mentions } : {}, createdAt: '2026-09-23T00:02:00Z' }
+          snapshot.messages = [...snapshot.messages, message]
+          snapshot.memberCount = snapshot.members.length
+          return new Reply(message, 200)
+        }
+        return new Reply({ error: 'Unknown room operation' }, 404)
+      }
       const route = match(method, path.split('/'))
       if (!route) return new Reply({ error: 'Unknown operation' }, 404)
       const answer = await run(route.key, route.params, address.searchParams, body)

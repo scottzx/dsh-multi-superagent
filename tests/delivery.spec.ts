@@ -3,7 +3,8 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { createUserMessage, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId, SessionSeq, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { expect, it, vi } from 'vitest'
-import { AgentDelivery } from '../src/app/delivery.ts'
+import { AgentDelivery, TeamMessageDelivery } from '../src/app/delivery.ts'
+import { UserError, type Superagent } from '../src/core/index.ts'
 
 function fixture(history: UserMessage[] = []) {
   const ctx = new Context()
@@ -143,4 +144,37 @@ it('tells whether the Session holds a message: one waiting in its inbox, one it 
   expect([f.inbox.nextStep.length, await f.holds('request')]).toEqual([0, true])
   const restored = fixture([f.steer.mock.calls[0]![0]])
   expect([await restored.holds('request'), await restored.holds('other')]).toEqual([true, false])
+})
+
+it('delivers an external event directly to the specialist Session once and never falls back to group state', async () => {
+  const target: Superagent = { id: 'pm', name: 'PM', role: 'specialist', sessionId: 'session-pm', createdAt: '' }
+  const holds = vi.fn(async () => false)
+  const prompt = vi.fn(async () => {})
+  const ensure = vi.fn(async () => {})
+  const delivery = new TeamMessageDelivery({
+    engine: { superagents: () => [target] },
+    sessions: { holds, prompt, promptedId: requestId => `dsh-superagent:${requestId}` as never },
+    ensureSuperagentSession: ensure,
+  })
+  const request = { source: 'recording', eventId: 'e1', summary: 'Transcribed.', at: ['pm'] }
+  expect(await delivery.deliver(request)).toMatchObject({ channel: 'direct', routed: 'direct', sessionId: 'session-pm', woke: ['pm'] })
+  expect(ensure).toHaveBeenCalledWith(target)
+  expect(prompt).toHaveBeenCalledWith('session-pm', 'team-event:recording:e1', expect.stringContaining('"kind":"direct_event"'), 'queue')
+  holds.mockResolvedValueOnce(true)
+  expect(await delivery.deliver(request)).toMatchObject({ deduped: true, woke: [] })
+  expect(prompt).toHaveBeenCalledOnce()
+})
+
+it('refuses group and multi-recipient requests instead of writing a local team ledger', async () => {
+  const target: Superagent = { id: 'pm', name: 'PM', role: 'specialist', createdAt: '' }
+  const prompt = vi.fn(async () => {})
+  const delivery = new TeamMessageDelivery({
+    engine: { superagents: () => [target] },
+    sessions: { holds: async () => false, prompt, promptedId: requestId => `dsh-superagent:${requestId}` as never },
+  })
+  await expect(delivery.deliver({ source: 'recording', eventId: 'e2', summary: 'Group', mode: 'group', at: ['pm'] }))
+    .rejects.toThrow(UserError)
+  await expect(delivery.deliver({ source: 'recording', eventId: 'e3', summary: 'Group', at: ['pm', 'other'] }))
+    .rejects.toThrow(UserError)
+  expect(prompt).not.toHaveBeenCalled()
 })

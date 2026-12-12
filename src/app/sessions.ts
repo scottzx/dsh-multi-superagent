@@ -7,8 +7,8 @@ import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
 import { dirname } from 'node:path'
 import { z } from 'zod'
-import { key, liveTicket, superagentActive, superagentLayerOf, superagentSessionCapabilities,
-  type ChiefAssistant, type SessionCapabilities, type Superagent, type Ticket } from '../core/index.ts'
+import { key, superagentActive, superagentLayerOf, superagentSessionCapabilities,
+  type ChiefAssistant, type SessionCapabilities, type Superagent } from '../core/index.ts'
 import { pmOfCompanionSession } from './companion.ts'
 import { findSuperagentBySession } from '../executor/superagent.ts'
 import type { HealthEntry } from '../infra/health.ts'
@@ -49,7 +49,7 @@ export interface SessionsHost {
   readonly stateDir: string
   /** Chief is the level-0 orchestrator identity; it is never a roster superagent. */
   readonly chief: ChiefAssistant
-  readonly store: Pick<Store, 'tickets' | 'settings' | 'team' | 'get' | 'set' | 'keys'>
+  readonly store: Pick<Store, 'settings' | 'team' | 'get' | 'set' | 'keys'>
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
   /** The `models` health entry, which reports managed sessions waiting on a model-budget retry. */
@@ -68,7 +68,7 @@ export interface SessionsHost {
  */
 interface SessionBinding {
   disposers: (() => void)[]
-  role: 'orchestrator' | 'superagent' | 'companion'
+  role: 'orchestrator' | 'superagent' | 'companion' | 'person'
   superagentId?: string
   /** The current inherited-tool mask, replaced when late coordinator tools arrive. */
   restriction?: () => void
@@ -78,7 +78,8 @@ interface SessionBinding {
  * The agent presets the main Session and the specialist Sessions are created with, which the bundle's patch defines.
  * `WORKER_PRESET` is kept only because `cordis.patch.yml` still declares it for historical Sessions.
  */
-export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router', SUPERAGENT_PRESET = 'dsh-superagent-superagent'
+export const WORKER_PRESET = 'dsh-superagent-worker', ROUTER_PRESET = 'dsh-superagent-router', SUPERAGENT_PRESET = 'dsh-superagent-superagent',
+  PERSON_PRESET = 'dsh-superagent-person'
 declare module '@deepseek-ai/cordis' {
   interface Events {
     /** DSH's agent preset registry selected `agentPreset` for a Session. */
@@ -101,7 +102,7 @@ const MEMORY_TOOL_SET = new Set<string>(MEMORY_TOOLS)
  * so a resident specialist calls them directly instead of going through proxy glue that this plugin used to own.
  */
 export const ONEAGENTS_LAYER_A_TOOLS = ['session_identity', 'session_bind', 'conversation_send', 'conversation_reply',
-  'conversation_inbox', 'role_rules_get'] as const
+  'conversation_inbox', 'role_rules_get', 'room_create', 'room_members', 'room_post', 'room_history'] as const
 /**
  * The frozen 1ACP Step 1 Layer B coordinator tools: dispatch and task traffic, approvals, execution templates, exemplars, and
  * telemetry. `oneagents-acp` registers them on DSH `ctx.tools` (and on `/1agents-acp/mcp`) as well, so a resident specialist
@@ -109,18 +110,15 @@ export const ONEAGENTS_LAYER_A_TOOLS = ['session_identity', 'session_bind', 'con
  */
 export const ONEAGENTS_LAYER_B_TOOLS = ['task_dispatch', 'task_get', 'task_list', 'task_continue', 'task_cancel', 'task_review',
   'approval_list', 'approval_answer', 'target_list', 'exemplar_capture', 'telemetry_read', 'todo_list', 'todo_update'] as const
-/** A non-PM keeps only memory and Layer A until PR-1b; local execution and project-root authorization are not open. */
-const NON_PM_INHERITED_TOOLS = [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS]
-/** The plugin's own group tools a PM may call. Group creation is registered only when the host enables it. */
-const PM_GROUP_TOOLS = ['superagent_team_report', 'superagent_team_message', 'superagent_team_read', 'superagent_team_add_member',
-  'superagent_team_remove_member', 'superagent_team_spawn_subagent', 'superagent_team_propose', 'superagent_team_dispatch',
-  'superagent_team_create_group'] as const
-/** A non-PM only reports, talks, or reads the team; execution tools arrive in PR-1b. */
-const NON_PM_GROUP_TOOLS = ['superagent_team_report', 'superagent_team_message', 'superagent_team_read'] as const
+/** Every superagent inherits memory and both 1ACP coordinator layers; rooms and tasks are never proxied locally. */
 const CHIEF_INHERITED_TOOLS = [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]
 const PM_INHERITED_TOOLS = [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]
+const NON_PM_INHERITED_TOOLS = [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]
+/** The plugin-owned organization tools a PM may call. Group creation is registered only when the host enables it. */
+const PM_GROUP_TOOLS = ['superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent',
+  'superagent_team_create_group'] as const
 const PM_TOOL_SET = new Set<string>([...PM_INHERITED_TOOLS, ...PM_GROUP_TOOLS])
-const NON_PM_TOOL_SET = new Set<string>([...NON_PM_INHERITED_TOOLS, ...NON_PM_GROUP_TOOLS])
+const NON_PM_TOOL_SET = new Set<string>(NON_PM_INHERITED_TOOLS)
 const LAYER_B_TOOL_SET = new Set<string>(ONEAGENTS_LAYER_B_TOOLS)
 const LAYER_A_TOOL_SET = new Set<string>(ONEAGENTS_LAYER_A_TOOLS)
 /** Read-only tools for a companion Session. It does not get a shell or file writes. */
@@ -128,45 +126,32 @@ const COMPANION_TOOLS = ['read', 'read_image', 'glob', 'grep', 'web_search', 'we
 const COMPANION_TOOL_SET = new Set<string>(COMPANION_TOOLS)
 /** Returned by the hard guard. `restrict` hides inherited tools; this still refuses one that a preset registers later. */
 const COMPANION_READ_ONLY = 'This companion Session is read-only. It cannot run commands or write files.'
+const PERSON_INERT = 'This person seat is inert. It cannot run tools or start a model turn.'
 const SUPERAGENT_DISABLED = 'This superagent is disabled; new work waits until it is enabled'
-const SUPERAGENT_DELEGATE_ONLY = 'A resident PM does not run commands, edit files, or research locally. Dispatch implementation and research with task_dispatch to a temporary worker, review its report with task_review, and answer approvals with approval_list or approval_answer; that keeps this context clean.'
-const NON_PM_LAYER_B_DENIED = 'Layer B coordinator tools are reserved for PM Sessions. This non-PM must report through superagent_team_report.'
-const NON_PM_TOOLS_ONLY = 'This non-PM Session has no local execution tools in PR-1a. It may use only Layer A coordination, memory search, and superagent_team_report, superagent_team_message, or superagent_team_read; execution tools arrive in PR-1b.'
+const SUPERAGENT_DELEGATE_ONLY = 'A resident PM does not run commands, edit files, or research locally. Use room_post, room_history and room_members for conversation, dispatch implementation and research with task_dispatch to a temporary worker, review its report with task_review, and answer approvals with approval_list or approval_answer; that keeps this context clean.'
+const NON_PM_TOOLS_ONLY = 'This non-PM Session has no local execution tools. Use room_post, room_history and room_members for conversation and the inherited task_* tools for delegated work; never call local file, shell, or research tools.'
 
 /**
- * Whether `superagentId` still has an open team Ticket it delegated. A `waiting` team task does not clear this:
- * the specialist can still approve that Ticket after its own turn has ended.
+ * Why a superagent tool call is refused, or undefined when it may run. PMs keep memory, both coordinator layers and their
+ * organization tools; non-PMs keep memory and both coordinator layers, with no plugin-owned team tools. Local execution is
+ * refused for both layers.
  */
-export function hasOpenDelegatedTicket(tickets: readonly Ticket[], superagentId: string): boolean {
-  return tickets.some(ticket => liveTicket(ticket) && ticket.mandate.basis.via === 'team' && ticket.mandate.basis.delegator === superagentId)
-}
-
-/**
- * Why a superagent tool call is refused, or undefined when it may run. The member's layer selects the frozen allow-set:
- * PMs keep memory, Layer A/B and their group tools; non-PMs keep memory, Layer A, and only report/message/read until
- * PR-1b. Layer B is both hidden by `restrict` and explicitly refused here as the second lock.
- */
-export function superagentToolGuard(input: { member: Pick<Superagent, 'disabled' | 'layer'> | undefined; tool: string; working: boolean; openDelegated: boolean }): string | undefined {
+export function superagentToolGuard(input: { member: Pick<Superagent, 'disabled' | 'layer'> | undefined; tool: string }): string | undefined {
   if (!input.member || !superagentActive(input.member)) return SUPERAGENT_DISABLED
   const pm = superagentLayerOf(input.member) === 'pm'
   if (pm ? PM_TOOL_SET.has(input.tool) : NON_PM_TOOL_SET.has(input.tool)) return undefined
-  if (!pm && LAYER_B_TOOL_SET.has(input.tool)) return NON_PM_LAYER_B_DENIED
   return pm ? SUPERAGENT_DELEGATE_ONLY : NON_PM_TOOLS_ONLY
 }
 /**
- * The guard call one superagent's tool makes, with the facts it reads fresh from the store: whether a team task of this
- * superagent is working, and whether it still has an open Ticket it delegated. The native Session's `tools.guard` and the
- * ACP MCP endpoint both go through this, so the two surfaces cannot refuse different calls.
+ * The guard call one superagent's tool makes, with the facts it reads fresh from the roster. The native Session's
+ * `tools.guard` and the ACP MCP endpoint both go through this, so the two surfaces cannot refuse different calls.
  */
-export function superagentToolRefusal(store: Pick<Store, 'team' | 'tickets'>, superagentId: string, tool: string): string | undefined {
-  const working = store.team.teams.list().some(team => store.team.tasks.list(team.id)
-    .some(task => task.assigneeId === superagentId && task.state === 'working' && task.turn && task.turn.state !== 'ended'))
-  return superagentToolGuard({ member: store.team.superagents.get(superagentId), tool, working,
-    openDelegated: hasOpenDelegatedTicket(store.tickets.list(), superagentId) })
+export function superagentToolRefusal(store: Pick<Store, 'team'>, superagentId: string, tool: string): string | undefined {
+  return superagentToolGuard({ member: store.team.superagents.get(superagentId), tool })
 }
 /**
- * Creates and decorates the orchestrator, specialist, and companion DSH `Agent` sessions with role models, system prompt sections from `Prompts`, and restricted tool sets.
- * `Runtime`, `SuperagentRunnerImpl`, `MasterAssessor`, `Settings`, and management routes/tools use it to ensure sessions, deliver deduplicated messages via `AgentDelivery`, and process ordered `relay` and `notice` effects.
+ * Creates and decorates the orchestrator, specialist, companion, and inert person-seat DSH `Agent` sessions with role models, system prompt sections from `Prompts`, and restricted tool sets.
+ * `Runtime`, `MasterAssessor`, `Settings`, and management routes/tools use it to ensure sessions, deliver deduplicated messages via `AgentDelivery`, and process ordered `relay` and `notice` effects.
  * Feeds session events into `RetryHealth` to report model budget waits on the `models` `HealthEntry`, and durably records which prompt revisions each session has worked under in `Store` (`KV.sessions.prompts`) to authorize prompt version reads.
  * When a gateway replaces a missing tool call with its plain-text stop, queues bounded corrections (at most two consecutive) for a master, superagent, or companion Session.
  */
@@ -174,6 +159,8 @@ export class Sessions {
   private readonly agentDelivery: AgentDelivery
   /** Decorated agents mapped to their registered disposers and skill scope until the agent is disposed or `Sessions.dispose()` runs. */
   private readonly bindings = new Map<Agent, SessionBinding>()
+  /** Person seats are routing identities only; remembering them here makes every delivery path fail closed. */
+  private readonly personSeats = new Set<string>()
   private readonly retryHealth = new RetryHealth()
   /** Corrections for gateway stops that never become a tool call, so `tools.guard` cannot answer them. */
   private readonly missingTools = new MissingToolRecovery(requestId => String(this.promptedId(requestId)))
@@ -212,8 +199,9 @@ export class Sessions {
         const companion = pmOfCompanionSession(sessionId)
         // A promoted superagent addresses a `session-<uuid>`, so the roster decides, not the id's prefix.
         const ours = sessionId === this.host.masterId ? ROUTER_PRESET
-          : companion ? SUPERAGENT_PRESET
-            : findSuperagentBySession(sessionId, this.host.store.team.superagents.list()) ? SUPERAGENT_PRESET : undefined
+          : this.personSeats.has(sessionId) ? PERSON_PRESET
+            : companion ? SUPERAGENT_PRESET
+              : findSuperagentBySession(sessionId, this.host.store.team.superagents.list()) ? SUPERAGENT_PRESET : undefined
         if (!ours || preset === ours || !agent) return
         const presets = child.get('agentPresets') as { select(agent: Agent, preset: string): Promise<string> }
         presets.select(agent, ours).catch(() => {})
@@ -233,30 +221,33 @@ export class Sessions {
    * Resolves or creates session `id`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access`
    * on the orchestrator only, and renames it to `title`. A specialist and a companion own the directory they are given.
    */
-  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'superagent' | 'companion'): Promise<Agent> {
+  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'superagent' | 'companion' | 'person'): Promise<Agent> {
     const ctx = this.ctx
+    if (role === 'person') this.personSeats.add(id)
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
     const existed = !('error' in result)
     if ('error' in result && result.error.code === 'session/not-found') {
       const workspace = await ctx.workspaceRegistry.create(cwd)
       // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
-      await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id,
-        agentPreset: role === 'orchestrator' ? ROUTER_PRESET : SUPERAGENT_PRESET })
+      const agentPreset = role === 'orchestrator' ? ROUTER_PRESET : role === 'person' ? PERSON_PRESET : SUPERAGENT_PRESET
+      await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id, agentPreset })
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }
     if ('error' in result) throw result.error
     const agent = result.agent
     // A specialist and a companion own their directory: a Session that still runs in another one is moved, so its next request
     // reads the brief of its own directory rather than the one it had.
-    if (existed && (role === 'superagent' || role === 'companion')) await this.moveTo(agent, cwd)
-    const settings = this.host.store.settings()
-    const model = role === 'orchestrator' ? settings.eval.model : settings.executor.model
-    try {
-      await initializeRoleModel(ctx, agent, model)
-    } catch (error) {
-      // Fall back to DSH's default model rather than leaving a newly created Session half-initialized and undeliverable.
-      ctx.logger.warn('dsh-superagent: configured %s model (%s/%s) is unavailable, falling back to DSH default: %s',
-        role, model?.provider ?? '', model?.model ?? '', String(error))
+    if (existed && (role === 'superagent' || role === 'companion' || role === 'person')) await this.moveTo(agent, cwd)
+    if (role !== 'person') {
+      const settings = this.host.store.settings()
+      const model = role === 'orchestrator' ? settings.eval.model : settings.executor.model
+      try {
+        await initializeRoleModel(ctx, agent, model)
+      } catch (error) {
+        // Fall back to DSH's default model rather than leaving a newly created Session half-initialized and undeliverable.
+        ctx.logger.warn('dsh-superagent: configured %s model (%s/%s) is unavailable, falling back to DSH default: %s',
+          role, model?.provider ?? '', model?.model ?? '', String(error))
+      }
     }
     await this.decorate(agent)
     // A companion and a resident superagent stay on the preset's own permission. They never receive `danger-full-access`.
@@ -269,12 +260,16 @@ export class Sessions {
     const capabilities: SessionCapabilities | undefined = role === 'orchestrator'
       ? this.host.chief.sessionCapabilities
       : member ? superagentSessionCapabilities(member, this.host.stateDir) : undefined
-    if (role !== 'companion' && capabilities && this.host.bindSession) {
+    if (role !== 'companion' && role !== 'person' && capabilities && this.host.bindSession) {
       await Promise.resolve().then(() => this.host.bindSession!(id, capabilities)).catch(error => {
         this.ctx.logger.warn('dsh-superagent could not bind %s session %s: %s', role, id, String(error))
       })
     }
     return agent
+  }
+  /** Create or resolve the deployment's inert person seat. It is a room identity, never a model Session. */
+  ensurePersonSeat(sessionId: string, cwd: string): Promise<Agent> {
+    return this.ensure(sessionId, cwd, 'You', 'person')
   }
   /**
    * The Agent of a Session, resolved without waking or creating anything. A Session that has no durable log yields an error
@@ -305,6 +300,7 @@ export class Sessions {
   /** Deliver a message once per request id: to the next turn, the current one, or `inject`ed with its label without waking the agent. */
   async prompt(sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, authorize?: () => void,
     accepted?: () => void): Promise<void> {
+    if (this.personSeats.has(sessionId)) throw new Error(PERSON_INERT)
     const resolved = await this.resolveSessionAgent(sessionId)
     if ('error' in resolved) throw resolved.error
     await this.agentDelivery.send(resolved.agent, key(requestId), text, mode, this.host.lifetime, authorize, accepted)
@@ -443,6 +439,7 @@ export class Sessions {
    */
   private async decorate(agent: Agent): Promise<void> {
     if (this.bindings.has(agent)) return
+    if (this.personSeats.has(agent.id)) { this.decoratePerson(agent); return }
     const companionPm = pmOfCompanionSession(agent.id)
     if (companionPm) { this.decorateCompanion(agent, companionPm); return }
     const host = this.host
@@ -543,6 +540,13 @@ export class Sessions {
         this.ctx.logger.warn('dsh-superagent could not refresh the tool allow-list for %s: %s', agent.id, String(error))
       }
     }
+  }
+  /** A person seat has no prompt, tools, model retry tracking, skills, or Workbench binding: it only names a room member. */
+  private decoratePerson(agent: Agent): void {
+    const binding: SessionBinding = { disposers: [], role: 'person' }
+    this.bindings.set(agent, binding)
+    binding.restriction = agent.ctx.tools.restrict({ allow: [] })
+    binding.disposers.push(agent.ctx.tools.guard(() => PERSON_INERT))
   }
   /** A companion Session: a norms prompt, and read-only tools. It is not a superagent and it is not a worker. */
   private decorateCompanion(agent: Agent, pmId: string): void {

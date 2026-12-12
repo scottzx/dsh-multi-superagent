@@ -82,7 +82,7 @@ it('filters the roster by ticket title and encodes a failed state with a cross',
   view.dispose()
 })
 
-const TEAM = { id: 'g1', name: 'Copy group', kind: 'group' as const, leadId: 'alice',
+const TEAM = { id: 'g1', name: 'Copy group', kind: 'group' as const, leadId: 'alice', roomId: 'room-wave2',
   members: [{ id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' as const }, { id: 'alice', name: 'Alice', role: 'specialist', sessionId: 'superagent-alice' as const, directory: '/srv/alice' }],
   counts: { proposed: 0, waiting: 0, working: 1, done: 1, failed: 0 } }
 function stubConversationApi() {
@@ -90,9 +90,14 @@ function stubConversationApi() {
     const path = new URL(url, 'http://127.0.0.1').pathname.replace('/orchestrator/api/', '')
     if (path === 'state') return Response.json({ superagents: [], settings: {}, load: { running: 0, queued: 0 } })
     if (path === 'teams') return Response.json({ teams: [TEAM] })
-    if (path === 'teams/g1') return Response.json({ team: TEAM,
-      tasks: [{ id: 'k1', assigneeId: 'alice', assigneeName: 'Alice', text: 'Draft the copy', state: 'working', after: [], outputs: [], createdAt: '2026-12-01T00:00:00Z' }],
-      messages: [], statuses: [{ id: 'alice', state: 'working', queued: 0 }] })
+    if (path === 'teams/g1') return Response.json({ team: TEAM })
+    if (path === 'rooms/room-wave2') return Response.json({ roomId: 'room-wave2', title: 'Copy group', createdAt: '',
+      createdBySessionId: 'superagent-alice', maxAutoHops: 3, autoHops: 0, memberCount: 2,
+      viewer: { kind: 'person', name: 'You' }, members: [{ kind: 'person', name: 'You' },
+        { kind: 'session', sessionId: 'superagent-alice', superagentId: 'alice', name: 'Alice' }],
+      messages: [], processRequests: [] })
+    if (path === 'a2a/tasks') return Response.json({ tasks: [{ jobId: 'job-wave2', title: 'Draft the copy', executionStatus: 'working' }], total: 1 })
+    if (path === 'a2a/approvals') return Response.json({ items: [], total: 0 })
     if (path === 'superagents') return Response.json({ superagents: TEAM.members })
     if (path === 'superagents/alice/profile') return Response.json({ id: 'alice', name: 'Alice', directory: '/srv/alice',
       agentsMd: { path: 'AGENTS.md', content: '# Handbook\nAlways summarize', mtime: 1 }, skills: [] })

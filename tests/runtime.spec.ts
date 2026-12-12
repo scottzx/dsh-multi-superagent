@@ -35,7 +35,8 @@ import { overview } from '../src/app/views/overview.ts'
 import { preview, readable } from '../src/app/views/text.ts'
 import { decisionList, search, threadDetail, threadList } from '../src/app/views/threads.ts'
 import { executorLoad, ticketDetail, ticketList } from '../src/app/views/tickets.ts'
-import { ONEAGENTS_LAYER_A_TOOLS, ONEAGENTS_LAYER_B_TOOLS } from '../src/app/sessions.ts'
+import { ONEAGENTS_LAYER_A_TOOLS, ONEAGENTS_LAYER_B_TOOLS, PERSON_PRESET } from '../src/app/sessions.ts'
+import { RoomManager } from '../src/app/rooms.ts'
 
 let runtime: Runtime
 const LOCAL_TOOLS = ['bash', 'pwsh', 'read', 'read_image', 'write', 'edit', 'glob', 'grep', 'web_search', 'web_fetch', 'skill',
@@ -250,6 +251,25 @@ beforeEach(async () => {
   deliveries.mockClear()
 })
 afterEach(async () => { expect(controller.prompt).not.toHaveBeenCalled(); await runtime?.stop(); vi.restoreAllMocks(); rmSync(directory, { recursive: true, force: true }) })
+
+it('creates the stable inert person seat after master and exposes RoomManager', async () => {
+  expect(runtime).not.toHaveProperty('superagentRunner')
+  for (const kind of ['superagent-launch', 'superagent-delivery', 'superagent-inbox']) expect(runtime.health).not.toHaveProperty(kind)
+  expect(runtime.personSeatSessionId).toBe(`person-${key(directory)}`)
+  expect(runtime.rooms).toBeInstanceOf(RoomManager)
+  const created = controller.create.mock.calls.map(([options]) => options as { sessionId: string; agentPreset: string })
+  const masterIndex = created.findIndex(options => options.sessionId === runtime.masterId)
+  const personIndex = created.findIndex(options => options.sessionId === runtime.personSeatSessionId)
+  expect(masterIndex).toBeGreaterThanOrEqual(0)
+  expect(personIndex).toBeGreaterThan(masterIndex)
+  expect(created[personIndex]!.agentPreset).toBe(PERSON_PRESET)
+  expect(restricts.get(runtime.personSeatSessionId)).toEqual([{ allow: [] }])
+  expect(guards.get(runtime.personSeatSessionId)!({ name: 'bash', arguments: {} })).toMatch(/person seat is inert/)
+  expect(sections.has(runtime.personSeatSessionId)).toBe(false)
+  expect(tools.get(runtime.personSeatSessionId)?.size).toBe(0)
+  await expect(runtime.sessions.prompt(runtime.personSeatSessionId, 'wake', 'hello', 'queue'))
+    .rejects.toThrow(/person seat is inert/)
+})
 
 it('relays an explicit member mention as a candidate and submits the ticket to the A2A executor on accept', async () => {
   const { trigger, ticket } = await acceptedTicket()

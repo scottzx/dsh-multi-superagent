@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { vi, type Mock } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { Runtime } from '../../src/app/runtime.ts'
+import type { WorkbenchClient } from '../../src/app/workbench-client.ts'
 import { Store } from '../../src/app/store.ts'
 import { SettingsSchema } from '../../src/policy.ts'
 import { feishuKind, feishuTrigger } from '../../src/sources/feishu.ts'
@@ -251,7 +252,7 @@ export function fakeA2AGateway(options: { fixedRole?: boolean } = {}) {
 }
 
 /** What a test may change about the A2A wiring: the gateway target a delegation falls back to. */
-export interface RuntimeOptionsForTests { defaultA2ATargetId?: string }
+export interface RuntimeOptionsForTests { defaultA2ATargetId?: string; workbench?: WorkbenchClient }
 /**
  * @param seed - writes to the database before the Runtime opens it, such as records an earlier version stored.
  * @param options - the gateway target to use; an empty one leaves the Runtime to the environment alone.
@@ -406,7 +407,8 @@ export async function startRuntime(seed?: (store: Store) => void, options: Runti
   seeded.close()
   const gateway = fakeA2AGateway()
   const runtime = new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn(),
-    { a2aGateway: gateway.client, defaultA2ATargetId: options.defaultA2ATargetId ?? 'test:a2a-target' })
+    { a2aGateway: gateway.client, defaultA2ATargetId: options.defaultA2ATargetId ?? 'test:a2a-target',
+      ...options.workbench ? { workbench: options.workbench } : {} })
   await runtime.ready
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
   const settings = runtime.store.settings()

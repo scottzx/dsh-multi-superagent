@@ -1,15 +1,16 @@
 /**
- * Direct HTTP client for 1ACP's `:36814` Workbench surface: the tasks, approvals, answer relay, `session_bind` and the
- * Server-Sent Events stream.
+ * Direct HTTP client for 1ACP's `:36814` Workbench surface: the tasks, approvals, answer relay, rooms, `session_bind` and
+ * the Server-Sent Events streams.
  *
  * dsh-superagent no longer mirrors A2A progress in its own executor: the panel and the group chat read the Workbench
  * directly through `:3082` (see `src/app/http.ts`), which keeps `:3082` usable even when `:36814` is momentarily down and
  * removes the 5-second polling proxy that used to duplicate every fact.
  *
  * Secrets. The Workbench bearer token and the `X-Workbench-Page-Relay` secret are read from the gateway config file
- * (`~/.config/1agents/a2a-gateway.json`, mode `0600`) or from the environment. They are attached to the server-to-server
- * answer relay only. The 1ACP SuperAgent token is read from `ONEAGENTS_SUPERAGENT_TOKEN` and is attached only to
- * `session_capability_declare`. None is ever logged or projected into any view or the browser.
+ * (`~/.config/1agents/a2a-gateway.json`, mode `0600`) or from the environment. They are attached to authenticated Workbench
+ * reads and to the server-to-server person relays (answers and room posts). The 1ACP SuperAgent token is read from
+ * `ONEAGENTS_SUPERAGENT_TOKEN` and is attached only to `session_capability_declare`. None is ever logged or projected into
+ * any view or the browser.
  */
 import { randomUUID } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
@@ -195,6 +196,104 @@ export interface WorkbenchSessionCapabilityDeclareRequest {
   host: string
   sessionId: string
   capabilities: { pm: boolean; resident: boolean; homeCwd: string }
+}
+
+/** The identity of a Session that belongs to a room. */
+export interface RoomMemberRef { sessionId: string; host: string }
+/** One room member as the gateway reports it. Presence is descriptive only; the gateway does not track it yet. */
+export interface RoomMember extends RoomMemberRef {
+  joinedAt?: string
+  lastPostedAt?: string
+  presence?: string
+}
+/** Who authored a room message. The private RPC always writes `agent`; the page relay always writes `person`. */
+export type RoomAuthorKind = 'agent' | 'person'
+/** The delivery state of a message's @-mentions. */
+export type RoomWakeState = 'none' | 'scheduled' | 'delivered' | 'suppressed'
+/** One durable room message. */
+export interface RoomMessage {
+  seq: number
+  messageId: string
+  fromSessionId: string
+  fromHost: string
+  text: string
+  mentions: string[]
+  createdAt: string
+  authorKind: RoomAuthorKind
+  wake: RoomWakeState
+  recipients?: string[]
+}
+/** The room metadata returned by `room_create`, `room_members`, and the room SSE snapshot. */
+export interface RoomView {
+  roomId: string
+  title?: string
+  createdAt?: string
+  createdBySessionId?: string
+  createdByHost?: string
+  clientRequestId?: string
+  maxAutoHops?: number
+  autoHops?: number
+  memberCount?: number
+  members: RoomMember[]
+}
+/** The authenticated Workbench snapshot: room metadata plus the recent message window. */
+export interface RoomSnapshot extends RoomView { messages: RoomMessage[] }
+/** One page of durable room history. `before` is an exclusive message sequence cursor. */
+export interface RoomHistoryPage {
+  roomId: string
+  messages: RoomMessage[]
+  autoHops?: number
+  maxAutoHops?: number
+}
+/** The result of posting as an agent or as a person. A replay keeps the original message identity. */
+export interface RoomPostResult extends RoomMessage {
+  roomId: string
+  recipients?: string[]
+  replayed: boolean
+}
+/** The event names carried by a room's SSE stream. */
+export type RoomEventName = 'snapshot' | 'room_members' | 'room_message' | 'room_wake'
+  | 'process_request' | 'process_request_resolved' | 'resync_required'
+/** One parsed room SSE frame. `eventId` is the SSE id; `data` is the decoded JSON payload. */
+export interface RoomEvent {
+  eventId: number
+  roomId: string
+  name: RoomEventName
+  data: Record<string, unknown>
+}
+/** Parameters for the private `room_create` RPC. The creator is added automatically. */
+export interface RoomCreateRequest extends RoomMemberRef {
+  title?: string
+  members?: RoomMemberRef[]
+  maxAutoHops?: 6 | 7 | 8
+  clientRequestId?: string
+}
+/** Parameters for the private `room_members` RPC. */
+export interface RoomMembersRequest extends RoomMemberRef {
+  roomId: string
+  action: 'list' | 'add' | 'remove'
+  memberSessionId?: string
+  memberHost?: string
+}
+/** Parameters for the private `room_post` RPC. The gateway forces `authorKind: agent`. */
+export interface RoomPostRequest extends RoomMemberRef {
+  roomId: string
+  text: string
+  messageId?: string
+}
+/** Parameters for the private `room_history` RPC. */
+export interface RoomHistoryRequest extends RoomMemberRef {
+  roomId: string
+  limit?: number
+  before?: number
+}
+/** Body for `POST /workbench/rooms/:roomId/posts`. The gateway forces `authorKind: person`. */
+export interface RoomPersonPostRequest extends RoomPostRequest {}
+/** Query and reconnect options for a room SSE stream. */
+export interface RoomEventStreamRequest {
+  roomId: string
+  afterEventId?: number
+  lastEventId?: string
 }
 
 /** The gateway answered with an HTTP status, or refused the request. `status` is `0` when it never answered. */
@@ -624,6 +723,99 @@ function pendingTotal(body: unknown): number | undefined {
   return undefined
 }
 
+/** A room transport error with the gateway's stable `error` code and human-facing message kept separate. */
+function roomHttpError(body: unknown, status: number, fallback: string): WorkbenchHttpError {
+  const row = record(body)
+  const nested = record(row?.error)
+  const code = pick(row, 'error', 'code') ?? pick(nested, 'code')
+  const message = pick(row, 'message') ?? pick(nested, 'message') ?? errorOf(body) ?? fallback
+  return new WorkbenchHttpError(message, status, code)
+}
+/** A successful room response whose required identity or rows are missing cannot be consumed safely. */
+function invalidRoomResponse(method: string): WorkbenchHttpError {
+  return new WorkbenchHttpError(`The A2A Workbench returned an invalid ${method} response`, 200, 'invalid_room_response')
+}
+/** One normalized room member, or nothing when the row names no Session. */
+function roomMember(raw: unknown): RoomMember | undefined {
+  const row = record(raw)
+  const sessionId = pick(row, 'sessionId', 'session_id')
+  const host = pick(row, 'host')
+  if (!row || !sessionId || !host) return undefined
+  const joinedAt = pick(row, 'joinedAt', 'joined_at')
+  const lastPostedAt = pick(row, 'lastPostedAt', 'last_posted_at')
+  const presence = pick(row, 'presence')
+  return { sessionId, host, ...joinedAt ? { joinedAt } : {}, ...lastPostedAt ? { lastPostedAt } : {},
+    ...presence ? { presence } : {} }
+}
+/** One normalized durable message. Rows without an identity, author, or delivery state are dropped whole. */
+function roomMessage(raw: unknown): RoomMessage | undefined {
+  const row = record(raw)
+  const messageId = pick(row, 'messageId', 'message_id')
+  const fromSessionId = pick(row, 'fromSessionId', 'from_session_id')
+  const fromHost = pick(row, 'fromHost', 'from_host')
+  const createdAt = pick(row, 'createdAt', 'created_at')
+  const authorKind = pick(row, 'authorKind', 'author_kind')
+  const wake = pick(row, 'wake')
+  const seq = row?.seq
+  if (!row || !messageId || !fromSessionId || !fromHost || !createdAt || typeof row.text !== 'string'
+    || typeof seq !== 'number' || !Number.isSafeInteger(seq) || seq < 1
+    || (authorKind !== 'agent' && authorKind !== 'person')
+    || (wake !== 'none' && wake !== 'scheduled' && wake !== 'delivered' && wake !== 'suppressed')) return undefined
+  const mentions = (Array.isArray(row.mentions) ? row.mentions : []).flatMap(value => text(value) ? [text(value)!] : [])
+  const recipients = (Array.isArray(row.recipients) ? row.recipients : []).flatMap(value => text(value) ? [text(value)!] : [])
+  return { seq, messageId, fromSessionId, fromHost, text: row.text, mentions, createdAt, authorKind, wake,
+    ...recipients.length ? { recipients } : {} }
+}
+/** Room metadata normalized from a create/member/snapshot response. */
+function roomView(raw: unknown): RoomView | undefined {
+  const row = record(raw)
+  const roomId = pick(row, 'roomId', 'room_id')
+  if (!row || !roomId) return undefined
+  const members = (Array.isArray(row.members) ? row.members : []).flatMap(item => roomMember(item) ?? [])
+  const maxAutoHops = row.maxAutoHops ?? row.max_auto_hops
+  const autoHops = row.autoHops ?? row.auto_hops
+  const memberCount = row.memberCount ?? row.member_count
+  return {
+    roomId,
+    ...pick(row, 'title') ? { title: pick(row, 'title') } : {},
+    ...pick(row, 'createdAt', 'created_at') ? { createdAt: pick(row, 'createdAt', 'created_at') } : {},
+    ...pick(row, 'createdBySessionId', 'created_by_session_id') ? { createdBySessionId: pick(row, 'createdBySessionId', 'created_by_session_id') } : {},
+    ...pick(row, 'createdByHost', 'created_by_host') ? { createdByHost: pick(row, 'createdByHost', 'created_by_host') } : {},
+    ...pick(row, 'clientRequestId', 'client_request_id') ? { clientRequestId: pick(row, 'clientRequestId', 'client_request_id') } : {},
+    ...typeof maxAutoHops === 'number' && Number.isFinite(maxAutoHops) ? { maxAutoHops } : {},
+    ...typeof autoHops === 'number' && Number.isFinite(autoHops) ? { autoHops } : {},
+    ...typeof memberCount === 'number' && Number.isFinite(memberCount) ? { memberCount } : {},
+    members,
+  }
+}
+/** A Workbench room snapshot, including its recent message window. */
+function roomSnapshot(raw: unknown): RoomSnapshot | undefined {
+  const row = record(raw)
+  const view = roomView(row)
+  if (!view || !row || !Array.isArray(row.messages)) return undefined
+  return { ...view, messages: row.messages.flatMap(item => roomMessage(item) ?? []) }
+}
+/** A history page normalized from the private `room_history` RPC. */
+function roomHistoryPage(raw: unknown): RoomHistoryPage | undefined {
+  const row = record(raw)
+  const roomId = pick(row, 'roomId', 'room_id')
+  if (!row || !roomId || !Array.isArray(row.messages)) return undefined
+  const maxAutoHops = row.maxAutoHops ?? row.max_auto_hops
+  const autoHops = row.autoHops ?? row.auto_hops
+  return { roomId, messages: row.messages.flatMap(item => roomMessage(item) ?? []),
+    ...typeof maxAutoHops === 'number' && Number.isFinite(maxAutoHops) ? { maxAutoHops } : {},
+    ...typeof autoHops === 'number' && Number.isFinite(autoHops) ? { autoHops } : {} }
+}
+/** A post result normalized from either the private RPC or the person-only Workbench route. */
+function roomPostResult(raw: unknown): RoomPostResult | undefined {
+  const row = record(raw)
+  const message = roomMessage(row)
+  const roomId = pick(row, 'roomId', 'room_id')
+  if (!message || !roomId) return undefined
+  const recipients = (Array.isArray(row?.recipients) ? row!.recipients : []).flatMap(value => text(value) ? [text(value)!] : [])
+  return { ...message, roomId, ...recipients.length ? { recipients } : {}, replayed: row?.replayed === true }
+}
+
 /**
  * The `:36814` Workbench client. Every method takes an optional `signal`, and the transport is injectable, so a route or a
  * test can abort a call and never touches a real gateway.
@@ -706,7 +898,9 @@ export class WorkbenchClient {
   }
   /** One `GET` call, with a transport failure separated from an HTTP one. The body is read under the same deadline. */
   private async get(path: string, options: WorkbenchCallOptions = {}): Promise<{ response: Response; body: unknown }> {
-    return this.send(`${this.baseUrl}${path}`, { method: 'GET', headers: { accept: 'application/json' } }, jsonBody, options)
+    const headers: Record<string, string> = { accept: 'application/json' }
+    if (this.#token) headers.authorization = `Bearer ${this.#token}`
+    return this.send(`${this.baseUrl}${path}`, { method: 'GET', headers }, jsonBody, options)
   }
   /** Every task the Workbench lists for an origin Session (or every task when none is named). */
   async listTasks(input: { originSessionId?: string; filter?: WorkbenchTaskFilter; limit?: number; offset?: number } = {},
@@ -908,6 +1102,130 @@ export class WorkbenchClient {
     }
     this.capabilityDeclarations.set(input.sessionId, declaration)
   }
+  /** Invoke one private room RPC. Room methods deliberately carry no SuperAgent capability token. */
+  private async roomInvoke(method: 'room_create' | 'room_members' | 'room_post' | 'room_history',
+    params: Record<string, unknown>, options: WorkbenchCallOptions): Promise<unknown> {
+    const { response, body } = await this.send(`${this.baseUrl}/invoke`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ method, params }),
+    }, jsonBody, options)
+    const row = record(body)
+    if (!response.ok || row?.error) throw roomHttpError(body, response.status,
+      `The A2A Workbench refused ${method} (${response.status})`)
+    return row?.result ?? body
+  }
+  /** Create a room and return its metadata and initial roster. */
+  async roomCreate(input: RoomCreateRequest, options: WorkbenchCallOptions = {}): Promise<RoomView> {
+    const result = await this.roomInvoke('room_create', {
+      sessionId: input.sessionId,
+      host: input.host,
+      ...input.title !== undefined ? { title: input.title } : {},
+      ...input.members !== undefined ? { members: input.members.map(member => ({ sessionId: member.sessionId, host: member.host })) } : {},
+      ...input.maxAutoHops !== undefined ? { maxAutoHops: input.maxAutoHops } : {},
+      ...input.clientRequestId !== undefined ? { clientRequestId: input.clientRequestId } : {},
+    }, options)
+    const view = roomView(result)
+    if (!view) throw invalidRoomResponse('room_create')
+    return view
+  }
+  /** List, add, or remove room members and return the resulting room metadata. */
+  async roomMembers(input: RoomMembersRequest, options: WorkbenchCallOptions = {}): Promise<RoomView> {
+    const result = await this.roomInvoke('room_members', {
+      sessionId: input.sessionId,
+      host: input.host,
+      roomId: input.roomId,
+      action: input.action,
+      ...input.memberSessionId !== undefined ? { memberSessionId: input.memberSessionId } : {},
+      ...input.memberHost !== undefined ? { memberHost: input.memberHost } : {},
+    }, options)
+    const view = roomView(result)
+    if (!view) throw invalidRoomResponse('room_members')
+    return view
+  }
+  /** Post as an agent through the private RPC. The gateway, not this client, fixes `authorKind` to `agent`. */
+  async roomPost(input: RoomPostRequest, options: WorkbenchCallOptions = {}): Promise<RoomPostResult> {
+    const result = await this.roomInvoke('room_post', {
+      sessionId: input.sessionId,
+      host: input.host,
+      roomId: input.roomId,
+      text: input.text,
+      ...input.messageId !== undefined ? { messageId: input.messageId } : {},
+    }, options)
+    const posted = roomPostResult(result)
+    if (!posted) throw invalidRoomResponse('room_post')
+    return posted
+  }
+  /** Read one durable history page as a room member. */
+  async roomHistory(input: RoomHistoryRequest, options: WorkbenchCallOptions = {}): Promise<RoomHistoryPage> {
+    const result = await this.roomInvoke('room_history', {
+      sessionId: input.sessionId,
+      host: input.host,
+      roomId: input.roomId,
+      ...input.limit !== undefined ? { limit: input.limit } : {},
+      ...input.before !== undefined ? { before: input.before } : {},
+    }, options)
+    const page = roomHistoryPage(result)
+    if (!page) throw invalidRoomResponse('room_history')
+    return page
+  }
+  /** Read an authenticated Workbench room snapshot, including its recent messages. */
+  async getRoom(roomId: string, options: WorkbenchCallOptions = {}): Promise<RoomSnapshot> {
+    const headers: Record<string, string> = { accept: 'application/json' }
+    if (this.#token) headers.authorization = `Bearer ${this.#token}`
+    const { response, body } = await this.send(`${this.baseUrl}/workbench/rooms/${encodeURIComponent(roomId)}`,
+      { method: 'GET', headers }, jsonBody, options)
+    if (!response.ok) throw roomHttpError(body, response.status,
+      `The A2A Workbench refused the room snapshot (${response.status})`)
+    const outer = record(body)
+    const snapshot = roomSnapshot(record(outer?.room) ?? record(outer?.result) ?? record(outer?.data) ?? outer)
+    if (!snapshot) throw invalidRoomResponse('getRoom')
+    return snapshot
+  }
+  /**
+   * Post as a person through the authenticated Workbench relay. This is the only room writer that sends the page-relay
+   * secret; like every bearer API call it is server-to-server and therefore never sends an `Origin` header.
+   */
+  async postRoomPerson(input: RoomPersonPostRequest, options: WorkbenchCallOptions = {}): Promise<RoomPostResult> {
+    const headers: Record<string, string> = { 'content-type': 'application/json' }
+    if (this.#token) headers.authorization = `Bearer ${this.#token}`
+    if (this.#pageRelaySecret) headers['x-workbench-page-relay'] = this.#pageRelaySecret
+    const { response, body } = await this.send(
+      `${this.baseUrl}/workbench/rooms/${encodeURIComponent(input.roomId)}/posts`, {
+        method: 'POST', headers,
+        body: JSON.stringify({
+          sessionId: input.sessionId,
+          host: input.host,
+          text: input.text,
+          ...input.messageId !== undefined ? { messageId: input.messageId } : {},
+        }),
+      }, jsonBody, options)
+    if (!response.ok) throw roomHttpError(body, response.status,
+      `The A2A Workbench refused the person room post (${response.status})`)
+    const outer = record(body)
+    const posted = roomPostResult(record(outer?.result) ?? outer)
+    if (!posted) throw invalidRoomResponse('postRoomPerson')
+    return posted
+  }
+  /**
+   * Open a room SSE stream and hand back the streaming `Response`. Only the opening handshake (and an error body, when
+   * the handshake is refused) is timed; a successful stream body remains owned by the caller's `AbortSignal`.
+   */
+  async openRoomEventStream(input: RoomEventStreamRequest, options: WorkbenchCallOptions = {}): Promise<Response> {
+    const query = new URLSearchParams()
+    if (input.afterEventId !== undefined && Number.isFinite(input.afterEventId)) {
+      query.set('afterEventId', String(Math.max(0, Math.floor(input.afterEventId))))
+    }
+    const suffix = query.toString()
+    const headers: Record<string, string> = { accept: 'text/event-stream' }
+    if (this.#token) headers.authorization = `Bearer ${this.#token}`
+    if (input.lastEventId?.trim()) headers['last-event-id'] = input.lastEventId.trim()
+    const { response, body } = await this.send(
+      `${this.baseUrl}/workbench/rooms/${encodeURIComponent(input.roomId)}/events${suffix ? `?${suffix}` : ''}`,
+      { method: 'GET', headers }, async answer => ({ error: answer.ok ? undefined : await jsonBody(answer) }), options)
+    if (!response.ok) throw roomHttpError(body.error, response.status,
+      `The A2A Workbench refused the room event stream (${response.status})`)
+    return response
+  }
   /**
    * Open the Workbench Server-Sent Events stream and hand back the streaming `Response`. The caller owns the
    * `AbortController`: aborting its signal cancels the upstream request, which is what the `:3082` proxy does when the
@@ -922,6 +1240,7 @@ export class WorkbenchClient {
     if (input.includeSnapshot !== undefined) query.set('includeSnapshot', input.includeSnapshot ? '1' : '0')
     const suffix = query.toString()
     const headers: Record<string, string> = { accept: 'text/event-stream' }
+    if (this.#token) headers.authorization = `Bearer ${this.#token}`
     if (input.lastEventId?.trim()) headers['last-event-id'] = input.lastEventId.trim()
     // Only the handshake is on a clock: `send` is asked for no body here, so its timer is cleared the moment the headers
     // are in and the stream that follows outlives it.

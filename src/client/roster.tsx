@@ -262,7 +262,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
         open: (row?.retainedBy?.mainView ?? 0) > 0 }
     }),
     ...groups.map(team => ({ id: `team:${team.id}`, request: false,
-      running: !team.closed && team.counts.working + team.counts.waiting + team.counts.proposed > 0,
+      running: false,
       open: isViewing(`team:${team.id}`) })),
   ]
   const presence = usePresence(entries)

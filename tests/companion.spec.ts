@@ -35,8 +35,7 @@ it('opens the companion session without adding it to the superagent table or all
   const assessor: Assessor = { request: vi.fn(), release: vi.fn() }
   const executor: Executor = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }
   const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy, assessor, executor,
-    outbox: { send: message => { outbox.push(message) }, status: () => undefined, withdraw: () => {} },
-    superagent: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() } })
+    outbox: { send: message => { outbox.push(message) }, status: () => undefined, withdraw: () => {} } })
   engine.ensureHuman()
   const pm = engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', companionRoleId: 'norms', createdAt: '' })
   const opened: unknown[][] = []
@@ -142,9 +141,8 @@ describe('companion session guard', () => {
     const agents = new Map<string, { id: string; status: string; ctx: Context; session: { id: string; snapshotEvents: () => [] } }>()
     // The org/group tools plus 1ACP's frozen Layer A + Layer B coordinator tools, which `oneagents-acp` registers on the
     // very same Session; the retired delegation/coach proxies are gone.
-    const orchestration = ['superagent_team_report', 'superagent_team_message', 'superagent_team_read',
-      'superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent', 'superagent_team_propose',
-      'superagent_team_dispatch', ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]
+    const orchestration = ['superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent',
+      'superagent_team_create_group', ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]
     const known = [...orchestration, 'read', 'grep', 'glob', 'bash', 'write', 'edit', 'web_search', 'web_fetch']
     let registrations = 0
     const ctx = new Context()

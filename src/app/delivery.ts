@@ -4,7 +4,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import { freezeMessage, MessageId, type ContextFormed, type UserMessage } from '@deepseek-ai/dsh-llm'
 import type { Session } from '@deepseek-ai/dsh-session'
 import type {} from '@deepseek-ai/dsh-session-persistence'
-import { TEAM_MENTION_LIMIT, UserError, sessionIdOfSuperagent, superagentActive, type EngineForTeamPanel, type Superagent, type TeamDeliveryMode } from '../core/index.ts'
+import { UserError, sessionIdOfSuperagent, superagentActive, type EngineForLead, type Superagent, type TeamDeliveryMode } from '../core/index.ts'
 import type { Sessions } from './sessions.ts'
 
 declare module '@deepseek-ai/dsh-llm' {
@@ -93,7 +93,7 @@ export interface TeamDeliveryRequest {
   eventId: string
   eventType?: string
   summary: string
-  /** Delivery preference: `'auto'` (default: direct chat first, then group, then all-hands), `'direct'`, or `'group'`. */
+  /** HTTP routing preference: direct Session, durable room group, or auto. The direct facade never handles group/fallback. */
   mode?: TeamDeliveryMode
   teamId?: string
   at?: readonly string[]
@@ -106,20 +106,18 @@ export interface TeamDeliveryRequest {
 /** Result returned by `TeamMessageDelivery.deliver`. */
 export interface TeamDeliveryResponse {
   deduped: boolean
-  /** `'direct'` when delivered straight to a specialist's native 1:1 DSH Session (`superagent-<id>`); `'group'` when delivered into a Team group. */
-  channel: 'direct' | 'group'
-  routed: 'direct' | 'fallback'
-  /** Target native DSH session id (`superagent-<id>`, or the superagent's own `sessionId`) when `channel === 'direct'`. */
-  sessionId?: string
-  /** Target Team id when `channel === 'group'`. */
-  teamId?: string
+  /** Direct delivery is the only channel this facade writes; group delivery belongs to HTTP room routes. */
+  channel: 'direct'
+  routed: 'direct'
+  /** Target native DSH session id (`superagent-<id>`, or the superagent's own `sessionId`). */
+  sessionId: string
   messageId: string
   woke: string[]
 }
 
 /** Host dependencies required by `TeamMessageDelivery`. */
 export interface TeamMessageDeliveryHost {
-  readonly engine: Pick<EngineForTeamPanel, 'notifyTeamEvent' | 'superagents'>
+  readonly engine: Pick<EngineForLead, 'superagents'>
   /** DSH session delivery port for direct 1:1 specialist notifications (idempotent via `AgentDelivery`). */
   readonly sessions?: Pick<Sessions, 'holds' | 'prompt' | 'promptedId'>
   ensureSuperagentSession?(superagent: Superagent): Promise<void>
@@ -142,82 +140,40 @@ function directEventMessage(request: TeamDeliveryRequest): string {
 }
 
 /**
- * Unified message delivery facade: prefers direct 1:1 delivery to a specialist's native DSH Session (`superagent-<id>`,
- * or the custom `sessionId` of a superagent promoted from an ordinary Session)
- * via idempotent `AgentDelivery`, and falls back to Team group delivery (`Teams.notifyEvent`) for explicit `teamId`,
- * `mode: 'group'`, multi-recipient coordination, or `all-hands` fallback.
+ * Direct 1:1 delivery facade for external events. Group and fallback routing is handled by the HTTP room routes; this
+ * class never writes local team messages, inbox rows, or cursors.
  */
 export class TeamMessageDelivery {
   private readonly directDelivered = new Set<string>()
   constructor(private readonly host: TeamMessageDeliveryHost) {}
-  /** Deliver an external event with direct-session-first routing (`mode: 'auto'` by default). */
+  /** Deliver an external event to exactly one active specialist's native DSH Session. */
   async deliver(request: TeamDeliveryRequest): Promise<TeamDeliveryResponse> {
     const mode: TeamDeliveryMode = request.mode ?? 'auto'
     const requested = [...new Set(request.at ?? [])]
-    if (requested.length > TEAM_MENTION_LIMIT) throw new UserError('tooManyMentions', { limit: String(TEAM_MENTION_LIMIT) })
-    const allowFallback = request.fallback !== false
-
-    // Priority 1: Direct delivery into the target specialist's native 1:1 DSH Session (`superagent-<id>`).
-    if (request.teamId === undefined && mode !== 'group') {
-      if (requested.length === 1) {
-        const targetId = requested[0]!
-        const target = this.host.engine.superagents().find(item => item.id === targetId)
-        if (target && target.role !== 'human' && superagentActive(target) && this.host.sessions) {
-          const sessionId = directSessionId(target)
-          const requestId = `team-event:${request.source}:${request.eventId}`
-          const dedupeKey = `${sessionId}:${requestId}`
-          const messageId = String(this.host.sessions.promptedId(requestId))
-          if (this.directDelivered.has(dedupeKey) || await this.host.sessions.holds(sessionId, requestId)) {
-            this.directDelivered.add(dedupeKey)
-            return { deduped: true, channel: 'direct', routed: 'direct', sessionId, messageId, woke: [] }
-          }
-          this.directDelivered.add(dedupeKey)
-          try {
-            await this.host.ensureSuperagentSession?.(target)
-            await this.host.sessions.prompt(sessionId, requestId, directEventMessage(request), 'queue')
-          } catch (error) {
-            this.directDelivered.delete(dedupeKey)
-            throw error
-          }
-          return { deduped: false, channel: 'direct', routed: 'direct', sessionId, messageId, woke: [target.id] }
-        }
-        if (mode === 'direct' && !allowFallback) {
-          if (!target || target.role === 'human') throw new UserError('unknownSuperagent', { superagent: targetId })
-          if (!superagentActive(target)) throw new UserError('superagentDisabled', { superagent: targetId })
-          throw new UserError('unknownTeam')
-        }
-      } else if (mode === 'direct' && !allowFallback) {
-        throw new UserError('unknownTeam')
-      }
+    if (requested.length > 5) throw new UserError('tooManyMentions', { limit: '5' })
+    if (request.teamId !== undefined || mode === 'group' || requested.length !== 1 || !this.host.sessions) {
+      throw new UserError('unknownTeam')
     }
-
-    // Priority 2 & 3: Explicit group, unique matching project group, or standing `all-hands` fallback.
-    const result = this.host.engine.notifyTeamEvent({
-      source: request.source,
-      eventId: request.eventId,
-      ...request.eventType ? { eventType: request.eventType } : {},
-      summary: request.summary,
-      ...request.teamId ? { teamId: request.teamId } : {},
-      ...request.at ? { at: request.at } : {},
-      ...request.fallback !== undefined ? { fallback: request.fallback } : {},
-      ...request.taskId ? { taskId: request.taskId } : {},
-      ...request.triggerId ? { triggerId: request.triggerId } : {},
-      ...request.replyTo ? { replyTo: request.replyTo } : {},
-    })
-    if (!result.deduped && result.woke.length && this.host.ensureSuperagentSession) {
-      const byId = new Map(this.host.engine.superagents().map(item => [item.id, item]))
-      for (const id of result.woke) {
-        const superagent = byId.get(id)
-        if (superagent) await this.host.ensureSuperagentSession(superagent)
-      }
+    const targetId = requested[0]!
+    const target = this.host.engine.superagents().find(item => item.id === targetId)
+    if (!target || target.role === 'human') throw new UserError('unknownSuperagent', { superagent: targetId })
+    if (!superagentActive(target)) throw new UserError('superagentDisabled', { superagent: targetId })
+    const sessionId = directSessionId(target)
+    const requestId = `team-event:${request.source}:${request.eventId}`
+    const dedupeKey = `${sessionId}:${requestId}`
+    const messageId = String(this.host.sessions.promptedId(requestId))
+    if (this.directDelivered.has(dedupeKey) || await this.host.sessions.holds(sessionId, requestId)) {
+      this.directDelivered.add(dedupeKey)
+      return { deduped: true, channel: 'direct', routed: 'direct', sessionId, messageId, woke: [] }
     }
-    return {
-      deduped: result.deduped,
-      channel: 'group',
-      routed: result.routed,
-      teamId: result.teamId,
-      messageId: result.message.id,
-      woke: result.woke,
+    this.directDelivered.add(dedupeKey)
+    try {
+      await this.host.ensureSuperagentSession?.(target)
+      await this.host.sessions.prompt(sessionId, requestId, directEventMessage(request), 'queue')
+    } catch (error) {
+      this.directDelivered.delete(dedupeKey)
+      throw error
     }
+    return { deduped: false, channel: 'direct', routed: 'direct', sessionId, messageId, woke: [target.id] }
   }
 }

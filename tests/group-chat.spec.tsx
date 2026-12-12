@@ -1,8 +1,9 @@
 // @vitest-environment jsdom
-// The dedicated Group Chat workspace: reading width, localized shortcut hint, and send-button states.
+// The Group Chat workspace reads room snapshots/SSE, never polls, and posts durable room messages directly.
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
-import { expect, it } from 'vitest'
+import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
+import type { WorkbenchApprovalItem } from '../src/app/workbench-client.ts'
 import { GroupChatPage } from '../src/client/group-chat.tsx'
 import { zh } from '../src/client/locales.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
@@ -11,29 +12,183 @@ import { server } from './fixtures/panel-server.ts'
 
 usePanel()
 
-it('localizes the composer hint and only activates the send button once there is something to send', async () => {
-  // No member is busy, so the composer shows the shortcut hint instead of a busy summary.
-  const detail = server.teamDetails.team1!
-  server.teamDetails.team1 = { ...detail, statuses: detail.statuses.map(status => ({ ...status, state: 'idle' as const, queued: 0 })) }
+const cleanups: (() => void)[] = []
+afterEach(() => {
+  while (cleanups.length) cleanups.pop()!()
+  vi.useRealTimers()
+})
+
+async function render(teamId = 'team1') {
   const host = document.createElement('div')
   document.body.append(host)
   const root = createRoot(host)
-  try {
-    await act(async () => { root.render(<PanelProvider t={translator(zh)}><GroupChatPage teamId="team1" /></PanelProvider>) })
-    await settle()
-    const send = () => host.querySelector<HTMLButtonElement>('.dt-gc-send')!
-    expect(host.querySelector('.dt-gc-track')).not.toBeNull()
-    expect(host.querySelector('.dt-gc-composer-hint')?.textContent).toBe(zh.groupComposerHint)
-    expect(send().disabled).toBe(true)
-    expect(send().getAttribute('data-active')).toBeNull()
-    await type(host.querySelector<HTMLTextAreaElement>('.dt-gc-textarea')!, '请看一下')
-    expect(send().disabled).toBe(false)
-    expect(send().getAttribute('data-active')).toBe('true')
-    await act(async () => { send().click() })
-    await settle()
-    expect(server.requests.some(request => request.path === 'teams/team1/message' && request.method === 'POST')).toBe(true)
-  } finally {
+  let live = true
+  const unmount = () => {
+    if (!live) return
+    live = false
     act(() => { root.unmount() })
     host.remove()
   }
+  cleanups.push(unmount)
+  await act(async () => { root.render(<PanelProvider t={translator(zh)}><GroupChatPage teamId={teamId} /></PanelProvider>) })
+  await settle()
+  return { host, unmount }
+}
+
+/** The smallest EventSource used by both the room and A2A hooks, including replay watermarks. */
+class FakeSource {
+  static all: FakeSource[] = []
+  closed = false
+  onopen?: () => void
+  onerror?: () => void
+  private readonly handlers = new Map<string, Set<EventListener>>()
+  constructor(readonly url: string) { FakeSource.all.push(this) }
+  addEventListener(name: string, handler: EventListener) {
+    const listeners = this.handlers.get(name) ?? new Set<EventListener>()
+    listeners.add(handler)
+    this.handlers.set(name, listeners)
+  }
+  close() { this.closed = true }
+  emit(name: string, data: unknown = {}, lastEventId: number | string = '') {
+    const event = new MessageEvent(name, { data: JSON.stringify(data), lastEventId: String(lastEventId) })
+    for (const handler of [...(this.handlers.get(name) ?? [])]) handler(event)
+  }
+}
+
+function stubSources() {
+  vi.stubGlobal('EventSource', FakeSource)
+  FakeSource.all = []
+  return () => FakeSource.all.find(source => source.url.includes('/rooms/'))!
+}
+
+const roomApproval = (overrides: Partial<WorkbenchApprovalItem> = {}): WorkbenchApprovalItem => ({
+  requestId: 'room-request', jobId: 'job-room', attemptId: 'attempt-room', kind: 'permission',
+  toolTitle: 'Bash', toolDetail: 'pnpm test', question: 'Run the checks?', ...overrides,
+})
+
+it('loads metadata once, shows no invented presence, and sends through rooms/posts with immediate upsert', async () => {
+  const source = stubSources()
+  const interval = vi.spyOn(globalThis, 'setInterval')
+  const { host } = await render()
+  expect(host.querySelector('.dt-gc-track')).not.toBeNull()
+  expect(host.querySelector('.dt-gc-card')).toBeNull()
+  expect(host.querySelector('.dt-gc-reply-btn')).toBeNull()
+  expect([...host.querySelectorAll('button')].some(button => [zh.chatPause, zh.chatResume, zh.teamChangeOwner, zh.teamClose]
+    .includes(button.textContent?.trim() ?? ''))).toBe(false)
+  expect(host.querySelector('.dt-gc-busy-pill')).toBeNull()
+  expect(host.querySelector('.dt-gc-composer-hint')?.textContent).toBe(zh.groupComposerHint)
+  expect(interval).not.toHaveBeenCalled()
+  expect(server.requests.filter(request => request.path === 'teams')).toHaveLength(1)
+  expect(server.requests.filter(request => request.path === 'superagents')).toHaveLength(1)
+  expect(server.requests.filter(request => request.path === 'teams/team1')).toHaveLength(1)
+  expect(server.requests.filter(request => request.path === 'rooms/room-team1')).toHaveLength(1)
+  expect(source().url).toBe('/orchestrator/api/rooms/room-team1/events?afterEventId=0')
+
+  const send = host.querySelector<HTMLButtonElement>('.dt-gc-send')!
+  expect(send.disabled).toBe(true)
+  await type(host.querySelector<HTMLTextAreaElement>('.dt-gc-textarea')!, '请看一下')
+  expect(send.disabled).toBe(false)
+  await act(async () => { send.click() })
+  await settle()
+  const post = server.requests.find(request => request.method === 'POST' && request.path === 'rooms/room-team1/posts')
+  expect(post?.body).toMatchObject({ text: '请看一下' })
+  expect(post?.body).not.toHaveProperty('reply_to')
+  expect(typeof (post?.body as { messageId?: unknown }).messageId).toBe('string')
+  expect((post?.body as { messageId: string }).messageId.length).toBeGreaterThan(0)
+  expect(host.querySelector('.dt-gc-turn-own')?.textContent).toContain('请看一下')
+  expect(server.requests.some(request => request.path === 'teams/team1/message')).toBe(false)
+  expect(server.requests.filter(request => request.path === 'teams/team1')).toHaveLength(1)
+})
+
+it('keeps mention chips named but inserts session ids into the body and displays names again', async () => {
+  stubSources()
+  const { host } = await render()
+  await act(async () => { host.querySelector<HTMLButtonElement>('.dt-gc-tool-btn')!.click() })
+  const writer = [...host.querySelectorAll<HTMLElement>('.dt-gc-picker-row')].find(row => row.textContent?.includes('Writer'))!
+  expect(writer).toBeDefined()
+  await act(async () => { writer.click() })
+  const textarea = host.querySelector<HTMLTextAreaElement>('.dt-gc-textarea')!
+  expect(textarea.value).toBe('@superagent-writer ')
+  expect(host.querySelector('.dt-gc-at-chip')?.textContent).toContain('@Writer')
+  await act(async () => { host.querySelector<HTMLButtonElement>('.dt-gc-send')!.click() })
+  await settle()
+  const post = server.requests.find(request => request.method === 'POST' && request.path === 'rooms/room-team1/posts')
+  expect((post?.body as { text: string }).text).toBe('@superagent-writer')
+  expect(host.querySelector('.dt-gc-turn-own')?.textContent).toContain('@Writer')
+  expect(host.querySelector('.dt-gc-turn-own')?.textContent).not.toContain('@superagent-writer')
+})
+
+it('maps messages and members only from room live state and pulls history after room_message', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  onTestFinished(() => { vi.useRealTimers() })
+  const source = stubSources()
+  const detail = server.teamDetails.team1!
+  server.teamDetails.team1 = { ...detail, team: { ...detail.team,
+    members: [...detail.team.members, { id: 'ghost', name: 'Ghost', role: 'specialist', sessionId: 'superagent-ghost' }] } }
+  const { host } = await render()
+  const room = source()
+  await act(async () => { room.emit('snapshot', { eventId: 1, cursor: 1 }, 1) })
+  expect(host.querySelector('.dt-gc-subtitle')?.textContent).toContain('3 位成员')
+  await act(async () => { host.querySelector<HTMLButtonElement>('.dt-gc-drawer-toggle')!.click() })
+  expect(host.querySelector('.dt-gc-member-list')?.textContent).not.toContain('Ghost')
+
+  const snapshot = server.rooms['room-team1']!
+  snapshot.messages.push({ messageId: 'm3', seq: 3, roomId: snapshot.roomId,
+    sender: { kind: 'session', sessionId: 'superagent-lead', superagentId: 'lead', name: 'Lead' },
+    text: '@superagent-writer please review', createdAt: '2026-09-23T00:03:00Z' })
+  await act(async () => { room.emit('room_message', { eventId: 2, messageId: 'm3' }, 2) })
+  await act(async () => { await vi.advanceTimersByTimeAsync(200) })
+  await settle()
+  expect(server.requests.some(request => request.path === 'rooms/room-team1/messages?after=2')).toBe(true)
+  expect(host.querySelector('.dt-gc-track')?.textContent).toContain('@Writer please review')
+  expect(host.querySelector('.dt-gc-track')?.textContent).not.toContain('@superagent-writer')
+
+  await act(async () => { room.emit('room_members', { eventId: 3, members: snapshot.members.slice(0, 2) }, 3) })
+  expect(host.querySelector('.dt-gc-subtitle')?.textContent).toContain('1 位成员')
+  expect(host.querySelector('.dt-gc-member-list')?.textContent).not.toContain('Writer')
+  expect(server.requests.filter(request => request.path === 'teams/team1')).toHaveLength(1)
+})
+
+it('upserts SSE process requests, deduplicates A2A approvals, and removes a resolved request', async () => {
+  const source = stubSources()
+  const approval = roomApproval()
+  server.a2aApprovals = [approval]
+  const { host } = await render()
+  const room = source()
+  await act(async () => { room.emit('snapshot', { eventId: 1, cursor: 1 }, 1) })
+  // The A2A read and the room request describe the same approval: only one card is rendered.
+  await act(async () => { room.emit('process_request', { eventId: 2, request: approval }, 2) })
+  expect(host.querySelectorAll('.dt-gc-requests .dt-pr-card')).toHaveLength(1)
+  await act(async () => { room.emit('process_request_resolved', { eventId: 3, requestId: approval.requestId }, 3) })
+  expect(host.querySelector('.dt-gc-requests .dt-pr-card')).toBeNull()
+  expect(server.requests.filter(request => request.path === 'teams/team1')).toHaveLength(1)
+})
+
+it('dismisses an already-decided answer locally without reloading team detail', async () => {
+  const source = stubSources()
+  server.alreadyDecided = true
+  const { host } = await render()
+  const room = source()
+  await act(async () => { room.emit('snapshot', { eventId: 1, cursor: 1 }, 1) })
+  await act(async () => { room.emit('process_request', { eventId: 2, request: roomApproval() }, 2) })
+  const approve = [...host.querySelectorAll<HTMLButtonElement>('.dt-gc-requests button')]
+    .find(button => button.textContent?.trim() === zh.pendingRequestApprove)!
+  await act(async () => { approve.click() })
+  await settle()
+  expect(server.answers[0]).toMatchObject({ sourceJobId: 'job-room', requestId: 'room-request',
+    body: { outcome: 'approved', expectedAttemptId: 'attempt-room', kind: 'permission' } })
+  expect(host.querySelector('.dt-gc-requests .dt-pr-card')).toBeNull()
+  expect(server.requests.filter(request => request.path === 'teams/team1')).toHaveLength(1)
+})
+
+it('keeps observer-only rooms read-only even though their detail has bot members', async () => {
+  stubSources()
+  const detail = server.teamDetails.team1!
+  server.teamDetails.team1 = { ...detail, team: { ...detail.team, observerOnly: true } }
+  server.rooms['room-team1'] = { ...server.rooms['room-team1']!, viewer: { kind: 'person', name: 'You' },
+    members: server.rooms['room-team1']!.members.filter(member => member.kind !== 'person'), memberCount: 3 }
+  const { host } = await render()
+  expect(host.querySelector('.dt-gc-composer')).toBeNull()
+  expect(host.querySelector('.dt-gc-closed-bar')?.textContent).toBe(zh.groupObserverNotice)
+  expect(server.requests.some(request => request.path === 'rooms/room-team1/posts')).toBe(false)
 })

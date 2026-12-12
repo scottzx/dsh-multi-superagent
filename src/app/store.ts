@@ -2,8 +2,8 @@
 import { DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { chmodSync, mkdirSync } from 'node:fs'
 import { dirname } from 'node:path'
-import { key, threadKey, type ChannelRef, type Decision, type OutboundMessage, type ReplyStatus, type InboxItem, type Repositories, type Superagent, type Team,
-  type TeamCursor, type TeamMessage, type TeamTask, type Thread, type ThreadFact, type ThreadFacts, type Ticket, type Trigger, type TriggerDisposition } from '../core/index.ts'
+import { key, threadKey, type ChannelRef, type Decision, type OutboundMessage, type ReplyStatus, type Repositories, type Superagent, type Team,
+  type TeamTask, type Thread, type ThreadFact, type ThreadFacts, type Ticket, type Trigger, type TriggerDisposition } from '../core/index.ts'
 import { KV, type Family, type Key } from '../kv.ts'
 import { SettingsSchema, type Settings, type SettingsOrigin, type SettingsSave } from '../policy.ts'
 import { OLDEST_SCHEMA, SCHEMA_VERSION, migrateTo11, migrateTo14, tooOld } from './migration.ts'
@@ -68,6 +68,7 @@ export class Store implements Repositories {
       const migrating = version !== undefined && version < SCHEMA_VERSION
       try {
         this.atomic(() => {
+          // Message/inbox/cursor tables are retained for legacy SQLite compatibility only; no active repository writes them.
           this.db.exec(`
             CREATE TABLE IF NOT EXISTS trigger (id TEXT PRIMARY KEY, value TEXT NOT NULL, at TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS disposition (id TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -266,35 +267,10 @@ export class Store implements Repositories {
       save: (value: Team): void => { this.db.prepare('INSERT INTO team VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(value.id, JSON.stringify(value)) },
       list: (): Team[] => this.values('SELECT value FROM team ORDER BY rowid'),
     },
-    messages: {
-      get: (id: string): TeamMessage | undefined => { const row = this.db.prepare('SELECT value FROM team_message WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as TeamMessage : undefined },
-      save: (value: TeamMessage): void => { this.db.prepare('INSERT INTO team_message VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(value.id, JSON.stringify(value)) },
-      list: (teamId: string): TeamMessage[] => this.values('SELECT value FROM team_message WHERE value ->> \'$.teamId\' = ? ORDER BY rowid', teamId),
-    },
+    /** Legacy task rows are read-only: new execution and task state live in 1ACP. */
     tasks: {
       get: (id: string): TeamTask | undefined => { const row = this.db.prepare('SELECT value FROM team_task WHERE id=?').get(id); return row ? JSON.parse(String(row.value)) as TeamTask : undefined },
-      save: (value: TeamTask): void => { this.db.prepare('INSERT INTO team_task VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').run(value.id, JSON.stringify(value)) },
       list: (teamId: string): TeamTask[] => this.values('SELECT value FROM team_task WHERE value ->> \'$.teamId\' = ? ORDER BY rowid', teamId),
-    },
-    inbox: {
-      list: (botId: string, state?: 'pending' | 'delivered'): InboxItem[] => state === undefined
-        ? this.values('SELECT value FROM team_inbox WHERE bot = ? ORDER BY at, rowid', botId)
-        : this.values('SELECT value FROM team_inbox WHERE bot = ? AND state = ? ORDER BY at, rowid', botId, state),
-      save: (value: InboxItem): void => {
-        this.db.prepare('INSERT INTO team_inbox VALUES (?,?,?,?,?) ON CONFLICT(bot, message) DO UPDATE SET value=excluded.value, at=excluded.at, state=excluded.state')
-          .run(value.botId, value.messageId, value.at, value.state, JSON.stringify(value))
-      },
-    },
-    cursors: {
-      get: (teamId: string, memberId: string): TeamCursor | undefined => {
-        const row = this.db.prepare('SELECT value FROM team_cursor WHERE team = ? AND member = ?').get(teamId, memberId)
-        return row ? JSON.parse(String(row.value)) as TeamCursor : undefined
-      },
-      save: (value: TeamCursor): void => {
-        this.db.prepare('INSERT INTO team_cursor VALUES (?,?,?) ON CONFLICT(team, member) DO UPDATE SET value=excluded.value')
-          .run(value.teamId, value.memberId, JSON.stringify(value))
-      },
-      list: (memberId: string): TeamCursor[] => this.values('SELECT value FROM team_cursor WHERE member = ? ORDER BY rowid', memberId),
     },
   }
   /** Read-only queries for management views, orchestrator tools, and source polling (see `storeReads`). */

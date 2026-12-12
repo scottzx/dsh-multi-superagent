@@ -201,13 +201,17 @@ it('pins Bob (HR-orchestrator) in the sidebar roster in both wide and rail modes
 
 it('opens group chats in a dedicated direct-chat-style panel separate from settings tabs', async () => {
   const posted: { path: string; body: unknown }[] = []
-  const team = { id: 'all-hands', name: 'All-hands', kind: 'group', leadId: 'alice',
-    members: [{ id: 'me', name: 'You', role: 'human' }, { id: 'alice', name: 'Alice', role: 'specialist', builtin: true }],
+  const team = { id: 'all-hands', name: 'All-hands', kind: 'group', leadId: 'alice', roomId: 'room-all-hands',
+    members: [{ id: 'me', name: 'You', role: 'human', sessionId: 'person-seat' }, { id: 'alice', name: 'Alice', role: 'specialist', builtin: true, sessionId: 'superagent-alice' }],
     counts: { proposed: 0, waiting: 0, working: 1, done: 0, failed: 0 } }
   vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
     const path = new URL(url, 'http://127.0.0.1').pathname.replace('/orchestrator/api/', '')
     if (init?.method === 'POST') {
-      posted.push({ path, body: init.body ? JSON.parse(String(init.body)) : undefined })
+      const body = init.body ? JSON.parse(String(init.body)) : undefined
+      posted.push({ path, body })
+      if (path === 'rooms/room-all-hands/posts') return Response.json({ messageId: body.messageId, seq: 3,
+        roomId: 'room-all-hands', sender: { kind: 'person', name: 'You' }, text: body.text,
+        createdAt: '2026-09-23T00:02:00Z' })
       return Response.json({ ok: true })
     }
     if (path === 'state') return Response.json({ masterId: 'master', superagents: [{ id: 'alice', name: 'Alice', role: 'specialist', builtin: true }],
@@ -215,15 +219,19 @@ it('opens group chats in a dedicated direct-chat-style panel separate from setti
       setup: { machine: { stateDir: '/srv/state', worktreeRoot: '/srv/state/worktrees', blockedCommands: [], promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000 }, problem: null, feishuProblem: null, accounts: null } })
     if (path === 'superagents') return Response.json({ superagents: team.members })
     if (path === 'teams') return Response.json({ teams: [team] })
-    if (path === 'teams/all-hands') return Response.json({
-      team,
-      tasks: [{ id: 't1', assigneeId: 'alice', assigneeName: 'Alice', text: '准备方案', state: 'working', after: [], outputs: [], createdAt: '2026-09-23T00:00:00Z' }],
+    if (path === 'teams/all-hands') return Response.json({ team })
+    if (path === 'rooms/room-all-hands') return Response.json({ roomId: 'room-all-hands', title: 'All-hands', createdAt: '',
+      createdBySessionId: 'superagent-alice', maxAutoHops: 3, autoHops: 0, memberCount: 2,
+      viewer: { kind: 'person', name: 'You' }, members: [{ kind: 'person', name: 'You' },
+        { kind: 'session', sessionId: 'superagent-alice', superagentId: 'alice', name: 'Alice' }],
       messages: [
-        { id: 'm1', from: 'me', fromName: 'You', text: '大家好', at: '2026-09-23T00:00:00Z', kind: 'discussion', mentions: ['alice'] },
-        { id: 'm2', from: 'alice', fromName: 'Alice', text: '收到，我来跟进。', at: '2026-09-23T00:01:00Z', kind: 'discussion', replyTo: 'm1' },
-      ],
-      statuses: [{ id: 'alice', state: 'working', queued: 0 }],
-    })
+        { messageId: 'm1', seq: 1, roomId: 'room-all-hands', sender: { kind: 'person', name: 'You' },
+          text: '@superagent-alice 大家好', mentions: ['superagent-alice'], createdAt: '2026-09-23T00:00:00Z' },
+        { messageId: 'm2', seq: 2, roomId: 'room-all-hands', sender: { kind: 'session', sessionId: 'superagent-alice', superagentId: 'alice', name: 'Alice' },
+          text: '收到，我来跟进。', createdAt: '2026-09-23T00:01:00Z' },
+      ], processRequests: [] })
+    if (path === 'a2a/tasks') return Response.json({ tasks: [], total: 0 })
+    if (path === 'a2a/approvals') return Response.json({ items: [], total: 0 })
     return Response.json({ error: 'unavailable' }, { status: 503 })
   }))
   const { ctx, layout, entries, groupMain } = fixture(['master', 'superagent-alice'])
@@ -241,41 +249,38 @@ it('opens group chats in a dedicated direct-chat-style panel separate from setti
   expect(chat.container.querySelector('.dt-gc-title')?.textContent).toBe(zh.teamAllHands)
   expect(chat.container.textContent).toContain('收到，我来跟进。')
 
-  // A mention that is only in the structured list is drawn inside the bubble, not as a chip under it.
+  // Room mentions are stored as Session ids and displayed as roster names inside the bubble.
   const ownBubble = chat.container.querySelector('.dt-gc-bubble-own')
   expect(ownBubble?.textContent).toContain('@Alice')
   expect(ownBubble?.textContent).toContain('大家好')
   expect(chat.container.querySelector('.dt-gc-track .dt-gc-mentions')).toBeNull()
-  // A reply's quote sits inside the message, under the text, and can name who it answers.
+  // Room traffic has no reply_to contract, so no quote card is rendered.
   const prose = chat.container.querySelector('.dt-gc-prose')
-  expect(prose).not.toBeNull()
-  const quote = prose?.querySelector('.dt-gc-quote')
-  expect(quote?.textContent).toContain('You')
-  expect(quote?.textContent).toContain('大家好')
-  expect(prose?.innerHTML.indexOf('dt-gc-quote') ?? -1).toBeGreaterThan(prose?.innerHTML.indexOf('收到，我来跟进') ?? 0)
-  expect(chat.container.querySelector('.dt-gc-turn-body > .dt-gc-quote')).toBeNull()
+  expect(prose?.textContent).toContain('收到，我来跟进。')
+  expect(chat.container.querySelector('.dt-gc-quote')).toBeNull()
 
-  // Open mention picker, select Alice: the chip is the only visible mention; the text stays clean.
+  // Open mention picker, select Alice: the chip shows the name while the body carries the Session id.
   const mentionBtn = chat.container.querySelector<HTMLButtonElement>('.dt-gc-tool-btn')!
   await act(async () => { mentionBtn.click() })
   const option = chat.container.querySelector<HTMLButtonElement>('.dt-gc-picker-row')!
   await act(async () => { option.click() })
   expect(chat.container.querySelectorAll('.dt-gc-composer .dt-gc-at-chip')).toHaveLength(1)
   const textarea = chat.container.querySelector<HTMLTextAreaElement>('.dt-gc-textarea')!
-  expect(textarea.value).toBe('')
+  expect(textarea.value).toBe('@superagent-alice ')
   const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
   await act(async () => {
-    setter.call(textarea, '看一下这个需求')
+    setter.call(textarea, `${textarea.value}看一下这个需求`)
     textarea.dispatchEvent(new Event('input', { bubbles: true }))
   })
-  expect(textarea.value).toBe('看一下这个需求')
+  expect(textarea.value).toBe('@superagent-alice 看一下这个需求')
   expect(chat.container.querySelectorAll('.dt-gc-composer .dt-gc-at-chip')).toHaveLength(1)
   const sendBtn = chat.container.querySelector<HTMLButtonElement>('.dt-gc-send')!
   await act(async () => { sendBtn.click() })
   for (let i = 0; i < 4; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
-  expect(posted.find(req => req.path === 'teams/all-hands/message')?.body).toEqual({ text: '看一下这个需求', at: ['alice'] })
+  expect(posted.find(req => req.path === 'rooms/room-all-hands/posts')?.body).toMatchObject({ text: '@superagent-alice 看一下这个需求' })
+  expect([...chat.container.querySelectorAll('.dt-gc-turn-own')].some(turn => turn.textContent?.includes('看一下这个需求'))).toBe(true)
 
-  // Typing @ opens the picker; confirming removes just the query, leaving the chip as the only mention.
+  // Typing @ opens the picker; confirming replaces only the query with the Session mention.
   const inline = '前缀 @Al'
   await act(async () => {
     setter.call(textarea, inline)
@@ -284,14 +289,14 @@ it('opens group chats in a dedicated direct-chat-style panel separate from setti
   })
   const inlineOption = chat.container.querySelector<HTMLButtonElement>('.dt-gc-picker-row')!
   await act(async () => { inlineOption.click() })
-  expect(textarea.value).toBe('前缀 ')
-  expect(textarea.value).not.toContain('@Alice')
+  expect(textarea.value).toBe('前缀 @superagent-alice ')
 
-  // Toggle right info drawer: shows members, tasks, and opens Alice's direct chat.
+  // Toggle right info drawer: room members only, with Alice's direct chat action.
   expect(chat.container.querySelector('.dt-gc-drawer')).toBeNull()
   const toggle = chat.container.querySelector<HTMLButtonElement>('.dt-gc-drawer-toggle')!
   await act(async () => { toggle.click() })
-  expect(chat.container.querySelector('.dt-gc-drawer')?.textContent).toContain('准备方案')
+  expect(chat.container.querySelector('.dt-gc-drawer')?.textContent).toContain('Alice')
+  expect(chat.container.querySelector('.dt-gc-drawer')?.textContent).not.toContain('准备方案')
   const directBtn = [...chat.container.querySelectorAll<HTMLButtonElement>('.dt-gc-drawer button')]
     .find(btn => btn.textContent?.includes(zh.groupDirectChat))!
   await act(async () => { directBtn.click() })

@@ -1,10 +1,10 @@
-/** Team views: the list of team conversations and one team's tasks and messages. */
-import { latestAssignment, liveTicket, outcomeMatchesDelegation, sessionIdOfSuperagent, superagentLayerOf, ticketStage,
-  type PendingProcessRequest, type SessionCapabilities, type SuperagentLayer, type Team,
-  type TeamMessage, type TeamMessageKind, type TeamTask, type TeamTaskState, type Ticket } from '../../core/index.ts'
+/** Team views: room-backed organization metadata and legacy room transcript projection. */
+import { HUMAN_ID, latestAssignment, liveTicket, outcomeMatchesDelegation, sessionIdOfSuperagent, superagentLayerOf, ticketStage,
+  type SessionCapabilities, type SuperagentLayer, type Team, type Ticket } from '../../core/index.ts'
 import { companionSessionId } from '../companion.ts'
 import { KV } from '../../kv.ts'
 import type { Store } from '../store.ts'
+import type { RoomMessageView, RoomTranscriptView } from '../api.ts'
 import { a2aWorkbenchLink, latestA2AAssignment, ticketBrief, ticketExecutor, ticketReviewVerdict } from './records.ts'
 
 /** One temporary worker a specialist delegated, as the sidebar tree shows it. */
@@ -62,8 +62,6 @@ export interface SuperagentRow { id: string; name: string; role: string;
   /** Team Tickets this specialist delegated, including ones the person archived in the sidebar. */
   workers?: RosterWorkerRow[]
 }
-/** A team's tasks by state, for the list row's counts. */
-export interface TeamCounts { proposed: number; waiting: number; working: number; done: number; failed: number }
 /** A team as the panel lists it. */
 export interface TeamSummary {
   id: string
@@ -72,35 +70,15 @@ export interface TeamSummary {
   members: SuperagentRow[]
   leadId?: string
   closed?: { at: string; by: string; summary: string }
-  counts: TeamCounts
-  /** Why the group stopped waking members, when it did. */
-  paused?: { at: string; reason: 'hops' | 'manual' }
-  /** How many times the bots have mentioned each other since the person last spoke. */
-  hops?: number
+  /** Durable Workbench room backing this conversation, once it has been ensured. */
+  roomId?: string
   /** True when humans are excluded from members and view this specialist group as observers. */
   observerOnly?: true
 }
-/** A team task as the panel shows it. */
-export interface TeamTaskRow {
-  id: string
-  assigneeId: string
-  assigneeName: string
-  text: string
-  state: TeamTaskState
-  /** The member ids this task waits on. */
-  after: string[]
-  outputs: string[]
-  report?: string
-  reason?: string
-  createdAt: string
-  updatedAt?: string
-}
-/** A team message as the panel shows it. */
-export interface TeamMessageRow { id: string; from: string; fromName: string; text: string; at: string; kind: TeamMessageKind; taskId?: string;
-  /** The superagents this message woke, which is what makes it different from a line nobody must answer. */
-  mentions?: string[]; replyTo?: string }
-/** The messages of one team after a point, for the chat's incremental pull. */
-export interface TeamMessagesView { messages: TeamMessageRow[] }
+/** The list of a deployment's team conversations. */
+export interface TeamListView { teams: TeamSummary[] }
+/** One team's organization metadata; conversation, tasks and approvals come from room routes. */
+export interface TeamDetailView { team: TeamSummary }
 /** One message from a specialist's native 1:1 DSH Session (`superagent-<id>`). */
 export interface DirectMessageRow {
   seq: number
@@ -117,28 +95,6 @@ export interface DirectMessagesView {
   status: 'idle' | 'working' | 'offline'
   messages: DirectMessageRow[]
 }
-/** What a member is doing, as the chat shows it beside its name. */
-export interface MemberStatusRow { id: string; state: 'idle' | 'queued' | 'working'; /** The mentions waiting for it, which is what `queued` counts. */ queued: number }
-/**
- * One open process request raised by a job a team delegated. It is the group chat's inline answer card: `jobId` is the
- * Ticket's delegation, while `request.sourceJobId` may name a child job that actually asked under a multi-hop delegation.
- * `workbenchUrl` therefore opens the job that asked, which is the one whose Workbench task carries the request.
- */
-export interface TeamPendingRequestRow {
-  ticketId: string
-  ticketTitle: string
-  delegatorId?: string
-  delegatorName?: string
-  jobId: string
-  workbenchUrl?: string
-  request: PendingProcessRequest
-}
-/** The list of a deployment's team conversations. */
-export interface TeamListView { teams: TeamSummary[] }
-/** One team's state: its summary, its tasks, its messages, and what each of its superagents is doing. */
-export interface TeamDetailView { team: TeamSummary; tasks: TeamTaskRow[]; messages: TeamMessageRow[]; statuses: MemberStatusRow[];
-  /** Open process requests of live Tickets belonging to this team, oldest Ticket first. */
-  pendingRequests: TeamPendingRequestRow[] }
 
 /** The superagent identity's display name, recognizing Bob (the HR orchestrator outside groups) and falling back to its id. */
 const name = (store: Store, id: string): string => store.team.superagents.get(id)?.name ?? (id === 'bob' ? 'Bob' : id)
@@ -217,84 +173,38 @@ export function superagentList(store: Store, a2aWorkbenchUrl?: string): { supera
 }
 
 function summary(store: Store, team: Team): TeamSummary {
-  const counts: TeamCounts = { proposed: 0, waiting: 0, working: 0, done: 0, failed: 0 }
-  for (const task of store.team.tasks.list(team.id)) counts[task.state]++
   return { id: team.id, name: team.name, kind: team.kind, members: team.memberIds.map(id => superagentRow(store, id)),
-    ...team.leadId ? { leadId: team.leadId } : {}, ...team.closed ? { closed: team.closed } : {}, counts,
-    ...team.paused ? { paused: team.paused } : {}, ...team.hops ? { hops: team.hops } : {},
+    ...team.leadId ? { leadId: team.leadId } : {}, ...team.closed ? { closed: team.closed } : {},
+    ...team.roomId ? { roomId: team.roomId } : {},
     ...team.observerOnly ? { observerOnly: true as const } : {} }
 }
 
-/** Builds the list of a deployment's team conversations, oldest first, with their task counts. */
+/** Builds the list of a deployment's team conversations, oldest first. */
 export function teamList(store: Store): TeamListView {
   return { teams: store.team.teams.list().map(team => summary(store, team)) }
 }
 
-/**
- * Open process requests of live Tickets this team owns, with the Ticket, delegator, job and Workbench facts the group chat
- * needs to render an answer card. A request from a child job keeps its own `request.sourceJobId` and its Workbench link
- * opens that job, while `jobId` stays the Ticket's delegation so the card can name the delegation the request belongs to.
- */
-function pendingRequestsOf(store: Store, teamId: string, a2aWorkbenchUrl?: string): TeamPendingRequestRow[] {
-  return store.tickets.list().flatMap((ticket): TeamPendingRequestRow[] => {
-    const basis = ticket.mandate.basis
-    if (!liveTicket(ticket) || basis.via !== 'team' || basis.team !== teamId) return []
-    const assignment = latestA2AAssignment(ticket)
-    const requests = assignment?.pendingRequests ?? []
-    const jobId = assignment?.delegation?.job_id
-    if (!requests.length || !jobId) return []
-    const delegator = basis.delegator
-    return requests.map(request => {
-      // The link must open the job that asked, which is the child job when a multi-hop delegation raised it; `jobId` stays
-      // the Ticket's own delegation so the card can still show which delegation the request belongs to.
-      const workbenchUrl = a2aWorkbenchLink(a2aWorkbenchUrl, request.sourceJobId ?? jobId)
-      return { ticketId: ticket.id, ticketTitle: ticket.title,
-        ...delegator ? { delegatorId: delegator, delegatorName: name(store, delegator) } : {},
-        jobId, ...workbenchUrl ? { workbenchUrl } : {}, request }
-    })
-  })
-}
-/** Builds one team's detail view: its summary, its tasks oldest first and its messages oldest first. */
-export function teamDetail(store: Store, id: string, a2aWorkbenchUrl?: string): TeamDetailView | undefined {
+/** Builds one team's organization detail. */
+export function teamDetail(store: Store, id: string): TeamDetailView | undefined {
   const team = store.team.teams.get(id)
-  if (!team) return undefined
-  return { team: summary(store, team),
-    tasks: store.team.tasks.list(team.id).map((task: TeamTask): TeamTaskRow => ({ id: task.id, assigneeId: task.assigneeId,
-      assigneeName: name(store, task.assigneeId), text: task.text, state: task.state, after: task.after, outputs: task.outputs,
-      ...task.report ? { report: task.report } : {}, ...task.reason ? { reason: task.reason } : {}, createdAt: task.createdAt,
-      ...task.updatedAt ? { updatedAt: task.updatedAt } : {} })),
-    messages: store.team.messages.list(team.id).map(message => messageRow(store, message)),
-    statuses: memberStatuses(store, team.id),
-    pendingRequests: pendingRequestsOf(store, team.id, a2aWorkbenchUrl) }
+  return team ? { team: summary(store, team) } : undefined
 }
 
-/** One message as the chat shows it. */
-function messageRow(store: Store, message: TeamMessage): TeamMessageRow {
-  return { id: message.id, from: message.from, fromName: name(store, message.from), text: message.text, at: message.at, kind: message.kind,
-    ...message.taskId ? { taskId: message.taskId } : {}, ...message.mentions?.length ? { mentions: message.mentions } : {},
-    ...message.replyTo ? { replyTo: message.replyTo } : {} }
+/** The roster metadata RoomManager and normalized room views use to name Session seats. */
+export function teamRoomRoster(store: Store, team: Team): SuperagentRow[] {
+  return team.memberIds.map(id => superagentRow(store, id))
 }
 
-/** Builds the messages of one team that came after `after`, oldest first, which is how a chat pulls only what it lacks. */
-export function teamMessages(store: Store, id: string, after?: string, limit = 200): TeamMessagesView | undefined {
-  if (!store.team.teams.get(id)) return undefined
-  const messages = store.team.messages.list(id).filter(message => !after || message.at > after)
-  return { messages: messages.slice(-limit).map(message => messageRow(store, message)) }
-}
-
-/**
- * What each member of a team is doing: a member with a running task is `working`, one with mentions waiting is `queued` with the
- * number waiting, and the rest are `idle`. The person has no Session, so it is left out.
- */
-export function memberStatuses(store: Store, id: string): MemberStatusRow[] {
-  const team = store.team.teams.get(id)
-  if (!team) return []
-  return team.memberIds.map(memberId => {
-    const superagent = store.team.superagents.get(memberId)
-    if (superagent?.role === 'human') return undefined
-    const working = store.team.tasks.list(id).some(task => task.assigneeId === memberId && task.state === 'working'
-      && !!task.turn && task.turn.state !== 'ended')
-    const queued = store.team.inbox.list(memberId, 'pending').length
-    return { id: memberId, state: working ? 'working' as const : queued ? 'queued' as const : 'idle' as const, queued }
-  }).filter((row): row is MemberStatusRow => row !== undefined)
+/** Map normalized room history back to the legacy team transcript shape used by older panel clients. */
+export function roomTeamMessages(messages: readonly RoomMessageView[], roster: readonly SuperagentRow[]): RoomTranscriptView {
+  const bySession = new Map(roster.map(member => [member.sessionId, member]))
+  return { messages: messages.map(message => {
+    const known = message.sender.sessionId ? bySession.get(message.sender.sessionId) : undefined
+    const person = message.sender.kind === 'person'
+    const from = person ? HUMAN_ID : known?.id ?? message.sender.superagentId ?? message.sender.sessionId ?? message.sender.name ?? 'unknown'
+    const mentions = message.mentions?.map(mention => bySession.get(mention)?.id
+      ?? roster.find(member => member.id === mention || member.name === mention)?.id ?? mention)
+    return { id: message.messageId, from, fromName: person ? 'You' : known?.name ?? message.sender.name ?? from,
+      text: message.text, at: message.createdAt, kind: 'discussion', ...mentions?.length ? { mentions } : {} }
+  }) }
 }

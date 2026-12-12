@@ -13,8 +13,7 @@ function harness() {
   const repo = new MemoryRepositories()
   const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy,
     assessor: { request: vi.fn(), release: vi.fn() }, executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() },
-    outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() },
-    superagent: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() } })
+    outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() } })
   return { repo, engine }
 }
 
@@ -241,7 +240,8 @@ describe('stage 1 role fields at API and tool boundaries', () => {
 
   it('maps snake_case tool inputs to the same role fields for lead create/update and spawn', async () => {
     const { repo, engine } = harness()
-    const lead = leadTeamTools({ engine, store: { team: repo.team }, leadId: 'bob' })
+    const lead = leadTeamTools({ engine, store: { team: repo.team }, leadId: 'bob',
+      rooms: { ensure: async team => team, postPerson: async () => { throw new Error('unused') } } })
     const run = async (tools: Tool[], name: string, args: unknown): Promise<{ superagent: Superagent }> => {
       const found = tools.find(item => item.name === name)!
       return await found.execute(found.schema.parse(args), new AbortController().signal) as { superagent: Superagent }
@@ -255,12 +255,12 @@ describe('stage 1 role fields at API and tool boundaries', () => {
     expect(updated.superagent.level).toBe(3)
     engine.addSuperagent({ id: 'owner', name: 'Owner', role: 'specialist', createdAt: '' })
     engine.addTeam({ id: 'group', name: 'Group', kind: 'group', memberIds: ['owner'], leadId: 'owner', createdAt: '' })
-    const specialist = superagentTools({ engine, store: { team: repo.team }, superagent: engine.superagent('owner')! })
+    const specialist = superagentTools({ engine, rooms: { sync: async team => team, removeMember: async () => { throw new Error('unused') } }, superagent: engine.superagent('owner')! })
     const spawned = await run(specialist, 'superagent_team_spawn_subagent', { team_id: 'group', id: 'sub', name: 'Sub',
       layer: 'specialist', level: 4, session_capabilities: { ...capabilities, resident: false } })
     expect(spawned.superagent).toMatchObject({ layer: 'specialist', level: 4,
       sessionCapabilities: { ...capabilities, resident: false } })
-    const nonPm = superagentTools({ engine, store: { team: repo.team }, superagent: engine.superagent('dev')! })
-    expect(nonPm.map(item => item.name).sort()).toEqual(['superagent_team_message', 'superagent_team_read', 'superagent_team_report'])
+    const nonPm = superagentTools({ engine, rooms: { sync: async team => team, removeMember: async () => { throw new Error('unused') } }, superagent: engine.superagent('dev')! })
+    expect(nonPm.map(item => item.name).sort()).toEqual([])
   })
 })

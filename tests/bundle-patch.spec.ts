@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
-import { ROUTER_PRESET, SUPERAGENT_PRESET, WORKER_PRESET } from '../src/app/sessions.ts'
+import { PERSON_PRESET, ROUTER_PRESET, SUPERAGENT_PRESET, WORKER_PRESET } from '../src/app/sessions.ts'
 
 interface Row { id?: string; name: string; disabled?: unknown; config?: Record<string, unknown> & { plugins?: Row[] } | Row[] }
 /** The patch as DSH reads it: Cordis's include plugin parses `!!js` scalars, and applies the inserts to an entry list. */
@@ -29,7 +29,7 @@ const presetOf = (rows: readonly Row[], id: string) => rows.map(row => row.confi
 it('defines the worker preset Executor Sessions run under, with a shell that moves long commands to the background', async () => {
   const rows = await patched()
   expect(rows.map(row => row.id)).toEqual(['dsh-superagent', 'dsh-superagent-github', 'dsh-superagent-feishu', 'dsh-superagent-worker-preset',
-    'dsh-superagent-router-preset', 'dsh-superagent-superagent-preset'])
+    'dsh-superagent-router-preset', 'dsh-superagent-superagent-preset', 'dsh-superagent-person-preset'])
   const preset = presetOf(rows, WORKER_PRESET)
   expect(preset.id).toBe(WORKER_PRESET)
   const plugins = flat(preset.plugins)
@@ -70,4 +70,11 @@ it('defines the router preset the main Session runs under: dispatch-only with no
   const specialistPlugins = flat(superagent.plugins)
   for (const name of ['@deepseek-ai/dsh-tool-bash', '@deepseek-ai/dsh-tool-fs', '@deepseek-ai/dsh-tool-jobs',
     '@deepseek-ai/dsh-tool-skill', '@deepseek-ai/dsh-skill-filesystem']) expect(named(specialistPlugins, name).length, name).toBeGreaterThan(0)
+})
+
+it('defines the inert person preset with only baseline instructions and time context', async () => {
+  const rows = await patched()
+  const person = presetOf(rows, PERSON_PRESET)
+  expect(person.order).toBe(93)
+  expect(person.plugins.map(row => row.name)).toEqual(['@deepseek-ai/dsh-agent-instructions', '@deepseek-ai/dsh-time-context'])
 })

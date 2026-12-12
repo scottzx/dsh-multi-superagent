@@ -112,7 +112,8 @@ it.each(RULES)('%s (%s)', (_rule, file, says, gone = []) => {
 })
 
 it('keeps each role\'s own instructions short', () => {
-  expect(masterPrompt.length).toBeLessThan(1400)
+  // The orchestrator brief intentionally names the room/task boundary and assessment limits; keep it bounded.
+  expect(masterPrompt.length).toBeLessThan(1600)
   expect(workerPrompt.length).toBeLessThan(1000)
 })
 

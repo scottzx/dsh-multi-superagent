@@ -5,7 +5,8 @@
  *
  * The host half covers the `oneagentsAcpMcp` provider (who is offered the endpoint and who is not), the request fence
  * (`405`/`403`/`401` and the zero-residue rule when a superagent is disabled or rebound), and the full JSON-RPC loop on a
- * running Runtime — including a real `superagent_team_message` and the retired `superagent_delegate` being refused.
+ * running Runtime — including a real organization mutation that syncs its Workbench room and the retired
+ * `superagent_delegate` being refused.
  */
 import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
@@ -13,6 +14,8 @@ import { ACP_MCP_MAX_BODY_BYTES, AcpMcpServer, resolveAcpMcpServer, type AcpMcpH
 import { superagentToolRefusal } from '../src/app/sessions.ts'
 import { tool } from '../src/app/tools/tool.ts'
 import { startRuntime, type Host } from './fixtures/host.ts'
+import { fakeRoomWorkbench } from './fixtures/room-workbench.ts'
+import type { WorkbenchClient } from '../src/app/workbench-client.ts'
 
 const MCP_PATH = '/orchestrator/mcp'
 /** A `session-<uuid>` id, as a promoted ordinary Session has. */
@@ -235,8 +238,10 @@ describe('the /orchestrator/mcp fence', () => {
 describe('the Streamable HTTP MCP surface', () => {
   /** A host whose `acp-pm` superagent leads a group, so its tools have something real to act on. */
   async function mcpHost() {
-    const host = await startRuntime()
+    const roomStore = fakeRoomWorkbench()
+    const host = await startRuntime(undefined, { workbench: roomStore.workbench as unknown as WorkbenchClient })
     host.runtime.engine.addSuperagent({ id: 'acp-pm', name: 'ACP PM', role: 'specialist', sessionId: FORKED, createdAt: '' })
+    host.runtime.engine.addSuperagent({ id: 'acp-extra', name: 'ACP Extra', role: 'specialist', createdAt: '' })
     host.runtime.engine.addTeam({ id: 'acp-group', name: 'ACP Group', kind: 'group', memberIds: ['acp-pm', 'alice'], leadId: 'acp-pm', createdAt: '' })
     const headers = { authorization: `Bearer ${host.runtime.acpMcp.token(FORKED)}`, 'x-superagent-session': FORKED,
       'content-type': 'application/json' }
@@ -245,7 +250,7 @@ describe('the Streamable HTTP MCP surface', () => {
       host.httpRequest('POST', MCP_PATH, { headers, body: { jsonrpc: '2.0', id: ++seq, method, ...params ? { params } : {} } })
     const notify = (method: string, params?: Record<string, unknown>) =>
       host.httpRequest('POST', MCP_PATH, { headers, body: { jsonrpc: '2.0', method, ...params ? { params } : {} } })
-    return { host, headers, rpc, notify }
+    return { host, roomStore, headers, rpc, notify }
   }
 
   it('negotiates the protocol, accepts notifications with 202, and answers ping', async () => {
@@ -275,15 +280,15 @@ describe('the Streamable HTTP MCP surface', () => {
       const body = (await rpc('tools/list')).body as { result: { tools: { name: string; description: string; inputSchema: Record<string, unknown> }[] } }
       const tools = body.result.tools
       const names = tools.map(tool => tool.name)
-      // The org/group tools are this plugin's; dispatch, review and approvals belong to 1ACP's Layer B and are never
-      // duplicated here, and the retired delegation/coach proxies must not come back.
-      for (const name of ['superagent_team_message', 'superagent_team_read', 'superagent_team_report', 'superagent_team_add_member',
-        'superagent_team_remove_member', 'superagent_team_spawn_subagent', 'superagent_team_propose', 'superagent_team_dispatch']) {
+      // Only this plugin's organization tools are served here. Room conversation and task execution are inherited from
+      // 1ACP Layer A/B and are never duplicated, and the retired delegation/coach proxies must not come back.
+      for (const name of ['superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent']) {
         expect(names, name).toContain(name)
       }
-      for (const name of ['superagent_delegate', 'superagent_ticket_inspect', 'superagent_ticket_approve', 'superagent_ticket_reopen',
+      for (const name of ['superagent_team_message', 'superagent_team_read', 'superagent_team_report', 'superagent_team_propose',
+        'superagent_team_dispatch', 'superagent_delegate', 'superagent_ticket_inspect', 'superagent_ticket_approve', 'superagent_ticket_reopen',
         'superagent_ticket_stop_or_escalate', 'superagent_targets', 'superagent_exemplar_capture', 'superagent_exemplars',
-        'superagent_companion_note', 'task_dispatch', 'task_review', 'approval_list']) {
+        'superagent_companion_note', 'task_dispatch', 'task_review', 'approval_list', 'room_post', 'room_history', 'room_members']) {
         expect(names, name).not.toContain(name)
       }
       // The native Session registers the same builder, so the two surfaces cannot drift.
@@ -297,21 +302,23 @@ describe('the Streamable HTTP MCP surface', () => {
         expect(tool.inputSchema.$schema, tool.name).toBeUndefined()
         expect(tool.inputSchema.properties, tool.name).toBeTypeOf('object')
       }
-      const message = tools.find(tool => tool.name === 'superagent_team_message')!
-      expect(message.inputSchema).toMatchObject({ type: 'object', required: expect.arrayContaining(['team_id', 'text']) })
-      expect(Object.keys(message.inputSchema.properties as object)).toEqual(expect.arrayContaining(['team_id', 'text', 'at']))
+      const addMember = tools.find(tool => tool.name === 'superagent_team_add_member')!
+      expect(addMember.inputSchema).toMatchObject({ type: 'object', required: expect.arrayContaining(['team_id', 'member_id']) })
+      expect(Object.keys(addMember.inputSchema.properties as object)).toEqual(expect.arrayContaining(['team_id', 'member_id']))
     } finally { await host.stop() }
   })
 
-  it('speaks as the superagent, not as the person, and no longer delegates through a proxy tool', async () => {
-    const { host, rpc } = await mcpHost()
+  it('mutates organization metadata and syncs the real Workbench room, without a local conversation proxy', async () => {
+    const { host, roomStore, rpc } = await mcpHost()
     try {
-      // A real message in a real group: its sender is the superagent that owns this Session, never `me`.
-      const sent = await rpc('tools/call', { name: 'superagent_team_message', arguments: { team_id: 'acp-group', text: 'ACP here.' } })
+      const sent = await rpc('tools/call', { name: 'superagent_team_add_member',
+        arguments: { team_id: 'acp-group', member_id: 'acp-extra' } })
       expect(sent.body).toMatchObject({ result: { content: [{ type: 'text' }] } })
-      const message = host.runtime.store.team.messages.list('acp-group').at(-1)!
-      expect(message).toMatchObject({ from: 'acp-pm', text: 'ACP here.' })
-      expect(message.from).not.toBe('me')
+      const team = host.runtime.engine.team('acp-group')!
+      expect(team.memberIds).toContain('acp-extra')
+      expect(team.roomId).toBeDefined()
+      expect(roomStore.workbench.roomCreate).toHaveBeenCalledTimes(1)
+      expect(roomStore.history(team.roomId!)).toEqual([])
 
       // Delegation is 1ACP's own `task_dispatch` on the same Session, so this endpoint has no delegation tool at all: calling
       // the retired proxy is an unknown method, and nothing is filed or submitted behind the caller's back.
@@ -330,15 +337,16 @@ describe('the Streamable HTTP MCP surface', () => {
       expect((await rpc('tools/call', { name: 'superagent_launch_missiles', arguments: {} })).body)
         .toMatchObject({ error: { code: -32602, message: expect.stringContaining('superagent_launch_missiles') } })
       // A missing required argument is a ZodError: an MCP `isError` result, so the turn and the server both continue.
-      const invalid = await rpc('tools/call', { name: 'superagent_team_message', arguments: { team_id: 'acp-group' } })
+      const invalid = await rpc('tools/call', { name: 'superagent_team_add_member', arguments: { team_id: 'acp-group' } })
       expect(invalid.status).toBe(200)
       expect(invalid.body).toMatchObject({ result: { isError: true, content: [{ type: 'text', text: expect.stringContaining('Invalid parameters') }] } })
       expect((invalid.body as { error?: unknown }).error).toBeUndefined()
-      // A domain refusal (a group the superagent is not in) is also an `isError` result, not a 500.
-      const refused = await rpc('tools/call', { name: 'superagent_team_message', arguments: { team_id: 'no-such-group', text: 'hi' } })
+      // A domain refusal (a group the superagent does not own) is also an `isError` result, not a 500.
+      const refused = await rpc('tools/call', { name: 'superagent_team_add_member',
+        arguments: { team_id: 'no-such-group', member_id: 'acp-extra' } })
       expect(refused).toMatchObject({ status: 200, body: { result: { isError: true } } })
       // A non-object `arguments` is refused without running anything.
-      expect((await rpc('tools/call', { name: 'superagent_team_read', arguments: 'nope' })).body)
+      expect((await rpc('tools/call', { name: 'superagent_team_remove_member', arguments: 'nope' })).body)
         .toMatchObject({ result: { isError: true, content: [{ type: 'text', text: expect.stringContaining('JSON object') }] } })
       // The server is still healthy after all of that.
       expect((await rpc('ping')).body).toMatchObject({ result: {} })
@@ -403,13 +411,13 @@ describe('the ACP MCP server as a tool runner', () => {
     try {
       host.runtime.engine.addSuperagent({ id: 'acp-pm', name: 'ACP PM', role: 'specialist', sessionId: FORKED, createdAt: '' })
       // An active superagent may call its orchestration tools and is steered to delegate anything else.
-      expect(superagentToolRefusal(host.runtime.store, 'acp-pm', 'superagent_team_message')).toBeUndefined()
+      expect(superagentToolRefusal(host.runtime.store, 'acp-pm', 'superagent_team_add_member')).toBeUndefined()
       expect(superagentToolRefusal(host.runtime.store, 'acp-pm', 'bash')).toMatch(/task_dispatch/)
       // Disabling it refuses everything, which is the same answer its native Session's `tools.guard` gives.
       host.runtime.engine.updateSuperagent('acp-pm', { disabled: { at: '2026-12-01T00:00:00Z', by: 'panel' } })
-      expect(superagentToolRefusal(host.runtime.store, 'acp-pm', 'superagent_team_message')).toMatch(/disabled/)
+      expect(superagentToolRefusal(host.runtime.store, 'acp-pm', 'superagent_team_add_member')).toMatch(/disabled/)
       // A superagent that no longer exists is refused the same way, never allowed by default.
-      expect(superagentToolRefusal(host.runtime.store, 'nobody', 'superagent_team_message')).toMatch(/disabled/)
+      expect(superagentToolRefusal(host.runtime.store, 'nobody', 'superagent_team_add_member')).toMatch(/disabled/)
     } finally { await host.stop() }
   })
 

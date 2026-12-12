@@ -1,7 +1,7 @@
 /**
  * Signals that an effect cannot run right now, such as when processing is paused or a concurrency limit is reached.
- * Effects reschedules the row after the initial retry delay without incrementing its failure count; `A2AExecutor` and
- * `SuperagentRunnerImpl` throw it from their launch and delivery handlers.
+ * Effects reschedules the row after the initial retry delay without incrementing its failure count; `A2AExecutor`
+ * throws it from its launch and delivery handlers.
  */
 export class Later extends Error {}
 /** Consecutive failures before an effect kind reports an error, matching the Sources poll failure threshold. */
@@ -16,12 +16,6 @@ export interface EffectPayloads {
   'a2a-launch': { ticketId: string; assignmentId: string }
   /** Continue a running A2A job with a ticket's waiting Inputs; the key is the Ticket ID. */
   'a2a-delivery': { ticketId: string }
-  /** Launch a superagent's turn on a team task; the key is the task ID. */
-  'superagent-launch': { teamId: string; taskId: string }
-  /** Hand a team's new messages to a running superagent turn; the key is the task ID. */
-  'superagent-delivery': { teamId: string; taskId: string }
-  /** Wake a member because mentions wait in its inbox; the key is the member's id, so a burst wakes it once. */
-  'superagent-inbox': { botId: string }
   /** Steer a report or a candidate into the main Session; the key is the request ID. */
   relay: { text: string }
   /** Inject a notice into the main Session without waking it; the key names what it reports, such as `prompts`. */
@@ -49,7 +43,7 @@ type Task = { kind: EffectKind; key: string; done: Promise<void> }
 /**
  * Durable SQLite-backed queue that persists side effects inside command transactions and dispatches them after commit.
  * Coordinates per-kind handlers, concurrency limits, exponential backoff, and health reporting for MasterAssessor, A2AExecutor,
- * SuperagentRunnerImpl, Sessions, and Outbox.
+ * Sessions, and Outbox.
  */
 export class Effects {
   private readonly handlers = new Map<EffectKind, Handler<never>>()

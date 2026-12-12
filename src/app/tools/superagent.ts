@@ -1,27 +1,30 @@
-/** Team tools: the lead proposes, dispatches and closes a division; a specialist reports, talks and delegates. */
+/** Organization tools: Bob manages the roster and rooms; a group's owner manages only its membership. */
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
-import { ALICE_ID, ALL_HANDS_ID, UserError, superagentActive, superagentLayerOf, type EngineForLead, type EngineForSpecialist, type Superagent } from '../../core/index.ts'
+import { ALICE_ID, ALL_HANDS_ID, UserError, key, sessionIdOfSuperagent, superagentActive, superagentLayerOf, type EngineForLead,
+  type EngineForSpecialist, type Superagent } from '../../core/index.ts'
+import type { RoomManager } from '../rooms.ts'
 import type { Store } from '../store.ts'
 import { tool, type Tool } from './tool.ts'
 
-/** The lead's team tools read the team through the Engine and its stores. */
+/** The lead's organization tools read local metadata and provision the Workbench room behind each team. */
 export interface LeadTeamToolsHost {
   readonly engine: EngineForLead
   readonly store: Pick<Store, 'team'>
+  readonly rooms: Pick<RoomManager, 'ensure' | 'postPerson'>
   /** The superagent identity of the main Session, which is the team's lead. */
   readonly leadId: string
   /** Provision a specialist's workspace brief and DSH Session so it is immediately ready to open and receive messages. */
   ensureSuperagentSession?(superagent: Superagent): Promise<void>
 }
-/** A specialist superagent's team tools read its task and the team through the Engine. */
+/** A specialist's own tools manage organization metadata only; conversation and task traffic stays inherited from 1ACP. */
 export interface SuperagentToolsHost {
   readonly engine: EngineForSpecialist
-  readonly store: Pick<Store, 'team'>
+  readonly rooms: Pick<RoomManager, 'sync' | 'removeMember'>
   readonly superagent: Superagent
   /** Provision a dynamically spawned subagent's workspace brief and DSH Session so it is immediately ready. */
   ensureSuperagentSession?(superagent: Superagent): Promise<void>
-  /** Whether specialists may create groups themselves (`superagent_team_create_group`). Disabled by default; only Bob creates groups unless explicitly enabled. */
+  /** Whether specialists may create groups themselves (`superagent_team_create_group`). Disabled by default. */
   readonly allowGroupCreation?: boolean
 }
 
@@ -40,39 +43,18 @@ const PersonaSchema = z.string().trim().min(1).max(4000)
 const SkillSchema = z.string().trim().min(1).max(80)
 const LayerSchema = z.enum(['pm', 'specialist'])
 const LevelSchema = z.number().int().positive()
-const NON_PM_GROUP_TOOLS = new Set(['superagent_team_report', 'superagent_team_message', 'superagent_team_read'])
 const SessionCapabilitiesSchema = z.object({
   pm: z.boolean(),
   resident: z.boolean(),
   homeCwd: z.string().trim().min(1).max(4096).refine(isAbsolute, 'homeCwd must be an absolute path'),
 }).strict()
-/** The superagents a message wakes: a structured list, never a text search, so at most five of them. */
-const MentionSchema = z.array(MemberSchema).min(1).max(5).describe('The superagents who should answer.')
-const TaskSpecSchema = z.object({
-  assignee_id: MemberSchema,
-  text: z.string().trim().min(1).max(4000),
-  after: z.array(MemberSchema).max(16).optional(),
-  outputs: z.array(z.string().trim().min(1).max(500)).max(32).optional(),
-}).strict()
-
-/** A team's state as the lead reads it: the team, its tasks and its messages, newest last. */
-function teamState(store: Pick<Store, 'team'>, teamId: string) {
-  const team = store.team.teams.get(teamId)
-  if (!team) return undefined
-  return { team, tasks: store.team.tasks.list(teamId), messages: store.team.messages.list(teamId) }
-}
-/** Map a proposed division into the engine's task specs. */
-function taskSpecs(tasks: readonly { assignee_id: string; text: string; after?: string[]; outputs?: string[] }[]) {
-  return tasks.map(item => ({ assigneeId: item.assignee_id, text: item.text, ...item.after ? { after: item.after } : {},
-    ...item.outputs ? { outputs: item.outputs } : {} }))
-}
 
 /**
- * Bob's tools. He hires business superagents, creates a group, names its owner, hands the request to that owner, and
- * dissolves a group. He is not a member, so he does not speak, propose, or dispatch. Alice already exists.
+ * Bob's tools. He hires business superagents, creates a room-backed group, names its owner, posts the person's request to
+ * that owner, and dissolves a group. He is not a room member, so he does not join the conversation.
  */
 export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
-  const { engine, store, leadId } = host
+  const { engine, leadId } = host
   return [
     tool({
       name: 'lead_team_create_superagent',
@@ -135,15 +117,20 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
     }),
     tool({
       name: 'lead_team_create',
-      description: 'Create a group or a direct conversation. You do not join it. For a group, name its owner and pass the person\'s request; that delivers the request to the owner.',
+      description: 'Create a group or a direct conversation and its durable room. You do not join it. For a group, name its owner and pass the person\'s request; that posts the request to the owner in the room.',
       schema: z.object({ id: MemberSchema, name: TeamNameSchema, kind: z.enum(['group', 'direct']), member_ids: z.array(MemberSchema).min(1).max(16),
         lead_id: MemberSchema.optional().describe('The group\'s owner. Required for a group, and one of member_ids.'),
-        request: z.string().trim().min(1).max(4000).optional().describe('The person\'s request, delivered to the owner. Not a message from you in the group.') }).strict(),
+        request: z.string().trim().min(1).max(4000).optional().describe('The person\'s request, posted to the owner in the room. Not a message from you in the group.') }).strict(),
       execute: async args => {
-        const team = engine.addTeam({ id: args.id, name: args.name, kind: args.kind, memberIds: args.member_ids,
+        const created = engine.addTeam({ id: args.id, name: args.name, kind: args.kind, memberIds: args.member_ids,
           ...args.lead_id ? { leadId: args.lead_id } : {}, createdAt: '' })
-        const handoff = args.request ? engine.handOffTeam(team.id, args.request) : undefined
-        return { team, ...handoff ? { handoff_id: handoff.id } : {} }
+        const team = await host.rooms.ensure(created)
+        if (!args.request) return { team }
+        const owner = engine.superagent(team.leadId!)
+        if (!owner) throw new UserError('teamLeadMissing')
+        const posted = await host.rooms.postPerson(team.id, `@${sessionIdOfSuperagent(owner)}\n${args.request}`,
+          key('team-request', team.id, owner.id, args.request))
+        return { team, message_id: posted.messageId }
       },
     }),
     tool({
@@ -163,67 +150,32 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
     }),
     tool({
       name: 'lead_team_read',
-      description: 'Read a team, its tasks and its messages.',
-      schema: z.object({ team_id: MemberSchema }).strict(),
-      execute: async args => teamState(store, args.team_id) ?? { error: 'Unknown team' },
-    }),
-    tool({
-      name: 'lead_team_wait',
-      description: 'Read reports already in. Do not call this to wait.',
+      description: 'Read a team\'s organization metadata, including its durable roomId. Conversation history and task state belong to room_* and task_*.',
       schema: z.object({ team_id: MemberSchema }).strict(),
       execute: async args => {
-        const state = teamState(store, args.team_id)
-        if (!state) return { error: 'Unknown team' }
-        const open = state.tasks.filter(task => task.state === 'proposed' || task.state === 'waiting' || task.state === 'working')
-        return { team_id: args.team_id, open: open.length, tasks: state.tasks.map(task => ({ task_id: task.id, assignee_id: task.assigneeId,
-          state: task.state, ...task.report ? { summary: task.report } : {}, ...task.reason ? { reason: task.reason } : {},
-          ...task.outputs.length ? { outputs: task.outputs } : {} })) }
+        const team = engine.team(args.team_id)
+        return team ? { team } : { error: 'Unknown team' }
       },
     }),
   ]
 }
 
 /**
- * A specialist superagent's org and group tools: report its task, talk to the team or its other superagent, manage the group
- * it owns, and read the team's state.
- *
- * Delegating work is not one of them. A specialist dispatches, continues, cancels and reviews work with 1ACP's own coordinator
- * tools (`task_dispatch`, `task_continue`, `task_cancel`, `task_review`, `approval_list`, `approval_answer`, …), which
- * `oneagents-acp` registers on the very same Session, so this file builds no proxy for them.
+ * A group's owner keeps organization tools only. Room conversation uses inherited `room_post`, `room_history` and
+ * `room_members`; task execution uses inherited `task_*`. A non-PM has no plugin-owned team tools.
  */
 export function superagentTools(host: SuperagentToolsHost): Tool[] {
-  const { engine, store, superagent } = host
-  const tools: Tool[] = [
-    tool({
-      name: 'superagent_team_report',
-      description: 'Report your task once: done with the deliverables it declared, failed with the reason, or waiting while you continue. This is the handoff to the lead.',
-      schema: z.object({ task_id: MemberSchema, state: z.enum(['done', 'failed', 'waiting']), summary: z.string().trim().min(1).max(4000),
-        outputs: z.array(z.string().trim().min(1).max(500)).max(32).optional() }).strict(),
-      execute: async args => {
-        const task = engine.reportTeamTask(args.task_id, { state: args.state, summary: args.summary, ...args.outputs ? { outputs: args.outputs } : {} })
-        return { task_id: task.id, state: task.state, reason: task.reason }
-      },
-    }),
-    tool({
-      name: 'superagent_team_message',
-      description: 'Say something in a group or direct conversation you belong to. Only `at` wakes anyone. Never name yourself.',
-      schema: z.object({ team_id: MemberSchema, text: z.string().trim().min(1).max(4000), at: MentionSchema.optional() }).strict(),
-      execute: async args => {
-        const message = engine.sendTeamMessage(args.team_id, superagent.id, args.text, 'discussion', { ...args.at ? { mentions: args.at } : {} })
-        return { team_id: args.team_id, message_id: message.id, woke: message.mentions ?? [] }
-      },
-    }),
-    tool({
-      name: 'superagent_team_read',
-      description: 'Read your team\'s state: the team, its tasks and its messages. The group\'s owner is leadId.',
-      schema: z.object({ team_id: MemberSchema }).strict(),
-      execute: async args => teamState(store, args.team_id) ?? { error: 'Unknown team' },
-    }),
+  const { engine, superagent } = host
+  if (superagentLayerOf(superagent) !== 'pm') return []
+  return [
     tool({
       name: 'superagent_team_add_member',
       description: 'As this group\'s owner, add a business superagent. Not the all-hands group, whose membership follows hiring.',
       schema: z.object({ team_id: MemberSchema, member_id: MemberSchema }).strict(),
-      execute: async args => ({ team_id: args.team_id, member_ids: engine.addTeamMember(args.team_id, superagent.id, args.member_id).memberIds }),
+      execute: async args => {
+        const team = await host.rooms.sync(engine.addTeamMember(args.team_id, superagent.id, args.member_id))
+        return { team_id: args.team_id, member_ids: team.memberIds, room_id: team.roomId }
+      },
     }),
     tool({
       name: 'superagent_team_spawn_subagent',
@@ -243,7 +195,7 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
         feishu_cli: z.string().trim().min(1).max(1000).optional(),
       }).strict(),
       execute: async args => {
-        const { superagent: created, team } = engine.spawnTeamSubagent(args.team_id, superagent.id, {
+        const { superagent: created, team: updated } = engine.spawnTeamSubagent(args.team_id, superagent.id, {
           id: args.id,
           name: args.name,
           ...args.layer !== undefined ? { layer: args.layer } : {},
@@ -257,37 +209,18 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
           ...args.feishu_cli ? { feishuCli: args.feishu_cli } : {},
         })
         await host.ensureSuperagentSession?.(created)
-        return { team_id: team.id, superagent: created, member_ids: team.memberIds }
+        const team = await host.rooms.sync(updated)
+        return { team_id: team.id, superagent: created, member_ids: team.memberIds, room_id: team.roomId }
       },
     }),
     tool({
       name: 'superagent_team_remove_member',
       description: 'As this group\'s owner, remove a member other than yourself. You cannot dissolve the group by leaving it.',
       schema: z.object({ team_id: MemberSchema, member_id: MemberSchema }).strict(),
-      execute: async args => ({ team_id: args.team_id, member_ids: engine.removeTeamMember(args.team_id, superagent.id, args.member_id).memberIds }),
-    }),
-    tool({
-      name: 'superagent_team_propose',
-      description: 'As this group\'s owner, propose a division: one task per member, with what it does, what it waits on, and its deliverables.',
-      schema: z.object({ team_id: MemberSchema, tasks: z.array(TaskSpecSchema).min(1).max(16) }).strict(),
       execute: async args => {
-        const team = store.team.teams.get(args.team_id)
-        if (!team || team.leadId !== superagent.id) throw new UserError('notGroupOwner')
-        const tasks = engine.proposeTeam(args.team_id, taskSpecs(args.tasks))
-        return { team_id: args.team_id, tasks }
-      },
-    }),
-    tool({
-      name: 'superagent_team_dispatch',
-      description: 'As this group\'s owner, start ready tasks now and return. Do not wait for reports.',
-      schema: z.object({ team_id: MemberSchema }).strict(),
-      execute: async args => {
-        const team = store.team.teams.get(args.team_id)
-        if (!team || team.leadId !== superagent.id) throw new UserError('notGroupOwner')
-        const tasks = engine.dispatchTeam(args.team_id)
-        return { team_id: args.team_id, started: tasks.filter(task => task.state === 'working' || task.state === 'waiting').length,
-          tasks: tasks.map(task => ({ task_id: task.id, assignee_id: task.assigneeId, state: task.state,
-            ...task.reason ? { reason: task.reason } : {} })) }
+        // Upstream membership is removed before the local roster, so a Workbench failure can be retried.
+        const team = await host.rooms.removeMember(args.team_id, superagent.id, args.member_id)
+        return { team_id: args.team_id, member_ids: team.memberIds, room_id: team.roomId }
       },
     }),
     // Disabled by default (`allowGroupCreation !== true`): group creation stays reserved to Bob until explicitly enabled.
@@ -302,7 +235,7 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
       }).strict(),
       execute: async args => {
         const members = args.member_ids.includes(superagent.id) ? args.member_ids : [superagent.id, ...args.member_ids]
-        const team = engine.addTeam({
+        const created = engine.addTeam({
           id: args.id,
           name: args.name,
           kind: 'group',
@@ -311,11 +244,9 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
           ...args.include_humans === false ? { observerOnly: true as const } : {},
           createdAt: '',
         })
+        const team = await host.rooms.sync(created)
         return { team }
       },
     })] : [],
   ]
-  // PMs keep the existing eight group tools (nine with group creation). Non-PMs are dedicated roles and receive only
-  // report/message/read; local execution arrives in PR-1b. Layer A/B are inherited from 1ACP and never registered here.
-  return superagentLayerOf(superagent) === 'pm' ? tools : tools.filter(tool => NON_PM_GROUP_TOOLS.has(tool.name))
 }

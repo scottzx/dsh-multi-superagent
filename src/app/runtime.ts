@@ -23,7 +23,6 @@ import { Commands } from '../infra/commands.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import { environmentOf, ticketEnvironment, type Variable } from './execution-environment.ts'
 import type { SetupProblem } from '../setup.ts'
-import { SuperagentRunnerImpl, resolveSuperagentSessionId } from '../executor/superagent.ts'
 import { A2AExecutor, createLoopbackGateway, type A2AGatewayClient } from '../executor/a2a.ts'
 import { inputMessage, sourceTrigger, triggerMessage, workerParentSessionId } from '../executor/messages.ts'
 import { ticketCard } from './cards.ts'
@@ -37,7 +36,7 @@ import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
-import { eventNotice, followupNotice, teamReportRelay } from './notices.ts'
+import { eventNotice, followupNotice } from './notices.ts'
 import { pullEndNotices } from '../sources/github-pull.ts'
 import { HealthBoard } from '../infra/health.ts'
 import { Outbox } from './outbox.ts'
@@ -55,6 +54,7 @@ import { Profiles } from './profiles.ts'
 import { superagentTools } from './tools/superagent.ts'
 import { companionSessionId, ensureCompanionSession } from './companion.ts'
 import { WorkbenchClient } from './workbench-client.ts'
+import { RoomManager } from './rooms.ts'
 import { promoteSuperagent, type PromoteRequest, type PromoteResult } from './promote.ts'
 import { AcpMcpServer, registerAcpMcpProvider } from './acp-mcp.ts'
 import type { Tool } from './tools/tool.ts'
@@ -79,7 +79,7 @@ export interface RuntimeOptions {
 }
 
 /**
- * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `A2AExecutor`, `SuperagentRunnerImpl`, and `MasterAssessor`.
+ * Composition root of dsh-superagent that connects `Store`, `Setup`, `Engine`, `SourceRegistry`, `Effects`, `Outbox`, `Passes`, `Sessions`, `Settings`, `Prompts`, `A2AExecutor`, and `MasterAssessor`.
  * Exposes the `SourceHost` service on the Cordis context for source plugins and coordinates startup, setup checks, HTTP route registration, and graceful shutdown.
  * Locks the state directory before opening SQLite so concurrent processes cannot corrupt or double-migrate state.
  */
@@ -94,13 +94,16 @@ export class Runtime extends Service implements SourceHost {
   readonly settings: Settings
   /** The one executor of every Ticket: A2A execution on the loopback gateway. */
   readonly executor: A2AExecutor
-  readonly superagentRunner: SuperagentRunnerImpl
   /** Each superagent's own files: its directory, its AGENTS.md, and the skills it can read. */
   readonly profiles: Profiles
   readonly assessor: MasterAssessor
   readonly outbox: Outbox
   readonly delivery: TeamMessageDelivery
   readonly engine: Engine
+  /** Durable Workbench rooms backing local teams. */
+  readonly rooms: RoomManager
+  /** Stable, inert DSH Session identity used for the human member in every non-observer room. */
+  readonly personSeatSessionId: string
   readonly passes: Passes
   readonly ready: Promise<void>
   /** Chief is the level-0 orchestrator identity, separate from the business superagent roster. */
@@ -151,6 +154,7 @@ export class Runtime extends Service implements SourceHost {
       const prompts = this.prompts = new Prompts(store, () => machine.promptMaxChars.get(), deployed, feishu)
       const masterId = this.masterId = store.get(KV.runtime.masterId) ?? `orchestrator-${key(machine.stateDir)}`
       store.set(KV.runtime.masterId, masterId)
+      const personSeatSessionId = this.personSeatSessionId = `person-${key(machine.stateDir)}`
       const commands = this.commands = new Commands(() => setup.deployment, setup.commandEnvironment, this.lifetime)
       const board = this.board
       const effects = this.effects = new Effects(store, board)
@@ -196,8 +200,6 @@ export class Runtime extends Service implements SourceHost {
         relay: (ticketId, text) => sessions.relay(ticketId, text),
         formatInput: (ticket, inputId) => runtime.formatInput(ticket, inputId),
         ...defaultTargetId ? { defaultTargetId } : {} })
-      this.superagentRunner = new SuperagentRunnerImpl({ context: ctx, get engine() { return runtime.engine }, store, effects, sessions,
-        machine, masterId, lifetime: this.lifetime, closing: () => this.closing(), paused: () => this.paused() })
       // A superagent's own files live in the directory its Session runs in, which is where DSH reads AGENTS.md from.
       this.profiles = new Profiles(machine.stateDir)
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
@@ -210,9 +212,9 @@ export class Runtime extends Service implements SourceHost {
         task: id => store.team.tasks.get(id),
         superagent: id => store.team.superagents.get(id),
       })
-      const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor, superagent: this.superagentRunner,
+      const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
         outbox, leadId: masterId, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome),
-        prepareDelegated: (ticket, delegation) => executor.prepareDelegated(ticket, delegation), emit: event => {
+        emit: event => {
           // Notify the main Session only about domain events it did not initiate itself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
           if (notice) sessions.notify(...notice)
@@ -221,14 +223,6 @@ export class Runtime extends Service implements SourceHost {
           const followed = !this.quiet && (event.type === 'trigger.received' || event.type === 'ticket.resumed' || event.type === 'trigger.followup')
           const followup = followed ? followupNotice(store, sources, event.data.triggerId) : undefined
           if (followup) sessions.relay(followup.id, followup.text)
-          // A specialist's report wakes the lead, as a worker report does: a notice would only inject and leave the round open.
-          const reported = !this.quiet && (event.type === 'team.task.done' || event.type === 'team.task.failed')
-            ? store.team.tasks.get(event.data.taskId) : undefined
-          const reportedTeam = reported ? store.team.teams.get(reported.teamId) : undefined
-          if (reported && reportedTeam && !reported.id.startsWith('team-talk')) {
-            const relay = teamReportRelay(reportedTeam, reported, store.team.tasks.list(reported.teamId))
-            sessions.relay(relay.id, relay.text)
-          }
           // Notify the ticket's conversations whenever it ends via a pull request.
           const ended = event.type === 'ticket.ended' ? store.tickets.get(event.data.ticketId) : undefined
           if (ended && setup.configured()) {
@@ -236,6 +230,7 @@ export class Runtime extends Service implements SourceHost {
             for (const message of pullEndNotices(ended, request, setup.deployment.repository)) outbox.send(message)
           }
         } })
+      this.rooms = new RoomManager({ workbench, engine, sessionHost, personSeatSessionId })
       this.delivery = new TeamMessageDelivery({
         engine,
         sessions,
@@ -249,7 +244,7 @@ export class Runtime extends Service implements SourceHost {
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
-      this.toolHost = { context: ctx, engine, store, prompts, sessions, settings: this.settings, assessor, resources, leadId: masterId,
+      this.toolHost = { context: ctx, engine, store, rooms: this.rooms, prompts, sessions, settings: this.settings, assessor, resources, leadId: masterId,
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
@@ -333,6 +328,23 @@ export class Runtime extends Service implements SourceHost {
     // `Sessions.ensure` binds the Session in the Workbench `session_bindings` table as part of provisioning it, so every
     // resident Session on `:3082` is discoverable from `:36814` without waiting for a manual `session_bind`.
     await this.sessions.ensure(sid, workspace, superagent.name, 'superagent')
+    // The Session now exists, so every room that already backs a team containing this superagent can name it. Hiring,
+    // promotion, spawn, a sessionId change and startup all pass through here. A room that does not exist yet is left
+    // alone: creating it is a separate ensure. One room failing is logged and does not undo the Session.
+    await this.syncSuperagentRooms(superagent)
+  }
+  /** Reconcile durable rooms for teams that already have one and include this superagent. At least all-hands, when it does. */
+  private async syncSuperagentRooms(superagent: Superagent): Promise<void> {
+    const teams = this.store.team.teams.list().filter(team => team.roomId && team.memberIds.includes(superagent.id))
+    for (const listed of teams) {
+      const team = this.engine.team(listed.id) ?? listed
+      if (!team.roomId || !team.memberIds.includes(superagent.id)) continue
+      try {
+        await this.rooms.sync(team)
+      } catch (error) {
+        this.ctx.logger.warn('dsh-superagent could not sync room for superagent %s in team %s: %s', superagent.id, team.id, String(error))
+      }
+    }
   }
   /** Bind first, then declare the frozen capability stamp; a non-PM explicitly declares `pm: false`. */
   private async bindSession(sessionId: string, capabilities: SessionCapabilities): Promise<void> {
@@ -417,7 +429,6 @@ export class Runtime extends Service implements SourceHost {
     }
     this.sessions.install()
     this.executor.install()
-    this.superagentRunner.install()
     // The person is a member of every team it joins, so it must exist before a team is created or a message is sent.
     this.engine.ensureHuman()
     // Alice is the default business superagent. Bob, the main Session, is not a member of any group, including all-hands.
@@ -430,6 +441,7 @@ export class Runtime extends Service implements SourceHost {
     // does not leave an existing superagent without the identity it was given.
     for (const superagent of this.store.team.superagents.list()) if (superagent.role !== 'human') this.profiles.read(superagent)
     await this.sessions.ensure(this.masterId, this.machine.stateDir, 'Bob', 'orchestrator')
+    await this.sessions.ensurePersonSeat(this.personSeatSessionId, this.machine.stateDir)
     for (const superagent of this.store.team.superagents.list()) {
       if (superagent.role === 'human' || !superagentActive(superagent)) continue
       try { await this.ensureSuperagentSession(superagent) } catch (error) {
@@ -457,7 +469,7 @@ export class Runtime extends Service implements SourceHost {
   private specialistTools(superagent: Superagent): Tool[] {
     return superagentTools({
       engine: this.toolHost.engine as unknown as Parameters<typeof superagentTools>[0]['engine'],
-      store: this.toolHost.store,
+      rooms: this.rooms,
       superagent,
       ensureSuperagentSession: target => this.ensureSuperagentSession(target),
     })
@@ -480,6 +492,8 @@ export class Runtime extends Service implements SourceHost {
       promote: request => runtime.promote(request),
       delivery: runtime.delivery,
       workbench: runtime.workbench,
+      rooms: runtime.rooms,
+      personSeatSessionId: runtime.personSeatSessionId,
       get lifetime() { return runtime.lifetime },
       acpMcp: (req, res) => runtime.acpMcp.handle(req, res),
       models: () => this.ctx.sessionController.modelCatalog() }
@@ -490,17 +504,15 @@ export class Runtime extends Service implements SourceHost {
     this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
     try {
       this.assessor.stop()
-      const superagentIds = this.store.team.teams.list().flatMap(team => this.store.team.tasks.list(team.id)
-        .map(task => resolveSuperagentSessionId(task.assigneeId, this.store.team.superagents.get(task.assigneeId))))
+      const superagentIds = this.store.team.superagents.list().filter(superagent => superagent.role !== 'human')
+        .map(superagent => sessionIdOfSuperagent(superagent))
       const companionIds = this.store.team.superagents.list().flatMap(superagent => superagent.companionRoleId ? [companionSessionId(superagent.id)] : [])
-      const ids = [this.masterId, ...superagentIds, ...companionIds]
+      const ids = [this.masterId, this.personSeatSessionId, ...superagentIds, ...companionIds]
       const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
       for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
       await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])
       await this.executor.shutdown()
       this.executor.dispose()
-      await this.superagentRunner.shutdown()
-      this.superagentRunner.dispose()
       this.sessions.dispose()
       for (const dispose of this.disposers.reverse()) dispose()
       await this.ctx.sessionPersistence.flush()

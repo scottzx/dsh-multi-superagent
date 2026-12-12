@@ -9,6 +9,8 @@ import type { Commands } from '../src/infra/commands.ts'
 import { RuleSchema, SettingsSchema, assessmentOutcome, policyVersion } from '../src/policy.ts'
 import { CHAT, feishu, startRuntime, type Host } from './fixtures/host.ts'
 import { testDeployment } from './fixtures/deployment.ts'
+import { fakeRoomWorkbench } from './fixtures/room-workbench.ts'
+import type { WorkbenchClient } from '../src/app/workbench-client.ts'
 
 const direction = { implementation_requested: true, target_basis: 'specified', requires_design_decision: false, evidence: 'the message names the change' }
 
@@ -131,7 +133,11 @@ describe('MasterAssessor routing audit', () => {
 
 describe('Track 2 tool-level intake routing', () => {
   let h: Host
-  beforeEach(async () => { h = await startRuntime() })
+  let roomStore: ReturnType<typeof fakeRoomWorkbench>
+  beforeEach(async () => {
+    roomStore = fakeRoomWorkbench()
+    h = await startRuntime(undefined, { workbench: roomStore.workbench as unknown as WorkbenchClient })
+  })
   afterEach(async () => { await h.stop() })
 
   const leadId = 'business-lead'
@@ -149,7 +155,7 @@ describe('Track 2 tool-level intake routing', () => {
     if (!decision) throw new Error(`No stored Decision ${ticket.decisionId}`)
     return decisionView(view(), decision)
   }
-  const messageCount = () => h.runtime.engine.openTeams().reduce((count, team) => count + h.runtime.engine.messages(team.id).length, 0)
+  const roomMessageCount = () => [...roomStore.messages.values()].reduce((count, messages) => count + messages.length, 0)
   const explicit = (id: string) => feishu(id, '@bot fix the title', { chat_id: CHAT })
   const proactive = (id: string) => feishu(id, '把标题改短一点', { mentions: [] })
   const addCandidate = async (trigger: Trigger) => { h.runtime.receive(trigger); await h.runtime.idle() }
@@ -166,43 +172,43 @@ describe('Track 2 tool-level intake routing', () => {
     direction, ...target ? { target_superagent_id: target } : {},
   })
   const assertRouted = (result: Record<string, unknown>, handoffId: string) => {
-    expect(result).toMatchObject({ target_superagent_id: leadId, routed_team_id: 'lead-team', handoff_id: handoffId })
-    const messages = h.runtime.engine.messages('lead-team')
-    const handoff = messages.find(message => message.id === handoffId)
-    expect(handoff).toMatchObject({ id: handoffId, teamId: 'lead-team', text: expect.stringContaining('Intake handoff:') })
-    expect(handoff!.mentions).toEqual([leadId])
-    expect(h.runtime.engine.inbox(leadId).some(item => item.messageId === handoffId)).toBe(true)
+    expect(result).toMatchObject({ target_superagent_id: leadId, routed_team_id: 'lead-team', handoff_id: handoffId,
+      handoff_woke: [leadId] })
+    const team = h.runtime.engine.team('lead-team')!
+    expect(team.roomId).toBeDefined()
+    const handoff = roomStore.history(team.roomId!).at(-1)!
+    expect(handoff).toMatchObject({ messageId: handoffId, authorKind: 'person', fromSessionId: h.runtime.personSeatSessionId,
+      mentions: ['superagent-business-lead'], text: expect.stringContaining('Intake handoff:') })
+    expect(handoff.text).toContain('@superagent-business-lead')
     const ticketId = (result.ticket as { ticket_id: string }).ticket_id
     expect(h.runtime.store.tickets.get(ticketId)!.title).toBeTruthy()
-    expect(handoff!.text).toContain(`ticket_id: ${ticketId}`)
+    expect(handoff.text).toContain(`ticket_id: ${ticketId}`)
     expect(decisionDetails(ticketId)).toMatchObject({ kind: 'accept', targetSuperagentId: leadId,
       targetSuperagentName: 'Business Lead', routedTeamId: 'lead-team' })
   }
 
-  it('routes an explicit accept through orchestrator_route, creates a Ticket, hands off to the lead and audits the routing', async () => {
+  it('routes an explicit accept through orchestrator_route, creates a Ticket, posts the handoff to the room and audits the routing', async () => {
     registerLead()
-    const handOff = vi.spyOn(h.runtime.engine, 'handOffTeam')
     const trigger = explicit('1')
     await addCandidate(trigger)
     const result = await routeAccept(trigger.id, leadId)
     expect(result).toMatchObject({ decision: 'accept', ticket: expect.objectContaining({ ticket_id: expect.any(String) }) })
-    expect(handOff).toHaveBeenCalledTimes(1)
-    const handoffId = handOff.mock.results[0]!.value.id
+    expect(roomStore.workbench.postRoomPerson).toHaveBeenCalledTimes(1)
+    const handoffId = roomStore.workbench.postRoomPerson.mock.calls[0]![0].messageId!
     expect(result.handoff_id).toBe(handoffId)
-    expect(handOff.mock.calls[0]![1]).toContain(`trigger_id: ${trigger.id}`)
+    expect(roomStore.workbench.postRoomPerson.mock.calls[0]![0].text).toContain(`trigger_id: ${trigger.id}`)
     assertRouted(result, handoffId)
   })
 
-  it('routes an inferred accept through orchestrator_eval_decide with the same handoff and Decision audit', async () => {
+  it('routes an inferred accept through orchestrator_eval_decide with the same room handoff and Decision audit', async () => {
     registerLead()
-    const handOff = vi.spyOn(h.runtime.engine, 'handOffTeam')
     const trigger = proactive('2')
     await addCandidate(trigger)
     const result = await evalAccept(trigger.id, leadId) as Record<string, unknown>
     expect(result).toMatchObject({ decision: 'accept', ticket: expect.objectContaining({ ticket_id: expect.any(String) }) })
-    expect(handOff).toHaveBeenCalledTimes(1)
-    const handoffId = handOff.mock.results[0]!.value.id
-    expect(handOff.mock.calls[0]![1]).toContain(`trigger_id: ${trigger.id}`)
+    expect(roomStore.workbench.postRoomPerson).toHaveBeenCalledTimes(1)
+    const handoffId = roomStore.workbench.postRoomPerson.mock.calls[0]![0].messageId!
+    expect(roomStore.workbench.postRoomPerson.mock.calls[0]![0].text).toContain(`trigger_id: ${trigger.id}`)
     assertRouted(result, handoffId)
   })
 
@@ -219,27 +225,24 @@ describe('Track 2 tool-level intake routing', () => {
     expect(disabled).toMatchObject({ kind: 'accept', refused: disabledError.message })
     await expect(evalAccept(second.id, leadId)).rejects.toThrow(disabledError)
     expect(h.runtime.store.tickets.list()).toEqual([])
-    expect(messageCount()).toBe(0)
+    expect(roomMessageCount()).toBe(0)
+    expect(roomMessageCount()).toBe(0)
   })
 
-  it('keeps local behavior unchanged when no lead is named: no handoff, no routing result fields and no routing audit', async () => {
+  it('keeps local behavior unchanged when no lead is named: no handoff, room post, routing result fields or routing audit', async () => {
     registerLead()
-    const send = vi.spyOn(h.runtime.engine, 'sendTeamMessage')
-    const handOff = vi.spyOn(h.runtime.engine, 'handOffTeam')
     const first = explicit('5'), second = proactive('6')
     await addCandidate(first); await addCandidate(second)
-    const before = messageCount()
 
     const routed = await routeAccept(first.id)
     expect(routed).toMatchObject({ decision: 'accept', ticket: expect.objectContaining({ ticket_id: expect.any(String) }) })
-    for (const field of ['target_superagent_id', 'routed_team_id', 'handoff_id']) expect(routed).not.toHaveProperty(field)
+    for (const field of ['target_superagent_id', 'routed_team_id', 'handoff_id', 'handoff_woke']) expect(routed).not.toHaveProperty(field)
     const evaluated = await evalAccept(second.id) as Record<string, unknown>
     expect(evaluated).toMatchObject({ decision: 'accept', ticket: expect.objectContaining({ ticket_id: expect.any(String) }) })
-    for (const field of ['target_superagent_id', 'routed_team_id', 'handoff_id']) expect(evaluated).not.toHaveProperty(field)
+    for (const field of ['target_superagent_id', 'routed_team_id', 'handoff_id', 'handoff_woke']) expect(evaluated).not.toHaveProperty(field)
 
-    expect(send).not.toHaveBeenCalled()
-    expect(handOff).not.toHaveBeenCalled()
-    expect(messageCount()).toBe(before)
+    expect(roomStore.workbench.postRoomPerson).not.toHaveBeenCalled()
+    expect(roomMessageCount()).toBe(0)
     for (const result of [routed, evaluated]) {
       const details = decisionDetails((result.ticket as { ticket_id: string }).ticket_id)
       expect(details.kind).toBe('accept')
@@ -247,60 +250,57 @@ describe('Track 2 tool-level intake routing', () => {
     }
   })
 
-  it('replays an accepted route with a target from its stored audit without a second handoff, inbox item or team', async () => {
+  it('replays an accepted route from its stored audit without a second room post or team', async () => {
     registerLead()
     const addTeam = vi.spyOn(h.runtime.engine, 'addTeam')
-    const handOff = vi.spyOn(h.runtime.engine, 'handOffTeam')
-    const send = vi.spyOn(h.runtime.engine, 'sendTeamMessage')
     const trigger = explicit('7')
     await addCandidate(trigger)
 
     const first = await routeAccept(trigger.id, leadId)
     const ticketId = (first.ticket as { ticket_id: string }).ticket_id
     const teamsBefore = h.runtime.engine.openTeams().length
-    const messagesBefore = h.runtime.engine.messages('lead-team').length
-    const inboxBefore = h.runtime.engine.inbox(leadId).length
+    const postsBefore = roomStore.workbench.postRoomPerson.mock.calls.length
     const second = await routeAccept(trigger.id, leadId)
 
     expect(second).toMatchObject({ decision: 'accept', reason: expect.stringContaining('Already accepted'),
       target_superagent_id: leadId, routed_team_id: 'lead-team' })
     expect(second).not.toHaveProperty('handoff_id')
     expect((second.ticket as { ticket_id: string }).ticket_id).toBe(ticketId)
-    expect(handOff).toHaveBeenCalledTimes(1)
-    expect(send).not.toHaveBeenCalled()
     expect(addTeam).not.toHaveBeenCalled()
+    expect(roomStore.workbench.postRoomPerson).toHaveBeenCalledTimes(postsBefore)
     expect(h.runtime.engine.openTeams()).toHaveLength(teamsBefore)
-    expect(h.runtime.engine.messages('lead-team')).toHaveLength(messagesBefore)
-    expect(h.runtime.engine.inbox(leadId)).toHaveLength(inboxBefore)
     expect(decisionDetails(ticketId)).toMatchObject({ kind: 'accept', targetSuperagentId: leadId, routedTeamId: 'lead-team' })
 
-    // The same holds when the first accept had to create a direct team: the stored team id is reused, not recreated.
-    // A superagent saved without the Engine's all-hands hook has no open team, so the first accept makes a direct team.
+    // A target saved without the Engine's all-hands hook has no open team, so the first accept makes a direct team and
+    // delivers through the target's native Session rather than posting a room message.
     h.runtime.store.team.superagents.save({ id: 'solo', name: 'Solo Lead', role: 'specialist', createdAt: '' })
+    await h.runtime.ensureSuperagentSession(h.runtime.engine.superagent('solo')!)
     const direct = explicit('8')
     await addCandidate(direct)
     const created = await routeAccept(direct.id, 'solo')
-    const createdTeams = h.runtime.engine.openTeams().length
-    const createdMessages = h.runtime.engine.messages(String(created.routed_team_id)).length
+    expect(created).toMatchObject({ target_superagent_id: 'solo', handoff_woke: ['solo'] })
+    expect(h.runtime.engine.team(String(created.routed_team_id))?.roomId).toBeDefined()
+    expect(roomStore.workbench.postRoomPerson).toHaveBeenCalledTimes(postsBefore)
+    expect(h.deliveries.mock.calls.some(([delivery]) => delivery.sessionId === 'superagent-solo'
+      && delivery.text.includes('Intake handoff:'))).toBe(true)
     const replayed = await routeAccept(direct.id, 'solo')
     expect(replayed).toMatchObject({ target_superagent_id: 'solo', routed_team_id: created.routed_team_id })
     expect(replayed).not.toHaveProperty('handoff_id')
     expect(addTeam).toHaveBeenCalledTimes(1)
-    expect(h.runtime.engine.openTeams()).toHaveLength(createdTeams)
-    expect(h.runtime.engine.messages(String(created.routed_team_id))).toHaveLength(createdMessages)
   })
 
-  it('never creates a team or ticket when the accept with a target is refused by the gate', async () => {
+  it('never creates a team, room or ticket when the accept with a target is refused by the gate', async () => {
     registerLead()
     const addTeam = vi.spyOn(h.runtime.engine, 'addTeam')
     const trigger = proactive('11')
     await addCandidate(trigger)
-    const beforeMessages = messageCount()
+    const beforeMessages = roomMessageCount()
     const refused = await routeAccept(trigger.id, leadId)
     expect(refused).toMatchObject({ kind: 'accept', refused: expect.any(String) })
     expect(addTeam).not.toHaveBeenCalled()
     expect(h.runtime.store.tickets.list()).toEqual([])
-    expect(messageCount()).toBe(beforeMessages)
+    expect(roomMessageCount()).toBe(beforeMessages)
+    expect(roomStore.workbench.roomCreate).not.toHaveBeenCalled()
   })
 
   it('distinguishes a human routing target from an unknown superagent', async () => {
@@ -311,7 +311,7 @@ describe('Track 2 tool-level intake routing', () => {
     expect(h.runtime.store.tickets.list()).toEqual([])
   })
 
-  it('refuses a routing target on a non-accept assessment without a team, ticket or routing audit', async () => {
+  it('refuses a routing target on a non-accept assessment without a team, room, ticket or routing audit', async () => {
     registerLead()
     const addTeam = vi.spyOn(h.runtime.engine, 'addTeam')
     const first = proactive('9'), second = proactive('10')
@@ -325,6 +325,7 @@ describe('Track 2 tool-level intake routing', () => {
       .rejects.toThrow(new UserError('targetOnNonAccept'))
     expect(addTeam).not.toHaveBeenCalled()
     expect(h.runtime.store.tickets.list()).toEqual([])
+    expect(roomStore.workbench.roomCreate).not.toHaveBeenCalled()
     expect(h.runtime.store.triggers.disposition(first.id)?.decisionId).toBeUndefined()
     expect(h.runtime.store.triggers.disposition(second.id)?.decisionId).toBeUndefined()
   })

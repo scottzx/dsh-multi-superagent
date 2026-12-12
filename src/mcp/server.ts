@@ -121,7 +121,7 @@ function buildTools(client: SuperagentApiClient): Map<string, ToolEntry> {
     {
       definition: {
         name: 'superagent_list_groups',
-        description: '列出 SuperAgent 的群聊列表（含 team_id、名称、成员、群主 leadId、是否纯智能体旁观群 observerOnly、是否暂停 paused 及任务统计）。在群里发言或读群消息前先调用本工具确认真实 team_id。List SuperAgent group conversations.',
+        description: '列出 SuperAgent 的群聊组织元信息（含 team_id、名称、成员、群主 leadId、roomId 与 observerOnly）。在群里发言或读群消息前先调用本工具确认真实 team_id。List SuperAgent group organization metadata.',
         inputSchema: {
           type: 'object',
           properties: {
@@ -197,14 +197,14 @@ function buildTools(client: SuperagentApiClient): Map<string, ToolEntry> {
     {
       definition: {
         name: 'superagent_read_group',
-        description: '读取指定 SuperAgent 群聊的完整状态（群信息、成员在线/排队状态、任务与消息）或按 after 游标增量拉取最新群消息。Read a SuperAgent group state or pull incremental group messages.',
+        description: '读取指定 SuperAgent 群聊的组织元信息，或按 after 游标从 durable room 增量拉取最新群消息。Read a SuperAgent group\'s organization metadata or pull incremental room messages.',
         inputSchema: {
           type: 'object',
           properties: {
             team_id: { type: 'string', description: '要读取的群聊 ID。' },
             after: { type: 'string', description: '可选 ISO 时间戳游标，仅返回晚于该时间的增量消息。' },
             limit: { type: 'integer', minimum: 1, maximum: 500, description: '返回消息条数上限（1-500）。' },
-            messages_only: { type: 'boolean', description: '设为 true 时仅返回消息列表（增量接口），不返回群元信息与任务。' },
+            messages_only: { type: 'boolean', description: '设为 true 时仅返回 durable room 消息列表（增量接口），不返回群元信息。' },
           },
           required: ['team_id'],
           additionalProperties: false,
@@ -220,13 +220,8 @@ function buildTools(client: SuperagentApiClient): Map<string, ToolEntry> {
           return { team_id: args.team_id, messages: res.messages }
         }
         const detail = await client.teamDetail(args.team_id)
-        const messages = args.limit !== undefined ? detail.messages.slice(-args.limit) : detail.messages
-        return {
-          team: detail.team,
-          tasks: detail.tasks,
-          statuses: detail.statuses,
-          messages,
-        }
+        const messages = await client.teamMessages(args.team_id, args.limit !== undefined ? { limit: args.limit } : {})
+        return { team: detail.team, messages: messages.messages }
       },
     },
     {

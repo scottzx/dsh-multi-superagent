@@ -250,7 +250,7 @@ for (const [locale, dictionary] of DICTIONARIES) {
 
 const bot = (id: string, name: string): SuperagentRow => ({ id, name, role: 'specialist', sessionId: `superagent-${id}` })
 const groupMode = (): ConversationSidebarMode => ({ kind: 'group', teamId: 'g1', teamName: 'Copy group',
-  members: [bot('lead', 'Lead'), bot('writer', 'Writer')], statuses: [], tasks: [] })
+  members: [bot('lead', 'Lead'), bot('writer', 'Writer')], tasks: [] })
 const specialistMode = (): ConversationSidebarMode => ({ kind: 'specialist', member: bot('writer', 'Writer'), tasks: [] })
 
 /** Two live Workbench tasks: one waits on a person's answer, the other on an approval. */
@@ -435,6 +435,10 @@ const TWO_BOTS: SuperagentRow[] = [bot('lead', 'Lead'), bot('writer', 'Writer')]
 function twoBotGroup() {
   const detail = server.teamDetails.team1!
   server.teamDetails.team1 = { ...detail, team: { ...detail.team, members: TWO_BOTS } }
+  const room = server.rooms['room-team1']!
+  room.members = room.members.filter(member => member.kind === 'person' || member.sessionId === 'superagent-lead'
+    || member.sessionId === 'superagent-writer')
+  room.memberCount = room.members.length
 }
 
 for (const [locale, dictionary] of DICTIONARIES) {
@@ -470,11 +474,13 @@ for (const [locale, dictionary] of DICTIONARIES) {
       FakeSource.all = []
       twoBotGroup()
       const { host, unmount } = await render(<GroupChatPage teamId="team1" />, dictionary)
-      expect(FakeSource.all).toHaveLength(1)
-      const source = FakeSource.all[0]!
-      // One connection names every member and asks for the snapshot, so the first paint is already authoritative and the
-      // second bot's events reach the page over the same stream instead of a connection of their own.
+      // One A2A stream covers the bot Sessions; the authoritative conversation has its own single room stream.
+      expect(FakeSource.all).toHaveLength(2)
+      const source = FakeSource.all.find(item => item.url.includes('/a2a/events'))!
+      const room = FakeSource.all.find(item => item.url.includes('/rooms/'))!
       expect(source.url).toBe('/orchestrator/api/a2a/events?originSessionIds=superagent-lead,superagent-writer&includeSnapshot=1')
+      expect(room.url).toBe('/orchestrator/api/rooms/room-team1/events?afterEventId=0')
+      expect(server.requests.filter(request => request.path === 'rooms/room-team1')).toHaveLength(1)
       const reads = (path: string) => server.requests.filter(request => request.path.startsWith(`${path}?`)).length
       expect([reads('a2a/tasks'), reads('a2a/approvals')]).toEqual([1, 1])
       // A burst of four events collapses into exactly one refresh pair.
@@ -491,13 +497,17 @@ for (const [locale, dictionary] of DICTIONARIES) {
       await act(async () => { await vi.advanceTimersByTimeAsync(250) })
       await settle()
       expect([reads('a2a/tasks'), reads('a2a/approvals')]).toEqual([3, 3])
-      // Several seconds of a live stream with no change cost nothing: there is no interval polling here.
+      // Several seconds of a live stream with no change cost nothing: neither the room nor A2A hook polls.
+      const stablePaths = ['rooms/room-team1', 'teams', 'teams/team1', 'superagents']
+      const stableCounts = stablePaths.map(path => server.requests.filter(request => request.path === path).length)
       await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
       await settle()
       expect([reads('a2a/tasks'), reads('a2a/approvals')]).toEqual([3, 3])
+      expect(stablePaths.map(path => server.requests.filter(request => request.path === path).length)).toEqual(stableCounts)
       expect(host.querySelector('.dt-gc-composer')).not.toBeNull()
       unmount()
       expect(source.closed).toBe(true)
+      expect(room.closed).toBe(true)
     })
 
     it('says the Workbench is unavailable instead of failing when its routes refuse', async () => {
@@ -531,17 +541,20 @@ class FakeSource {
   onopen?: () => void
   onerror?: () => void
   readonly url: string
-  private readonly handlers = new Map<string, Set<() => void>>()
+  private readonly handlers = new Map<string, Set<EventListener>>()
   constructor(url: string) {
     this.url = url
     FakeSource.all.push(this)
   }
-  addEventListener(name: string, handler: () => void) {
-    const named = this.handlers.get(name) ?? new Set<() => void>()
+  addEventListener(name: string, handler: EventListener) {
+    const named = this.handlers.get(name) ?? new Set<EventListener>()
     named.add(handler)
     this.handlers.set(name, named)
   }
   close() { this.closed = true }
-  /** Dispatch one named Workbench event exactly as the proxy's stream would. */
-  emit(name: string) { for (const handler of [...(this.handlers.get(name) ?? [])]) handler() }
+  /** Dispatch one named SSE event exactly as the room or Workbench proxy would. */
+  emit(name: string, data: unknown = {}, lastEventId: number | string = '') {
+    const event = new MessageEvent(name, { data: JSON.stringify(data), lastEventId: String(lastEventId) })
+    for (const handler of [...(this.handlers.get(name) ?? [])]) handler(event)
+  }
 }

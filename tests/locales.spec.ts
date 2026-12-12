@@ -28,7 +28,7 @@ it('names every health entry of dsh-superagent itself, which the overview shows 
   // Each entry by its writer: dsh-superagent, the model budget retries, every kind of the effect queue, Channel messages, the
   // sources and the unavailable Evals of the last hour.
   const entries = { runtime: 0, models: 0, reply: 0, assessment: 0, relay: 0, notice: 0, evals: 0, github: 0, feishu: 0, history: 0,
-    'superagent-launch': 0, 'superagent-delivery': 0, 'superagent-inbox': 0, 'a2a-launch': 0, 'a2a-delivery': 0
+    'a2a-launch': 0, 'a2a-delivery': 0
   } satisfies Record<EffectKind | 'runtime' | 'models' | 'reply' | 'evals' | 'github' | 'feishu' | 'history', 0>
   expect(Object.keys(entries).filter(name => !(`health.${name}` in zh))).toEqual([])
 })

@@ -179,7 +179,7 @@ Antigravity 官方文档（[google-antigravity-docs-swarm.md](./google-antigravi
 2. **引入轻量“防僵死巡检 + 有界状态视图”机制（借鉴 `@monitor` + `@narrator`）**
    - 面向跨职责异步 `TeamTask` / 未来 `DependencyTicket`：避免靠人工催促或轮询，增加事件驱动/限频退避的停滞检测（识别“任务完成未回传 / `after` 长期阻塞 / 互等”并在连续告警无响应后自动休眠），同时在面板与主会话注入侧用**有字节上限的状态摘要快照**（类似 `view.json ≤ 64 KB`）替代原始长对话回灌。
 3. **增量游标读取 + 空闲零消耗唤醒**
-   - 借鉴 `board.jsonl` 的 `since: lastSeq` 增量消费与 `waiting` 零 Token 休眠，在 `TeamMessage` 向各 `Specialist` 投递与恢复会话时，严格只递送增量未读消息，并确保等待 `after` 或等待审批的成员不产生任何空转轮次。
+   - 借鉴 `board.jsonl` 的 `since: lastSeq` 增量消费与 `waiting` 零 Token 休眠，在 room history 向各 `Specialist` 投递与恢复会话时，严格只递送增量未读消息，并确保等待 `after` 或等待审批的成员不产生任何空转轮次。
 4. **把独立 CR 门禁扩展支持“多视角专职评审团（Team of Reviewers）”**
    - 对照 `doi:10.1109/32.391380`（`+35%` 缺陷检出）与 `arXiv:2308.07201`：对高风险或跨模块大型 PR，允许按预设一键并行拉起 2–3 个只读窄视角审阅者（如「契约/并发与边界」「安全/权限/越界」「测试真实性与文档一致」），替代单审阅者扛一份超长通用清单。
 5. **在编排决策层显性固化“拓扑选型纪律”**

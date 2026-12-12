@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { z } from 'zod'
 import { registerHttp } from '../src/app/http.ts'
-import { Engine, ALL_HANDS_ID, MemoryRepositories, type Policy, type Superagent } from '../src/core/index.ts'
+import { Engine, ALL_HANDS_ID, MemoryRepositories, UserError, type Policy, type Superagent } from '../src/core/index.ts'
 import { PromptConflict } from '../src/app/prompts.ts'
 import { SettingsConflict } from '../src/app/settings.ts'
 import type { HttpHost } from '../src/app/http.ts'
@@ -106,64 +106,71 @@ it('answers a prompt save that lost a race with 409, and a settings body over 12
   expect(saves).toEqual([])
 })
 
-/** A team of one lead, one specialist and the person, with one message already said. */
+/** A team of one lead, one specialist and the person, with one room message already said. */
 function chatRuntime() {
-  const messages = [{ id: 'm1', teamId: 't1', from: 'me', text: 'hello', at: '2026-09-23T00:01:00Z', kind: 'discussion' }]
+  const team = { id: 't1', name: 'T1', kind: 'group', memberIds: ['me', 'lead', 'a'], leadId: 'lead', createdAt: '', roomId: 'r1' }
+  const roomMessages = [{ seq: 1, messageId: 'm1', fromSessionId: 'person-seat', fromHost: 'dsh-superagent', text: 'hello',
+    mentions: [], createdAt: '2026-09-23T00:01:00Z', authorKind: 'person', wake: 'delivered' }]
   const said: unknown[] = []
-  const paused: unknown[] = []
   const owners: unknown[] = []
   const runtime = {
+    personSeatSessionId: 'person-seat',
     store: { team: {
-      teams: { get: (id: string) => id === 't1' ? { id: 't1', name: 'T1', kind: 'group', memberIds: ['me', 'lead', 'a'], leadId: 'lead', createdAt: '' } : undefined },
+      teams: { get: (id: string) => id === 't1' ? team : undefined, list: () => [team] },
       superagents: { get: (id: string) => ({ me: { id: 'me', name: 'You', role: 'human' }, lead: { id: 'lead', name: 'Lead', role: 'specialist' },
         a: { id: 'a', name: 'A', role: 'specialist' } })[id] },
-      messages: { list: () => messages },
       tasks: { list: () => [] },
-      inbox: { list: (botId: string) => botId === 'a' ? [{ botId: 'a', messageId: 'm1', teamId: 't1', at: '', state: 'pending' }] : [] },
-    } },
+    }, tickets: { list: () => [] }, get: () => undefined },
     engine: {
-      team: (id: string) => id === 't1' ? { id: 't1', kind: 'group', paused: paused.length ? { at: '', reason: 'manual' } : undefined } : undefined,
-      sendTeamMessage: (teamId: string, from: string, text: string, kind: string, options: { mentions?: string[] }) => {
-        said.push({ teamId, from, text, kind, options })
-        const message = { id: 'm2', teamId, from, text, at: '2026-09-23T00:02:00Z', kind, mentions: options.mentions }
-        messages.push(message as never)
-        return message
-      },
-      pauseTeam: (id: string) => paused.push(id),
-      resumeTeam: (id: string) => paused.pop(),
-      addTeam: (team: { name: string }) => ({ id: `team-${team.name}` }),
+      team: (id: string) => id === 't1' ? team : undefined,
+      addTeam: (value: { name: string }) => ({ id: `team-${value.name}`, roomId: 'r1' }),
       setTeamOwner: (id: string, ownerId: string) => { owners.push({ id, ownerId }); return { leadId: ownerId } },
     },
+    rooms: {
+      ensure: async (value: typeof team) => value,
+      postPerson: async (teamId: string, text: string, messageId?: string) => {
+        said.push({ teamId, text, messageId })
+        return { ...roomMessages[0]!, seq: 2, messageId: messageId ?? 'm2', text }
+      },
+      historyForViewer: async () => ({ roomId: 'r1', messages: roomMessages }),
+    },
   }
-  return { call: serve(runtime as never), said, paused, owners }
+  return { call: serve(runtime as never), said, owners }
 }
 
-it('lets the person speak in a group and wakes only the superagents it names', async () => {
+it('lets the person speak through the room and keeps the legacy response envelope', async () => {
   const { call, said } = chatRuntime()
   const answer = await call('POST', 'teams/t1/message', { text: 'what do you think', at: ['a'] })
   expect(answer.status).toBe(200)
-  expect(answer.body.woke).toEqual(['a'])
-  expect(said[0]).toMatchObject({ from: 'me', text: 'what do you think', options: { mentions: ['a'] } })
-  // Naming nobody wakes nobody: the line is recorded and starts no turn.
+  expect(answer.body).toEqual({ message_id: (said[0] as { messageId: string }).messageId, woke: ['a'] })
+  expect(said[0]).toEqual({ teamId: 't1', text: 'what do you think @superagent-a', messageId: expect.any(String) })
+  // Naming nobody still records a discussion line; room wake delivery is owned by Workbench SSE.
   const quiet = await call('POST', 'teams/t1/message', { text: 'just noting this' })
   expect(quiet.body.woke).toEqual([])
+  await call('POST', 'teams/t1/message', { text: '@superagent-a already named', at: ['a', 'a'] })
+  expect(said[2]).toEqual({ teamId: 't1', text: '@superagent-a already named', messageId: expect.any(String) })
+  expect((said[0] as { messageId: string }).messageId).toMatch(/^[0-9a-f-]{36}$/)
+  const tracked = await call('POST', 'teams/t1/message', { text: 'tracked', messageId: 'client-msg-1' })
+  expect(tracked).toMatchObject({ status: 200, body: { message_id: 'client-msg-1', woke: [] } })
+  expect(said[3]).toEqual({ teamId: 't1', text: 'tracked', messageId: 'client-msg-1' })
+  expect(await call('POST', 'teams/t1/message', { text: 'hi', messageId: ' ' })).toMatchObject({ status: 400 })
   expect(await call('POST', 'teams/t1/message', { text: 'hi', at: ['a', 'b', 'c', 'd', 'e', 'f'] })).toMatchObject({ status: 400 })
 })
 
-it('pulls only the messages after a point, so a chat asks for what it lacks', async () => {
+it('pulls only the room messages after a point, mapped to the legacy team transcript', async () => {
   const { call } = chatRuntime()
   const all = await call('GET', 'teams/t1/messages')
-  expect((all.body.messages as unknown[]).length).toBe(1)
+  expect(all.body.messages).toEqual([{ id: 'm1', from: 'me', fromName: 'You', text: 'hello',
+    at: '2026-09-23T00:01:00Z', kind: 'discussion' }])
   const after = await call('GET', 'teams/t1/messages?after=2026-09-23T00:01:30Z')
   expect(after.body.messages).toEqual([])
   expect(await call('GET', 'teams/nope/messages')).toMatchObject({ status: 404 })
 })
 
-it('pauses and resumes a group from the panel', async () => {
-  const { call, paused } = chatRuntime()
-  expect(await call('POST', 'teams/t1/pause', { paused: true })).toMatchObject({ status: 200, body: { paused: true } })
-  expect(paused).toEqual(['t1'])
-  expect(await call('POST', 'teams/t1/pause', { paused: false })).toMatchObject({ status: 200, body: { paused: false } })
+it('rejects pause as unsupported for room conversations', async () => {
+  const { call } = chatRuntime()
+  expect(await call('POST', 'teams/t1/pause', { paused: true })).toMatchObject({ status: 410 })
+  expect(await call('POST', 'teams/t1/pause', { paused: false })).toMatchObject({ status: 410 })
 })
 
 it('changes a group owner through POST teams/:id/owner', async () => {
@@ -177,10 +184,11 @@ it('delivers Channel 2 webhooks direct-session-first at POST events/notify and s
   const repo = new MemoryRepositories()
   const policy = (): Policy => ({ version: 'v1', paused: false, evalTimeoutMs: 60_000, gate: () => ({ admissible: false, reason: 'n/a' }),
     revalidate: () => true, admitsInferred: () => false })
-  const woke: string[] = []
   const ensured: string[] = []
   const sessionPrompts: Array<{ sessionId: string; requestId: string; text: string; mode: unknown }> = []
   const deliveredKeys = new Set<string>()
+  const roomPosts: Array<{ teamId: string; sessionId: string; text: string; messageId?: string }> = []
+  const roomEnsured: string[] = []
   const engine = new Engine({
     repo,
     scope: { scope: () => ({ listened: true, observed: false }) },
@@ -188,7 +196,6 @@ it('delivers Channel 2 webhooks direct-session-first at POST events/notify and s
     assessor: { request: () => {}, release: () => {} },
     executor: { start: () => {}, deliver: () => {}, stop: () => {} },
     outbox: { send: () => {}, status: () => undefined, withdraw: () => {} },
-    superagent: { start: () => {}, deliver: () => {}, stop: () => {}, wake: id => { woke.push(id) } },
   })
   engine.ensureHuman()
   engine.addSuperagent({ id: 'lead', name: 'Lead', role: 'specialist', createdAt: '' })
@@ -198,6 +205,22 @@ it('delivers Channel 2 webhooks direct-session-first at POST events/notify and s
   const call = serve({
     store: { team: repo.team } as never,
     engine: engine as never,
+    personSeatSessionId: 'person-seat',
+    rooms: {
+      ensure: async (team: { id: string }) => { roomEnsured.push(team.id); return team },
+      postMember: async (teamId: string, sessionId: string, text: string, messageId?: string) => {
+        roomPosts.push({ teamId, sessionId, text, messageId })
+        return { seq: 1, messageId: messageId ?? `room-${teamId}`, roomId: `room-${teamId}`, fromSessionId: sessionId,
+          fromHost: 'dsh-superagent', text, mentions: [], createdAt: '2026-09-23T00:00:00Z', authorKind: 'agent',
+          wake: 'none', replayed: false }
+      },
+      postPerson: async (teamId: string, text: string) => {
+        if (engine.team(teamId)?.observerOnly) throw new UserError('notAMember', { member: 'me' })
+        return { seq: 1, messageId: `room-${teamId}`, roomId: `room-${teamId}`, fromSessionId: 'person-seat',
+          fromHost: 'dsh-superagent', text, mentions: [], createdAt: '2026-09-23T00:00:00Z', authorKind: 'person',
+          wake: 'none', replayed: false }
+      },
+    } as never,
     sessions: {
       delivery: async () => 'injected',
       holds: async (sessionId: string, requestId: string) => deliveredKeys.has(`${sessionId}:${requestId}`),
@@ -262,9 +285,13 @@ it('delivers Channel 2 webhooks direct-session-first at POST events/notify and s
     at: ['notes'],
   })
   expect(groupHit).toMatchObject({ status: 200, body: { deduped: false, channel: 'group', routed: 'direct', team_id: 'audio-room', woke: ['notes'] } })
-  expect(woke).toEqual(['notes'])
+  expect(roomPosts).toHaveLength(1)
+  expect(roomPosts[0]).toMatchObject({ teamId: 'audio-room', sessionId: 'person-seat',
+    text: '[recording:rec-http-group] Post summary into audio-room. @superagent-notes', messageId: expect.any(String) })
+  expect(repo.team).not.toHaveProperty('messages')
+  expect(repo.team).not.toHaveProperty('inbox')
 
-  // Priority 3: missing explicit team with default fallback routes to all-hands.
+  // Priority 3: missing explicit team with default fallback routes to all-hands, again only in its room.
   const fb = await call('POST', 'events/notify', {
     source: 'recording',
     event_id: 'rec-http-fb',
@@ -273,6 +300,9 @@ it('delivers Channel 2 webhooks direct-session-first at POST events/notify and s
     at: ['lead'],
   })
   expect(fb).toMatchObject({ status: 200, body: { deduped: false, channel: 'group', routed: 'fallback', team_id: ALL_HANDS_ID, woke: ['lead'] } })
+  expect(roomPosts[1]).toMatchObject({ teamId: ALL_HANDS_ID, sessionId: 'person-seat',
+    text: '[recording:rec-http-fb] Route to all-hands @superagent-lead' })
+  expect(repo.team).not.toHaveProperty('messages')
 
   // Specialist-only observer group via POST teams with include_humans=false.
   const obs = await call('POST', 'teams', {
@@ -286,8 +316,16 @@ it('delivers Channel 2 webhooks direct-session-first at POST events/notify and s
   const obsId = obs.body.team_id as string
   expect(engine.team(obsId)?.memberIds).toEqual(['lead', 'notes'])
   expect(engine.team(obsId)?.observerOnly).toBe(true)
+  expect(roomEnsured).toContain(obsId)
   expect(await call('POST', `teams/${obsId}/message`, { text: 'observer message' }))
     .toMatchObject({ status: 400, body: { code: 'notAMember' } })
+  // Observer-only rooms have no person seat. The first bot posts, valid ats become @sessionId, and unknown ats are dropped.
+  const obsEvent = await call('POST', 'events/notify', {
+    source: 'recording', event_id: 'rec-http-obs', team_id: obsId, summary: 'Specialist only', at: ['notes', 'me', 'ghost'],
+  })
+  expect(obsEvent).toMatchObject({ status: 200, body: { deduped: false, channel: 'group', routed: 'direct', team_id: obsId, woke: ['notes'] } })
+  expect(roomPosts.at(-1)).toMatchObject({ teamId: obsId, sessionId: 'superagent-lead',
+    text: '[external event] [recording:rec-http-obs] Specialist only @superagent-notes' })
 })
 
 it('serves specialist 1:1 direct session messages and rejects unknown or human targets', async () => {

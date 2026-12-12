@@ -8,7 +8,7 @@ import type { SettingsView } from './views/settings.ts'
 import type { SourceStatusView } from './views/sources.ts'
 import type { DecisionListView, SearchView, ThreadDetailView, ThreadListView } from './views/threads.ts'
 import type { ProfileView, AgentsMdWrite } from './profiles.ts'
-import type { DirectMessagesView, TeamDetailView, TeamListView, TeamMessagesView } from './views/teams.ts'
+import type { DirectMessagesView, TeamDetailView, TeamListView } from './views/teams.ts'
 import type { TicketListView } from './views/tickets.ts'
 import type { ReviewListView, ReviewVerdict } from './views/reviews.ts'
 import type { WorkbenchAnswerOutcomeInput, WorkbenchAnswerResult, WorkbenchApprovalItem, WorkbenchTaskDetail,
@@ -22,6 +22,62 @@ export type ThreadFilter = typeof THREAD_FILTERS[number]
 interface Paged { offset?: number; limit?: number }
 /** Whether a context update was already injected into the main Session or is still pending delivery. */
 type Delivery = 'injected' | 'pending'
+
+/** A person or Session seat in a room. Session seats may also name their roster superagent. */
+export interface RoomMemberView {
+  kind: 'person' | 'session'
+  sessionId?: string
+  superagentId?: string
+  name?: string
+  role?: string
+}
+/** One durable room message. `seq` is room-local ordering; SSE only announces that history changed. */
+export interface RoomMessageView {
+  messageId: string
+  seq: number
+  roomId: string
+  sender: RoomMemberView
+  text: string
+  mentions?: string[]
+  createdAt: string
+}
+/** Legacy transcript row projected from a durable room message for older panel clients. */
+export interface RoomTranscriptRow {
+  id: string
+  from: string
+  fromName: string
+  text: string
+  at: string
+  kind: 'discussion'
+  mentions?: string[]
+  replyTo?: string
+}
+/** Legacy transcript response envelope; the authoritative history remains the room history route. */
+export interface RoomTranscriptView { messages: RoomTranscriptRow[] }
+/** A process request shown inline in a room, keyed by the Workbench request id. */
+export interface RoomProcessRequestView {
+  requestId: string
+  [key: string]: unknown
+}
+/** Authoritative room state returned by the REST snapshot route. SSE `snapshot` frames may be partial updates. */
+export interface RoomSnapshotView {
+  roomId: string
+  title: string
+  createdAt: string
+  createdBySessionId: string
+  maxAutoHops: number
+  autoHops: number
+  memberCount: number
+  members: RoomMemberView[]
+  messages: RoomMessageView[]
+  viewer: RoomMemberView
+  /** Global SSE cursor when supplied by the host; older clients can still replay from zero. */
+  lastEventId?: number | string
+  /** Open requests are included when the host has them; subsequent changes arrive over SSE. */
+  processRequests?: RoomProcessRequestView[]
+  /** Set when one or more approval pages failed. Successful pages are still merged; the panel may ignore this flag. */
+  approvalsUnavailable?: boolean
+}
 
 export interface Api {
   'GET state': { response: StateView }
@@ -82,8 +138,8 @@ export interface Api {
   'GET teams/:id': { response: TeamDetailView }
   'POST teams/:id/close': { body: { summary: string }; response: { closed: boolean } }
   'POST teams/:id/owner': { body: { owner_id: string }; response: { owner_id: string } }
-  'POST teams/:id/message': { body: { text: string; at?: string[]; reply_to?: string }; response: { message_id: string; woke: string[] } }
-  'GET teams/:id/messages': { query?: { after?: string; limit?: number }; response: TeamMessagesView }
+  'POST teams/:id/message': { body: { text: string; at?: string[]; reply_to?: string; messageId?: string }; response: { message_id: string; woke: string[] } }
+  'GET teams/:id/messages': { query?: { after?: string; limit?: number }; response: RoomTranscriptView }
   'POST teams/:id/pause': { body: { paused: boolean }; response: { paused: boolean } }
   'POST teams': { body: { name: string; member_ids: string[]; kind?: 'group' | 'direct'; lead_id?: string; include_humans?: boolean }; response: { team_id: string } }
   'POST events/notify': {
@@ -158,9 +214,19 @@ export interface Api {
   'PUT prompts': { body: { config: PromptConfig; baseRevision: number }; response: { revision: number; context_delivery: Delivery } }
   'POST prompts/preview': { body: PromptConfig; response: ReturnType<Prompts['preview']> }
 }
+/**
+ * Room routes are implemented by the host alongside `Api`. They stay a separate contract because EventSource streaming is not
+ * a JSON `Api` operation, while the panel's typed fake server only needs to implement the JSON management surface.
+ */
+export interface RoomApi {
+  'GET rooms/:roomId': { response: RoomSnapshotView }
+  'GET rooms/:roomId/messages': { query?: { after?: number; limit?: number }; response: { messages: RoomMessageView[] } }
+  'POST rooms/:roomId/posts': { body: { text: string; messageId?: string }; response: RoomMessageView }
+}
+
 type Path<K> = K extends `${string} ${infer P}` ? P : never
 type Params<P> = P extends `${string}:${infer Name}/${infer Rest}` ? Record<Name, string> & Params<Rest>
   : P extends `${string}:${infer Name}` ? Record<Name, string> : unknown
-export type RouteParams<K extends keyof Api> = Params<Path<K>>
+export type RouteParams<K extends keyof Api | keyof RoomApi> = Params<Path<K>>
 export type ApiRequest<K extends keyof Api> = RouteParams<K> & Omit<Api[K], 'response'>
 export type ApiResponse<K extends keyof Api> = Api[K]['response']

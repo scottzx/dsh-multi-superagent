@@ -267,3 +267,19 @@
             config:
               fetch: false
               searchTimeoutMs: 60000
+    # The inert person seat (PERSON_PRESET in src/app/sessions.ts). It exists only so the Workbench room API has a stable
+    # human identity; it must never run a model turn. Keep only DSH's baseline instructions and clock, with no execution tools.
+    - id: dsh-superagent-person-preset
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        id: dsh-superagent-person
+        name: dsh-superagent 人类身份
+        description: dsh-superagent 的人类房间身份专用，不供手动选择。不含任何工具，也不会启动模型回合。
+        order: 93
+        plugins:
+          - id: agent-instructions
+            name: '@deepseek-ai/dsh-agent-instructions'
+            config:
+              maxBytes: 65536
+          - id: time-context
+            name: '@deepseek-ai/dsh-time-context'

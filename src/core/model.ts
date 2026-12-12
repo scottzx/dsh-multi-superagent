@@ -511,7 +511,7 @@ export interface Execution { name: string; directory: string; assignment: string
 /**
  * A superagent is a business member or the person in the team chat. Bob, the orchestrator, is not one of these: he hires
  * members and creates groups, and he is not a member of any group. A `human` member runs no Session: it is one fixed
- * person (`me`), and its messages are what wake the others.
+ * person (`me`), represented by Runtime's inert person seat in durable rooms.
  */
 export type SuperagentRole = 'specialist' | 'human'
 /** The explicit capability layer of a business superagent. Historical entries default to `pm`. */
@@ -643,10 +643,6 @@ export type TeamKind = 'group' | 'direct'
 export type TeamDeliveryMode = 'auto' | 'direct' | 'group'
 /** The most bot members a group may have, its owner included; the person is added on top of them. */
 export const TEAM_BOT_LIMIT = 6
-/** The most members one message may mention, so a single line cannot fan out to the whole team. */
-export const TEAM_MENTION_LIMIT = 5
-/** The most turns of bot-to-bot mentions allowed between two human messages before the group pauses itself. */
-export const TEAM_HOP_LIMIT = 30
 /**
  * The id of the deployment's standing all-hands group: every business superagent belongs to it, and Bob does not.
  * Its name is the panel's own wording, not this one.
@@ -661,71 +657,12 @@ export interface Team {
   leadId?: string
   createdAt: string
   closed?: { at: string; by: string; summary: string }
-  /**
-   * The mentions counted since the person last spoke. A bot that mentions another bot adds one; when it reaches
-   * `TEAM_HOP_LIMIT` the group pauses, so two bots cannot talk to each other without end.
-   */
-  hops?: number
-  /** Why the group stopped waking members: its mention chain ran too long, or a person paused it. */
-  paused?: { at: string; reason: 'hops' | 'manual' }
   /** When true, humans are not auto-added as members and view this specialist group in read-only observer mode. */
   observerOnly?: true
+  /** Durable 1ACP room backing this conversation. Absent on legacy teams until their room is provisioned. */
+  roomId?: string
 }
-/** What a team message says: a discussion line, a proposed or dispatched task, a report, a closing decision, or a notice. */
-export type TeamMessageKind = 'discussion' | 'task' | 'report' | 'decision' | 'notice'
-export interface TeamMessage {
-  id: string
-  teamId: string
-  from: string
-  text: string
-  /** When the message was said. */
-  at: string
-  kind: TeamMessageKind
-  /**
-   * The members this message mentions, from the `at` argument of the tool that sent it. A mention is what wakes a member:
-   * naming someone in `text` wakes nobody, because the text is never searched for mentions.
-   */
-  mentions?: string[]
-  /** The message this one answers. */
-  replyTo?: string
-  /** The task a `task` or `report` message carries. */
-  taskId?: string
-  /** The candidate or request a message refers to, when one exists. */
-  triggerId?: string
-  /** Idempotency key supplied by an external event source (Channel 2). */
-  eventId?: string
-  /** Event classification supplied by an external event source (e.g. `recording.completed`, `ticket.report`). */
-  eventType?: string
-}
-/**
- * One mention waiting for a superagent: a message that named it, not yet handed to it. A mention arrives here whatever the
- * member is doing, so several groups and several people can mention one bot at once; the bot reads them together, in one
- * batch, when it is next free to act.
- */
-export interface InboxItem {
-  botId: string
-  messageId: string
-  teamId: string
-  /** When the mention arrived, which orders the inbox. */
-  at: string
-  state: 'pending' | 'delivered'
-  /** The batch that carried it, once it was delivered. */
-  batchId?: string
-}
-/** How far a member has read one group, so a batch can bring the talk around its mentions without repeating it. */
-export interface TeamCursor { teamId: string; memberId: string; readAt: string }
-/** A superagent's turn on a team task, shaped like an Assignment. */
-export interface SuperagentTurn {
-  id: string
-  state: 'pending' | 'running' | 'ended'
-  createdAt: string
-  startedAt?: string
-  /** When the turn's first message reached the superagent's Session, from which its deadline counts. */
-  deliveredAt?: string
-  endedAt?: string
-  report?: { state: 'done' | 'failed' | 'waiting'; summary: string; at: string }
-}
-/** The state of a team task, as the dispatch state machine in docs/009 moves it. */
+/** The state of a legacy team task retained for read-only historical queries and mandate revalidation. */
 export type TeamTaskState = 'proposed' | 'waiting' | 'working' | 'done' | 'failed'
 export interface TeamTask {
   id: string
@@ -742,7 +679,6 @@ export interface TeamTask {
   reason?: string
   createdAt: string
   updatedAt?: string
-  turn?: SuperagentTurn
 }
 /** Whether a team is open: it has not been closed. */
 export const openTeam = (team: Pick<Team, 'closed'>): boolean => !team.closed

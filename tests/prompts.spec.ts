@@ -65,7 +65,7 @@ it('keeps a pure-orchestrator superagent to role and team sections, without the 
   ])
   const prompt = composePrompt(config, 'superagent')
   for (const absent of [guides.subscriptions, guides.replies, guides.work]) expect(prompt).not.toContain(absent)
-  expect(prompt).toContain('You are a pure-orchestration project manager')
+  expect(prompt).toContain('The orchestrator decides candidates: accept new work')
   expect(builtInPart('runtime/subscriptions')?.roles).toEqual(['orchestrator', 'worker'])
   expect(builtInPart('runtime/replies')?.roles).toEqual(['orchestrator', 'worker'])
   expect(builtInPart('runtime/work')?.roles).toEqual(['worker'])

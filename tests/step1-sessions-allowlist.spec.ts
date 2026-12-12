@@ -10,7 +10,7 @@ import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { AcpMcpServer } from '../src/app/acp-mcp.ts'
-import { ONEAGENTS_LAYER_A_TOOLS, ONEAGENTS_LAYER_B_TOOLS, Sessions, superagentToolRefusal,
+import { ONEAGENTS_LAYER_A_TOOLS, ONEAGENTS_LAYER_B_TOOLS, PERSON_PRESET, Sessions, superagentToolRefusal,
   type SessionsHost } from '../src/app/sessions.ts'
 import { superagentTools, type SuperagentToolsHost } from '../src/app/tools/superagent.ts'
 import { tool } from '../src/app/tools/tool.ts'
@@ -21,9 +21,8 @@ const MEMORY_TOOLS = ['tdai_memory_search', 'tdai_conversation_search']
 const LOCAL_TOOLS = ['bash', 'pwsh', 'read', 'read_image', 'write', 'edit', 'glob', 'grep', 'web_search', 'web_fetch', 'skill',
   'job_output', 'job_list', 'job_kill', 'subagent', 'plugin_manager']
 const EXECUTION_TOOLS = LOCAL_TOOLS
-const GROUP_TOOLS = ['superagent_team_report', 'superagent_team_message', 'superagent_team_read', 'superagent_team_add_member',
-  'superagent_team_spawn_subagent', 'superagent_team_remove_member', 'superagent_team_propose', 'superagent_team_dispatch']
-const NON_PM_GROUP_TOOLS = ['superagent_team_report', 'superagent_team_message', 'superagent_team_read']
+const GROUP_TOOLS = ['superagent_team_add_member', 'superagent_team_spawn_subagent', 'superagent_team_remove_member']
+const NON_PM_GROUP_TOOLS: string[] = []
 const RETIRED_TOOLS = ['superagent_delegate', 'superagent_ticket_inspect', 'superagent_ticket_approve',
   'superagent_ticket_reopen', 'superagent_ticket_stop_or_escalate', 'superagent_targets', 'superagent_exemplar_capture',
   'superagent_exemplar_recall', 'superagent_companion_note']
@@ -42,6 +41,7 @@ function harness(options: {
   pool?: string[]
   bindSession?: (sessionId: string, capabilities: SessionCapabilities) => Promise<void>
   allowGroupCreation?: boolean
+  executorModel?: { provider: string; model: string }
 } = {}) {
   const stateDir = mkdtempSync(join(tmpdir(), 'sessions-allowlist-'))
   cleanup.push(stateDir)
@@ -51,13 +51,18 @@ function harness(options: {
   const guards = new Map<string, (execution: { name: string }) => string | undefined>()
   const registered = new Map<string, string[]>()
   const restrictionReleases = new Map<string, number>()
+  const presets = new Map<string, string>()
+  const promptSections = new Map<string, string>()
+  const permissionSet = vi.fn()
+  const resolveCallConfig = vi.fn(async (value: unknown) => value)
   const agents = new Map<string, AgentFake>()
   const ctx = new Context()
   const workingDirectory = workingDirectoryFake()
   const workspaceCreate = vi.fn(async (cwd: string) => ({ id: cwd }))
   const controller = {
-    create: vi.fn(async ({ sessionId, workspaceId }: { sessionId: string; workspaceId: string }) => {
+    create: vi.fn(async ({ sessionId, workspaceId, agentPreset }: { sessionId: string; workspaceId: string; agentPreset: string }) => {
       if (agents.has(sessionId)) return
+      presets.set(sessionId, agentPreset)
       workingDirectory.current.set(sessionId, workspaceId)
       const preset = {}
       const agentCtx = new Context()
@@ -75,7 +80,10 @@ function harness(options: {
         },
         guard: (check: (execution: { name: string }) => string | undefined) => { guards.set(sessionId, check); return () => {} },
       })
-      agentCtx.reflect.provide('systemPrompt', { section: () => () => {} })
+      agentCtx.reflect.provide('systemPrompt', { section: (section: { name: string }) => {
+        promptSections.set(sessionId, section.name)
+        return () => {}
+      } })
       const session = { id: sessionId, header: {}, snapshotEvents: () => [] as [] }
       const agent = { id: sessionId, status: 'idle', ctx: agentCtx, session }
       bindScopeParent(agent, preset)
@@ -87,10 +95,11 @@ function harness(options: {
   ctx.reflect.provide('sessionController', controller)
   ctx.reflect.provide('agents', agents)
   ctx.reflect.provide('workspaceRegistry', { create: workspaceCreate })
-  ctx.reflect.provide('permissionPresets', { set: () => {} })
+  ctx.reflect.provide('permissionPresets', { set: permissionSet })
+  ctx.reflect.provide('llm', { resolveCallConfig })
   const store = {
     tickets: { get: () => undefined, list: () => [] },
-    settings: () => ({ eval: { model: null }, executor: { model: null } }),
+    settings: () => ({ eval: { model: null }, executor: { model: options.executorModel ?? null } }),
     team: {
       superagents: { get: (id: string) => roster.find(member => member.id === id), list: () => roster },
       teams: { list: () => [] },
@@ -113,22 +122,22 @@ function harness(options: {
     bindSession,
     tools: (_agent: unknown, target: { superagent?: Superagent }) => target.superagent
       ? superagentTools({ engine: {} as unknown as SuperagentToolsHost['engine'],
-        store: store as unknown as SuperagentToolsHost['store'], superagent: target.superagent,
+        rooms: { sync: async team => team, removeMember: async () => { throw new Error('unused') } }, superagent: target.superagent,
         ...options.allowGroupCreation === undefined ? {} : { allowGroupCreation: options.allowGroupCreation } })
       : ['orchestrator_route', 'lead_team_create'].map(name => tool({ name, description: `${name} for Chief`,
         schema: z.object({}).strict(), execute: async () => ({ ok: true }) })),
   } as unknown as SessionsHost
   return { sessions: new Sessions(host), host, ctx, stateDir, roster, pool, allows, guards, registered,
-    restrictionReleases, bindSession, workspaceCreate }
+    restrictionReleases, bindSession, workspaceCreate, presets, promptSections, permissionSet, resolveCallConfig }
 }
 
 describe('the frozen 1ACP Step 1 coordinator allow-lists', () => {
   it('names Layer A and Layer B exactly, in order, so a rename in either plugin fails here', () => {
     expect(ONEAGENTS_LAYER_A_TOOLS).toEqual(['session_identity', 'session_bind', 'conversation_send', 'conversation_reply',
-      'conversation_inbox', 'role_rules_get'])
+      'conversation_inbox', 'role_rules_get', 'room_create', 'room_members', 'room_post', 'room_history'])
     expect(ONEAGENTS_LAYER_B_TOOLS).toEqual(['task_dispatch', 'task_get', 'task_list', 'task_continue', 'task_cancel',
       'task_review', 'approval_list', 'approval_answer', 'target_list', 'exemplar_capture', 'telemetry_read', 'todo_list', 'todo_update'])
-    expect(ONEAGENTS_LAYER_A_TOOLS).toHaveLength(6)
+    expect(ONEAGENTS_LAYER_A_TOOLS).toHaveLength(10)
     expect(ONEAGENTS_LAYER_B_TOOLS).toHaveLength(13)
   })
 })
@@ -148,7 +157,7 @@ describe('Chief, PM, and non-PM Session surfaces', () => {
     sessions.dispose()
   })
 
-  it('gives a PM memory plus both coordinator layers and all eight group tools, with no local execution', async () => {
+  it('gives a PM memory plus both coordinator layers and the organization tools, with no local execution', async () => {
     const { sessions, stateDir, allows, guards, registered, bindSession } = harness()
     await sessions.ensure('superagent-alice', sessionWorkingDirectory(alice, stateDir), 'Alice', 'superagent')
     expect(allows.get('superagent-alice')).toEqual([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS])
@@ -165,27 +174,23 @@ describe('Chief, PM, and non-PM Session surfaces', () => {
     sessions.dispose()
   })
 
-  it('gives a non-PM memory and Layer A, only report/message/read, and explicit Layer B/local-tool refusals', async () => {
+  it('gives a non-PM memory and both coordinator layers, no own team tools, and explicit local-tool refusals', async () => {
     const root = mkdtempSync(join(tmpdir(), 'sessions-worker-'))
     cleanup.push(root)
     const member = worker(root)
     const { sessions, allows, guards, registered, bindSession } = harness({ roster: [member] })
     await sessions.ensure('superagent-worker', sessionWorkingDirectory(member, root), 'Worker', 'superagent')
-    expect(allows.get('superagent-worker')).toEqual([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS])
-    expect(registered.get('superagent-worker')).toEqual(NON_PM_GROUP_TOOLS)
+    expect(allows.get('superagent-worker')).toEqual([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS])
+    expect(registered.get('superagent-worker')).toBeUndefined()
     const guard = guards.get('superagent-worker')!
-    for (const name of [...NON_PM_GROUP_TOOLS, ...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS]) {
+    for (const name of [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
       expect(guard({ name }), name).toBeUndefined()
-    }
-    for (const name of ONEAGENTS_LAYER_B_TOOLS) {
-      expect(guard({ name }), name).toMatch(/Layer B.*PM/)
-      expect(allows.get('superagent-worker'), name).not.toContain(name)
     }
     for (const name of LOCAL_TOOLS) {
       expect(guard({ name }), name).toMatch(/no local execution tools/)
       expect(allows.get('superagent-worker'), name).not.toContain(name)
     }
-    for (const name of GROUP_TOOLS.filter(name => !NON_PM_GROUP_TOOLS.includes(name))) expect(guard({ name }), name).toMatch(/only/)
+    for (const name of GROUP_TOOLS.filter(name => !NON_PM_GROUP_TOOLS.includes(name))) expect(guard({ name }), name).toMatch(/no local execution tools/)
     expect(bindSession).toHaveBeenCalledWith('superagent-worker', member.sessionCapabilities)
     sessions.dispose()
   })
@@ -199,10 +204,9 @@ describe('Chief, PM, and non-PM Session surfaces', () => {
       expect(superagentToolRefusal(store, 'alice', name), name).toBeUndefined()
     }
     expect(superagentToolRefusal(store, 'alice', 'bash')).toContain('task_dispatch')
-    for (const name of [...NON_PM_GROUP_TOOLS, ...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS]) {
+    for (const name of [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
       expect(superagentToolRefusal(store, 'worker', name), name).toBeUndefined()
     }
-    for (const name of ONEAGENTS_LAYER_B_TOOLS) expect(superagentToolRefusal(store, 'worker', name), name).toMatch(/Layer B.*PM/)
     for (const name of LOCAL_TOOLS) expect(superagentToolRefusal(store, 'worker', name), name).toMatch(/no local execution tools/)
     expect(superagentToolRefusal(store, 'nobody', 'read')).toMatch(/disabled/)
   })
@@ -210,11 +214,11 @@ describe('Chief, PM, and non-PM Session surfaces', () => {
 
 describe('the plugin-owned group tool builder', () => {
   const surface = (superagent: Superagent, allowGroupCreation?: boolean) => superagentTools({
-    engine: {} as unknown as SuperagentToolsHost['engine'], store: { team: {} } as unknown as SuperagentToolsHost['store'],
+    engine: {} as unknown as SuperagentToolsHost['engine'], rooms: { sync: async team => team, removeMember: async () => { throw new Error('unused') } },
     superagent, ...allowGroupCreation === undefined ? {} : { allowGroupCreation },
   }).map(item => item.name)
 
-  it('keeps the PM eight/nine tool surface and never duplicates Layer A/B', () => {
+  it('keeps the PM organization surface and never duplicates Layer A/B', () => {
     expect(surface(alice).sort()).toEqual(GROUP_TOOLS.slice().sort())
     expect(surface(alice, true).sort()).toEqual([...GROUP_TOOLS, 'superagent_team_create_group'].sort())
     for (const name of [...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS, ...RETIRED_TOOLS]) {
@@ -222,7 +226,7 @@ describe('the plugin-owned group tool builder', () => {
     }
   })
 
-  it('gives a non-PM only report/message/read, even when group creation is enabled', () => {
+  it('gives a non-PM no plugin-owned team tools, even when group creation is enabled', () => {
     const member = worker('/state')
     expect(surface(member).sort()).toEqual(NON_PM_GROUP_TOOLS.slice().sort())
     expect(surface(member, true).sort()).toEqual(NON_PM_GROUP_TOOLS.slice().sort())
@@ -230,7 +234,7 @@ describe('the plugin-owned group tool builder', () => {
 
   it('lists the same PM surface over ACP MCP tools/list', async () => {
     const server = new AcpMcpServer({ superagents: () => [alice], port: () => 4321, toolsFor: member => superagentTools({
-      engine: {} as unknown as SuperagentToolsHost['engine'], store: { team: {} } as unknown as SuperagentToolsHost['store'], superagent: member }) })
+      engine: {} as unknown as SuperagentToolsHost['engine'], rooms: { sync: async team => team, removeMember: async () => { throw new Error('unused') } }, superagent: member }) })
     const headers = { authorization: `Bearer ${server.token('superagent-alice')}`, 'x-superagent-session': 'superagent-alice',
       'content-type': 'application/json' }
     let status = 0, text = ''
@@ -313,6 +317,28 @@ describe('automatic Workbench binding and role directories', () => {
     expect(restrictionReleases.get('superagent-alice')).toBe(1)
     sessions.dispose()
     expect(restrictionReleases.get('superagent-alice')).toBe(1)
+  })
+})
+
+describe('inert person seat', () => {
+  it('uses the person preset, skips model/permission/bind/prompt/tools, and refuses model turns', async () => {
+    const { sessions, host, stateDir, allows, guards, registered, bindSession, presets, promptSections,
+      permissionSet, resolveCallConfig } = harness({ executorModel: { provider: 'test', model: 'model' } })
+    const personId = 'person-seat'
+    const agent = await sessions.ensurePersonSeat(personId, stateDir)
+    expect(agent.id).toBe(personId)
+    expect(presets.get(personId)).toBe(PERSON_PRESET)
+    expect(resolveCallConfig).not.toHaveBeenCalled()
+    expect(permissionSet).not.toHaveBeenCalled()
+    expect(bindSession).not.toHaveBeenCalled()
+    expect(allows.get(personId)).toEqual([])
+    expect(guards.get(personId)!({ name: 'bash' })).toMatch(/person seat is inert/)
+    expect(guards.get(personId)!({ name: 'room_post' })).toMatch(/person seat is inert/)
+    expect(registered.get(personId)).toBeUndefined()
+    expect(promptSections.get(personId)).toBeUndefined()
+    expect(host.masterId).not.toBe(personId)
+    await expect(sessions.prompt(personId, 'wake', 'hello', 'queue')).rejects.toThrow(/person seat is inert/)
+    sessions.dispose()
   })
 })
 

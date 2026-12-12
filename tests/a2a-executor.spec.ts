@@ -321,7 +321,6 @@ describe('A2A executor', () => {
     const started = vi.spyOn(box.engine, 'assignmentStarted')
     const stored = await launch(box)
     expect(box.a2a.prepare(stored).execution).toBeUndefined()
-    expect(box.a2a.prepareDelegated(stored).execution).toBeUndefined()
     expect(delegation).toHaveBeenCalledTimes(1)
     expect(started.mock.invocationCallOrder[0]).toBeGreaterThan(delegation.mock.invocationCallOrder[0]!)
     expect(stored.assignments[0]).toMatchObject({ state: 'running', executor: 'a2a', delegation: { job_id: 'job-1', attempt_id: 'attempt-1', a2a_task_id: 'task-1', session_id: 'sess-1', lifecycle_mode: 'trial', role_id: 'architect', status: 'queued' } })
@@ -449,7 +448,7 @@ describe('A2A executor', () => {
     const box = harness(gateway)
     box.repo.tickets.save(ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a', report: { state: 'ready', summary: 'done', at },
       delegation: mirror({ status: 'completed', review_status: 'accepted', result_revision: 'rev-1', result_digest: 'dig-1' }) }] }))
-    const report = vi.spyOn(box.engine, 'reportDetailed')
+    const report = vi.spyOn(box.engine, 'report')
     box.a2a.resume()
     await box.a2a.settled()
     expect(report).not.toHaveBeenCalled()
@@ -877,26 +876,6 @@ describe('A2A executor', () => {
     expect(retrying.assignments[0]!.report).toBeUndefined()
     expect(retrying.undelivered).toEqual(['i2'])
   })
-  it('includes a frozen result revision in the team report idempotency key', () => {
-    const repo = new MemoryRepositories()
-    const executor: Executor = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }
-    const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy, assessor: { request: vi.fn() }, executor,
-      outbox: { send: () => {}, status: () => undefined, withdraw: () => {} } })
-    engine.addSuperagent({ id: 'alice', name: 'Alice', role: 'specialist', createdAt: '' })
-    engine.addTeam({ id: 'dev', name: 'Dev', kind: 'group', memberIds: ['alice'], leadId: 'alice', createdAt: '' })
-    const [task] = engine.proposeTeam('dev', [{ assigneeId: 'alice', text: 'design' }])
-    engine.dispatchTeam('dev')
-    const { ticketId } = engine.delegateTeamWork('dev', task!.id, 'build it', 'build-it')
-    const assignmentId = repo.tickets.get(ticketId)!.assignments[0]!.id
-    engine.assignmentStarted(ticketId, assignmentId)
-    engine.assignmentDelegation(ticketId, assignmentId, mirror({ result_revision: 'rev-1', result_digest: 'dig-1', status: 'running' }))
-    engine.report(ticketId, { state: 'waiting', summary: 'hold' })
-    engine.report(ticketId, { state: 'waiting', summary: 'hold' })
-    expect(engine.messages('dev').filter(message => message.text.includes('hold'))).toHaveLength(1)
-    engine.assignmentDelegation(ticketId, assignmentId, mirror({ result_revision: 'rev-2', result_digest: 'dig-2', status: 'running' }))
-    engine.report(ticketId, { state: 'waiting', summary: 'hold' })
-    expect(engine.messages('dev').filter(message => message.text.includes('hold'))).toHaveLength(2)
-  })
   it('reports waiting once when a completed poll freezes a result, and stays quiet on the same result', async () => {
     const gateway: A2AGatewayClient = {
       execution_submit: vi.fn(), execution_continue: vi.fn(), execution_cancel: vi.fn(async () => {}),
@@ -906,7 +885,7 @@ describe('A2A executor', () => {
     }
     const box = harness(gateway)
     box.repo.tickets.save(ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a', delegation: mirror({ status: 'running' }) }] }))
-    const report = vi.spyOn(box.engine, 'reportDetailed')
+    const report = vi.spyOn(box.engine, 'report')
     box.a2a.resume()
     await box.a2a.settled()
     expect(report).toHaveBeenCalledTimes(1)
@@ -927,7 +906,7 @@ describe('A2A executor', () => {
     }
     const box = harness(gateway)
     box.repo.tickets.save(ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a', delegation: mirror({ status: 'running' }) }] }))
-    const report = vi.spyOn(box.engine, 'reportDetailed')
+    const report = vi.spyOn(box.engine, 'report')
     await box.a2a.pollOnce()
     expect(report).toHaveBeenCalledTimes(1)
     expect(report).toHaveBeenCalledWith('t1', { state: 'waiting', summary: 'The remote execution is waiting.' })
@@ -956,7 +935,7 @@ describe('A2A executor', () => {
     }
     const box = harness(gateway)
     box.repo.tickets.save(ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a', delegation: mirror({ status: 'running' }) }] }))
-    const report = vi.spyOn(box.engine, 'reportDetailed')
+    const report = vi.spyOn(box.engine, 'report')
     await box.a2a.pollOnce()
     expect(report).toHaveBeenCalledTimes(1)
     expect(report).toHaveBeenCalledWith('t1', { state: 'waiting', summary: 'round 2' })
@@ -966,52 +945,21 @@ describe('A2A executor', () => {
     await box.a2a.pollOnce()
     expect(report).not.toHaveBeenCalled()
   })
-  it('wakes the delegating PM in the team when a completed job freezes a result', async () => {
-    const gateway: A2AGatewayClient = {
-      execution_submit: vi.fn(), execution_continue: vi.fn(), execution_cancel: vi.fn(async () => {}),
-      execution_get: vi.fn(async () => run({ snapshot: {
-        status: 'completed', result_revision: 'result-1', result_digest: 'dig-1', review_status: null, summary: 'shipped',
-      } })),
-    }
-    const box = harness(gateway)
-    box.engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' })
-    box.engine.addTeam({ id: 'dev', name: 'Dev', kind: 'group', memberIds: ['pm'], leadId: 'pm', createdAt: '' })
-    const [task] = box.engine.proposeTeam('dev', [{ assigneeId: 'pm', text: 'design' }])
-    box.engine.dispatchTeam('dev')
-    const { ticketId } = box.engine.delegateTeamWork('dev', task!.id, 'build it', 'build-it')
-    const assignmentId = box.repo.tickets.get(ticketId)!.assignments[0]!.id
-    box.engine.assignmentStarted(ticketId, assignmentId, { executor: 'a2a', delegation: mirror({ job_id: 'job-live', status: 'running' }) })
-    await box.a2a.pollOnce()
-    const notices = box.engine.messages('dev').filter(message => message.eventType === 'ticket.waiting')
-    expect(notices).toHaveLength(1)
-    expect(notices[0]).toMatchObject({ mentions: ['pm'], kind: 'notice' })
-    expect(notices[0]!.text).toContain('waiting')
-    expect(notices[0]!.text).toContain('shipped')
-    await box.a2a.pollOnce()
-    expect(box.engine.messages('dev').filter(message => message.eventType === 'ticket.waiting')).toHaveLength(1)
-  })
-  it('relays a team Ticket\'s Report to the main Session when the team notifies nobody', async () => {
+  it('relays a team Ticket Report to the main Session without writing local team conversation state', async () => {
     const failedJob = () => ({ ...plainGateway(), execution_get: vi.fn(async () => run({ snapshot: { status: 'failed', summary: 'the remote job failed' } })) })
-    const running = (id: string) => ticket({ id, assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a',
-      delegation: mirror({ status: 'running' }) }] })
-    // The team the mandate names no longer exists (or was closed), so its Report wakes nobody there.
     const relay = vi.fn()
-    const orphan = harness(failedJob(), {}, undefined, { relay })
-    orphan.repo.tickets.save(running('t-orphan'))
-    await orphan.a2a.pollOnce()
-    expect(relay).toHaveBeenCalledOnce()
-    expect(JSON.parse(relay.mock.calls[0]![1] as string)).toMatchObject({ kind: 'worker_report', state: 'failed',
-      ticket: expect.objectContaining({ ticket_id: 't-orphan' }) })
-
-    // A team with an active member to wake reports inside the team, and the main Session is not told twice.
-    const teamRelay = vi.fn()
-    const open = harness(failedJob(), {}, undefined, { relay: teamRelay })
+    const open = harness(failedJob(), {}, undefined, { relay })
     open.engine.addSuperagent({ id: 'alice', name: 'Alice', role: 'specialist', createdAt: '' })
     open.engine.addTeam({ id: 'dev', name: 'Dev', kind: 'group', memberIds: ['alice'], leadId: 'alice', createdAt: '' })
-    open.repo.tickets.save(running('t-team'))
+    open.repo.tickets.save(ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a',
+      delegation: mirror({ status: 'running' }) }] }))
     await open.a2a.pollOnce()
-    expect(open.engine.messages('dev').filter(message => message.eventType === 'ticket.failed')).toHaveLength(1)
-    expect(teamRelay).not.toHaveBeenCalled()
+    expect(relay).toHaveBeenCalledOnce()
+    expect(JSON.parse(relay.mock.calls[0]![1] as string)).toMatchObject({ kind: 'worker_report', state: 'failed',
+      ticket: expect.objectContaining({ ticket_id: 't1' }) })
+    expect(open.repo.team).not.toHaveProperty('messages')
+    expect(open.repo.team).not.toHaveProperty('inbox')
+    expect(open.repo.team).not.toHaveProperty('cursors')
   })
 })
 

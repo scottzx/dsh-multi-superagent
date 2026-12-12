@@ -3,7 +3,7 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { beforeEach, expect, it, vi } from 'vitest'
-import type { MemberStatusRow, RosterWorkerRow, SuperagentRow } from '../src/app/views/teams.ts'
+import type { RosterWorkerRow, SuperagentRow } from '../src/app/views/teams.ts'
 import { GroupChatPage } from '../src/client/group-chat.tsx'
 import { SuperagentSessionInspector } from '../src/client/index.tsx'
 import { zh } from '../src/client/locales.ts'
@@ -51,7 +51,6 @@ beforeEach(() => {
 
 const member = (id: string, name: string, extra: Partial<SuperagentRow> = {}): SuperagentRow =>
   ({ id, name, role: 'specialist', sessionId: `superagent-${id}`, ...extra })
-const status = (id: string, state: MemberStatusRow['state'], queued = 0): MemberStatusRow => ({ id, state, queued })
 const task = (id: string, summary: string, stage: string, extra: Partial<SidebarTask> = {}): SidebarTask =>
   ({ id, summary, stage, ...extra })
 
@@ -83,7 +82,6 @@ async function switchTab(host: HTMLElement, label: string) {
 const groupMode = (): ConversationSidebarMode => ({
   kind: 'group', teamId: 'team1', teamName: '文案团队', ownerId: 'lead', ownerName: 'Lead', paused: true,
   members: [member('lead', 'Lead'), member('writer', 'Writer')],
-  statuses: [status('lead', 'idle'), status('writer', 'working', 2)],
   tasks: [task('t1', '修复回归登录', 'working', { executor: 'a2a', targetId: 'agent-b', jobId: 'job 42', status: '执行中',
     workbenchUrl: 'https://gw.example/workbench?job=job%2042' })],
   outcomes: [task('t0', '旧工单已完成', 'ended')],
@@ -107,8 +105,8 @@ it('shows exactly three accessible tabs and switches every group panel', async (
     expect(statusText).toContain(zh.sidebarGroupOwner)
     expect(statusText).toContain('Lead')
     expect(statusText).toContain('Writer')
-    expect(statusText).toContain(zh['chatStatus.working'])
-    expect(statusText).toContain(zh.chatQueued.replace('{count}', '2'))
+    expect(statusText).not.toContain(zh['chatStatus.working'])
+    expect(statusText).not.toContain(zh.chatQueued.replace('{count}', '2'))
     expect(statusText).toContain(zh.sidebarGroupControls)
     expect(statusText).toContain(zh.sidebarOpenManage)
     expect(statusText).toContain(zh.groupOpenChat)
@@ -260,7 +258,7 @@ const liveWorker: RosterWorkerRow = { ticketId: 't-live', title: 'Rewrite the ga
   stage: 'working', executor: 'a2a', targetId: 'legacy:dsh', jobId: 'job-9', archived: false,
   updatedAt: '2026-12-01T00:00:00Z' }
 const liveMember = member('writer', 'Writer', { directory: '/srv/writer', workers: [liveWorker] })
-const liveTeam = { id: 'g1', name: 'Copy group', kind: 'group' as const, leadId: 'writer',
+const liveTeam = { id: 'g1', name: 'Copy group', kind: 'group' as const, leadId: 'writer', roomId: 'room-g1',
   members: [member('me', 'You', { role: 'human' }), liveMember],
   counts: { proposed: 0, waiting: 0, working: 0, done: 0, failed: 0 } }
 
@@ -274,7 +272,15 @@ function stubLiveBackend() {
       a2aWorkbenchUrl: 'https://state-gw.example', superagents: [liveMember] })
     if (path === 'superagents') return json({ superagents: [liveMember] })
     if (path === 'teams') return json({ teams: [liveTeam] })
-    if (path === 'teams/g1') return json({ team: liveTeam, tasks: [], messages: [], statuses: [] })
+    if (path === 'teams/g1') return json({ team: liveTeam, tasks: [{ id: 'local-only', assigneeId: 'writer',
+      assigneeName: 'Writer', text: 'Local team task must not enter the room sidebar', state: 'working', after: [], outputs: [],
+      createdAt: '2026-12-01T00:00:00Z' }], messages: [], statuses: [] })
+    if (path === 'rooms/room-g1') return json({ roomId: 'room-g1', title: 'Copy group', createdAt: '', createdBySessionId: 'superagent-writer',
+      maxAutoHops: 3, autoHops: 0, memberCount: 2, viewer: { kind: 'person', name: 'You' },
+      members: [{ kind: 'person', name: 'You' }, { kind: 'session', sessionId: 'superagent-writer', superagentId: 'writer', name: 'Writer' }],
+      messages: [], processRequests: [] })
+    if (path === 'a2a/tasks') return json({ tasks: [], total: 0 })
+    if (path === 'a2a/approvals') return json({ items: [], total: 0 })
     if (path === 'superagents/writer/profile') return json({ id: 'writer', name: 'Writer', directory: '/srv/writer',
       agentsMd: handbook, skills: [] })
     return json({})
@@ -313,7 +319,12 @@ it('wires group member workers and the state-supplied A2A gateway into group cha
     expect(panel.textContent).toContain('Gateway rewrite')
     expect(panel.textContent).toContain('legacy:dsh')
     expect(panel.textContent).toContain('job-9')
+    expect(panel.textContent).not.toContain('Local team task must not enter the room sidebar')
     expect(sidebar!.querySelector<HTMLAnchorElement>('a[href="https://state-gw.example/workbench?job=job-9"]')).not.toBeNull()
+    await switchTab(host, zh['sidebarTab.status'])
+    const statusPanel = host.querySelector<HTMLElement>('[role="tabpanel"]')!
+    expect(statusPanel.textContent).toContain('Writer')
+    expect(statusPanel.textContent).not.toContain(zh['chatStatus.working'])
   } finally { act(() => root.unmount()); host.remove() }
 })
 

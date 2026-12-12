@@ -1,5 +1,5 @@
 /** In-memory repository implementation for testing and ephemeral engine instances. */
-import { latestAssignment, type Decision, type InboxItem, type Superagent, type Team, type TeamCursor, type TeamMessage, type TeamTask, type Thread,
+import { latestAssignment, type Decision, type Superagent, type Team, type TeamTask, type Thread,
   type Ticket, type Trigger, type TriggerDisposition } from './model.ts'
 import type { Repositories } from './ports.ts'
 
@@ -16,13 +16,10 @@ export class MemoryRepositories implements Repositories {
   private readonly decisionRows = new Map<string, Decision>()
   private readonly superagentRows = new Map<string, Superagent>()
   private readonly teamRows = new Map<string, Team>()
-  private readonly teamMessageRows = new Map<string, TeamMessage>()
   private readonly teamTaskRows = new Map<string, TeamTask>()
-  private readonly inboxRows = new Map<string, InboxItem>()
-  private readonly cursorRows = new Map<string, TeamCursor>()
   atomic<T>(work: () => T): T {
     const maps: Map<string, unknown>[] = [this.triggerRows, this.dispositions, this.threadRows, this.ticketRows, this.decisionRows,
-      this.superagentRows, this.teamRows, this.teamMessageRows, this.teamTaskRows, this.inboxRows, this.cursorRows]
+      this.superagentRows, this.teamRows, this.teamTaskRows]
     const snapshot = maps.map(map => new Map(map))
     try { return work() }
     catch (error) {
@@ -66,26 +63,9 @@ export class MemoryRepositories implements Repositories {
       save: (value: Team) => { this.teamRows.set(value.id, clone(value)) },
       list: () => [...this.teamRows.values()].map(clone),
     },
-    messages: {
-      get: (id: string) => clone(this.teamMessageRows.get(id)),
-      save: (value: TeamMessage) => { this.teamMessageRows.set(value.id, clone(value)) },
-      list: (teamId: string) => [...this.teamMessageRows.values()].filter(message => message.teamId === teamId).map(clone),
-    },
     tasks: {
       get: (id: string) => clone(this.teamTaskRows.get(id)),
-      save: (value: TeamTask) => { this.teamTaskRows.set(value.id, clone(value)) },
       list: (teamId: string) => [...this.teamTaskRows.values()].filter(task => task.teamId === teamId).map(clone),
-    },
-    inbox: {
-      list: (botId: string, state?: 'pending' | 'delivered') => [...this.inboxRows.values()]
-        .filter(item => item.botId === botId && (state === undefined || item.state === state))
-        .sort((a, b) => a.at.localeCompare(b.at)).map(clone),
-      save: (value: InboxItem) => { this.inboxRows.set(`${value.botId}/${value.messageId}`, clone(value)) },
-    },
-    cursors: {
-      get: (teamId: string, memberId: string) => clone(this.cursorRows.get(`${teamId}/${memberId}`)),
-      save: (value: TeamCursor) => { this.cursorRows.set(`${value.teamId}/${value.memberId}`, clone(value)) },
-      list: (memberId: string) => [...this.cursorRows.values()].filter(cursor => cursor.memberId === memberId).map(clone),
     },
   }
 }

@@ -1,10 +1,10 @@
-/** Team page: HR-orchestrator (Bob), business specialists, group conversations, tasks, and chat. */
+/** Team page: HR-orchestrator (Bob), business specialists, and room-backed group organization metadata. */
 import { useState } from 'react'
 import type { SuperagentRow, TeamDetailView, TeamListView, TeamSummary } from '../app/views/teams.ts'
 import { ALL_HANDS_ID } from '../core/model.ts'
 import { SessionNavigationError } from '../navigation.ts'
 import { usePoll } from './api.ts'
-import { ProfileForm, TeamChat } from './chat.tsx'
+import { ProfileForm } from './chat.tsx'
 import { Button, Icon, Input, Modal, Tag } from './controls.tsx'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { Field } from './settings-kit.tsx'
@@ -13,15 +13,6 @@ import { ConfirmButton, PageHead, Section, StageMark, When } from './widgets.tsx
 
 const AVATAR_COLORS = ['#3b6ea5', '#2f7d6d', '#8a5a2b', '#7a4e8a', '#3f6f4e', '#8a4a4a', '#3e5f8a', '#6e6a32']
 const BOB_COLOR = '#1f3a5f'
-
-export const TASK_MARKS: Record<TeamDetailView['tasks'][number]['state'],
-  { dot: 'idle' | 'warning' | 'ongoing' | 'done' | 'error'; icon: 'queue' | 'clock' | 'running' | 'decision' | 'alert' }> = {
-  proposed: { dot: 'idle', icon: 'queue' },
-  waiting: { dot: 'warning', icon: 'clock' },
-  working: { dot: 'ongoing', icon: 'running' },
-  done: { dot: 'done', icon: 'decision' },
-  failed: { dot: 'error', icon: 'alert' },
-}
 
 function letter(name: string): string {
   return ([...name.trim()][0] ?? '?').toLocaleUpperCase()
@@ -276,7 +267,6 @@ function CreateTeam({ specialists, onCreated }: { specialists: SuperagentRow[]; 
 
 function TeamLine({ team, onOpen, onChat }: { team: TeamSummary; onOpen: (id: string) => void; onChat?: (id: string) => void }) {
   const { t } = usePanel()
-  const busy = team.counts.working + team.counts.waiting + team.counts.proposed
   const bots = team.members.filter(member => member.role !== 'human')
   const ownerName = team.leadId ? (team.members.find(member => member.id === team.leadId)?.name ?? team.leadId) : undefined
   const standing = team.id === ALL_HANDS_ID
@@ -296,8 +286,6 @@ function TeamLine({ team, onOpen, onChat }: { team: TeamSummary; onOpen: (id: st
         <Tag tone="quiet">{t(`teamKind.${team.kind}`)}</Tag>
         {ownerName && <span>{t('teamOwnerLabel', { name: ownerName })}</span>}
         <span>{(bots.length ? bots : team.members).map(member => member.name).join(t('listSeparator'))}</span>
-        {busy > 0 && <span className="dt-lv"><span className="dt-lv-label">{t('teamTasksTitle')}</span>{' '}
-          <span className="dt-lv-value">{busy}</span></span>}
         <When at={team.closed?.at} />
       </div>
       {standing && <p className="dt-hint">{t('teamAllHandsHint')}</p>}
@@ -307,28 +295,6 @@ function TeamLine({ team, onOpen, onChat }: { team: TeamSummary; onOpen: (id: st
         {t('groupOpenChat')}
       </Button>
     </div>}
-  </li>
-}
-
-function TeamTaskLine({ task }: { task: TeamDetailView['tasks'][number] }) {
-  const { t } = usePanel()
-  const mark = TASK_MARKS[task.state]
-  return <li className="dt-row dt-ticket" data-state={mark.dot}>
-    <div className="dt-ticket-stage"><StageMark state={mark.dot} icon={mark.icon} label={t(`teamState.${task.state}`)} /></div>
-    <div className="dt-ticket-body">
-      <div className="dt-row-title">{task.text}</div>
-      <div className="dt-row-meta dt-line">
-        <span className="dt-lv"><span className="dt-lv-label">{t('teamAssignee')}</span>{' '}
-          <span className="dt-lv-value">{task.assigneeName}</span></span>
-        {task.after.length > 0 && <span className="dt-lv"><span className="dt-lv-label">{t('teamWaits')}</span>{' '}
-          <span className="dt-lv-value">{task.after.join(t('listSeparator'))}</span></span>}
-        {task.outputs.length > 0 && <span className="dt-lv"><span className="dt-lv-label">{t('teamOutputs')}</span>{' '}
-          <span className="dt-lv-value">{task.outputs.length}</span></span>}
-        {task.report && <span className="dt-line-text">{task.report}</span>}
-        {task.reason && <span className="dt-line-text dt-error-text">{task.reason}</span>}
-        <When at={task.updatedAt ?? task.createdAt} />
-      </div>
-    </div>
   </li>
 }
 
@@ -440,10 +406,6 @@ function TeamDetail({ id }: { id: string }) {
           <dd>{t('teamClosedBy', { by: data.team.closed.by })}</dd></div>}
       </div>
     </Section>
-    <Section title={t('teamTasksTitle')} count={data.tasks.length}>
-      <ul className="dt-list dt-cards">{data.tasks.map(task => <TeamTaskLine key={task.id} task={task} />)}</ul>
-    </Section>
-    <TeamChat team={data.team} detail={data} onReload={() => detail.reload()} />
   </>
 }
 

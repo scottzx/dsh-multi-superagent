@@ -2,8 +2,8 @@
 import { UserError } from './errors.ts'
 import { key } from './ids.ts'
 import { isoTime, liveTicket } from './model.ts'
-import type { A2ADelegationSpec, AssignmentExecutor, ChannelRef, Decision, DelegationMirror, DeliveryReview, ExecutionOutcome, InboxItem, PolicyEffect,
-  Superagent, Team, TeamMessage, TeamMessageKind, TeamTask, ThreadRef, Ticket, Trigger } from './model.ts'
+import type { AssignmentExecutor, Decision, DelegationMirror, DeliveryReview, ExecutionOutcome, PolicyEffect,
+  Superagent, Team, TeamTask, ThreadRef, Ticket, Trigger } from './model.ts'
 import type { Candidate, Repositories } from './ports.ts'
 import type { EngineOptions } from './part.ts'
 import { Assignments, type AssignmentFacts, type DelegationFacts, type WorkerReport } from './assignments.ts'
@@ -11,8 +11,7 @@ import { Evals, type Outcome } from './evals.ts'
 import { Intake, type ReceiveResult } from './intake.ts'
 import { Replies, type Reply, type ReplyRequest } from './replies.ts'
 import { Tickets } from './tickets.ts'
-import { Teams, type InboxBatch, type SendOptions, type SubagentSpawnSpec, type SuperagentChange, type TeamEventInput,
-  type TeamEventResult } from './team.ts'
+import { Teams, type SubagentSpawnSpec, type SuperagentChange } from './team.ts'
 
 export type { EngineOptions } from './part.ts'
 export type { AssignmentFacts, DelegationFacts, WorkerReport } from './assignments.ts'
@@ -40,7 +39,7 @@ export class Engine {
     this.assignments = new Assignments(options, this.tickets, this.replies)
     this.evals = new Evals(options, this.tickets)
     this.intake = new Intake(options, this.tickets)
-    this.teams = new Teams(options, this.tickets)
+    this.teams = new Teams(options)
   }
 
   // Sources
@@ -286,21 +285,7 @@ export class Engine {
    * answer, or a question or answer that names a message that is not a person's or did not reach the ticket.
    */
   report(ticketId: string, report: WorkerReport): Ticket {
-    return this.reportDetailed(ticketId, report).ticket
-  }
-  /**
-   * {@link report}, and whether a team delegation actually notified an active member. `onDelegatedTicketReport` says nothing
-   * for a closed or paused team, or one whose delegator, assignee and owner are all inactive, and the executor relays the
-   * report to the main Session when that happens, so no Report is left without a reader.
-   */
-  reportDetailed(ticketId: string, report: WorkerReport): { ticket: Ticket; teamNotified: boolean } {
-    return this.repo.atomic(() => {
-      const updated = this.assignments.report(ticketId, report)
-      const event = this.teams.onDelegatedTicketReport(updated, report)
-      // A replayed event was noticed before; otherwise the team message must have woken a member, which a paused team does not.
-      const teamNotified = !!event && (event.deduped ? (event.message.mentions?.length ?? 0) > 0 : event.woke.length > 0)
-      return { ticket: updated, teamNotified }
-    })
+    return this.repo.atomic(() => this.assignments.report(ticketId, report))
   }
   /**
    * Handles an assignment that was running when the host stopped: restarts it with a recovery note unless its latest report is
@@ -331,16 +316,6 @@ export class Engine {
   openTeams(): Team[] { return this.teams.openTeams() }
   /** The tasks of a team, oldest first. */
   tasks(teamId: string): TeamTask[] { return this.teams.tasks(teamId) }
-  /** The messages of a team, oldest first. */
-  messages(teamId: string): TeamMessage[] { return this.teams.messages(teamId) }
-  /** Record a message on a team and put it in the inbox of every member it mentions, which is what wakes them. */
-  sendTeamMessage(teamId: string, from: string, text: string, kind: TeamMessageKind, options?: SendOptions): TeamMessage {
-    return this.repo.atomic(() => this.teams.sendMessage(teamId, from, text, kind, options))
-  }
-  /** Deliver an external Channel 2 event with idempotency and Strategy 3 routing. */
-  notifyTeamEvent(input: TeamEventInput): TeamEventResult {
-    return this.repo.atomic(() => this.teams.notifyEvent(input))
-  }
   /** The person's identity, created once at startup so every group can include it. */
   ensureHuman(): Superagent { return this.repo.atomic(() => this.teams.ensureHuman()) }
   /** Alice, the business superagent a deployment starts with. She joins the all-hands group and owns it until the owner changes. */
@@ -349,6 +324,8 @@ export class Engine {
   ensureAllHands(): Team | undefined { return this.repo.atomic(() => this.teams.ensureAllHands()) }
   /** Name a group's owner. The new owner is already a member. */
   setTeamOwner(teamId: string, ownerId: string): Team { return this.repo.atomic(() => this.teams.setOwner(teamId, ownerId)) }
+  /** Record the durable 1ACP room that backs this team conversation. */
+  setTeamRoom(teamId: string, roomId: string): Team { return this.repo.atomic(() => this.teams.setRoom(teamId, roomId)) }
   /** The owner adds a business superagent to a group other than all-hands. */
   addTeamMember(teamId: string, by: string, memberId: string): Team { return this.repo.atomic(() => this.teams.addMember(teamId, by, memberId)) }
   /** The group owner spawns a new specialist subagent into the group without allowing nested spawning. */
@@ -359,52 +336,8 @@ export class Engine {
   removeTeamMember(teamId: string, by: string, memberId: string): Team { return this.repo.atomic(() => this.teams.removeMember(teamId, by, memberId)) }
   /** Dissolve a group. The all-hands group cannot be dissolved. */
   dissolveTeam(teamId: string, summary: string): Team { return this.repo.atomic(() => this.teams.dissolve(teamId, summary)) }
-  /** Deliver a request to a group's owner. Bob does not join the group. */
-  handOffTeam(teamId: string, text: string): TeamMessage { return this.repo.atomic(() => this.teams.handOff(teamId, text)) }
   /** Whether `id` is the person, who runs no Session. */
   isHuman(id: string): boolean { return this.teams.isHuman(id) }
-  /** A bot's mentions waiting for it, oldest first. */
-  inbox(botId: string, state: 'pending' | 'delivered' = 'pending'): InboxItem[] { return this.teams.inbox(botId, state) }
-  /** Take a bot's waiting mentions as one batch, or undefined when nothing waits. */
-  takeBatch(botId: string): InboxBatch | undefined { return this.teams.takeBatch(botId) }
-  /** Mark a batch's mentions delivered and advance the bot's read cursors. */
-  deliverBatch(botId: string, batch: InboxBatch): void { this.repo.atomic(() => this.teams.deliverBatch(botId, batch)) }
-  /** Pause a group by hand; its messages are still recorded, but its mentions wake nobody. */
-  pauseTeam(teamId: string): Team { return this.repo.atomic(() => this.teams.pause(teamId)) }
-  /** Resume a paused group and clear its mention chain. */
-  resumeTeam(teamId: string): Team { return this.repo.atomic(() => this.teams.resume(teamId)) }
-  /** Propose a division for a team: one task per member, each with its text, `after` members and declared outputs. */
-  proposeTeam(teamId: string, specs: readonly { assigneeId: string; text: string; after?: string[]; outputs?: string[] }[]): TeamTask[] {
-    return this.repo.atomic(() => this.teams.propose(teamId, specs))
-  }
-  /** Dispatch a team's proposed tasks: start those ready and mark the rest waiting. */
-  dispatchTeam(teamId: string): TeamTask[] { return this.repo.atomic(() => this.teams.dispatch(teamId)) }
-  /** Record a team task's outcome from its assignee. */
-  reportTeamTask(taskId: string, report: { state: 'done' | 'failed' | 'waiting'; summary: string; outputs?: string[] }): TeamTask {
-    return this.repo.atomic(() => this.teams.report(taskId, report))
-  }
-  /** Close a team round with the lead's closing decision. */
-  closeTeam(teamId: string, by: string, summary: string): TeamMessage { return this.repo.atomic(() => this.teams.close(teamId, by, summary)) }
-  /**
-   * Delegate concrete implementation to a worker under a team mandate.
-   * A non-empty `taskId` must be a working task. An empty `taskId` delegates directly as `delegatorId`.
-   */
-  delegateTeamWork(teamId: string, taskId: string | undefined, text: string, name: string, outputs?: string[],
-    a2a?: A2ADelegationSpec, delegatorId?: string): { ticketId: string; outputs: string[] } {
-    return this.repo.atomic(() => this.teams.delegate(teamId, taskId, text, name, outputs, a2a, delegatorId))
-  }
-
-  // The SuperagentRunner
-
-  /** The runner's fact that a task's turn runs. */
-  superagentStarted(teamId: string, taskId: string): void { this.repo.atomic(() => this.teams.superagentStarted(teamId, taskId)) }
-  /** The runner's fact that a team's messages reached a running turn. */
-  superagentDelivered(teamId: string, taskId: string): void { this.repo.atomic(() => this.teams.superagentDelivered(teamId, taskId)) }
-  /** The runner's fact that a task's turn ended without a report. */
-  superagentTurnEnded(teamId: string, taskId: string): void { this.repo.atomic(() => this.teams.superagentTurnEnded(teamId, taskId)) }
-  /** The runner's fact that a task's turn failed. */
-  superagentFailed(teamId: string, taskId: string, error: string): void { this.repo.atomic(() => this.teams.superagentFailed(teamId, taskId, error)) }
-
   // Settings
 
   /**
@@ -426,20 +359,15 @@ export type EngineForPeople = Pick<Engine, 'stopTicket' | 'retryTicket' | 'reeva
 export type EngineForSettings = Pick<Engine, 'policyChanged'>
 /** What the Executor tells the Engine, and what its workers ask of it. */
 export type EngineForExecutor = Pick<Engine, 'assignmentStarted' | 'assignmentExecutor' | 'assignmentDelegation' | 'inputsDelivered'
-  | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'assignmentInterrupted' | 'report' | 'reportDetailed' | 'markUnrelated' | 'handback'
+  | 'inputsRead' | 'turnEnded' | 'deliveryFailed' | 'assignmentInterrupted' | 'report' | 'markUnrelated' | 'handback'
   | 'followForContext' | 'reply'>
-/** What the SuperagentRunner reports back to the Engine about superagent turns. */
-export type EngineForSuperagentRunner = Pick<Engine, 'superagentStarted' | 'superagentDelivered' | 'superagentTurnEnded' | 'superagentFailed'
-  | 'takeBatch' | 'deliverBatch' | 'inbox'>
-/** What Bob asks of the Engine: hire, create a group, name its owner, hand the request over, and dissolve. He does not speak or dispatch. */
-export type EngineForLead = Pick<Engine, 'superagent' | 'superagents' | 'team' | 'openTeams' | 'tasks' | 'messages'
-  | 'addSuperagent' | 'updateSuperagent' | 'addTeam' | 'setTeamOwner' | 'dissolveTeam' | 'handOffTeam' | 'ensureAllHands'>
-/** What a business superagent asks of the Engine. The group's owner also adds and removes members and proposes its tasks. */
-export type EngineForSpecialist = Pick<Engine, 'tasks' | 'messages' | 'sendTeamMessage' | 'reportTeamTask' | 'delegateTeamWork'
-  | 'proposeTeam' | 'dispatchTeam' | 'addTeam' | 'addTeamMember' | 'removeTeamMember' | 'spawnTeamSubagent'>
-/** What the panel asks of the Engine for the team view: read the teams, speak in one, pause it, set its owner, and dissolve a group. */
-export type EngineForTeamPanel = Pick<Engine, 'openTeams' | 'team' | 'tasks' | 'messages' | 'dissolveTeam' | 'superagents'
-  | 'addSuperagent' | 'updateSuperagent' | 'sendTeamMessage' | 'addTeam' | 'setTeamOwner' | 'pauseTeam' | 'resumeTeam' | 'inbox'
-  | 'ensureAllHands' | 'notifyTeamEvent'>
+/** What Bob asks of the Engine: roster and room-backed organization metadata. */
+export type EngineForLead = Pick<Engine, 'superagent' | 'superagents' | 'team' | 'openTeams'
+  | 'addSuperagent' | 'updateSuperagent' | 'addTeam' | 'setTeamOwner' | 'dissolveTeam' | 'ensureAllHands'>
+/** What a business superagent asks of the Engine: organization metadata only. */
+export type EngineForSpecialist = Pick<Engine, 'addTeam' | 'addTeamMember' | 'removeTeamMember' | 'spawnTeamSubagent'>
+/** What the panel asks of the Engine for the team view. */
+export type EngineForTeamPanel = Pick<Engine, 'openTeams' | 'team' | 'tasks' | 'dissolveTeam' | 'superagents'
+  | 'addSuperagent' | 'updateSuperagent' | 'addTeam' | 'setTeamOwner' | 'ensureAllHands'>
 
 export type { TeamTask }

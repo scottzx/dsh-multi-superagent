@@ -3,27 +3,20 @@
  * addresses that Session instead of the hardcoded `superagent-<id>`.
  *
  * The host tests cover the domain rule (`Superagent.sessionId`), the promote route's ordering and effects, and the whole
- * chain that has to route to the new id: delivery, the runner, a delegated ticket's origin, and the roster the panel reads.
+ * chain that has to route to the new id: direct delivery, a delegated ticket's origin, and the roster the panel reads.
  * The panel tests cover the right column: an ordinary Session offers the fork, and a promoted `session-<uuid>` renders the
  * full inspector instead of the quick-launch panel.
  */
-import { afterEach, describe, expect, it, vi } from 'vitest'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { describe, expect, it, vi } from 'vitest'
 import { ALL_HANDS_ID, MemoryRepositories, UserError, sessionIdOfSuperagent, type Policy, type SessionCapabilities, type Superagent } from '../src/core/index.ts'
 import { Engine } from '../src/core/engine.ts'
-import { SuperagentRunnerImpl, findSuperagentBySession, resolveSuperagentSessionId, superagentOfSession,
+import { findSuperagentBySession, resolveSuperagentSessionId, superagentOfSession,
   superagentSessionId } from '../src/executor/superagent.ts'
 import { workerParentSessionId } from '../src/executor/messages.ts'
 import { promoteSuperagent, PromoteError, effectiveDirectory, inheritedProjectDirectory } from '../src/app/promote.ts'
 import { TeamMessageDelivery } from '../src/app/delivery.ts'
 import { superagentList, teamList } from '../src/app/views/teams.ts'
-import type { Team, TeamTask } from '../src/core/model.ts'
 import { startRuntime } from './fixtures/host.ts'
-
-const temporaryDirectories: string[] = []
-afterEach(() => { for (const directory of temporaryDirectories.splice(0)) rmSync(directory, { recursive: true, force: true }) })
 
 /** A minimal Policy: the team's delegation only reads its version. */
 const policy = (): Policy => ({ version: 'v1', paused: false, evalTimeoutMs: 60_000, gate: () => ({ admissible: false, reason: 'n/a' }),
@@ -34,7 +27,7 @@ function engineHarness() {
   const repo = new MemoryRepositories()
   const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy,
     assessor: { request: vi.fn(), release: vi.fn() }, executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() },
-    outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() }, superagent: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() } })
+    outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() } })
   return { repo, engine }
 }
 
@@ -134,7 +127,7 @@ function promoteHarness(options: { fork?: boolean | { code: string; sessionId?: 
   const repo = new MemoryRepositories()
   const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy,
     assessor: { request: vi.fn(), release: vi.fn() }, executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() },
-    outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() }, superagent: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() } })
+    outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() } })
   engine.ensureAlice()
   engine.addSuperagent({ id: 'pm-1acp', name: '1ACP PM', role: 'specialist', createdAt: '' })
   const sessions = new Map<string, { id: string; cwd: string }>()
@@ -447,12 +440,11 @@ describe('every lookup addresses the Session the superagent actually runs in', (
     { id: 'pm', name: 'PM', role: 'specialist', sessionId: 'session-267d01f9', createdAt: '' },
     { id: 'dev', name: 'Dev', role: 'specialist', createdAt: '' },
   ]
-  const team = (): Team => ({ id: 'g', name: 'g', kind: 'group', memberIds: ['pm', 'dev'], leadId: 'pm', createdAt: '' })
 
   it('delivers a 1:1 event to the promoted Session, not to superagent-<id>', async () => {
     const prompted: { sessionId: string; requestId: string }[] = []
     const delivery = new TeamMessageDelivery({
-      engine: { superagents: () => superagents, notifyTeamEvent: vi.fn() },
+      engine: { superagents: () => superagents },
       sessions: { holds: async () => false, promptedId: (requestId: string) => `dsh-superagent:${requestId}` as never,
         prompt: async (sessionId: string, requestId: string) => { prompted.push({ sessionId, requestId }) } },
     })
@@ -462,46 +454,6 @@ describe('every lookup addresses the Session the superagent actually runs in', (
     // A superagent with no custom Session still goes to its default one.
     await delivery.deliver({ source: 'feishu', eventId: 'e2', summary: 'another note', at: ['dev'] })
     expect(prompted.at(-1)?.sessionId).toBe('superagent-dev')
-  })
-
-  it('launches, delivers to and stops a turn on the promoted Session', async () => {
-    const repo = new MemoryRepositories()
-    const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy,
-      assessor: { request: vi.fn(), release: vi.fn() }, executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() },
-      outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() }, superagent: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() } })
-    engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', sessionId: 'session-267d01f9', createdAt: '' })
-    engine.addSuperagent({ id: 'dev', name: 'Dev', role: 'specialist', createdAt: '' })
-    engine.addTeam(team())
-    const ensured: string[] = [], prompted: string[] = [], cancelled: string[] = []
-    const handlers = new Map<string, (payload: never) => Promise<void>>()
-    // The runner reads the roster, commits atomically, and defers in-memory follow-ups to the commit it is inside.
-    const store = { team: repo.team, atomic: (work: () => unknown) => work(), afterCommit: (action: () => void) => { action() } }
-    const host = {
-      context: { agents: { get: (id: string) => ({ id, cancel: () => { cancelled.push(id) } }) } },
-      engine,
-      store,
-      effects: { enqueue: vi.fn(), handle: (kind: string, fn: (payload: never) => Promise<void>) => { handlers.set(kind, fn) } },
-      sessions: { ensure: vi.fn(async (sessionId: string) => { ensured.push(sessionId) }),
-        prompt: vi.fn(async (sessionId: string) => { prompted.push(sessionId) }), holds: vi.fn(async () => false) },
-      machine: { stateDir: (() => { const directory = mkdtempSync(join(tmpdir(), 'promote-runner-')); temporaryDirectories.push(directory); return directory })() },
-      lifetime: new AbortController().signal,
-      closing: () => false,
-      paused: () => false,
-    }
-    new SuperagentRunnerImpl(host as unknown as never)
-    const [task] = engine.proposeTeam('g', [{ assigneeId: 'pm', text: 'coordinate' }]) as [TeamTask]
-    engine.dispatchTeam('g')
-    // The launch effect, run directly as the queue would.
-    await handlers.get('superagent-launch')!({ teamId: 'g', taskId: task.id } as never)
-    expect(ensured).toEqual(['session-267d01f9'])
-    expect(prompted).toEqual(['session-267d01f9'])
-    expect(repo.team.tasks.get(task.id)?.turn?.state).toBe('running')
-    // A later line in the group is steered into the same Session, and the task's end cancels it there.
-    engine.sendTeamMessage('g', 'dev', 'a follow-up', 'discussion')
-    await handlers.get('superagent-delivery')!({ teamId: 'g', taskId: task.id } as never)
-    expect(prompted.at(-1)).toBe('session-267d01f9')
-    // Closing the group cancels the Session the superagent actually addresses, not `superagent-<id>`.
-    engine.closeTeam('g', 'pm', 'done')
   })
 
   it('names the delegator\'s real Session as the origin of a ticket it delegated', () => {
@@ -557,15 +509,16 @@ describe('a promotion on a running Runtime', () => {
       const registered = [...(tools.get(child)?.keys() ?? [])]
       // The org/group tools are this plugin's; dispatch, review and approvals are 1ACP's Layer B on the same Session, so
       // the retired proxy tools must be absent from the promoted Session too.
-      expect(registered).toContain('superagent_team_message')
-      expect(registered).toContain('superagent_team_report')
+      expect(registered).toContain('superagent_team_add_member')
+      expect(registered).not.toContain('superagent_team_message')
+      expect(registered).not.toContain('superagent_team_report')
       expect(registered).not.toContain('superagent_delegate')
       expect(registered).not.toContain('superagent_ticket_approve')
       expect(registered).not.toContain('superagent_companion_note')
       // The memory tools are inherited, so they are allowed rather than registered on the Session.
       expect(allows.get(child)).toEqual(expect.arrayContaining(['tdai_memory_search', 'tdai_conversation_search']))
       const guard = guards.get(child)!
-      expect(guard({ name: 'superagent_team_message' })).toBeUndefined()
+      expect(guard({ name: 'superagent_team_add_member' })).toBeUndefined()
       expect(guard({ name: 'task_dispatch' })).toBeUndefined()
       expect(guard({ name: 'bash' })).toContain('task_dispatch')
       expect(guard({ name: 'read' })).toContain('task_dispatch')
@@ -641,14 +594,14 @@ describe('a promotion on a running Runtime', () => {
       runtime.engine.addSuperagent({ id: 'pm-1acp', name: '1ACP PM', role: 'specialist', createdAt: '' })
       const first = await api('POST', 'superagents/promote', { sourceSessionId: 'session-first', targetSuperagentId: 'pm-1acp' })
       const firstChild = (first.body as { sessionId: string }).sessionId
-      expect([...(tools.get(firstChild)?.keys() ?? [])]).toContain('superagent_team_message')
+      expect([...(tools.get(firstChild)?.keys() ?? [])]).toContain('superagent_team_add_member')
       // Promoting into the same superagent again moves it off the first fork, which stops acting as that superagent.
       const second = await api('POST', 'superagents/promote', { sourceSessionId: 'session-second', targetSuperagentId: 'pm-1acp' })
       const secondChild = (second.body as { sessionId: string }).sessionId
       expect(secondChild).not.toBe(firstChild)
       expect([...(tools.get(firstChild)?.keys() ?? [])]).toEqual([])
       expect(agents.get(firstChild)?.cancel).toHaveBeenCalledWith({ kind: 'user' }, { keepInbox: true })
-      expect([...(tools.get(secondChild)?.keys() ?? [])]).toContain('superagent_team_message')
+      expect([...(tools.get(secondChild)?.keys() ?? [])]).toContain('superagent_team_add_member')
       // Clearing the custom Session returns the superagent to its default one and releases the Session it left.
       const cleared = await api('POST', 'superagents/pm-1acp', { sessionId: null })
       expect(cleared.status).toBe(200)

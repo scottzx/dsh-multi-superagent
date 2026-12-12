@@ -263,10 +263,9 @@ describe('real delivery review writers', () => {
       assessor: { request: () => {}, release: () => {} } as Assessor,
       executor: { start: () => {}, deliver: () => {}, stop: () => {} } as Executor,
       outbox: { send: (_message: OutboundMessage) => {}, status: () => undefined, withdraw: () => {} } })
-    store.team.superagents.save({ id: 'lead', name: 'Lead', role: 'specialist', createdAt: '' })
-    const [task] = engine.proposeTeam('dev', [{ assigneeId: 'owner-1', text: 'do it' }])
-    engine.dispatchTeam('dev')
-    const { ticketId } = engine.delegateTeamWork('dev', task!.id, 'build the sidebar', 'sidebar', [])
+    const saved = saveTicket({ id: 't-real', title: 'Build the sidebar',
+      assignments: [{ id: 'a-real', state: 'pending', createdAt: at }] })
+    const ticketId = saved.id
     const ticket = store.tickets.get(ticketId)!
     const assignment = ticket.assignments[0]!
     assignment.executor = 'a2a'

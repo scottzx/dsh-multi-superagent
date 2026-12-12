@@ -279,7 +279,7 @@ export interface A2AGatewayClient {
   execution_target_get?(request: ExecutionTargetGetRequest): Promise<unknown>
 }
 export interface A2AExecutorHost {
-  readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'assignmentExecutor' | 'assignmentDelegation' | 'reportDetailed'
+  readonly engine: Pick<EngineForExecutor, 'assignmentStarted' | 'assignmentExecutor' | 'assignmentDelegation' | 'report'
     | 'inputsDelivered' | 'deliveryFailed' | 'assignmentInterrupted'>
   readonly store: {
     tickets: { get(id: string): Ticket | undefined; open(): Ticket[] }
@@ -729,8 +729,6 @@ export class A2AExecutor {
   }
   /** A remote delegation has no local directory. */
   prepare(ticket: Ticket, _outcome?: unknown): Ticket { return ticket }
-  /** A remote delegation has no local directory. */
-  prepareDelegated(ticket: Ticket, _delegation?: unknown): Ticket { return ticket }
   /**
    * Freeze a new Assignment onto the A2A executor and queue its launch. A pinned executor is never moved again, so a
    * reconciliation after a restart and every view agree on who runs the Assignment.
@@ -1104,18 +1102,12 @@ export class A2AExecutor {
     this.ensureWatching()
     this.apply(ticket.id, assignment.id, run.snapshot, previous)
   }
-  /**
-   * Record a Report and steer it to the main Session. A team Ticket reports inside its team, which wakes the delegating
-   * specialist, so relaying it too would say it twice; but a closed or paused team, or one with no active member left,
-   * notifies nobody, and then the report falls back to the main Session instead of being lost. A Ticket that is not a team
-   * delegation always relays, because a person talks to the main Session.
-   */
+  /** Record a Report and relay it to the main Session; room conversation remains 1ACP's responsibility. */
   private report(ticketId: string, report: WorkerReport): void {
-    const { ticket: updated, teamNotified } = this.host.engine.reportDetailed(ticketId, report)
-    const inTeam = updated.mandate.basis.via === 'team'
-    if (!this.host.relay || (inTeam && teamNotified)) return
+    const updated = this.host.engine.report(ticketId, report)
+    if (!this.host.relay) return
     const relay = reportRelay(updated, report)
-    if (relay) this.host.relay!(relay.id, relay.text)
+    if (relay) this.host.relay(relay.id, relay.text)
   }
   /**
    * Turn a snapshot into a team report. `previous` is the delegation from before `writeMirror`: that write has already

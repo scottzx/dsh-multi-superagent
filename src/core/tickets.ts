@@ -2,7 +2,7 @@
 import { key } from './ids.ts'
 import { UserError } from './errors.ts'
 import { latestAssignment, latestReport, liveTicket, readUntil, runningAssignment, settled, threadKey, waitsForPerson } from './model.ts'
-import type { A2ADelegationSpec, Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput,
+import type { Assignment, ChannelRef, Evaluation, Follow, Mandate, PolicyEffect, ThreadRef, Ticket, TicketEndBy, TicketInput,
   TicketOutcome, Trigger, TriggerDisposition } from './model.ts'
 import type { AssessmentOutcome } from './ports.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
@@ -53,30 +53,6 @@ export class Tickets extends EnginePart {
     if (outcome.acknowledgement && primary) this.replies.acknowledgeAccepted(id, primary, outcome.acknowledgement)
     this.options.executor.start(this.require(id), assignment)
     this.emit('ticket.created', { ticketId: id, decisionId, strength: mandate.strength })
-  }
-  /**
-   * Create the Ticket a specialist delegated to a worker, under the team mandate `mandate`: no Channels or Threads of its own
-   * (the specialist owns the conversation), the delegation text and its declared deliverables as its first Input, and its
-   * first Assignment queued for launch.
-   */
-  createDelegated(id: string, mandate: Mandate, delegation: { text: string; name: string; outputs: string[]; a2a?: A2ADelegationSpec },
-    at: string): Ticket {
-    let ticket: Ticket = { id, title: delegation.text.replace(/\s+/g, ' ').slice(0, 160), decisionId: '', mandate, channels: [],
-      assignments: [], inputs: [], undelivered: [], createdAt: at, updatedAt: at, origin: { triggerId: '', triggerIds: [] } }
-    ticket = this.options.prepareDelegated?.(ticket, delegation) ?? ticket
-    const assignment = this.newAssignment(ticket)
-    this.repo.tickets.save(ticket)
-    const a2a = delegation.a2a
-    const meta: string[] = []
-    if (a2a) {
-      if (a2a.mode) meta.push(`A2A mode: ${a2a.mode}`)
-      if (a2a.targetId) meta.push(`A2A target: ${a2a.targetId}`)
-      if (a2a.roleId) meta.push(`A2A role: ${a2a.roleId}`)
-      if (a2a.checks?.length) meta.push(`Checks:\n${a2a.checks.join('\n')}`)
-    }
-    const body = `${delegation.text}${delegation.outputs.length ? `\n\nDeliverables:\n${delegation.outputs.join('\n')}` : ''}${meta.length ? `\n\n${meta.join('\n')}` : ''}`
-    this.addInput(ticket, { id: key('input', id, 'delegated', at), kind: 'text', text: body, at })
-    return this.require(id)
   }
   /**
    * Subscribes an open ticket to `thread` and records it in `ticket.follows` (`own` when opened by the ticket).

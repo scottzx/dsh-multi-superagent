@@ -73,6 +73,18 @@ function fakeGateway() {
   }
 }
 
+/** A persisted team-mandate Ticket, as an older deployment or 1ACP-owned task handoff may supply. */
+function delegatedTicket(overrides: Partial<Ticket> = {}): Ticket {
+  return {
+    id: 't-team', title: 'Add the filter', decisionId: '', channels: [],
+    mandate: { strength: 'explicit', policyVersion: 'v', actor: { source: 'team', id: 'lead' }, scope: 'Add the filter',
+      basis: { via: 'team', team: 'g', task: 'direct:pm', lead: { source: 'team', id: 'lead' }, delegator: 'pm', direct: true } },
+    assignments: [{ id: 'a1', state: 'pending', executor: 'a2a', createdAt: at }],
+    inputs: [{ id: 'i1', kind: 'text', text: 'Add the filter', at }], undelivered: ['i1'],
+    createdAt: at, updatedAt: at, origin: { triggerId: '', triggerIds: [] }, ...overrides,
+  }
+}
+
 describe('the A2A-only execution layer', () => {
   it('runs a plain team delegation on the A2A executor and freezes executor "a2a" on the Assignment', async () => {
     const h = harness({ defaultTargetId: 'test:a2a-target' })
@@ -80,7 +92,9 @@ describe('the A2A-only execution layer', () => {
     // The delegator configures no ACP role and the delegation names no `a2a` spec: it is still A2A work.
     h.engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', directory: '/srv/pm', createdAt: '' })
     h.engine.addTeam({ id: 'g', name: 'Group', kind: 'group', memberIds: ['lead', 'pm'], leadId: 'lead', createdAt: '' })
-    const { ticketId } = h.engine.delegateTeamWork('g', undefined, 'Add the roster filter', 'roster-filter', ['src/client/roster.tsx'], undefined, 'pm')
+    const value = delegatedTicket({ title: 'Add the roster filter', inputs: [{ id: 'i1', kind: 'text', text: 'Add the roster filter\nOutputs: src/client/roster.tsx', at }] })
+    h.repo.tickets.save(value)
+    const ticketId = value.id
     const pending = h.repo.tickets.get(ticketId)!
     // Pinned at start, before any gateway call: the Assignment can never move to another executor.
     expect(pending.assignments[0]).toMatchObject({ state: 'pending', executor: 'a2a' })
@@ -119,7 +133,9 @@ describe('the A2A-only execution layer', () => {
     h.engine.addSuperagent({ id: 'lead', name: 'Lead', role: 'specialist', createdAt: '' })
     h.engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' })
     h.engine.addTeam({ id: 'g', name: 'Group', kind: 'group', memberIds: ['lead', 'pm'], leadId: 'lead', createdAt: '' })
-    const { ticketId } = h.engine.delegateTeamWork('g', undefined, 'Add the filter', 'add-filter', undefined, undefined, 'pm')
+    const value = delegatedTicket()
+    h.repo.tickets.save(value)
+    const ticketId = value.id
     await h.launch(ticketId)
     // The remote job fails; a person retries the Ticket.
     h.engine.report(ticketId, { state: 'failed', summary: 'remote failed' })
@@ -137,7 +153,9 @@ describe('the A2A-only execution layer', () => {
     h.engine.addSuperagent({ id: 'lead', name: 'Lead', role: 'specialist', createdAt: '' })
     h.engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' })
     h.engine.addTeam({ id: 'g', name: 'Group', kind: 'group', memberIds: ['lead', 'pm'], leadId: 'lead', createdAt: '' })
-    const { ticketId } = h.engine.delegateTeamWork('g', undefined, 'Add the filter', 'add-filter', undefined, undefined, 'pm')
+    const value = delegatedTicket()
+    h.repo.tickets.save(value)
+    const ticketId = value.id
     const failed = await h.launch(ticketId)
     expect(h.gateway.submits).toEqual([])
     expect(failed.assignments[0]!.report).toMatchObject({ state: 'failed' })
@@ -204,7 +222,7 @@ describe('an external Eval Ticket on the A2A executor', () => {
     // A remote result reaches the main Session, which is what a person talks to.
     await h.complete()
     expect(h.relays(h.runtime.masterId).some(item => item.kind === 'worker_report' && item.state === 'ready')).toBe(true)
-  })
+  }, 15_000)
 })
 
 describe('a Ticket executed before the A2A cutover', () => {

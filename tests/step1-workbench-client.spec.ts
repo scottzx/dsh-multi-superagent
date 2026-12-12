@@ -59,9 +59,10 @@ describe('WorkbenchClient transport', () => {
       { jobId: 'j2', title: 'Two' },
       { title: 'no id at all' },
     ], total: 7 }))
-    const page = await client(stub).listTasks({ originSessionId: 's1', filter: 'pending', limit: 50, offset: 0 },
+    const page = await client(stub, { token: 'read-token' }).listTasks({ originSessionId: 's1', filter: 'pending', limit: 50, offset: 0 },
       { signal: signal.signal })
     expect(calls[0]!.url).toBe('http://gw.test:36814/workbench/tasks?originSessionId=s1&filter=pending&limit=50&offset=0')
+    expect(headersOf(calls[0]!)).toMatchObject({ accept: 'application/json', authorization: 'Bearer read-token' })
     // The caller's signal is combined with this client's per-call timeout, so either one cancels the call.
     const sent = calls[0]!.init.signal as AbortSignal
     expect(sent).toBeInstanceOf(AbortSignal)
@@ -744,7 +745,7 @@ describe('a2a proxy routes', () => {
         start(controller) { controller.enqueue(encoder.encode('id: 7\ndata: {"ok":true}\n\n')) },
       }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
     })
-    const { event } = serve(client(stub))
+    const { event } = serve(client(stub, { token: 'stream-token' }))
     const streamed = await event('?originSessionId=s1&afterEventId=7&includeSnapshot=1', { 'last-event-id': '42' })
     await streamed.firstWrite
     expect(streamed.status()).toBe(200)
@@ -753,7 +754,7 @@ describe('a2a proxy routes', () => {
     expect(streamed.headers['x-accel-buffering']).toBe('no')
     expect(streamed.text()).toContain('data: {"ok":true}')
     expect(calls[0]!.url).toBe('http://gw.test:36814/workbench/events?originSessionId=s1&afterEventId=7&includeSnapshot=1')
-    expect(headersOf(calls[0]!)).toMatchObject({ accept: 'text/event-stream', 'last-event-id': '42' })
+    expect(headersOf(calls[0]!)).toMatchObject({ accept: 'text/event-stream', 'last-event-id': '42', authorization: 'Bearer stream-token' })
     // The page goes away: the upstream Workbench request must be cancelled, not left running.
     streamed.destroy()
     await within(aborted.promise, 'the upstream event request was not aborted')

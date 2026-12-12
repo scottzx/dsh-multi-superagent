@@ -4,7 +4,7 @@ This document explains what the agents read, what a team can edit, and when chan
 
 ## What a team writes
 
-A team can edit three team sections, add skills, and override every built-in system-prompt part. Most defaults live under `prompts/` and `skills/`. Tool descriptions, notices and cards remain in code and cannot be edited through prompt settings. The specialist's coordinator tools are 1ACP's, registered on its Session by `oneagents-acp` (`session_identity`, `session_bind`, `conversation_send`, `conversation_reply`, `conversation_inbox`, `role_rules_get`, `task_dispatch`, `task_get`, `task_list`, `task_continue`, `task_cancel`, `task_review`, `approval_list`, `approval_answer`, `target_list`, `exemplar_capture`, `telemetry_read`), so their schemas are not this plugin's to edit either; the group chat stays here until a later step migrates it to 1ACP's `room_*`.
+A team can edit three team sections, add skills, and override every built-in system-prompt part. Most defaults live under `prompts/` and `skills/`. Tool descriptions, notices and cards remain in code and cannot be edited through prompt settings. The specialist's coordinator tools are 1ACP's, registered on its Session by `oneagents-acp` (`session_identity`, `session_bind`, `conversation_send`, `conversation_reply`, `conversation_inbox`, `role_rules_get`, `room_create`, `room_members`, `room_post`, `room_history`, `task_dispatch`, `task_get`, `task_list`, `task_continue`, `task_cancel`, `task_review`, `approval_list`, `approval_answer`, `target_list`, `exemplar_capture`, `telemetry_read`, `todo_list`, `todo_update`), so their schemas are not this plugin's to edit either; group conversation and task execution stay in 1ACP's `room_*` and `task_*` tools.
 
 | Section | Holds |
 | --- | --- |

@@ -1,6 +1,6 @@
 /** Compact Muse-inspired conversation inspector: delegated tasks, live status, and read-only memory. */
 import { useEffect, useId, useMemo, useState } from 'react'
-import type { MemberStatusRow, RosterWorkerRow, SuperagentRow } from '../app/views/teams.ts'
+import type { RosterWorkerRow, SuperagentRow } from '../app/views/teams.ts'
 import type { WorkbenchTaskDetail, WorkbenchTaskSummary } from '../app/workbench-client.ts'
 import { usePoll } from './api.ts'
 import { Dot, Icon, Tag } from './controls.tsx'
@@ -48,7 +48,7 @@ export interface SidebarTask {
 /** What the inspector knows about the conversation it sits beside. */
 export type ConversationSidebarMode =
   | { kind: 'group'; teamId: string; teamName: string; ownerId?: string; ownerName?: string;
-      members: SuperagentRow[]; statuses: MemberStatusRow[]; tasks?: SidebarTask[];
+      members: SuperagentRow[]; tasks?: SidebarTask[];
       outcomes?: SidebarTask[]; closed?: boolean; paused?: boolean }
   | { kind: 'specialist'; member: SuperagentRow; presence?: Presence; tasks?: SidebarTask[]; outcomes?: SidebarTask[] }
 
@@ -152,13 +152,6 @@ function stageLamp(stage: string): Lamp {
   if (stage === 'working') return 'ongoing'
   if (stage === 'queued' || stage === 'review' || stage === 'answer' || stage === 'delivery') return 'warning'
   return 'idle'
-}
-
-function memberStatus(t: T, row: MemberStatusRow | undefined): { lamp: Lamp; text: string } {
-  const state = row?.state ?? 'idle'
-  const stateText = state === 'working' ? t('chatStatus.working') : state === 'queued' ? t('chatStatus.queued') : t('chatStatus.idle')
-  const text = row?.queued ? `${stateText} · ${t('chatQueued', { count: row.queued })}` : stateText
-  return { lamp: state === 'working' ? 'ongoing' : state === 'queued' ? 'warning' : 'idle', text }
 }
 
 function presenceStatus(t: T, presence: Presence | undefined): { lamp: Lamp; text: string } {
@@ -443,15 +436,10 @@ function GroupStatus({ mode, onOpenDirect, onOpenManage, onOpenGroupChat }: {
     <section className="dt-rsb-section">
       <h3 className="dt-rsb-section-title">{t('teamMembers')}</h3>
       {bots.length ? <ul className="dt-rsb-members">
-        {bots.map(member => {
-          const status = memberStatus(t, mode.statuses.find(item => item.id === member.id))
-          return <li key={member.id} className="dt-rsb-member" data-state={status.lamp}>
-            <Dot state={status.lamp} label={status.text} />
-            <button type="button" className="dt-rsb-member-name" disabled={!onOpenDirect}
-              title={member.name} onClick={() => onOpenDirect?.(member)}>{member.name}</button>
-            <span className="dt-rsb-member-status">{status.text}</span>
-          </li>
-        })}
+        {bots.map(member => <li key={member.id} className="dt-rsb-member">
+          <button type="button" className="dt-rsb-member-name" disabled={!onOpenDirect}
+            title={member.name} onClick={() => onOpenDirect?.(member)}>{member.name}</button>
+        </li>)}
       </ul> : <p className="dt-rsb-empty">{t('none')}</p>}
     </section>
     <section className="dt-rsb-section">

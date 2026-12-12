@@ -6,7 +6,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isAbsolute } from 'node:path'
 import { Readable } from 'node:stream'
 import { z } from 'zod'
-import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RouteParams } from './api.ts'
+import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RoomApi, type RouteParams } from './api.ts'
 import { WORKBENCH_TASK_FILTERS, WorkbenchHttpError, WorkbenchUnavailableError, workbenchOrigin, type WorkbenchApprovalItem,
   type WorkbenchClient, type WorkbenchPendingRequest, type WorkbenchRequestKind, type WorkbenchTaskDetail, type WorkbenchTaskFilter,
   type WorkbenchTaskSummary } from './workbench-client.ts'
@@ -18,8 +18,8 @@ import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, b
 import { policyVersion } from '../policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
-import { HUMAN_ID, UserError, sessionIdOfSuperagent, superagentActive, type ChiefAssistant, type EngineForPeople,
-  type EngineForTeamPanel, type Superagent, type Ticket } from '../core/index.ts'
+import { ALL_HANDS_ID, UserError, key, openTeam, sessionIdOfSuperagent, superagentActive, type ChiefAssistant, type EngineForPeople,
+  type EngineForTeamPanel, type Superagent, type Team, type Ticket } from '../core/index.ts'
 import { KV } from '../kv.ts'
 import { clashesWithCompanion } from './companion.ts'
 import type { Deployment, Machine } from '../deployment.ts'
@@ -27,6 +27,8 @@ import type { A2AExecutor } from '../executor/a2a.ts'
 import type { Health } from '../sources/host.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { Sessions } from './sessions.ts'
+import type { RoomManager } from './rooms.ts'
+import { roomBotSessionIds, roomMessageView, roomSnapshotView } from './views/rooms.ts'
 import type { Store } from './store.ts'
 import type { TextCache } from './cache.ts'
 import type { LinkTarget, ViewHost } from './views/records.ts'
@@ -41,8 +43,8 @@ import { reviewList } from './views/reviews.ts'
 import { AGENTS_MD_LIMIT } from './profiles.ts'
 import type { Profiles } from './profiles.ts'
 import { AgentsMdConflict } from './profiles.ts'
-import { superagentList, teamDetail, teamList, teamMessages } from './views/teams.ts'
-import { TeamMessageDelivery } from './delivery.ts'
+import { roomTeamMessages, superagentList, teamDetail, teamList, teamRoomRoster } from './views/teams.ts'
+import { TeamMessageDelivery, type TeamDeliveryRequest } from './delivery.ts'
 import { PromoteError, type PromoteRequest, type PromoteResult, type ReleaseSession } from './promote.ts'
 
 export interface HttpHost {
@@ -63,6 +65,10 @@ export interface HttpHost {
    * person's answer to it, so `:3082` never mirrors A2A progress in its own store.
    */
   readonly workbench: WorkbenchClient
+  /** Durable Workbench rooms backing local team conversations. */
+  readonly rooms: RoomManager
+  /** Stable inert Session identity used for the human seat in every non-observer room. */
+  readonly personSeatSessionId: string
   /** Aborted when dsh-superagent stops; the SSE proxy cancels its upstream request with it. */
   readonly lifetime: AbortSignal
   readonly machine: Machine
@@ -103,7 +109,7 @@ export interface HttpHost {
  * Represents a client-facing 400 or 404 error raised during management route parsing or lookup.
  * Route handlers throw it when request bodies are malformed or target records are missing, and registerHttp serializes its status and message in the HTTP response.
  */
-class RouteError extends Error { constructor(readonly status: 400 | 404 | 409 | 500 | 501 | 502, message: string) { super(message) } }
+class RouteError extends Error { constructor(readonly status: 400 | 404 | 409 | 410 | 500 | 501 | 502, message: string) { super(message) } }
 async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<unknown> {
   let size = 0; const chunks: Buffer[] = []
   for await (const chunk of req) {
@@ -149,6 +155,8 @@ function failure(error: unknown): [number, Record<string, unknown>] {
   if (error instanceof SetupError) return [400, { error: error.message, setup: error.problem }]
   if (error instanceof RouteError) return [error.status, { error: error.message }]
   if (error instanceof UserError) return [error.missing ? 404 : 400, { error: error.message, code: error.code, values: error.values }]
+  if (error instanceof WorkbenchHttpError) return [error.status === 404 ? 404 : 502, { error: error.message }]
+  if (error instanceof WorkbenchUnavailableError) return [502, { error: error.message }]
   if (error instanceof SettingsConflict || error instanceof PromptConflict) return [409, { error: error.message }]
   return [500, { error: error instanceof Error ? error.message : String(error) }]
 }
@@ -197,10 +205,11 @@ function promptsView(runtime: HttpHost, revision: number | undefined, offset: nu
 }
 export type PromptsView = ReturnType<typeof promptsView>
 
-interface Input<K extends keyof Api> {
+type RouteTable = Api & RoomApi
+interface Input<K extends keyof RouteTable> {
   params: RouteParams<K>; query: Record<string, string>; body: (maxBytes?: number) => Promise<unknown>
 }
-type Routes = { [K in keyof Api]: (input: Input<K>) => ApiResponse<K> | Promise<ApiResponse<K>> }
+type Routes = { [K in keyof RouteTable]: (input: Input<K>) => RouteTable[K]['response'] | Promise<RouteTable[K]['response']> }
 const offset = z.coerce.number().int().nonnegative().catch(0)
 const limit = (fallback: number, max: number) => z.coerce.number().int().positive().catch(fallback).transform(value => Math.min(max, value))
 const TicketsQuery = z.object({ state: z.enum(TICKET_FILTERS).catch('open'), offset, limit: limit(20, 1000),
@@ -211,6 +220,9 @@ const DecisionsQuery = z.object({ kind: z.string().default(''), window: z.litera
   limit: limit(30, 200) })
 const ReviewsQuery = z.object({ verdict: z.enum(['all', 'accepted', 'changes_requested', 'stopped']).catch('all'),
   window: z.literal('24h').optional().catch(undefined), offset, limit: limit(30, 200) })
+const RoomHistoryQuery = z.object({ after: z.coerce.number().int().nonnegative().optional(), limit: limit(200, 500) })
+const RoomPostBody = z.object({ text: z.string().trim().min(1).max(4000),
+  messageId: z.string().trim().min(1).max(240).optional() }).strict()
 const count = z.coerce.number().int().nonnegative()
 const SuperagentLayerSchema = z.enum(['pm', 'specialist'])
 const SuperagentLevelSchema = z.number().int().positive()
@@ -338,6 +350,101 @@ function mergeApprovals(pages: { items: WorkbenchApprovalItem[]; total: number }
   for (const page of pages) for (const item of page.items) if (!seen.has(item.requestId)) seen.set(item.requestId, item)
   const items = [...seen.values()].sort((left, right) => (right.createdAt ?? '').localeCompare(left.createdAt ?? ''))
   return { items, total: items.length }
+}
+
+/** Reconcile every durable room that already includes this superagent. Teams without a room are skipped. */
+async function syncMemberRooms(runtime: HttpHost, superagentId: string): Promise<void> {
+  const teams = runtime.store.team.teams.list().filter(team => team.roomId && team.memberIds.includes(superagentId))
+  for (const team of teams) await runtime.rooms.sync(team)
+}
+
+/** The local team that owns a durable room. Room routes never invent an unbacked team identity. */
+function teamForRoom(runtime: HttpHost, roomId: string): Team {
+  const team = runtime.store.team.teams.list().find(item => item.roomId === roomId)
+  if (!team) throw new RouteError(404, 'Room not found')
+  return team
+}
+
+/** Mirror Channel 2's group routing without writing a local team message or inbox row. */
+function eventRoomTeam(runtime: HttpHost, input: TeamDeliveryRequest): { team: Team; routed: 'direct' | 'fallback' } {
+  const allowFallback = input.fallback !== false
+  const allHands = (): { team: Team; routed: 'fallback' } => {
+    const team = runtime.store.team.teams.get(ALL_HANDS_ID) ?? runtime.engine.ensureAllHands()
+    if (!team) throw new UserError('unknownTeam')
+    return { team, routed: 'fallback' }
+  }
+  if (input.teamId !== undefined) {
+    const found = runtime.engine.team(input.teamId)
+    if (found && openTeam(found)) return { team: found, routed: 'direct' }
+    if (!allowFallback) throw found ? new UserError('teamClosed') : new UserError('unknownTeam')
+    return allHands()
+  }
+  const requested = [...new Set(input.at ?? [])]
+  if (requested.length) {
+    const groups = runtime.engine.openTeams().filter(team => team.kind === 'group' && team.id !== ALL_HANDS_ID
+      && requested.every(id => team.memberIds.includes(id)))
+    if (groups.length === 1) return { team: groups[0]!, routed: 'direct' }
+  }
+  if (!allowFallback) throw new UserError('unknownTeam')
+  return allHands()
+}
+
+/** A stable, human-readable room line for an external event; its idempotency key stays in `messageId`. */
+function roomEventText(input: TeamDeliveryRequest): string {
+  const details = [
+    ...input.eventType ? [`type=${input.eventType}`] : [],
+    ...input.taskId ? [`task=${input.taskId}`] : [],
+    ...input.triggerId ? [`trigger=${input.triggerId}`] : [],
+  ]
+  return `[${input.source}:${input.eventId}] ${input.summary}${details.length ? ` (${details.join(', ')})` : ''}`
+}
+
+/**
+ * Map group-event `at` roster ids to room Session mentions. Only an active bot who is actually in the team is valid:
+ * unknown ids, humans and disabled members are dropped from both the text and `woke`.
+ */
+function addressedSessions(runtime: HttpHost, team: Team, at: readonly string[] | undefined): { mentions: string[]; woke: string[] } {
+  const mentions: string[] = []
+  const woke: string[] = []
+  for (const id of [...new Set(at ?? [])]) {
+    const member = runtime.store.team.superagents.get(id)
+    if (!member || member.role === 'human' || !superagentActive(member) || !team.memberIds.includes(id)) continue
+    mentions.push(sessionIdOfSuperagent(member))
+    woke.push(id)
+  }
+  return { mentions, woke }
+}
+
+/**
+ * Who posts a group event. A normal team uses the person seat. An observer-only team has no person member, so the first
+ * active bot posts instead and the line is marked as an external event. That must not throw merely because the person
+ * seat is absent.
+ */
+function eventSender(runtime: HttpHost, team: Team): { sessionId: string; external: boolean } {
+  if (!team.observerOnly) return { sessionId: runtime.personSeatSessionId, external: false }
+  for (const id of team.memberIds) {
+    const member = runtime.store.team.superagents.get(id)
+    if (!member || member.role === 'human' || !superagentActive(member)) continue
+    return { sessionId: sessionIdOfSuperagent(member), external: true }
+  }
+  throw new RouteError(502, `Team ${team.id} has no bot that can post an external event`)
+}
+
+/** Append legacy `at` roster ids as room Session mentions without duplicating a token already in the prose. */
+function roomPostText(text: string, mentions: readonly string[]): string {
+  const missing = [...new Set(mentions)].filter(mention => {
+    const escaped = mention.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    return !new RegExp(`@${escaped}(?![A-Za-z0-9_-])`).test(text)
+  })
+  return missing.length ? `${text} ${missing.map(mention => `@${mention}`).join(' ')}` : text
+}
+
+/** Whether the existing direct-session-first delivery path can handle this request without falling back locally. */
+function directEventTarget(runtime: HttpHost, input: TeamDeliveryRequest): boolean {
+  if (input.mode === 'group' || input.teamId !== undefined || input.at?.length !== 1) return false
+  const target = runtime.engine.superagents().find(member => member.id === input.at![0])
+  return !!target && target.role !== 'human' && superagentActive(target)
+    && !!runtime.sessions?.holds && !!runtime.sessions.prompt && !!runtime.sessions.promptedId
 }
 
 function routes(runtime: HttpHost): Routes {
@@ -489,9 +596,41 @@ function routes(runtime: HttpHost): Routes {
         throw error
       }
     },
+    'GET rooms/:roomId': async ({ params }) => {
+      const team = teamForRoom(runtime, params.roomId)
+      const snapshot = await runtime.rooms.snapshot(params.roomId)
+      const roster = teamRoomRoster(store, team)
+      const originSessionIds = roomBotSessionIds(snapshot, runtime.personSeatSessionId, roster)
+      // One Session's approval page failing must not drop the room snapshot. Successful pages are still merged.
+      const settled = await Promise.allSettled(originSessionIds.map(async originSessionId =>
+        runtime.workbench.listApprovals({ originSessionId }, { signal: runtime.lifetime })))
+      const pages = settled.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+      const approvalsUnavailable = settled.some(result => result.status === 'rejected')
+      const processRequests = mergeApprovals(pages).items.map(item => ({ ...item }))
+      const view = roomSnapshotView(snapshot, runtime.personSeatSessionId, roster, processRequests)
+      return approvalsUnavailable ? { ...view, approvalsUnavailable: true } : view
+    },
+    'GET rooms/:roomId/messages': async ({ params, query }) => {
+      const team = teamForRoom(runtime, params.roomId)
+      const { after, limit } = RoomHistoryQuery.parse(query)
+      const page = await runtime.rooms.historyForViewer(team.id, limit)
+      const roster = teamRoomRoster(store, team)
+      const messages = page.messages.filter(message => after === undefined || message.seq > after)
+        .map(message => roomMessageView(message, params.roomId, runtime.personSeatSessionId, roster))
+      return { messages }
+    },
+    'POST rooms/:roomId/posts': async ({ params, body }) => {
+      const team = teamForRoom(runtime, params.roomId)
+      const args = RoomPostBody.parse(await body())
+      const posted = await runtime.rooms.postPerson(team.id, args.text, args.messageId)
+      return roomMessageView(posted, params.roomId, runtime.personSeatSessionId, teamRoomRoster(store, team))
+    },
     'GET teams': () => teamList(store),
-    'GET teams/:id': ({ params }) => {
-      const detail = teamDetail(store, params.id, workbenchOrigin())
+    'GET teams/:id': async ({ params }) => {
+      const team = runtime.engine.team(params.id)
+      if (!team) throw new RouteError(404, 'Team not found')
+      await runtime.rooms.ensure(team)
+      const detail = teamDetail(store, params.id)
       if (!detail) throw new RouteError(404, 'Team not found')
       return detail
     },
@@ -507,14 +646,21 @@ function routes(runtime: HttpHost): Routes {
     },
     'POST teams/:id/message': async ({ params, body }) => {
       const args = z.object({ text: z.string().trim().min(1).max(4000), at: z.array(z.string().trim().min(1).max(200)).max(5).optional(),
-        reply_to: z.string().trim().min(1).max(200).optional() }).parse(await body())
+        reply_to: z.string().trim().min(1).max(200).optional(),
+        messageId: z.string().trim().min(1).max(240).optional() }).parse(await body())
       const team = runtime.engine.team(params.id)
       if (!team) throw new RouteError(404, 'Team not found')
-      // A person speaks as itself in any conversation, group or direct. Only the superagents in `at` are woken, and speaking
-      // resumes a group that paused itself.
-      const message = runtime.engine.sendTeamMessage(params.id, HUMAN_ID, args.text, 'discussion',
-        { ...args.at ? { mentions: args.at } : {}, ...args.reply_to ? { replyTo: args.reply_to } : {} })
-      return { message_id: message.id, woke: message.mentions ?? [] }
+      // Rooms own durable discussion and wake delivery now. Keep the legacy response key, but do not mirror inbox state.
+      const mentions = (args.at ?? []).map(id => {
+        const member = store.team.superagents.get(id)
+        return member && member.role !== 'human' ? sessionIdOfSuperagent(member) : id
+      })
+      const woke = [...new Set((args.at ?? []).filter(id => {
+        const member = store.team.superagents.get(id)
+        return member?.role === 'specialist'
+      }))]
+      const message = await runtime.rooms.postPerson(team.id, roomPostText(args.text, mentions), args.messageId ?? randomUUID())
+      return { message_id: message.messageId, woke }
     },
     'POST events/notify': async ({ body }) => {
       const args = z.object({
@@ -542,7 +688,7 @@ function routes(runtime: HttpHost): Routes {
         ...directSessions ? { sessions: directSessions } : {},
         ensureSuperagentSession: runtime.ensureSuperagentSession,
       })
-      const result = await delivery.deliver({
+      const request: TeamDeliveryRequest = {
         source: args.source,
         eventId: args.event_id,
         ...args.event_type ? { eventType: args.event_type } : {},
@@ -554,30 +700,43 @@ function routes(runtime: HttpHost): Routes {
         ...args.task_id ? { taskId: args.task_id } : {},
         ...args.trigger_id ? { triggerId: args.trigger_id } : {},
         ...args.reply_to ? { replyTo: args.reply_to } : {},
-      })
-      return {
-        deduped: result.deduped,
-        channel: result.channel,
-        routed: result.routed,
-        ...result.sessionId ? { session_id: result.sessionId } : {},
-        ...result.teamId ? { team_id: result.teamId } : {},
-        message_id: result.messageId,
-        woke: result.woke,
       }
+      // Strict direct requests keep the old facade's precise validation errors. A viable direct target uses the unchanged
+      // native-Session path; every group/fallback path writes only to the durable room.
+      if (directEventTarget(runtime, request) || (request.mode === 'direct' && request.teamId === undefined && request.fallback === false)) {
+        const result = await delivery.deliver(request)
+        return {
+          deduped: result.deduped,
+          channel: result.channel,
+          routed: result.routed,
+          ...result.sessionId ? { session_id: result.sessionId } : {},
+          message_id: result.messageId,
+          woke: result.woke,
+        }
+      }
+      const { team, routed } = eventRoomTeam(runtime, request)
+      const { mentions, woke } = addressedSessions(runtime, team, request.at)
+      const sender = eventSender(runtime, team)
+      const line = roomPostText(roomEventText(request), mentions)
+      const posted = await runtime.rooms.postMember(team.id, sender.sessionId,
+        sender.external ? `[external event] ${line}` : line, key('team-event', request.source, request.eventId))
+      return { deduped: posted.replayed, channel: 'group', routed, team_id: team.id,
+        message_id: posted.messageId, woke: posted.replayed ? [] : woke }
     },
-    'GET teams/:id/messages': ({ params, query }) => {
-      const after = query?.after ?? undefined
-      const limit = query?.limit === undefined ? 200 : Number(query.limit)
-      const view = teamMessages(store, params.id, after, Number.isFinite(limit) && limit > 0 ? Math.min(limit, 500) : 200)
-      if (!view) throw new RouteError(404, 'Team not found')
-      return view
+    'GET teams/:id/messages': async ({ params, query }) => {
+      const team = runtime.engine.team(params.id)
+      if (!team) throw new RouteError(404, 'Team not found')
+      const after = query.after || undefined
+      const rawLimit = query.limit === undefined ? 200 : Number(query.limit)
+      const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(Math.floor(rawLimit), 500) : 200
+      const page = await runtime.rooms.historyForViewer(team.id, limit)
+      const roster = teamRoomRoster(store, team)
+      const messages = page.messages.filter(message => !after
+        || (/^\d+$/.test(after) ? message.seq > Number(after) : message.createdAt > after))
+        .map(message => roomMessageView(message, team.roomId ?? params.id, runtime.personSeatSessionId, roster))
+      return roomTeamMessages(messages, roster)
     },
-    'POST teams/:id/pause': async ({ params, body }) => {
-      const { paused } = z.object({ paused: z.boolean() }).parse(await body())
-      if (paused) runtime.engine.pauseTeam(params.id)
-      else runtime.engine.resumeTeam(params.id)
-      return { paused: runtime.engine.team(params.id)?.paused !== undefined }
-    },
+    'POST teams/:id/pause': async () => { throw new RouteError(410, 'Room conversations do not support pause') },
     'POST teams': async ({ body }) => {
       const args = z.object({ name: z.string().trim().min(1).max(160), member_ids: z.array(z.string().trim().min(1).max(200)).min(1).max(16),
         kind: z.enum(['group', 'direct']).optional(), lead_id: z.string().trim().min(1).max(200).optional(),
@@ -587,6 +746,7 @@ function routes(runtime: HttpHost): Routes {
         ...args.lead_id ? { leadId: args.lead_id } : {},
         ...args.include_humans === false ? { observerOnly: true as const } : {},
         createdAt: '' })
+      await runtime.rooms.ensure(team)
       return { team_id: team.id }
     },
     'GET superagents': () => superagentList(store, workbenchOrigin()),
@@ -718,6 +878,9 @@ function routes(runtime: HttpHost): Routes {
       }
       if (superagentActive(superagent)) await runtime.ensureSuperagentSession?.(superagent)
       if (superagent.companionRoleId) await runtime.ensureCompanionSession?.(superagent)
+      // `ensureSuperagentSession` syncs rooms once the Session is ready. Say so again here when the caller changed
+      // `sessionId`, including a retry of the same body, so a stubbed or early ensure cannot leave the rooms behind.
+      if (args.sessionId !== undefined && superagent.role !== 'human') await syncMemberRooms(runtime, superagent.id)
       if (args.feishuCli !== undefined && (args.feishuCli || undefined) !== before) runtime.restart()
       return { id: superagent.id }
     },
@@ -752,7 +915,7 @@ function match(table: Routes, method: string, segments: string[]) {
     if (verb !== method || !fits) continue
     const params: Record<string, string> = {}
     pattern.forEach((part, index) => { if (part.startsWith(':')) params[part.slice(1)] = decoded(segments[index]!) })
-    return { run: run as (input: Input<keyof Api>) => unknown, params }
+    return { run: run as (input: Input<keyof RouteTable>) => unknown, params }
   }
   return undefined
 }
@@ -781,38 +944,9 @@ class LifetimeAborters {
     return () => { this.active.delete(run) }
   }
 }
-/**
- * Proxy `GET /orchestrator/api/a2a/events` to the Workbench event stream.
- *
- * A browser `EventSource` is a GET that cannot set a custom header, so this route is fenced on the loopback/tailnet
- * `Host` and `Origin` alone (`samePageOrigin`) instead of requiring `x-orchestrator-request`. The upstream body is streamed
- * with the headers a proxy must not let anything buffer, and the upstream request is aborted both when the page closes the
- * connection and when the plugin shuts down (`runtime.lifetime`).
- *
- * One Session is relayed upstream as `originSessionId`, byte for byte. A group chat names several Sessions
- * (`originSessionIds`), and then the browser keeps **one** connection while the proxy holds **one** unfiltered upstream
- * stream and forwards only the frames that name one of them: one connection per direction instead of one per member, which
- * is what keeps a browser's six HTTP/1.1 connections from starving the panel.
- */
-async function a2aEvents(runtime: HttpHost, req: IncomingMessage, res: ServerResponse, url: URL, port: number,
-  aborters: LifetimeAborters): Promise<void> {
-  if (req.method !== 'GET') { json(res, 405, { error: 'The A2A event stream is a GET' }); return }
-  if (!samePageOrigin(req, port)) { json(res, 403, { error: 'Same-origin event request required' }); return }
-  for (const key of url.searchParams.keys()) {
-    if (!EVENT_QUERY_KEYS.has(key)) { json(res, 400, { error: `Unknown event query parameter: ${key}` }); return }
-  }
-  const afterEventId = url.searchParams.get('afterEventId')
-  const includeSnapshot = url.searchParams.get('includeSnapshot')
-  if (afterEventId !== null && !/^\d+$/.test(afterEventId)) { json(res, 400, { error: 'afterEventId must be a non-negative integer' }); return }
-  if (includeSnapshot !== null && includeSnapshot !== '0' && includeSnapshot !== '1') {
-    json(res, 400, { error: 'includeSnapshot must be 0 or 1' }); return
-  }
-  // The same parser the task and approval routes use, so `originSessionId` and `originSessionIds` mean the same thing here.
-  const ids = originSessionIds({ originSessionId: url.searchParams.get('originSessionId') ?? '',
-    originSessionIds: url.searchParams.get('originSessionIds') ?? '' })
-  const filter = ids.length > 1 ? new Set(ids) : undefined
-  // One cleanup for both ends: the page closing and the plugin shutting down cancel the same upstream request. It runs once,
-  // and it removes this stream's shutdown callback, so a finished stream leaves nothing behind on the plugin lifetime.
+/** Shared SSE proxy lifecycle: page close and plugin shutdown abort the same upstream request exactly once. */
+async function proxyEventStream(runtime: HttpHost, req: IncomingMessage, res: ServerResponse, aborters: LifetimeAborters,
+  open: (signal: AbortSignal) => Promise<Response>, label: string, filter?: ReadonlySet<string>): Promise<void> {
   const upstreamAbort = new AbortController()
   let finished = false
   let unregister: () => void = () => {}
@@ -832,19 +966,14 @@ async function a2aEvents(runtime: HttpHost, req: IncomingMessage, res: ServerRes
   if (finished) return
   res.on('close', onClose)
   try {
-    const upstream = await runtime.workbench.openEventStream({
-      ...!filter && ids[0] ? { originSessionId: ids[0] } : {},
-      ...url.searchParams.get('jobId') ? { jobId: url.searchParams.get('jobId')! } : {},
-      ...afterEventId !== null ? { afterEventId: Number(afterEventId) } : {},
-      ...includeSnapshot !== null ? { includeSnapshot: includeSnapshot === '1' } : {},
-      ...typeof req.headers['last-event-id'] === 'string' ? { lastEventId: req.headers['last-event-id'] } : {},
-    }, { signal: upstreamAbort.signal })
+    const upstream = await open(upstreamAbort.signal)
+    if (finished) { await upstream.body?.cancel().catch(() => {}); return }
     if (!upstream.ok || !upstream.body) {
       // The refused body is never read: cancel it so the connection is not left open behind the answer.
       await upstream.body?.cancel().catch(() => {})
       cleanup()
       if (res.destroyed || res.writableEnded) return
-      json(res, upstream.status === 404 ? 404 : 502, { error: `The A2A Workbench event stream failed (${upstream.status})` })
+      json(res, upstream.status === 404 ? 404 : 502, { error: `The ${label} Workbench event stream failed (${upstream.status})` })
       return
     }
     res.writeHead(200, {
@@ -858,7 +987,7 @@ async function a2aEvents(runtime: HttpHost, req: IncomingMessage, res: ServerRes
     const body = Readable.fromWeb(upstream.body as Parameters<typeof Readable.fromWeb>[0])
     body.on('error', () => { cleanup(); if (!res.destroyed && !res.writableEnded) res.end() })
     res.on('close', () => body.destroy())
-    if (!filter) { body.pipe(res); return }
+    if (!filter) { body.on('end', cleanup); body.pipe(res); return }
     // Several Sessions: relay each frame whose payload names one of them, and every frame that names none at all (a
     // snapshot, a resync, a heartbeat comment), so the page can never be left stale by a filtered control frame.
     const parser = new SseParser()
@@ -869,7 +998,7 @@ async function a2aEvents(runtime: HttpHost, req: IncomingMessage, res: ServerRes
       }
     }
     body.on('data', (chunk: Buffer) => { write(parser.push(chunk)) })
-    body.on('end', () => { write(parser.flush()); if (!res.destroyed && !res.writableEnded) res.end() })
+    body.on('end', () => { write(parser.flush()); if (!res.destroyed && !res.writableEnded) res.end(); cleanup() })
   } catch (error) {
     cleanup()
     // A page that went away mid-handshake, or an upstream abort this proxy itself caused, is not a failure to report.
@@ -878,6 +1007,60 @@ async function a2aEvents(runtime: HttpHost, req: IncomingMessage, res: ServerRes
     if (res.headersSent) { res.end(); return }
     json(res, 502, { error: workbenchProblem(error) ?? (error instanceof Error ? error.message : String(error)) })
   }
+}
+
+/**
+ * Proxy `GET /orchestrator/api/a2a/events` to the Workbench event stream.
+ *
+ * A browser `EventSource` is a GET that cannot set a custom header, so this route is fenced on the loopback/tailnet
+ * `Host` and `Origin` alone (`samePageOrigin`) instead of requiring `x-orchestrator-request`. One Session is relayed as
+ * `originSessionId`; a group keeps one upstream stream and forwards only frames belonging to its members.
+ */
+async function a2aEvents(runtime: HttpHost, req: IncomingMessage, res: ServerResponse, url: URL, port: number,
+  aborters: LifetimeAborters): Promise<void> {
+  if (req.method !== 'GET') { json(res, 405, { error: 'The A2A event stream is a GET' }); return }
+  if (!samePageOrigin(req, port)) { json(res, 403, { error: 'Same-origin event request required' }); return }
+  for (const key of url.searchParams.keys()) {
+    if (!EVENT_QUERY_KEYS.has(key)) { json(res, 400, { error: `Unknown event query parameter: ${key}` }); return }
+  }
+  const afterEventId = url.searchParams.get('afterEventId')
+  const includeSnapshot = url.searchParams.get('includeSnapshot')
+  if (afterEventId !== null && !/^\d+$/.test(afterEventId)) { json(res, 400, { error: 'afterEventId must be a non-negative integer' }); return }
+  if (includeSnapshot !== null && includeSnapshot !== '0' && includeSnapshot !== '1') {
+    json(res, 400, { error: 'includeSnapshot must be 0 or 1' }); return
+  }
+  const ids = originSessionIds({ originSessionId: url.searchParams.get('originSessionId') ?? '',
+    originSessionIds: url.searchParams.get('originSessionIds') ?? '' })
+  const filter = ids.length > 1 ? new Set(ids) : undefined
+  await proxyEventStream(runtime, req, res, aborters, signal => runtime.workbench.openEventStream({
+    ...!filter && ids[0] ? { originSessionId: ids[0] } : {},
+    ...url.searchParams.get('jobId') ? { jobId: url.searchParams.get('jobId')! } : {},
+    ...afterEventId !== null ? { afterEventId: Number(afterEventId) } : {},
+    ...includeSnapshot !== null ? { includeSnapshot: includeSnapshot === '1' } : {},
+    ...typeof req.headers['last-event-id'] === 'string' ? { lastEventId: req.headers['last-event-id'] } : {},
+  }, { signal }), 'A2A', filter)
+}
+
+/** Proxy one room's Workbench SSE stream. Only the room-local event cursor is accepted; relay secrets never reach the page. */
+async function roomEvents(runtime: HttpHost, req: IncomingMessage, res: ServerResponse, roomId: string, url: URL, port: number,
+  aborters: LifetimeAborters): Promise<void> {
+  if (req.method !== 'GET') { json(res, 405, { error: 'The room event stream is a GET' }); return }
+  if (!samePageOrigin(req, port)) { json(res, 403, { error: 'Same-origin event request required' }); return }
+  for (const key of url.searchParams.keys()) {
+    if (key !== 'afterEventId') { json(res, 400, { error: `Unknown room event query parameter: ${key}` }); return }
+  }
+  const afterEventId = url.searchParams.get('afterEventId')
+  if (afterEventId !== null && !/^\d+$/.test(afterEventId)) {
+    json(res, 400, { error: 'afterEventId must be a non-negative integer' }); return
+  }
+  // Never proxy a room this deployment does not own. An unknown id is the same 404 as the JSON room routes.
+  try { teamForRoom(runtime, roomId) }
+  catch (error) { json(res, ...failure(error)); return }
+  await proxyEventStream(runtime, req, res, aborters, signal => runtime.workbench.openRoomEventStream({
+    roomId,
+    ...afterEventId !== null ? { afterEventId: Number(afterEventId) } : {},
+    ...typeof req.headers['last-event-id'] === 'string' ? { lastEventId: req.headers['last-event-id'] } : {},
+  }, { signal }), 'room')
 }
 export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
@@ -899,6 +1082,15 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
       if (url.pathname === '/orchestrator/api/a2a/events') {
         await runtime.ready.catch(() => {})
         await a2aEvents(runtime, req, res, url, ctx.webServer.port, aborters)
+        return
+      }
+      const roomEvent = /^\/orchestrator\/api\/rooms\/([^/]+)\/events$/.exec(url.pathname)
+      if (roomEvent) {
+        await runtime.ready.catch(() => {})
+        let roomId: string
+        try { roomId = decoded(roomEvent[1]!) }
+        catch (error) { json(res, ...failure(error)); return }
+        await roomEvents(runtime, req, res, roomId, url, ctx.webServer.port, aborters)
         return
       }
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }

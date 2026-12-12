@@ -113,7 +113,7 @@ flowchart TB
     - `includeArchived?: boolean`（默认 `false` 读热表；跨周长程 `DependencyTicket` 审计完整历史时可开启冷热联查）；
     - 返回 `{ events: LedgerEvent[], nextSeq, hasMore, snapshot? }`。
   - **确定性有界快照（`≤ 32–64KB`，0 LLM Token）**：覆盖 `src/executor/a2a.ts` 现有 `ExecutionSnapshot` 全部字段，补充 `lastSeq` 与 `staleSignals?: { code, count, silenced }[]`。
-- **L2 对接**：`dsh-superagent` 在 `Assignment` 镜像记录 `lastEventSeq`，对接已就绪的 `includeOwner: true` 推送通知，把 `5s` 兜底轮询降频至 `30s–60s`；同步为 `TeamMessage` 补齐 `since: lastSeq` 增量拉取与等待零 Token 休眠。
+- **L2 对接**：`dsh-superagent` 在 `Assignment` 镜像记录 `lastEventSeq`，对接已就绪的 `includeOwner: true` 推送通知，把 `5s` 兜底轮询降频至 `30s–60s`；同步为 room history 补齐 `since: lastSeq` 增量拉取与等待零 Token 休眠。
 
 ### 2.3 零 Token 确定性停滞信号 + 双模式配额暂停/换模型
 - **防僵死（借鉴 `@monitor` 纪律，不养 LLM 巡检员）**：
@@ -144,7 +144,7 @@ flowchart TB
 
 | 优先级 | 项目 | `1ACP`（L1）交付 | `dsh-superagent`（L2）交付 |
 | --- | --- | --- | --- |
-| **P0-1** | 增量游标 + 推送唤醒 + 有界快照 | `ledger_events_list(originSessionId, sinceSeq, includeArchived?)` + `≤32–64KB` 快照 + `case_timeline` 只读投影 + `includeOwner: true` 联调 | `Assignment.lastEventSeq` 游标接入推送 + `5s` 盲轮询降频至 `30–60s` + `TeamMessage` 补增量游标 + `case_open` 幂等前置封装 |
+| **P0-1** | 增量游标 + 推送唤醒 + 有界快照 | `ledger_events_list(originSessionId, sinceSeq, includeArchived?)` + `≤32–64KB` 快照 + `case_timeline` 只读投影 + `includeOwner: true` 联调 | `Assignment.lastEventSeq` 游标接入推送 + `5s` 盲轮询降频至 `30–60s` + room history 补增量游标 + `case_open` 幂等前置封装 |
 | **P0-2** | 结构化 `writeScope` 硬围栏 + 拓扑纪律 | `execution_submit`/`StepDefinition` 接 `writeScope` + `dsh-path-fence` `tool-fence.ts` 写工具子路径拦截 + 同 `cwd` 冲突 `409`（含 `['*']`）+ `script` diff 核验 | `A2ADelegationSpec`/`ResolvedDelegation` 透传 `writeScope` + `409` 冲突自动转串行或换 `share` + Lead 派单提示词固化“小改动/耦合不并行、可切分再分道” |
 | **P1-3** | 零 Token 停滞看门狗 | 纯状态机停滞事件（3 次告警后自动休眠，0 Token） | 消费停滞信号结合 `TeamTask.after`/`DependencyTicket` 做语义破局唤醒或静默护人 |
 | **P1-4** | 配额暂停 + 双模式换模型 | `waiting_for_user` + `pauseReason: 'quota_exhausted'` + `execution_switch_model`（原生热切 / 黑盒 CLI 摘要重绑） | 预算切换策略 + 异模型族硬约束守护 |

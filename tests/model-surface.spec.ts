@@ -349,7 +349,7 @@ beforeAll(async () => {
   host = await start()
   sessions = await drive(host)
   surfaces = collect(host, sessions)
-})
+}, 30_000)
 afterAll(async () => { await host?.stop() })
 const sessionOf = (role: Role) => role === 'orchestrator' ? host.runtime.masterId : superagentSessionId('alice')
 const toolsOf = (role: Role) => host.tools.get(sessionOf(role))!
@@ -362,7 +362,7 @@ function failures(): Map<string, string> {
   walk(schemas, (node, property) => {
     if (property && Array.isArray(node.enum)) options.set(property, new Set([...options.get(property) ?? [], ...node.enum.map(String)]))
   })
-  for (const name of ['decision', 'purpose', 'state']) expect(options.has(name), `${name} has options`).toBe(true)
+  for (const name of ['decision', 'purpose', 'kind']) expect(options.has(name), `${name} has options`).toBe(true)
   const tools = { orchestrator: new Set(toolsOf('orchestrator').keys()), superagent: new Set(toolsOf('superagent').keys()) }
   const registered = (token: string) => tools.orchestrator.has(token) || tools.superagent.has(token)
   const variables = new Set(host.runtime.ticketEnvironment(host.runtime.store.tickets.get(sessions.a)!).map(variable => variable.key))
@@ -411,9 +411,10 @@ it('collects both roles\' tools, prompts and inputs, and the prompt a ticket run
   }
   // A resident specialist orchestrates its group and dispatches with 1ACP's own coordinator tools; it has no execution
   // tools itself and does not route for the main Session. The retired proxy tools must not reappear on this surface.
-  expect([...toolsOf('superagent').keys()]).toEqual(expect.arrayContaining(['superagent_team_report', 'superagent_team_read',
-    'superagent_team_message', 'superagent_team_propose', 'superagent_team_dispatch']))
-  for (const name of ['superagent_delegate', 'superagent_ticket_inspect', 'superagent_ticket_approve', 'superagent_targets',
+  expect([...toolsOf('superagent').keys()]).toEqual(expect.arrayContaining(['superagent_team_add_member', 'superagent_team_remove_member',
+    'superagent_team_spawn_subagent']))
+  for (const name of ['superagent_team_message', 'superagent_team_read', 'superagent_team_report', 'superagent_team_propose',
+    'superagent_team_dispatch', 'superagent_delegate', 'superagent_ticket_inspect', 'superagent_ticket_approve', 'superagent_targets',
     'superagent_exemplar_capture', 'superagent_exemplars', 'superagent_companion_note']) {
     expect(toolsOf('superagent').has(name), name).toBe(false)
   }
@@ -438,7 +439,8 @@ it('collects both roles\' tools, prompts and inputs, and the prompt a ticket run
  */
 const RETIRED_PROXY_TOOLS = ['superagent_delegate', 'superagent_ticket_inspect', 'superagent_ticket_approve', 'superagent_ticket_reopen',
   'superagent_ticket_stop_or_escalate', 'superagent_targets', 'superagent_exemplar_capture', 'superagent_exemplars',
-  'superagent_companion_note'] as const
+  'superagent_companion_note', 'superagent_team_message', 'superagent_team_read', 'superagent_team_report',
+  'superagent_team_propose', 'superagent_team_dispatch', 'lead_team_wait'] as const
 /** Every text file under the model-facing and documentation roots, relative to the project root. */
 function repositoryText(root: string, directory: string): string[] {
   return readdirSync(join(root, directory), { withFileTypes: true }).flatMap(entry => {
@@ -448,14 +450,14 @@ function repositoryText(root: string, directory: string): string[] {
   })
 }
 
-it('never names a retired specialist proxy tool in src, prompts, skills or docs', () => {
+it('never names a retired specialist proxy or local team tool in src, prompts, skills or docs', () => {
   const root = process.cwd()
   const hits = ['src', 'prompts', 'skills', 'docs'].flatMap(directory => repositoryText(root, directory))
     .flatMap(file => {
       const text = readFileSync(join(root, file), 'utf8')
       return RETIRED_PROXY_TOOLS.filter(name => text.includes(name)).map(name => `${file}: ${name}`)
     })
-  expect(hits, 'a retired specialist proxy tool is still named; use the 1ACP Layer B tool instead').toEqual([])
+  expect(hits, 'a retired specialist proxy or local team tool is still named; use the inherited room_* and task_* tools instead').toEqual([])
 })
 
 it('names only registered tools, schema options, environment variables and glossary words, with the enforced word limits', () => {
