@@ -18,6 +18,7 @@ import { MissingToolRecovery, type RecoveryRole } from './missing-tool-recovery.
 import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
 import { companionSection, type PromptVersion, type Prompts } from './prompts.ts'
+import { losslessJson } from '../infra/json.ts'
 import type { Store } from './store.ts'
 import { KV } from '../kv.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
@@ -72,6 +73,8 @@ interface SessionBinding {
   superagentId?: string
   /** The current inherited-tool mask, replaced when late coordinator tools arrive. */
   restriction?: () => void
+  /** The inherited-tool names the applied mask allows, so an unchanged list is not restricted again. */
+  allowedInherited?: readonly string[]
 }
 
 /**
@@ -128,6 +131,8 @@ const BOB_WORKSPACE_TOOL_SET = new Set<string>(BOB_WORKSPACE_TOOLS)
 /** File-mutating workspace tools that Bob may invoke only inside organization directories. */
 const BOB_WRITE_TOOLS = new Set<string>(['write', 'edit'])
 const BOB_ORGANIZATION_PATH_ONLY = 'Bob may only write or edit organization files inside the deployment state directory or a .1agents/roles/ directory, never ordinary project source files.'
+/** How many times one refresh may follow itself, so a tool set that keeps changing cannot spin forever. */
+const MAX_REFRESH_ROUNDS = 5
 
 function toolTargetPath(args: unknown): string | undefined {
   if (!args || typeof args !== 'object') return undefined
@@ -193,7 +198,7 @@ const COMPANION_TOOL_SET = new Set<string>(COMPANION_TOOLS)
 const COMPANION_READ_ONLY = 'This companion Session is read-only. It cannot run commands or write files.'
 const PERSON_INERT = 'This person seat is inert. It cannot run tools or start a model turn.'
 const SUPERAGENT_DISABLED = 'This superagent is disabled; new work waits until it is enabled'
-const SUPERAGENT_DELEGATE_ONLY = 'A resident PM does not run commands, edit files, or research locally. Use room_post, room_history and room_members for conversation, dispatch implementation and research with task_dispatch to a temporary worker, review its report with task_review, and answer approvals with approval_list or approval_answer; that keeps this context clean.'
+const SUPERAGENT_DELEGATE_ONLY = 'A resident PM does not run commands, edit files, or research locally. Use conversation_send, room_post, room_history and room_members for conversation, dispatch implementation and research with task_dispatch to a temporary worker, review its report with task_review, and answer approvals with approval_list or approval_answer; that keeps this context clean.'
 const NON_PM_TOOLS_ONLY = 'This non-PM Session has no local execution tools. Use room_post, room_history and room_members for conversation and the inherited task_* tools for delegated work; never call local file, shell, or research tools.'
 
 /**
@@ -235,6 +240,14 @@ export class Sessions {
   private readonly missingTools = new MissingToolRecovery(requestId => String(this.promptedId(requestId)))
   private readonly ctx: Context
   private acpInjection?: ReturnType<Context['inject']>
+  /** The listener that refreshes every allow-list when DSH's tool set changes; released with the plugin. */
+  private toolsChange?: () => void
+  /** True while a refresh runs, so the `tools/change` its own `restrict()` emits does not start another one. */
+  private refreshingRestrictions = false
+  /** A change was announced while a refresh or a decoration was running; the masks are recomputed once it is done. */
+  private pendingRefresh = false
+  /** The Sessions being decorated now: their tool registration must not start a refresh of its own. */
+  private decorating = 0
   /** Registers ordered `relay` and `notice` effect handlers that deliver to Alice, the business root. */
   constructor(private readonly host: SessionsHost) {
     this.ctx = host.context
@@ -276,12 +289,15 @@ export class Sessions {
         presets.select(agent, ours).catch(() => {})
       })
     })
-    // `oneagents-acp` may load after a Session was decorated. Its arrival makes the frozen Layer A/B names resolvable;
-    // replace the old mask only after lifting it, because `tools.get()` deliberately hides restricted-away globals.
+    // `oneagents-acp` may load after a Session was decorated. Its arrival makes the frozen Layer A/B names resolvable,
+    // so the masks are recomputed; the mask is replaced only after the old one is lifted, because two masks intersect.
     this.acpInjection = ctx.inject(['oneagentsAcpMcp'], () => {
       this.refreshRestrictions()
       return () => {}
     })
+    // The 1ACP coordinator tools register after several awaits, long after this plugin decorated the Sessions: the
+    // `tools/change` signal is what says the set a Session may call changed, so every allow-list is recomputed then.
+    this.toolsChange = ctx.on('tools/change', () => this.refreshRestrictions())
     ctx.on('agent/status', ({ agent, status }) => {
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
     })
@@ -480,7 +496,10 @@ export class Sessions {
   mayRead(sessionId: string, revision: number): boolean {
     return revision === this.promptVersion(sessionId).revision || (this.host.store.get(KV.sessions.prompts(sessionId)) ?? []).includes(revision)
   }
-  /** Returns a tool registrar for `agent` that renders tool output as JSON text and attaches `output.image` as an image when present. */
+  /**
+   * Returns a tool registrar for `agent` that renders tool output as JSON text and attaches `output.image` as an image when present.
+   * The value is cleaned first: DSH accepts only lossless JSON, so a key that holds `undefined` would fail its output check.
+   */
   private registerTool(agent: Agent, binding: SessionBinding): RegisterTool {
     return (name, description, schema, execute) => {
       binding.disposers.push(agent.ctx.tools.register({ name, description, parameters: z.toJSONSchema(schema),
@@ -489,7 +508,7 @@ export class Sessions {
           const image = value && typeof value === 'object' && 'image' in value ? (value as { image: never }).image : undefined
           return image ? [text, { type: 'image' as const, attachment: image }] : [text]
         } },
-        execute: (args, execution) => execute(schema.parse(args), execution.signal) }))
+        execute: async (args, execution) => losslessJson(await execute(schema.parse(args), execution.signal)) }))
     }
   }
   /** Returns `sessionId`'s active model-budget retry state (`{ model_retry }`) for status listings, or `{}` when not waiting on one. */
@@ -506,8 +525,21 @@ export class Sessions {
   /**
    * Decorate the Sessions this plugin owns: the main Session, each specialist, and each companion. A Session of the profile
    * that is none of those (a person's own Session, or a subagent of one) is left exactly as it is.
+   *
+   * The registration a decoration does announces a tool change: the refresh that follows is held back until the Session is
+   * whole, so a half-decorated Session is never measured.
    */
   private async decorate(agent: Agent): Promise<void> {
+    this.decorating++
+    try {
+      this.decorateSession(agent)
+    } finally {
+      this.decorating--
+    }
+    this.refreshPending()
+  }
+  /** The decoration itself: the prompt section, the tools, the mask and the guard of one Session. */
+  private decorateSession(agent: Agent): void {
     if (this.bindings.has(agent)) return
     if (this.personSeats.has(agent.id)) { this.decoratePerson(agent); return }
     const companionPm = pmOfCompanionSession(agent.id)
@@ -584,17 +616,55 @@ export class Sessions {
   /**
    * The tools among `names` this Session actually inherits, in their given order. `restrict()` refuses an unknown tool name,
    * so a profile without the plugin that registers one keeps an allow-list of only the names that exist.
+   *
+   * The global view and the parent scope's view are the unrestricted ones: the Session's own mask sits on the Session's
+   * own layer, which neither of them holds, so the names a late 1ACP registration adds are found here either way.
    */
   private inheritedTools(agent: Agent, names: readonly string[]): string[] {
     const parent = scopeParentOf(agent)
     return names.filter(name => agent.ctx.tools.get(name) !== undefined || agent.ctx.tools.get(name, parent) !== undefined)
   }
+  /** Whether two allow-lists name the same tools in the same order. */
+  private sameAllowList(left: readonly string[], right: readonly string[]): boolean {
+    return left.length === right.length && left.every((name, index) => name === right[index])
+  }
   /** Replace one Session's inherited-tool mask, lifting the old mask first so newly registered globals are discoverable. */
   private restrictInherited(agent: Agent, binding: SessionBinding, names: readonly string[]): void {
+    const inherited = this.inheritedTools(agent, names)
+    // The mask already allows exactly these tools: restricting again would emit `tools/change` and refresh in a loop.
+    if (binding.restriction && binding.allowedInherited && this.sameAllowList(binding.allowedInherited, inherited)) return
     const previous = binding.restriction
     binding.restriction = undefined
     previous?.()
-    binding.restriction = agent.ctx.tools.restrict({ allow: this.inheritedTools(agent, names) })
+    const applied = binding.allowedInherited
+    try {
+      this.applyMask(agent, binding, inherited)
+    } catch (error) {
+      // The new list was refused: put the mask the Session had back, so it never loses the surface it may call.
+      if (applied) {
+        try { this.applyMask(agent, binding, applied) } catch { this.failClosed(agent, binding) }
+      } else this.failClosed(agent, binding)
+      throw error
+    }
+  }
+  /** Apply one allow-list as the Session's mask and record the names it allows. */
+  private applyMask(agent: Agent, binding: SessionBinding, allow: readonly string[]): void {
+    binding.restriction = agent.ctx.tools.restrict({ allow: [...allow] })
+    binding.allowedInherited = allow
+  }
+  /**
+   * Leave the Session with the most restrictive mask the registry still accepts: nothing at all. The recorded list is
+   * cleared first, so the next change rebuilds the mask instead of trusting a list that was never applied.
+   */
+  private failClosed(agent: Agent, binding: SessionBinding): void {
+    binding.allowedInherited = undefined
+    try {
+      binding.restriction = agent.ctx.tools.restrict({ allow: [] })
+      binding.allowedInherited = []
+    } catch {
+      binding.restriction = undefined
+      binding.allowedInherited = undefined
+    }
   }
   /** The inherited surface selected by the member's current layer, with unknown names filtered out. */
   private inheritedSuperagentTools(agent: Agent, superagent: Superagent | undefined): string[] {
@@ -607,8 +677,27 @@ export class Sessions {
     binding.disposers.push(agent.ctx.tools.guard(execution =>
       superagentToolRefusal(this.host.store, superagentId, execution.name)))
   }
-  /** Recompute existing masks after late 1ACP registration; companions keep their independent read-only surface. */
+  /**
+   * Recompute existing masks after late 1ACP registration; companions keep their independent read-only surface.
+   * A change announced while this runs, or while a Session is being decorated, is taken up by the next round, so a tool
+   * that registered during the refresh is not swallowed. The rounds are bounded, so a tool set that keeps changing
+   * cannot spin forever.
+   */
   private refreshRestrictions(): void {
+    if (this.refreshingRestrictions || this.decorating > 0) { this.pendingRefresh = true; return }
+    this.refreshingRestrictions = true
+    try {
+      for (let round = 0; round < MAX_REFRESH_ROUNDS; round++) {
+        this.pendingRefresh = false
+        this.refreshMasks()
+        if (!this.pendingRefresh) break
+      }
+    } finally {
+      this.refreshingRestrictions = false
+    }
+  }
+  /** Recompute every Session's mask once; a failure is logged and leaves that Session's mask as it was. */
+  private refreshMasks(): void {
     for (const [agent, binding] of this.bindings) {
       if (binding.role === 'companion') continue
       try {
@@ -621,6 +710,11 @@ export class Sessions {
         this.ctx.logger.warn('dsh-superagent could not refresh the tool allow-list for %s: %s', agent.id, String(error))
       }
     }
+  }
+  /** Recompute the masks when a change was announced while the Sessions were being decorated. */
+  private refreshPending(): void {
+    if (!this.pendingRefresh || this.decorating > 0) return
+    this.refreshRestrictions()
   }
   /** A person seat has no prompt, tools, model retry tracking, skills, or Workbench binding: it only names a room member. */
   private decoratePerson(agent: Agent): void {
@@ -707,9 +801,12 @@ export class Sessions {
   }
   /** Releases prompt sections, skills, and tools registered by `Sessions` across all decorated agents. */
   dispose(): void {
-    for (const agent of [...this.bindings.keys()]) this.release(agent)
+    // The listeners go first: releasing a Session's mask announces a change, and nothing must answer it any more.
+    this.toolsChange?.()
+    this.toolsChange = undefined
     this.acpInjection?.dispose()
     this.acpInjection = undefined
+    for (const agent of [...this.bindings.keys()]) this.release(agent)
     this.missingTools.dispose()
   }
 }

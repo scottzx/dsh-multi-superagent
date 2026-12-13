@@ -386,7 +386,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, `promptParts`, the order of a role's prompt sections, and `companionSection`, the current `{who}` companion template |
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
-| `src/app/sessions.ts` | Sessions: role prompts, persona attributes and tool guards for Alice's business-root Session, Bob's organization Session, specialists and companions |
+| `src/app/sessions.ts` | Sessions: role prompts, persona attributes and tool guards for Alice's business-root Session, Bob's organization Session, specialists and companions; the inherited-tool mask is refreshed whenever DSH's tool set changes |
 | `src/app/missing-tool-recovery.ts` | `MissingToolRecovery`: bounded corrections (at most two consecutive) when a gateway replaces a missing tool call with its plain-text stop |
 | `src/app/companion.ts` | Companion session ids, the built-in `{who}` companion prompt template, and the standing norms Session for a specialist that set `companionRoleId`; it is not a superagent and it is not in all-hands |
 | `src/app/delivery.ts` | `AgentDelivery`: once-per-request Session delivery across restarts; `TeamMessageDelivery`: direct 1:1 external-event delivery only |
@@ -398,7 +398,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/source-context.ts` | `sourceContextOf`: each Source kind's `SourceContext` |
 | `src/app/links.ts` | `sourceLink`, the page of a Trigger's message, and `candidateCard` |
 | `src/app/cards.ts` | Compact cards of Triggers, Tickets, Threads and Decisions for models, the closed set of ticket card states `TICKET_STATES`, and `textPage` |
-| `src/app/resources.ts` | `RESOURCES` and `readResource`: what `orchestrator_read` reads, for each role |
+| `src/app/resources.ts` | `RESOURCES` and `readResource`: what `orchestrator_read` reads, for each role, and the `superagents` and `teams` lists that name every PM's real Session and every group's room |
 | `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
 | `src/app/tools/main.ts` | Alice's business routing/Ticket/Eval tools and Bob's settings, prompt, policy, organization, promotion and consolidation tools |
 | `src/app/tools/superagent.ts` | Roster and room-backed organization tools: hire/list/update, create, set owner, dissolve, read metadata, membership, and subagent spawn. Conversation and task execution are inherited from 1ACP |
@@ -429,6 +429,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/infra/environment.ts` | The agent's process environment: command shims, the git configuration and credential helper, `runAsWorker`, and the checks of the environment and of a Ticket's directory |
 | `src/infra/paths.ts` | The package's root, where packaged files are |
 | `src/infra/text.ts` | Word counts and the chat message limit, `fill` and `sameName` |
+| `src/infra/json.ts` | `losslessJson`: the cleaning that keeps a tool's output lossless JSON, as DSH's output check requires |
 | `src/infra/health.ts` | The `HealthBoard`, every part's health entry, each claimed by its one writer |
 | `src/sources/kind.ts` | The `SourceKind` protocol |
 | `src/sources/registry.ts` | `SourceRegistry` |
@@ -645,6 +646,8 @@ A launch prompt is the Assignment's source Trigger or Input as the host renders 
 
 This plugin decorates five kinds of Session: Alice's business-root Session, with the routing and Ticket tools listed above; Bob's organization Session, with settings, organization, promotion, consolidation and bounded file tools; another roster role's, with the layer-specific surface in the Sessions section; a companion's, restricted to the read-only set in `src/app/sessions.ts`; and an inert person seat with no tools or model turns. 1ACP's Layer A (`session_identity`, `session_bind`, `conversation_send`, `conversation_reply`, `conversation_inbox`, `role_rules_get`) and Layer B (`task_dispatch`, `task_get`, `task_list`, `task_continue`, `task_cancel`, `task_review`, `approval_list`, `approval_answer`, `target_list`, `exemplar_capture`, `telemetry_read`, `todo_list`, `todo_update`) are registered on the same Session by `oneagents-acp`, on DSH `ctx.tools` and on `/1agents-acp/mcp`; the Session mask decides which layer sees them. An Executor is none of them: its target runs the agent remotely, and this host registers no tools for it. The plugin keeps no coach-tool layer of its own: dispatch, review, approval, targets, exemplars, telemetry and todos are 1ACP's. Group conversation uses 1ACP's `room_*` tools; this plugin keeps only roster and organization tools.
 
+The mask is recomputed whenever DSH's tool set changes: the 1ACP coordinator tools register after several awaits, long after a Session was decorated, so the `tools/change` signal is what admits them. A refresh that would apply the same list again does not, so the change its own mask write emits does not start another one.
+
 Reporting is the job's result, not a tool call. `mapExecutionToReport` maps the snapshot's `status`, `review_status`, `escalated`, `requires_user_action` and `summary` onto one report state, `progress`, `waiting`, `ready`, `blocked`, `failed` or `dropped`, and the host records it as the Assignment's Report and relays it to Alice's business-root Session through `reportRelay` in `src/app/notices.ts`. Every report is relayed to Alice's business-root Session; no local team notification is written. When the gateway sends no `summary`, the mapped state supplies a fixed sentence.
 
 The worker preset remains declared in `cordis.patch.yml` for Sessions created before the A2A cutover; `WORKER_PRESET` in `src/app/sessions.ts` keeps its name, and no new Session runs under it.
@@ -678,11 +681,17 @@ Ticket cards use the closed `TICKET_STATES` set from `src/app/cards.ts`: an open
 | `ticket/<id>` | Related ids, source-batch Triggers, Threads, and first pages of Assignments and Inputs |
 | Ticket subresources | `/assignments`, `/inputs`, `/assignment`, `/result`, `/report/<assignment id>`, `/transcript`, `/message/<n>`, `/input/<id>` |
 | `settings`, `settings/<block>` | Revisions and summaries, or a complete block ready to save |
+| `superagents` | Every superagent: id, name, role, layer, level, directory, the Session it answers on, and its disabled state and capabilities |
+| `teams` | Every team: id, name, kind, the room it talks in, its owner and its members |
 | `prompts`, `prompts/<revision>`, `prompts/current`, `prompts/defaults`, `prompt-preview/<id>` | Prompt configurations and composed text |
 | `models`, `models/<provider>` | Available models |
 | `feishu/<trigger id>/…`, `github/…` | Original Source records, described in the Source skills |
 
 Ticket Threads are marked `context` for context-only follows and `bound` for Source bindings. Assignment pages are newest first and include report previews. Continue lists with `next_offset`. `/input/<id>` accepts an Input's name or id. `settings` includes small blocks in full and summarizes Policy and Source blocks.
+
+The `superagents` and `teams` lists belong to the main Session: a worker reads its own Ticket, never the roster. They name the Session a PM answers on, including one promoted from an ordinary `session-<uuid>`, and the room a group talks in, so a reader reaches it with `conversation_send` or `room_post`.
+
+Every resource answers with lossless JSON: `readResource` cleans the value, so a key that holds `undefined` is gone rather than present without a value, and DSH's output check accepts what the tool returns.
 
 Source resources include message neighborhoods, `github/pulls/<n>/thread/<comment id>` and `github/commits/<sha>/checks`.
 

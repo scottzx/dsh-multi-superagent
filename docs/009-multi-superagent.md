@@ -149,6 +149,11 @@ keep the plugin's organization tools; Alice has only business routing/tools, nev
 saves, `lead_team_*`, or local file writes. Bob instead has the organization, promotion and consolidation tools plus
 bounded organization-file access. Local shell execution remains refused.
 
+Alice and Bob read the roster and the conversations with `orchestrator_read`: the `superagents` resource names every
+superagent's real Session, including one promoted from an ordinary `session-<uuid>`, and the `teams` resource names every
+group's room. A Session's inherited-tool mask is recomputed whenever DSH's tool set changes, so the Layer A and Layer B
+tools 1ACP registers after the Session was decorated become callable without a restart.
+
 ## Direct external-event delivery
 
 `TeamMessageDelivery` is a direct 1:1 facade only. With exactly one active specialist target it delivers an

@@ -2,6 +2,8 @@
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { TICKET_STATES } from '../src/app/cards.ts'
 import { builtInBase, builtInParts, defaultPrompts } from '../src/app/prompts.ts'
+import { readResource } from '../src/app/resources.ts'
+import { losslessJson } from '../src/infra/json.ts'
 import { UserError } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { CliError, Commands } from '../src/infra/commands.ts'
@@ -15,6 +17,32 @@ afterEach(async () => { await h.stop() })
 const words = (count: number) => Array.from({ length: count }, () => 'word').join(' ')
 const read = (resource: string, page: { offset?: number; limit?: number } = {}) =>
   h.runTool(h.runtime.businessSessionId(), 'orchestrator_read', { resource, ...page })
+
+/**
+ * Whether a value survives a JSON round trip without loss, which is what DSH requires of a tool's output: a key that
+ * holds `undefined`, a number JSON cannot carry, or a value that is not a plain record breaks it.
+ */
+function lossless(value: unknown, path = 'value'): string | undefined {
+  if (value === null) return undefined
+  if (typeof value === 'string' || typeof value === 'boolean') return undefined
+  if (typeof value === 'number') return Number.isFinite(value) && !Object.is(value, -0) ? undefined : `${path} is not a finite number`
+  if (typeof value !== 'object') return `${path} is ${typeof value}`
+  if (Array.isArray(value)) {
+    for (const [index, item] of value.entries()) {
+      const problem = lossless(item, `${path}[${index}]`)
+      if (problem) return problem
+    }
+    return undefined
+  }
+  const prototype = Object.getPrototypeOf(value)
+  if (prototype !== Object.prototype && prototype !== null) return `${path} is not a plain record`
+  for (const [key, item] of Object.entries(value as Record<string, unknown>)) {
+    if (item === undefined) return `${path}.${key} is undefined`
+    const problem = lossless(item, `${path}.${key}`)
+    if (problem) return problem
+  }
+  return undefined
+}
 
 it('reads the lists, a ticket, a decision, the settings, the prompts and the models as resources', async () => {
   const { ticket, trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
@@ -57,6 +85,72 @@ it('reads the lists, a ticket, a decision, the settings, the prompts and the mod
   const config = h.runtime.prompts.current().config
   for (let revision = 0; revision < 51; revision++) h.runtime.prompts.save({ ...config, scope: `Scope ${revision}.` }, revision, 'panel')
   expect(await read('prompts', { limit: 8000 })).toMatchObject({ items: expect.objectContaining({ length: 50 }), next_offset: 50 })
+})
+
+it('reads the superagent roster and the teams, so a reader knows the Session and the room to address', async () => {
+  const pm = h.runtime.engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' })
+  // A PM promoted from an ordinary Session keeps that Session's id; the roster names the address it answers on.
+  h.runtime.store.team.superagents.save({ ...pm, sessionId: 'session-9f1c' })
+  // A person is a routing identity, not a Session: it has no address to write to.
+  h.runtime.store.team.superagents.save({ id: 'person', name: 'Person', role: 'human', createdAt: '' })
+  const allHands = h.runtime.store.team.teams.get('all-hands')!
+  h.runtime.store.team.teams.save({ ...allHands, roomId: 'room-all-hands' })
+  h.runtime.store.team.teams.save({ id: 'group-1', name: 'Business', kind: 'group', leadId: 'pm',
+    memberIds: ['alice', 'pm'], roomId: 'room-group-1', createdAt: '' })
+  const roster = await read('superagents') as { items: Record<string, unknown>[] }
+  expect(roster.items).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: 'alice', name: 'Alice', role: 'specialist', layer: 'pm', level: 0, sessionId: 'superagent-alice' }),
+    expect.objectContaining({ id: 'pm', name: 'PM', sessionId: 'session-9f1c' }),
+  ]))
+  const person = roster.items.find(item => item.id === 'person')
+  expect(person).toMatchObject({ id: 'person', name: 'Person', role: 'human' })
+  expect(person).not.toHaveProperty('sessionId')
+  expect(person).not.toHaveProperty('layer')
+  const teams = await read('teams') as { items: Record<string, unknown>[] }
+  expect(teams.items).toEqual(expect.arrayContaining([
+    expect.objectContaining({ id: 'all-hands', kind: 'group', roomId: 'room-all-hands' }),
+    expect.objectContaining({ id: 'group-1', name: 'Business', kind: 'group', leadId: 'pm', memberIds: ['alice', 'pm'], roomId: 'room-group-1' }),
+  ]))
+})
+
+it('refuses a worker the roster and the teams, which belong to the main Session', async () => {
+  const host = { ...h.runtime.resources, sessions: h.runtime.sessions, settings: h.runtime.settings }
+  await expect(readResource(host, 'superagents', 0, undefined, 'ticket-1')).rejects.toThrow(/main Session/)
+  await expect(readResource(host, 'teams', 0, undefined, 'ticket-1')).rejects.toThrow(/main Session/)
+})
+
+it('answers a ticket and a paginated list with lossless JSON, so DSH accepts the value the tool returns', async () => {
+  const { ticket, trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
+  const details = await read(`ticket/${ticket.id}`) as Record<string, unknown>
+  // A ticket without a local execution has no directory: the key is gone, not present with an undefined value.
+  expect(details).not.toHaveProperty('directory')
+  for (const page of [details, await read('tickets'), await read('triggers'), await read(`trigger/${trigger.id}`), await read('teams')]) {
+    expect(lossless(page), JSON.stringify(page).slice(0, 200)).toBeUndefined()
+  }
+})
+
+it('cleans a value into lossless JSON, dropping what JSON cannot carry', () => {
+  expect(losslessJson({ a: 1, b: undefined, c: { d: undefined, e: 'x' }, f: [1, undefined], g: Number.NaN, h: new Date('2026-01-01T00:00:00Z') }))
+    .toEqual({ a: 1, c: { e: 'x' }, f: [1, null], g: null, h: '2026-01-01T00:00:00.000Z' })
+})
+
+it('cuts a cycle, an invalid Date, a sparse array and a prototype key out of a value', () => {
+  const cycle: Record<string, unknown> = { name: 'root' }
+  cycle.self = cycle
+  const sparse = [1, , 3]
+  const proto = JSON.parse('{"__proto__": {"polluted": true}, "keep": 1}') as Record<string, unknown>
+  const clean = losslessJson({ cycle, sparse, proto, invalid: new Date(Number.NaN), negativeZero: -0,
+    infinite: Number.POSITIVE_INFINITY, big: 10n }) as Record<string, unknown>
+  expect(clean.cycle).toEqual({ name: 'root', self: null })
+  expect(clean.sparse).toEqual([1, null, 3])
+  expect(Object.getPrototypeOf(clean.proto)).toBe(Object.prototype)
+  expect(Object.getOwnPropertyDescriptor(clean.proto, '__proto__')?.value).toEqual({ polluted: true })
+  expect((clean.proto as Record<string, unknown>).polluted).toBeUndefined()
+  expect(({} as Record<string, unknown>).polluted).toBeUndefined()
+  expect(clean.invalid).toBeNull()
+  expect(clean.negativeZero).toBe(0)
+  expect(clean.infinite).toBeNull()
+  expect(clean.big).toBe('10')
 })
 
 it('lists in prompts the built-in parts whose text changed since the team overrode them, and the built-in parts in prompts/defaults', async () => {

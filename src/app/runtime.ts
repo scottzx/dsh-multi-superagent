@@ -102,6 +102,8 @@ export class Runtime extends Service implements SourceHost {
   readonly outbox: Outbox
   readonly delivery: TeamMessageDelivery
   readonly engine: Engine
+  /** The resources `orchestrator_read` serves, so a caller may read one without a Session of its own. */
+  readonly resources: ResourceHost
   /** Durable Workbench rooms backing local teams. */
   readonly rooms: RoomManager
   /** Stable, inert DSH Session identity used for the human member in every non-observer room. */
@@ -171,6 +173,7 @@ export class Runtime extends Service implements SourceHost {
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
+      this.resources = resources
       // A2A execution and the Workbench read the same origin: `DSH_A2A_GATEWAY_URL`, else the loopback gateway. The Workbench
       // client reads its bearer token and page-relay secret from the gateway config file, best effort, and never exposes one.
       const configuredGateway = process.env.DSH_A2A_GATEWAY_URL?.trim().replace(/\/+$/, '') || undefined

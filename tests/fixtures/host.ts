@@ -309,7 +309,12 @@ export async function startRuntime(seed?: (store: Store) => void, options: Runti
       // The profile's tdai-memory plugin registers these two on every Session, so a superagent inherits them.
       agentCtx.reflect.provide('tools', { register,
         get: (name: string) => ['tdai_memory_search', 'tdai_conversation_search'].includes(name) ? { name } : undefined,
-        restrict: vi.fn((rule: { allow: string[] }) => { allows.set(sessionId, rule.allow); return () => {} }),
+        restrict: vi.fn((rule: { allow: string[] }) => {
+          allows.set(sessionId, rule.allow)
+          // DSH announces every change of the tool set, so a listener that refreshes an allow-list sees its own write.
+          ctx.emit('tools/change')
+          return () => {}
+        }),
         guard: vi.fn((check: (execution: { name: string }) => string | undefined) => { guards.set(sessionId, check); return () => {} }) })
       agentCtx.reflect.provide('skills', { register: () => () => {} })
       agentCtx.reflect.provide('systemPrompt', { section: (spec: { name?: string; text?: (context: { signal?: AbortSignal }) => string }) => {

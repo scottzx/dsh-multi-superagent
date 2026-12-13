@@ -210,7 +210,10 @@ beforeEach(async () => {
         },
         restrict: vi.fn((rule: { allow: string[] }) => {
           if (rule.allow.some(name => !inherited.includes(name))) throw new Error('Restriction names a non-inherited tool')
-          restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule]); return () => {}
+          restricts.set(sessionId, [...restricts.get(sessionId) ?? [], rule])
+          // DSH announces every change of the tool set, so a listener that refreshes an allow-list sees its own write.
+          ctx.emit('tools/change')
+          return () => {}
         }),
         guard: vi.fn((check: Guard) => { guards.set(sessionId, check); return () => {} }) })
       agentCtx.reflect.provide('skills', { register: () => () => {} })

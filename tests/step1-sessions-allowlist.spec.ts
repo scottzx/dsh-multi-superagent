@@ -43,6 +43,8 @@ function harness(options: {
   bindSession?: (sessionId: string, capabilities: SessionCapabilities) => Promise<void>
   allowGroupCreation?: boolean
   executorModel?: { provider: string; model: string }
+  /** Makes `restrict()` refuse the lists this returns true for, as a registry that names an unknown tool does. */
+  restrictRefuses?: (allow: readonly string[]) => boolean
 } = {}) {
   const stateDir = mkdtempSync(join(tmpdir(), 'sessions-allowlist-'))
   cleanup.push(stateDir)
@@ -52,6 +54,8 @@ function harness(options: {
   const guards = new Map<string, (execution: { name: string; arguments?: unknown }) => string | undefined>()
   const registered = new Map<string, string[]>()
   const restrictionReleases = new Map<string, number>()
+  /** How often each Session's mask was applied, so a test can see that a refresh does not repeat itself. */
+  const restrictCalls = new Map<string, number>()
   const presets = new Map<string, string>()
   const promptSections = new Map<string, string>()
   const permissionSet = vi.fn()
@@ -76,8 +80,12 @@ function harness(options: {
         restrict: (rule: { allow: string[] }) => {
           const unknown = rule.allow.filter(name => !pool.includes(name))
           if (unknown.length > 0) throw new Error(`tools.restrict() names unknown tool ${unknown.join(', ')}`)
+          if (options.restrictRefuses?.(rule.allow)) throw new Error('tools.restrict() refused this list')
           allows.set(sessionId, rule.allow)
-          return () => { restrictionReleases.set(sessionId, (restrictionReleases.get(sessionId) ?? 0) + 1) }
+          restrictCalls.set(sessionId, (restrictCalls.get(sessionId) ?? 0) + 1)
+          // DSH announces every change of the tool set, so a listener that refreshes an allow-list sees its own write.
+          ctx.emit('tools/change')
+          return () => { restrictionReleases.set(sessionId, (restrictionReleases.get(sessionId) ?? 0) + 1); ctx.emit('tools/change') }
         },
         guard: (check: (execution: { name: string; arguments?: unknown }) => string | undefined) => { guards.set(sessionId, check); return () => {} },
       })
@@ -132,8 +140,13 @@ function harness(options: {
         : tools
     },
   } as unknown as SessionsHost
+  /** Registers global tools the way the late 1ACP plugin does, and announces the change the registry emits. */
+  const registerGlobal = (...names: string[]) => {
+    pool.push(...names)
+    ctx.emit('tools/change')
+  }
   return { sessions: new Sessions(host), host, ctx, stateDir, roster, pool, allows, guards, registered,
-    restrictionReleases, bindSession, workspaceCreate, presets, promptSections, permissionSet, resolveCallConfig }
+    restrictionReleases, restrictCalls, registerGlobal, bindSession, workspaceCreate, presets, promptSections, permissionSet, resolveCallConfig }
 }
 
 describe('the frozen 1ACP Step 1 coordinator allow-lists', () => {
@@ -397,5 +410,81 @@ describe('late oneagents-acp registration', () => {
     expect(restrictionReleases.get('superagent-alice')).toBe(1)
     expect(allows.get('superagent-alice')).not.toContain('task_review')
     sessions.dispose()
+  })
+})
+
+describe('the tools/change signal', () => {
+  it('admits the coordinator tools that register after the Sessions were decorated, and never refreshes in a loop', async () => {
+    const pm: Superagent = { id: 'pm', name: 'PM', role: 'specialist', createdAt: '' }
+    const { sessions, ctx, host, stateDir, allows, restrictCalls, registerGlobal } = harness({ roster: [alice, pm], pool: [...MEMORY_TOOLS] })
+    sessions.install()
+    await sessions.ensure(host.masterId, stateDir, 'Bob', 'orchestrator')
+    await sessions.ensure('superagent-alice', sessionWorkingDirectory(alice, stateDir), 'Alice', 'superagent')
+    await sessions.ensure('superagent-pm', sessionWorkingDirectory(pm, stateDir), 'PM', 'superagent')
+    // The 1ACP plugin provides its service first and registers its tools after several awaits, so the service alone is
+    // not the signal that the coordinator tools exist.
+    ctx.reflect.provide('oneagentsAcpMcp', {})
+    await vi.waitFor(() => expect(allows.get('superagent-alice')).toEqual([...MEMORY_TOOLS]))
+    registerGlobal('room_post')
+    registerGlobal('conversation_send')
+    registerGlobal('task_dispatch')
+    // Alice and the PM inherit both coordinator layers; Bob keeps Layer A and never Layer B.
+    await vi.waitFor(() => {
+      expect(allows.get('superagent-alice')).toEqual([...MEMORY_TOOLS, 'conversation_send', 'room_post', 'task_dispatch'])
+      expect(allows.get('superagent-pm')).toEqual([...MEMORY_TOOLS, 'conversation_send', 'room_post', 'task_dispatch'])
+      expect(allows.get(host.masterId)).toEqual([...MEMORY_TOOLS, 'conversation_send', 'room_post'])
+    })
+    // Each mask was applied once per change, and the `tools/change` a change itself emits did not start another refresh.
+    const applied = () => [restrictCalls.get('superagent-alice'), restrictCalls.get('superagent-pm'), restrictCalls.get(host.masterId)]
+    expect(applied()).toEqual([4, 4, 3])
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(applied()).toEqual([4, 4, 3])
+    sessions.dispose()
+  })
+
+  it('fails closed with an empty mask when the registry refuses both the new list and the old one', async () => {
+    let refuse = false
+    const { sessions, ctx, stateDir, pool, allows } = harness({ pool: [...MEMORY_TOOLS],
+      restrictRefuses: allow => refuse && allow.length > 0 })
+    sessions.install()
+    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+    await sessions.ensure('superagent-alice', sessionWorkingDirectory(alice, stateDir), 'Alice', 'superagent')
+    expect(allows.get('superagent-alice')).toEqual([...MEMORY_TOOLS])
+    // Every non-empty list is refused now: neither the new mask nor the rollback to the old one can be applied.
+    refuse = true
+    pool.push('room_post')
+    ctx.emit('tools/change')
+    await vi.waitFor(() => expect(allows.get('superagent-alice')).toEqual([]))
+    expect(warn).toHaveBeenCalled()
+    // The empty mask is only a fallback: the next change rebuilds the real one once the registry answers again.
+    refuse = false
+    pool.push('conversation_send')
+    ctx.emit('tools/change')
+    await vi.waitFor(() => expect(allows.get('superagent-alice')).toEqual([...MEMORY_TOOLS, 'conversation_send', 'room_post']))
+    sessions.dispose()
+  })
+
+  it('shrinks the allow-list when the registry unregisters a tool', async () => {
+    const { sessions, ctx, stateDir, pool, allows } = harness({ pool: [...MEMORY_TOOLS, 'room_post'] })
+    sessions.install()
+    await sessions.ensure('superagent-alice', sessionWorkingDirectory(alice, stateDir), 'Alice', 'superagent')
+    expect(allows.get('superagent-alice')).toEqual([...MEMORY_TOOLS, 'room_post'])
+    pool.splice(pool.indexOf('room_post'), 1)
+    ctx.emit('tools/change')
+    await vi.waitFor(() => expect(allows.get('superagent-alice')).toEqual([...MEMORY_TOOLS]))
+    sessions.dispose()
+  })
+
+  it('stops answering tools/change once the plugin is disposed', async () => {
+    const { sessions, ctx, stateDir, pool, allows, restrictCalls } = harness({ pool: [...MEMORY_TOOLS] })
+    sessions.install()
+    await sessions.ensure('superagent-alice', sessionWorkingDirectory(alice, stateDir), 'Alice', 'superagent')
+    sessions.dispose()
+    const applied = restrictCalls.get('superagent-alice')
+    pool.push('room_post')
+    ctx.emit('tools/change')
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(restrictCalls.get('superagent-alice')).toBe(applied)
+    expect(allows.get('superagent-alice')).toEqual([...MEMORY_TOOLS])
   })
 })

@@ -1,11 +1,13 @@
 /** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
-import { UserError, key, latestAssignment, latestReport, reached, runningAssignment, threadKey, type Ticket, type Trigger } from '../core/index.ts'
+import { UserError, key, latestAssignment, latestReport, reached, runningAssignment, sessionIdOfSuperagent, superagentLayerOf,
+  threadKey, type Ticket, type Trigger } from '../core/index.ts'
 import { batchOf, inputMessage, triggerMessage, workerSessionId } from '../executor/messages.ts'
 import { readGithub } from '../sources/github-read.ts'
 import { feishuReferences, feishuRead } from '../sources/feishu-read.ts'
 import { feishuRef } from '../sources/feishu.ts'
 import { feishuTriggerId } from '../sources/feishu-trigger.ts'
+import { losslessJson } from '../infra/json.ts'
 import { ASSIGNMENTS, INPUTS, assignmentLine, decisionCard, decisionDetails, inputLine, newestPage, preview, textPage, threadCard, ticketCard,
   ticketDetails, triggerCard, type TicketThread } from './cards.ts'
 import { threadTitle } from './views/records.ts'
@@ -28,6 +30,8 @@ export const RESOURCES: readonly { name: string; holds: string; executor?: true 
   { name: 'thread/<key>', holds: 'one thread: its label and link, its tickets and latest decisions, and its triggers, newest first', executor: true },
   { name: 'decisions', holds: 'decisions, newest first' },
   { name: 'decision/<id>', holds: 'one decision with its audit' },
+  { name: 'superagents', holds: 'every superagent: its id, name, role, layer, level, directory and the Session it answers on' },
+  { name: 'teams', holds: 'every team: its id, name, kind, the room it talks in, its owner and its members' },
   { name: 'ticket/<id>', holds: 'a ticket\'s card, the trigger, decision and threads it is tied to, its latest assignments with the start of each '
     + 'report, and its inputs, newest first', executor: true },
   { name: 'ticket/<id>/assignment', holds: 'its assignment text', executor: true },
@@ -55,7 +59,7 @@ export const resourceGrammar = (executor: boolean): string => RESOURCES.filter(r
   .map(resource => `${resource.name}: ${resource.holds}`).join('; ')
 
 export interface ResourceHost {
-  readonly store: Pick<Store, 'get' | 'settings' | 'triggers' | 'tickets' | 'threads' | 'read' | 'decisions' | 'replyStatus'>
+  readonly store: Pick<Store, 'get' | 'settings' | 'triggers' | 'tickets' | 'threads' | 'read' | 'decisions' | 'replyStatus' | 'team'>
   readonly pages: TextCache
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'history' | 'skills' | 'defaultChanged'>
   readonly commands: Commands
@@ -170,6 +174,31 @@ const ROUTES: readonly Route[] = [
     const decision = main(read).store.decisions.get(read.rest)
     if (!decision) throw new Error('Unknown decision')
     return decisionDetails(decision)
+  }],
+  // The roster and the conversations, so a reader can address a PM's real Session and a group's real room.
+  ['superagents', read => {
+    const { store } = main(read)
+    const rows = store.team.superagents.list().map(member => ({
+      id: member.id, name: member.name, role: member.role,
+      // A person is a routing identity, not a Session: it has no address to write to.
+      ...member.role === 'human' ? {} : {
+        layer: superagentLayerOf(member), level: member.level ?? 1, sessionId: sessionIdOfSuperagent(member),
+      },
+      ...member.directory ? { directory: member.directory } : {},
+      ...member.disabled ? { disabled: member.disabled } : {},
+      ...member.capabilities?.length ? { capabilities: member.capabilities } : {},
+    }))
+    return list(read, (offset, count) => rows.slice(offset, offset + count))
+  }],
+  ['teams', read => {
+    const { store } = main(read)
+    const rows = store.team.teams.list().map(team => ({
+      id: team.id, name: team.name, kind: team.kind, memberIds: team.memberIds,
+      ...team.leadId ? { leadId: team.leadId } : {},
+      ...team.roomId ? { roomId: team.roomId } : {},
+      ...team.closed ? { closed: team.closed } : {},
+    }))
+    return list(read, (offset, count) => rows.slice(offset, offset + count))
   }],
   ['settings', read => main(read).settings.view()],
   ['settings/', read => text(read, JSON.stringify(main(read).settings.block(read.rest)))],
@@ -315,6 +344,7 @@ const ROUTES: readonly Route[] = [
 /**
  * Read a paginated resource for the main Session or a ticket's worker Session.
  * Legacy prefixes (`event/`, `task/`, `observation/`) remain accepted so references in older Session history stay readable.
+ * The value is cleaned on the way out: DSH accepts only lossless JSON, so a key that holds `undefined` would fail its check.
  */
 export async function readResource(host: ResourceHost, resource: string, offset: number, limit: number | undefined, ticketId?: string,
   signal?: AbortSignal, callerSessionId?: string) {
@@ -323,6 +353,6 @@ export async function readResource(host: ResourceHost, resource: string, offset:
   if (!route) throw new Error('Unknown context resource')
   const sessionId = ticketId ? workerSessionId(ticketId) : callerSessionId ?? host.masterId
   const rest = route[0].endsWith('/') ? name.slice(route[0].length) : ''
-  return route[1]({ host, resource: name, rest, offset, sessionId, ...limit ? { limit } : {}, ...ticketId ? { ticketId } : {},
-    ...signal ? { signal } : {} })
+  return losslessJson(await route[1]({ host, resource: name, rest, offset, sessionId, ...limit ? { limit } : {}, ...ticketId ? { ticketId } : {},
+    ...signal ? { signal } : {} }))
 }

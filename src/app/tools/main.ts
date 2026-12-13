@@ -227,7 +227,7 @@ function routeTool(host: MainToolsHost): Tool {
 /** The bounded resource reader shared by Alice's business surface and Bob's organization surface. */
 function resourceReadTool(host: MainToolsHost, agent: Agent): Tool {
   const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings }
-  return readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
+  return readTool('Read one page of a resource the resource parameter lists, such as the ticket list, a ticket, the superagent roster or the team list. Follow next_offset, and next_resource where a page names one.',
     false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal, agent.id))
 }
 /** Alice's business-root tools: read, route, ticket control, assessment, replies and thread subscriptions. */
