@@ -1421,11 +1421,11 @@ export class WorkbenchClient {
   }
   /** Read the compact birth view for one canonical workspace. The path is the PR-3a adapter seam. */
   async workspaceBirth(cwd: string, options: WorkbenchCallOptions = {}): Promise<unknown> {
-    const query = new URLSearchParams({ cwd })
+    const query = new URLSearchParams({ cwd, limit: '4' })
     const { response, body } = await this.get(`/workbench/birth?${query}`, options)
     if (!response.ok) throw new WorkbenchHttpError(errorOf(body) ?? `The A2A Workbench refused the birth view (${response.status})`,
       response.status, errorOf(body))
-    return record(body)?.jobs ?? body
+    return record(body)?.items ?? []
   }
   /**
    * Open the Workbench Server-Sent Events stream and hand back the streaming `Response`. The caller owns the

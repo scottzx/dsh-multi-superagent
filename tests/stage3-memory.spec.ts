@@ -13,7 +13,7 @@ afterEach(() => { while (roots.length) rmSync(roots.pop()!, { recursive: true, f
 describe('birth memory and stage signals', () => {
   it('keeps only compact birth jobs and does not overwrite an existing brief', () => {
     const jobs = sanitizeBirthJobs([
-      { title: 'Ship the tree', traceId: 'trace-1', resultDigest: 'a'.repeat(64), artifacts: [{ path: 'notes.md' }] },
+      { title: 'Ship the tree', traceId: 'trace-1', resultDigest: 'a'.repeat(64), artifacts: [{ name: 'notes.md', sha256: 'a'.repeat(64) }] },
       { title: 'secret', token: 'nope', traceId: 'trace-2', resultDigest: 'b'.repeat(64) },
       { title: 'x'.repeat(2000), traceId: 'trace-3', resultDigest: 'c'.repeat(64) },
     ])
@@ -53,14 +53,14 @@ describe('birth memory and stage signals', () => {
     expect(readFileSync(join(project, 'README.md'), 'utf8')).toBe('project readme\n')
     expect(existsSync(join(role, 'AGENTS.md'))).toBe(true)
     expect(roster.list().active[0]?.summary).toBe('First job')
-    roster.noteWorkspaceEvent('revert-to-stage0', JSON.stringify({ cwd: project, atomicTaskId: 'task-1', consecutiveFailures: 2 }))
-    roster.noteWorkspaceEvent('downgrade-candidate', JSON.stringify({ cwd: project, atomicTaskId: 'task-1', firstPass: true }))
+    roster.noteWorkspaceEvent('task_health', JSON.stringify({ suggestion: 'revert-to-stage0', cwd: project, atomicTaskId: 'task-1', consecutiveFailures: 2, firstPass: 0 }))
+    roster.noteWorkspaceEvent('task_health', JSON.stringify({ suggestion: 'downgrade-candidate', cwd: project, atomicTaskId: 'task-1', consecutiveFailures: 0, firstPass: 5 }))
     expect(roster.signals().map(signal => signal.kind).sort()).toEqual(['downgrade-candidate', 'revert-to-stage0'])
     roster.resolveSignal(roster.signals().find(signal => signal.kind === 'downgrade-candidate')!.id, 'confirm')
     expect(roster.signals().find(signal => signal.kind === 'downgrade-candidate')?.status).toBe('confirmed')
     const consolidated = roster.consolidate({ superagentId: promoted.superagent!.id, facts: ['Keep the gate', 'x'.repeat(400)], templateProposal: 'Script the stable step' })
     expect(consolidated.facts).toEqual(['Keep the gate'])
     expect(saved.get(KV.workspace.proposals)).toMatchObject([{ text: 'Script the stable step' }])
-    expect(stageSignalKind('task_updated', 1)).toBeUndefined()
+    expect(stageSignalKind('task_updated', { consecutiveFailures: 1 })).toBeUndefined()
   })
 })

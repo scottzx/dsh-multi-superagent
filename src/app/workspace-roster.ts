@@ -312,7 +312,7 @@ export class WorkspaceRosterService {
   }
   /** Apply an automatic stage-0 stop, or keep a downgrade candidate for a person. No model or template is changed. */
   noteStageSignal(name: string, data: { cwd?: string; atomicTaskId?: string; consecutiveFailures?: number }): void {
-    const kind = stageSignalKind(name, data.consecutiveFailures)
+    const kind = stageSignalKind(name, data)
     if (!kind) return
     const id = `${kind}:${data.atomicTaskId ?? data.cwd ?? this.now()}`
     const signals = { ...(this.host.kv.get(KV.workspace.signals) ?? {}) }
@@ -362,11 +362,12 @@ export class WorkspaceRosterService {
 }
 
 function joinMemory(roleDir: string): string { return `${roleDir}/tdai-memory/durable.md` }
-function stageSignalData(data: string): { cwd?: string; atomicTaskId?: string; consecutiveFailures?: number } {
+function stageSignalData(data: string): { cwd?: string; atomicTaskId?: string; consecutiveFailures?: number; suggestion?: string } {
   try {
     const parsed = JSON.parse(data) as Record<string, unknown>
     return { ...typeof parsed.cwd === 'string' ? { cwd: parsed.cwd } : {},
       ...typeof parsed.atomicTaskId === 'string' ? { atomicTaskId: parsed.atomicTaskId } : {},
+      ...typeof parsed.suggestion === 'string' ? { suggestion: parsed.suggestion } : {},
       ...typeof parsed.consecutiveFailures === 'number' ? { consecutiveFailures: parsed.consecutiveFailures } : {} }
   } catch { return {} }
 }
