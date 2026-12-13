@@ -46,6 +46,7 @@ import { AgentsMdConflict } from './profiles.ts'
 import { roomTeamMessages, superagentList, teamDetail, teamList, teamRoomRoster } from './views/teams.ts'
 import { TeamMessageDelivery, type TeamDeliveryRequest } from './delivery.ts'
 import { PromoteError, type PromoteRequest, type PromoteResult, type ReleaseSession } from './promote.ts'
+import { WorkspaceRosterError, type WorkspaceRosterService } from './workspace-roster.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -67,6 +68,7 @@ export interface HttpHost {
   readonly workbench: WorkbenchClient
   /** Durable Workbench rooms backing local team conversations. */
   readonly rooms: RoomManager
+  readonly workspaceRoster: WorkspaceRosterService
   /** Stable inert Session identity used for the human seat in every non-observer room. */
   readonly personSeatSessionId: string
   /** Aborted when dsh-superagent stops; the SSE proxy cancels its upstream request with it. */
@@ -155,7 +157,8 @@ function failure(error: unknown): [number, Record<string, unknown>] {
   if (error instanceof SetupError) return [400, { error: error.message, setup: error.problem }]
   if (error instanceof RouteError) return [error.status, { error: error.message }]
   if (error instanceof UserError) return [error.missing ? 404 : 400, { error: error.message, code: error.code, values: error.values }]
-  if (error instanceof WorkbenchHttpError) return [error.status === 404 ? 404 : 502, { error: error.message }]
+  if (error instanceof WorkspaceRosterError) return [error.status, { error: error.message }]
+  if (error instanceof WorkbenchHttpError) return [error.status === 404 ? 404 : error.status === 409 ? 409 : error.status === 400 ? 400 : 502, { error: error.message }]
   if (error instanceof WorkbenchUnavailableError) return [502, { error: error.message }]
   if (error instanceof SettingsConflict || error instanceof PromptConflict) return [409, { error: error.message }]
   return [500, { error: error instanceof Error ? error.message : String(error) }]
@@ -595,6 +598,24 @@ function routes(runtime: HttpHost): Routes {
         if (error instanceof WorkbenchUnavailableError) throw new RouteError(502, error.message)
         throw error
       }
+    },
+    'GET workspace-roster': async () => runtime.workspaceRoster.list(),
+    'POST workspace-roster/activate': async ({ body }) => {
+      const { path } = z.object({ path: z.string().trim().min(1).max(4096).refine(isAbsolute, 'path must be an absolute path') }).strict().parse(await body())
+      const superagent = runtime.workspaceRoster.activateByAbsolutePath(path)
+      if (!superagent) throw new RouteError(404, 'No resident workspace matches that path')
+      const row = runtime.workspaceRoster.list().active.find(item => item.id === superagent.id)
+      return { id: superagent.id, name: superagent.name, status: 'active' as const, ...row?.cwd ? { cwd: row.cwd } : {},
+        ...row?.updatedAt ? { updatedAt: row.updatedAt } : {} }
+    },
+    'GET workspace-decisions': () => runtime.workbench.decisions(),
+    'POST workspace-decisions/:id': async ({ params, body }) => {
+      const request = z.object({
+        choice: z.enum(['promote', 'stage1-template', 'ignore']),
+        silenceMs: z.number().int().positive().max(366 * 24 * 60 * 60 * 1000).optional(),
+        note: z.string().trim().max(2000).optional(),
+      }).strict().parse(await body())
+      return runtime.workspaceRoster.decide(params.id, request.choice, request.silenceMs, request.note)
     },
     'GET rooms/:roomId': async ({ params }) => {
       const team = teamForRoom(runtime, params.roomId)

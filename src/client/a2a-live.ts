@@ -27,7 +27,42 @@ export interface A2ALiveState {
 /** A burst of Workbench events collapses into one refresh. There is no interval polling anywhere in this hook. */
 const REFRESH_DEBOUNCE_MS = 200
 /** Every event the Workbench pushes only means "something changed, read it again". */
-const LIVE_EVENTS = ['task_updated', 'process_request', 'process_request_resolved', 'resync_required'] as const
+const LIVE_EVENTS = ['task_updated', 'process_request', 'process_request_resolved', 'resync_required', 'workspace_decision'] as const
+/** Workspace tree and decision cards listen for this DOM event; SSE is the only trigger, never an interval. */
+export const WORKSPACE_DECISION_EVENT = 'dsh-superagent:workspace-decision'
+
+/** Ask every mounted workspace view to read the roster and the decision list again. */
+export function notifyWorkspaceChanged(): void {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent(WORKSPACE_DECISION_EVENT))
+}
+
+let workspaceStream: EventSource | undefined
+let workspaceHolders = 0
+/**
+ * One shared EventSource for workspace decisions, refcounted by the roster and the decision list.
+ * Group chat keeps its own session stream; this does not add an interval poll on either page.
+ */
+export function retainWorkspaceDecisionStream(): () => void {
+  workspaceHolders += 1
+  if (!workspaceStream && typeof EventSource === 'function') {
+    try {
+      const source = new EventSource(eventStreamUrl([], false))
+      workspaceStream = source
+      source.addEventListener('workspace_decision', () => notifyWorkspaceChanged())
+    } catch { workspaceStream = undefined }
+  }
+  let released = false
+  return () => {
+    if (released) return
+    released = true
+    workspaceHolders = Math.max(0, workspaceHolders - 1)
+    if (workspaceHolders === 0 && workspaceStream) {
+      workspaceStream.close()
+      workspaceStream = undefined
+    }
+  }
+}
 
 /**
  * The same-origin SSE URL for the Workbench streams of a set of origin Sessions.
@@ -141,6 +176,8 @@ export function useA2ALive(input: { originSessionIds: readonly string[]; enabled
         const source = new EventSource(eventStreamUrl(ids))
         stream = source
         for (const name of LIVE_EVENTS) source.addEventListener(name, schedule)
+        // A workspace decision is also a roster/decision refresh, not only another task read.
+        source.addEventListener('workspace_decision', () => notifyWorkspaceChanged())
         source.onopen = () => { if (active) setConnected(true) }
         // A dropped stream reconnects on its own; the panel just stops claiming to be live until it has.
         source.onerror = () => { if (active) setConnected(false) }

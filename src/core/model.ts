@@ -538,6 +538,11 @@ export const checkedSuperagentId = (value: string): string => {
   }
   return id
 }
+/**
+ * Whether a workspace resident is in the live tree or kept only as history. Absent on a roster entry means active, so
+ * residents stored before this field existed stay in the tree.
+ */
+export type ResidentStatus = 'active' | 'archived'
 export interface Superagent {
   id: string
   name: string
@@ -593,6 +598,14 @@ export interface Superagent {
    * means `superagent-<id>`, which is what every superagent registered before this field existed uses.
    */
   sessionId?: string
+  /** Short roster summary. The workspace tree copies it and does not interpret it. */
+  summary?: string
+  /** What this resident is doing now. The workspace tree copies it and does not interpret it. */
+  currentFocus?: string
+  /** When this resident's workspace state last changed, as supplied by the caller. */
+  updatedAt?: string
+  /** Workspace residency. Absent means active. Archived residents are not logical parents. */
+  status?: ResidentStatus
   createdAt: string
 }
 /**

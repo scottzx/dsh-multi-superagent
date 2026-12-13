@@ -296,6 +296,10 @@ export interface A2AExecutorHost {
   paused(): boolean
   closing(): boolean
   superagent(id: string): Pick<Superagent, 'acpRoleId' | 'directory'> | undefined
+  /** Wake an archived resident before a dispatch names its absolute project path. */
+  activateWorkspace?(cwd: string): void
+  /** Observe a Workbench event that can change workspace activity or a residency decision. */
+  onWorkspaceEvent?(name: string, data: string): void
   /** The delegator's Session id (its own `sessionId`, or `superagent-<id>`), or the main Session's when it has no delegator. */
   originSessionId(ticket: Ticket): string
   /**
@@ -315,6 +319,18 @@ export interface A2AExecutorHost {
    * own workspace rather than the orchestrator's state directory, which holds its database, locks and agent configuration.
    */
   defaultDirectory?: () => string | undefined
+  /**
+   * Wake the resident bound to an absolute workspace before a submit uses it as `cwd`. A throw is reported and does not
+   * stop the submit: execution must not wait on the roster.
+   */
+  activateWorkspace?(cwd: string): void
+  /**
+   * `task_updated` and `workspace_decision` from the Workbench stream. The host refreshes activity; this executor does
+   * not await it.
+   */
+  onWorkspaceEvent?(name: string, data: string): void
+  /** Where a workspace wake or event refresh reports a failure without failing the job. */
+  warn?(message: string): void
   /** Registered gateway target used when the mandate does not name `targetId`. From `DSH_A2A_TARGET_ID` at runtime. */
   defaultTargetId?: string
   /** A clock seam. Defaults to the wall clock. */
@@ -899,10 +915,19 @@ export class A2AExecutor {
    * whole set of running jobs is read again; an event that names a job only triggers a pass when this executor runs it.
    */
   private onEvent(name: string | undefined, data: string): void {
+    if (name === 'task_updated' || name === 'workspace_decision') this.forwardWorkspaceEvent(name, data)
     if (!name || !WATCH_EVENTS.has(name)) return
     if (name === 'resync_required') { void this.pollOnce(); return }
     const jobId = eventJobId(data)
     if (!jobId || this.runningJobIds().has(jobId)) void this.pollOnce()
+  }
+  /** Hand one workspace event to the roster. A throw is warned and does not stop the stream or the job read. */
+  private forwardWorkspaceEvent(name: string, data: string): void {
+    try { this.host.onWorkspaceEvent?.(name, data) }
+    catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      this.host.warn?.(`dsh-superagent could not handle workspace event ${name}: ${detail}`)
+    }
   }
   /** A reconnect delay whose timer is `unref`'d, so a pending retry never keeps the process alive by itself. */
   private sleep(ms: number): Promise<void> {
@@ -1013,7 +1038,17 @@ export class A2AExecutor {
     const delegator = basis.via === 'team' ? basis.delegator : undefined
     const inherited = delegator ? this.host.superagent(delegator)?.directory : undefined
     const candidates: (string | undefined)[] = [spec.cwd, ticket.execution?.directory, inherited, this.host.defaultDirectory?.()]
-    return candidates.find((value): value is string => typeof value === 'string' && value.startsWith('/'))
+    const directory = candidates.find((value): value is string => typeof value === 'string' && value.startsWith('/'))
+    if (directory) this.activateWorkspace(directory)
+    return directory
+  }
+  /** Wake the workspace this submit is about to use. Failure is logged and the cwd is still submitted. */
+  private activateWorkspace(cwd: string): void {
+    try { this.host.activateWorkspace?.(cwd) }
+    catch (error) {
+      const detail = error instanceof Error ? error.message : String(error)
+      this.host.warn?.(`dsh-superagent could not activate workspace ${cwd}: ${detail}`)
+    }
   }
   /**
    * The text a launch sends: the request the Ticket was accepted for, then every Input waiting for it. The origin Trigger is

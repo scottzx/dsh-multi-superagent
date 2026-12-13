@@ -1,0 +1,234 @@
+// @vitest-environment jsdom
+import { act } from 'react'
+import { createRoot } from 'react-dom/client'
+import { expect, it, vi } from 'vitest'
+import { WorkspaceDecisions } from '../src/client/workspace-decisions.tsx'
+import { zh } from '../src/client/locales.ts'
+import { PanelProvider } from '../src/client/provider.tsx'
+import { Roster } from '../src/client/roster.tsx'
+import { useA2ALive } from '../src/client/a2a-live.ts'
+import { settle, translator, type, usePanel } from './fixtures/panel.tsx'
+import { server } from './fixtures/panel-server.ts'
+
+usePanel()
+
+const sessions = { list: { getSnapshot: () => ({ byId: {} }), subscribe: () => () => {} } }
+
+function node(fields: Record<string, unknown>) {
+  return { level: 1, status: 'active', summary: '', currentFocus: '', updatedAt: '2026-09-23T00:00:00.000Z', parentId: null,
+    compressed: false, depth: 1, ...fields }
+}
+
+async function renderRoster(opened: string[]) {
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)} openSession={async id => { opened.push(id) }}>
+      <Roster wide sessions={sessions} />
+    </PanelProvider>)
+  })
+  await settle()
+  return { host, dispose: () => { act(() => { root.unmount() }); host.remove() } }
+}
+
+it('renders Chief plus active nodes, and pulls a compressed node up on a -1 line', async () => {
+  server.workspaceRoster = {
+    tree: { nodes: [
+      node({ id: 'app', name: 'App', cwd: '/work/app', summary: 'App summary', currentFocus: 'ship app', sessionId: 'session-app', superagentId: 'pm' }),
+      node({ id: 'web', name: 'Web', cwd: '/work/app/web', level: 2, status: 'focused', summary: 'Web summary', currentFocus: 'fix tree',
+        parentId: 'app', compressed: true, sessionId: 'session-web' }),
+      node({ id: 'detail', name: 'Detail', cwd: '/work/app/web/detail', level: 3, parentId: 'web', depth: 2, summary: 'nested', currentFocus: 'leaf' }),
+    ] },
+    active: [node({ id: 'app', name: 'App', cwd: '/work/app' }), node({ id: 'web', name: 'Web', cwd: '/work/app/web', status: 'focused' })],
+    archived: [node({ id: 'old', name: 'Old workspace', cwd: '/work/old', status: 'archived', summary: 'asleep' })],
+  }
+  server.superagents = { superagents: [
+    { id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'session-app', companionSessionId: 'superagent-companion-pm',
+      workers: [{ ticketId: 't-live', title: 'Fix the sidebar', summary: 'Fix the sidebar', sessionId: 'worker-t-live', stage: 'working', executor: 'dsh', archived: false, updatedAt: '2026-09-23T00:00:00.000Z' }] },
+  ] }
+  const opened: string[] = []
+  const view = await renderRoster(opened)
+  const direct = [...view.host.querySelectorAll<HTMLElement>('.dt-ws-chief > ul > li')].map(item => item.dataset.nodeId)
+  expect(direct).toContain('app')
+  expect(direct).toContain('web')
+  expect(direct).not.toContain('detail')
+  expect(direct).not.toContain('old')
+  const web = view.host.querySelector<HTMLElement>('[data-node-id="web"]')!
+  expect(web.dataset.compressed).toBe('true')
+  expect(web.classList.contains('dt-ws-direct')).toBe(true)
+  expect(web.textContent).toContain('-1')
+  expect(web.textContent).toContain('Web summary')
+  expect(web.textContent).toContain('fix tree')
+  expect(web.textContent).toContain('focused')
+  expect(view.host.querySelector('[data-node-id="app"] [data-node-id="web"]')).toBeNull()
+  expect(view.host.querySelector('[data-node-id="web"] [data-node-id="detail"]')).not.toBeNull()
+  expect(view.host.querySelector('.dt-ws-active')?.textContent).not.toContain('/work/old')
+  expect(view.host.textContent).toContain(zh.workspaceChief)
+  expect(view.host.textContent).toContain(zh.rosterCompanion)
+  const webButton = [...web.querySelectorAll('button')].find(button => button.classList.contains('dt-ws-node-row'))!
+  await act(async () => { webButton.click() })
+  expect(opened).toContain('session-web')
+  view.dispose()
+})
+
+it('keeps an archived workspace out of the active roster and revives it by absolute path', async () => {
+  server.workspaceRoster = {
+    tree: { nodes: [node({ id: 'app', name: 'App', cwd: '/work/app', sessionId: 'session-app' })] },
+    active: [node({ id: 'app', name: 'App', cwd: '/work/app' })],
+    archived: [node({ id: 'old', name: 'Old workspace', cwd: '/work/old', status: 'archived' })],
+  }
+  const view = await renderRoster([])
+  expect(view.host.querySelector('.dt-ws-active')?.textContent).not.toContain('/work/old')
+  expect(view.host.querySelector('.dt-roster-mark[title="Old workspace"]')).toBeNull()
+  const reveal = [...view.host.querySelectorAll('button')].find(button => button.textContent?.includes('已归档工作区'))!
+  await act(async () => { reveal.click() })
+  expect(view.host.querySelector('.dt-ws-archived')?.textContent).toContain('/work/old')
+  const input = view.host.querySelector<HTMLInputElement>('[aria-label="用绝对路径激活工作区"]')!
+  await type(input, 'work/old')
+  const activate = [...view.host.querySelectorAll('button')].find(button => button.textContent === zh.workspaceActivate)!
+  await act(async () => { activate.click() })
+  expect(view.host.textContent).toContain(zh.workspaceActivateNeedAbsolute)
+  expect(server.requests.some(request => request.path === 'workspace-roster/activate')).toBe(false)
+  await type(input, '/work/old')
+  await act(async () => { activate.click() })
+  await settle()
+  expect(server.requests.filter(request => request.method === 'POST' && request.path === 'workspace-roster/activate')
+    .map(request => request.body)).toEqual([{ path: '/work/old' }])
+  expect(view.host.querySelector('.dt-ws-active')?.textContent).toContain('/work/old')
+  expect(view.host.querySelector('.dt-ws-active [data-node-id="old"]')).not.toBeNull()
+  view.dispose()
+})
+
+function decision(id: string, cwd: string, jobs: string[]) {
+  return { id, cwd, triggerJobIds: jobs, status: 'pending' }
+}
+
+async function renderDecisions() {
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  await act(async () => { root.render(<PanelProvider t={translator(zh)}><WorkspaceDecisions /></PanelProvider>) })
+  await settle()
+  return { host, dispose: () => { act(() => { root.unmount() }); host.remove() } }
+}
+
+it('submits promote and stage1-template directly, and refuses ignore without silenceMs', async () => {
+  server.workspaceDecisions = { decisions: [
+    decision('d-promote', '/srv/promote', ['job-a', 'job-b']),
+    decision('d-template', '/srv/template', ['job-c']),
+    decision('d-ignore', '/srv/ignore', ['job-d']),
+  ] }
+  const view = await renderDecisions()
+  const card = (id: string) => view.host.querySelector<HTMLElement>(`[data-decision-id="${id}"]`)!
+  expect(card('d-promote').textContent).toContain('/srv/promote')
+  expect(card('d-promote').textContent).toContain('job-a, job-b')
+  const choice = (id: string, name: string) => card(id).querySelector<HTMLButtonElement>(`[data-choice="${name}"]`)!
+  await act(async () => { choice('d-promote', 'promote').click() })
+  await settle()
+  expect(server.requests.filter(request => request.method === 'POST' && request.path.startsWith('workspace-decisions/'))
+    .map(request => [request.path, request.body])).toEqual([['workspace-decisions/d-promote', { choice: 'promote' }]])
+  expect(view.host.querySelector('[data-decision-id="d-promote"]')).toBeNull()
+  await act(async () => { choice('d-template', 'stage1-template').click() })
+  await settle()
+  expect(server.requests.filter(request => request.method === 'POST').at(-1)).toMatchObject({
+    path: 'workspace-decisions/d-template', body: { choice: 'stage1-template' },
+  })
+  const before = server.requests.filter(request => request.method === 'POST').length
+  await act(async () => { choice('d-ignore', 'ignore').click() })
+  await settle()
+  expect(server.requests.filter(request => request.method === 'POST')).toHaveLength(before)
+  expect(card('d-ignore').querySelector('[role="alert"]')?.textContent).toContain(zh.workspaceSilenceRequired)
+  const silence = card('d-ignore').querySelector<HTMLInputElement>('[aria-label="静默毫秒"]')!
+  await type(silence, '0')
+  await act(async () => { choice('d-ignore', 'ignore').click() })
+  await settle()
+  expect(server.requests.filter(request => request.method === 'POST')).toHaveLength(before)
+  await type(silence, '60000')
+  await act(async () => { choice('d-ignore', 'ignore').click() })
+  await settle()
+  expect(server.requests.filter(request => request.method === 'POST').at(-1)).toMatchObject({
+    path: 'workspace-decisions/d-ignore', body: { choice: 'ignore', silenceMs: 60000 },
+  })
+  expect(view.host.querySelector('[data-decision-id="d-ignore"]')).toBeNull()
+  view.dispose()
+})
+
+/** The smallest EventSource the workspace and A2A hooks use. */
+class FakeSource {
+  static all: FakeSource[] = []
+  closed = false
+  readonly url: string
+  private readonly handlers = new Map<string, Set<EventListener>>()
+  constructor(url: string) {
+    this.url = url
+    FakeSource.all.push(this)
+  }
+  addEventListener(name: string, handler: EventListener) {
+    const named = this.handlers.get(name) ?? new Set<EventListener>()
+    named.add(handler)
+    this.handlers.set(name, named)
+  }
+  close() { this.closed = true }
+  emit(name: string) {
+    const event = new MessageEvent(name, { data: '{}' })
+    for (const handler of [...(this.handlers.get(name) ?? [])]) handler(event)
+  }
+}
+
+function LiveProbe() {
+  useA2ALive({ originSessionIds: ['superagent-lead'] })
+  return null
+}
+
+it('refreshes workspace views and A2A live state when workspace_decision arrives, without interval polling', async () => {
+  vi.useFakeTimers({ shouldAdvanceTime: true })
+  vi.stubGlobal('EventSource', FakeSource)
+  FakeSource.all = []
+  server.workspaceRoster = {
+    tree: { nodes: [node({ id: 'app', name: 'App', cwd: '/work/app' })] },
+    active: [node({ id: 'app', name: 'App', cwd: '/work/app' })],
+    archived: [],
+  }
+  server.workspaceDecisions = { decisions: [decision('d-live', '/srv/live', ['job-live'])] }
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => {
+      root.render(<PanelProvider t={translator(zh)}>
+        <Roster wide sessions={sessions} />
+        <WorkspaceDecisions />
+        <LiveProbe />
+      </PanelProvider>)
+    })
+    await act(async () => { await vi.advanceTimersByTimeAsync(20) })
+    await settle()
+    const reads = (path: string) => server.requests.filter(request => request.path === path || request.path.startsWith(`${path}?`)).length
+    expect(reads('workspace-roster')).toBe(1)
+    expect(reads('workspace-decisions')).toBe(1)
+    expect(reads('a2a/tasks')).toBe(1)
+    const shared = FakeSource.all.find(source => source.url.includes('originSessionId=&'))!
+    const live = FakeSource.all.find(source => source.url.includes('superagent-lead'))!
+    await act(async () => { shared.emit('workspace_decision') })
+    await act(async () => { await vi.advanceTimersByTimeAsync(20) })
+    await settle()
+    expect(reads('workspace-roster')).toBe(2)
+    expect(reads('workspace-decisions')).toBe(2)
+    expect(reads('a2a/tasks')).toBe(1)
+    await act(async () => { live.emit('workspace_decision') })
+    await act(async () => { await vi.advanceTimersByTimeAsync(250) })
+    await settle()
+    expect(reads('a2a/tasks')).toBe(2)
+    expect(reads('a2a/approvals')).toBe(2)
+    const frozen = [reads('workspace-roster'), reads('workspace-decisions'), reads('a2a/tasks'), reads('a2a/approvals')]
+    await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
+    await settle()
+    expect([reads('workspace-roster'), reads('workspace-decisions'), reads('a2a/tasks'), reads('a2a/approvals')]).toEqual(frozen)
+    expect(host.textContent).toContain('/srv/live')
+  } finally {
+    act(() => { root.unmount() })
+    host.remove()
+    vi.useRealTimers()
+  }
+})

@@ -41,6 +41,14 @@ export const KV = {
   /** Sidebar: ticket ids a person archived. Hiding the row does not end the Ticket. */
   ui: { archivedWorkers: record<string[]>('ui:archived-workers') },
   /**
+   * Workspace roster. Residency is the activity projection keyed by superagent id (the tree reads the projection, not this
+   * record). Stage 1 template marks record a person's `stage1-template` choice and do not hire a resident.
+   */
+  workspace: {
+    residency: record<Record<string, { status: 'active' | 'archived'; updatedAt: string }>>('workspace:residency'),
+    stage1Templates: record<Record<string, { decisionId: string; cwd: string; recordedAt: string; note?: string }>>('workspace:stage1-templates'),
+  },
+  /**
    * GitHub Source: notification cursor and pending retries; per-Issue/PR read cursor shared by notification and polled reads;
    * per-stream cursor, start times by kind, and ETag; default-branch CI state; and per-PR CI fingerprint and revision (`revision`
    * counts reported CI changes so each produces a distinct Trigger ID).

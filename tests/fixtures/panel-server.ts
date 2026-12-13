@@ -153,6 +153,10 @@ export interface PanelServer {
   a2aTaskDetails: Record<string, WorkbenchTaskDetail>
   /** When true, the next answer reports the request as already decided in the Workbench. */
   alreadyDecided: boolean
+  /** Stage 2 workspace roster. Absent means the route is not mounted yet (the panel falls back). */
+  workspaceRoster?: { tree: { nodes: Record<string, unknown>[] }; active: Record<string, unknown>[]; archived: Record<string, unknown>[]; activity?: Record<string, unknown> }
+  /** Stage 2 pending workspace decisions. Absent means the route is not mounted yet. */
+  workspaceDecisions?: { decisions: (Record<string, unknown> & { id: string })[] }
   dropped: DroppedReply[]
   failing: Extract<Problem, { kind: 'outgoing' }>['outgoing'][]
 }
@@ -585,6 +589,18 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     server.prompts.current = promptVersion(server.prompts.revision, Object.keys(overrides).length ? { ...config, overrides } : config)
     return { revision: server.prompts.revision, context_delivery: 'injected' }
   } },
+  'GET workspace-roster': { answer: () => {
+    const stored = server.workspaceRoster as ApiResponse<'GET workspace-roster'> | undefined
+    if (stored) return stored
+    const root = { id: 'chief', name: 'Chief', cwd: '/state', level: 0, status: 'active' as const, compressed: false, depth: 0, children: [] } as ApiResponse<'GET workspace-roster'>['tree']['root']
+    return { tree: { root, nodes: [root], archived: [] }, active: [], archived: [], activity: null }
+  } },
+  'POST workspace-roster/activate': { body: true, answer: ({ body }) => ({ id: 'workspace', name: body.path, status: 'active' as const, cwd: body.path }) },
+  'GET workspace-decisions': { answer: () => (server.workspaceDecisions as ApiResponse<'GET workspace-decisions'> | undefined) ?? { decisions: [] } },
+  'POST workspace-decisions/:id': { body: true, answer: ({ params, body }) => ({
+    decision: { decisionId: params.id, deviceId: 'local', cwd: '/workspace', key: params.id, status: 'decided' as const,
+      choice: body.choice, createdAt: '2026-09-23T00:00:00.000Z', triggerJobIds: [] as string[] },
+  }) },
   'POST prompts/preview': { body: true, answer: ({ body }) => {
     const skills = [...server.setup.accounts?.feishu ? ['feishu'] : [], 'github', ...Object.keys(body.skills)].map(name => [name,
       composeSkill(body, name)])
@@ -663,6 +679,36 @@ export function usePanelServer(cleanup: () => void) {
           return new Reply(message, 200)
         }
         return new Reply({ error: 'Unknown room operation' }, 404)
+      }
+      if (path === 'workspace-roster' && method === 'GET' && server.workspaceRoster) {
+        return new Reply(server.workspaceRoster, 200)
+      }
+      if (path === 'workspace-roster/activate' && method === 'POST') {
+        const input = (body ?? {}) as { path?: unknown }
+        const cwd = typeof input.path === 'string' ? input.path : ''
+        if (server.workspaceRoster && cwd) {
+          const found = server.workspaceRoster.archived.find(row => row.cwd === cwd)
+          if (found) {
+            server.workspaceRoster = {
+              ...server.workspaceRoster,
+              archived: server.workspaceRoster.archived.filter(row => row !== found),
+              active: [...server.workspaceRoster.active, { ...found, status: 'active' }],
+              tree: { nodes: [...server.workspaceRoster.tree.nodes, { ...found, status: 'active', compressed: false, depth: 1, parentId: null }] },
+            }
+          }
+        }
+        return new Reply({ id: typeof (body as { id?: unknown } | undefined)?.id === 'string' ? (body as { id: string }).id : `ws-${cwd}`, status: 'active' }, 200)
+      }
+      if (path === 'workspace-decisions' && method === 'GET' && server.workspaceDecisions) {
+        return new Reply(server.workspaceDecisions, 200)
+      }
+      const decisionPost = method === 'POST' ? /^workspace-decisions\/([^/]+)$/.exec(path) : undefined
+      if (decisionPost) {
+        const id = decodeURIComponent(decisionPost[1] ?? '')
+        if (server.workspaceDecisions) {
+          server.workspaceDecisions = { decisions: server.workspaceDecisions.decisions.filter(row => row.id !== id) }
+        }
+        return new Reply({ id, status: 'resolved' }, 200)
       }
       const route = match(method, path.split('/'))
       if (!route) return new Reply({ error: 'Unknown operation' }, 404)

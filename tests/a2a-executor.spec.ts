@@ -36,7 +36,9 @@ function run(overrides: Partial<GatewayRun> & { jobId?: string } = {}): GatewayR
 function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}, defaultTargetId?: string,
   options: { paused?: () => boolean; closing?: () => boolean; directories?: Record<string, string>;
     formatInput?: A2AExecutorHost['formatInput']; defaultDirectory?: string; relay?: A2AExecutorHost['relay']
-    workbenchEvents?: NonNullable<A2AExecutorHost['workbenchEvents']> } = {}) {
+    workbenchEvents?: NonNullable<A2AExecutorHost['workbenchEvents']>
+    activateWorkspace?: A2AExecutorHost['activateWorkspace']; onWorkspaceEvent?: A2AExecutorHost['onWorkspaceEvent']
+    warn?: A2AExecutorHost['warn'] } = {}) {
   const repo = new MemoryRepositories()
   const executor: Executor = { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() }
   const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy, assessor: { request: vi.fn() }, executor,
@@ -58,6 +60,9 @@ function harness(gateway: A2AGatewayClient, roles: Record<string, string> = {}, 
     ...options.defaultDirectory !== undefined ? { defaultDirectory: () => options.defaultDirectory } : {},
     ...options.relay ? { relay: options.relay } : {},
     ...options.workbenchEvents ? { workbenchEvents: options.workbenchEvents } : {},
+    ...options.activateWorkspace ? { activateWorkspace: options.activateWorkspace } : {},
+    ...options.onWorkspaceEvent ? { onWorkspaceEvent: options.onWorkspaceEvent } : {},
+    ...options.warn ? { warn: options.warn } : {},
   }
   const a2a = new A2AExecutor(host)
   return { repo, engine, a2a, handlers, gateway, effects, interrupted: vi.spyOn(engine, 'assignmentInterrupted') }
@@ -1358,5 +1363,68 @@ describe('A2A-only cutover', () => {
     expect(lastSubmit(fixedGateway).targetId).toBe('resident:writer')
     expect(lastSubmit(fixedGateway).input).not.toHaveProperty('cwd')
     expect(lastSubmit(fixedGateway).input).not.toHaveProperty('roleId')
+  })
+
+  it('activates the absolute workspace before submit, and still submits when the wake throws', async () => {
+    const activated: string[] = []
+    const warn = vi.fn()
+    const gateway = plain()
+    const box = harness(gateway, { alice: 'architect' }, 'host:general', {
+      activateWorkspace: cwd => { activated.push(cwd) },
+    })
+    await launch(box, ticket({ id: 't-wake', mandate: teamMandate({ targetId: 'host:general', cwd: '/srv/work' }) }))
+    expect(activated).toEqual(['/srv/work'])
+    expect(lastSubmit(gateway).input).toMatchObject({ cwd: '/srv/work' })
+    const failing = harness(plain(), { alice: 'architect' }, 'host:general', {
+      activateWorkspace: () => { throw new Error('roster down') }, warn,
+    })
+    await launch(failing, ticket({ id: 't-wake-fail', mandate: teamMandate({ targetId: 'host:general', cwd: '/srv/boom' }) }))
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('could not activate workspace /srv/boom'))
+    expect(lastSubmit(failing.gateway).input).toMatchObject({ cwd: '/srv/boom' })
+  })
+
+  it('refreshes workspace activity on task_updated and workspace_decision without blocking a job read', async () => {
+    const gateway: A2AGatewayClient = {
+      execution_submit: vi.fn(async () => run({ snapshot: { status: 'queued' } })),
+      execution_continue: vi.fn(), execution_cancel: vi.fn(async () => {}),
+      execution_get: vi.fn(async request => run({ jobId: request.jobId, snapshot: { status: 'running' } })),
+    }
+    const events: { name: string; data: string }[] = []
+    const warn = vi.fn()
+    let stream: (frame: string) => void = () => {}
+    const workbenchEvents = {
+      openEventStream: vi.fn(async (_input: unknown, options?: { signal?: AbortSignal }) => {
+        let controller!: ReadableStreamDefaultController<Uint8Array>
+        const body = new ReadableStream<Uint8Array>({ start(value) { controller = value } })
+        options?.signal?.addEventListener('abort', () => {
+          try { controller.error(Object.assign(new Error('aborted'), { name: 'AbortError' })) } catch { /* already closed */ }
+        })
+        stream = frame => { controller.enqueue(new TextEncoder().encode(frame)) }
+        return new Response(body, { status: 200, headers: { 'content-type': 'text/event-stream' } })
+      }),
+    }
+    const box = harness(gateway, {}, undefined, {
+      workbenchEvents,
+      onWorkspaceEvent: (name, data) => {
+        events.push({ name, data })
+        if (name === 'workspace_decision') throw new Error('refresh failed')
+      },
+      warn,
+    })
+    const running = ticket({ assignments: [{ id: 'a1', state: 'running', createdAt: at, startedAt: at, executor: 'a2a',
+      delegation: mirror({ job_id: 'job-1', status: 'running' }) }] })
+    box.repo.tickets.save(running)
+    box.a2a.deliver(running)
+    await vi.waitFor(() => { expect(workbenchEvents.openEventStream).toHaveBeenCalledTimes(1) })
+    stream('event: workspace_decision\ndata: {"decisionId":"wsd-1","cwd":"/repo"}\n\n')
+    await vi.waitFor(() => { expect(events.map(event => event.name)).toEqual(['workspace_decision']) })
+    expect(events[0]!.data).toContain('wsd-1')
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('workspace_decision'))
+    // A residency event is not a job moving, so it does not read the gateway.
+    expect(gateway.execution_get).not.toHaveBeenCalled()
+    stream('event: task_updated\ndata: {"jobId":"job-1"}\n\n')
+    await vi.waitFor(() => { expect(gateway.execution_get).toHaveBeenCalledWith({ originSessionId: 'superagent-alice', jobId: 'job-1' }) })
+    expect(events.map(event => event.name)).toEqual(['workspace_decision', 'task_updated'])
+    box.a2a.dispose()
   })
 })

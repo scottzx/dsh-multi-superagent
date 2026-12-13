@@ -14,6 +14,8 @@ import type { ReviewListView, ReviewVerdict } from './views/reviews.ts'
 import type { WorkbenchAnswerOutcomeInput, WorkbenchAnswerResult, WorkbenchApprovalItem, WorkbenchTaskDetail,
   WorkbenchTaskFilter, WorkbenchTaskSummary } from './workbench-client.ts'
 import type { SessionCapabilities, SuperagentLayer } from '../core/model.ts'
+import type { WorkspaceDecisionResult, WorkspaceRosterView } from './workspace-roster.ts'
+import type { WorkspaceDecisionsView } from './workbench-client.ts'
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
@@ -213,6 +215,17 @@ export interface Api {
   'GET prompts': { query?: { revision?: number; offset?: number }; response: PromptsView }
   'PUT prompts': { body: { config: PromptConfig; baseRevision: number }; response: { revision: number; context_delivery: Delivery } }
   'POST prompts/preview': { body: PromptConfig; response: ReturnType<Prompts['preview']> }
+  /** Tree, active and archived residents, and the last 1ACP activity projection. */
+  'GET workspace-roster': { response: WorkspaceRosterView }
+  'POST workspace-roster/activate': {
+    body: { path: string }
+    response: { id: string; name: string; status: 'active'; cwd?: string; updatedAt?: string }
+  }
+  'GET workspace-decisions': { response: WorkspaceDecisionsView }
+  'POST workspace-decisions/:id': {
+    body: { choice: 'promote' | 'stage1-template' | 'ignore'; silenceMs?: number; note?: string }
+    response: WorkspaceDecisionResult
+  }
 }
 /**
  * Room routes are implemented by the host alongside `Api`. They stay a separate contract because EventSource streaming is not

@@ -8,6 +8,13 @@ body:not([data-ds-dark-theme]) { --dt-accent: var(--dsw-alias-brand-primary, #2f
 body[data-ds-dark-theme] { --dt-accent: var(--dsw-alias-brand-primary, #6ea8ff); --dt-accent-soft: color-mix(in srgb, var(--dt-accent) 16%, transparent); --dt-danger: var(--dsw-alias-state-error-primary, #ff6b60); --dt-success: #4ade80; --dt-ink-primary: var(--dsw-alias-label-primary, #f2f4f7); --dt-ink-secondary: var(--dsw-alias-label-secondary, #c6cbd3); --dt-ink-muted: #9ca3af; --dt-surface-base: var(--dsw-alias-bg-base, #1f2023); --dt-surface-subtle: var(--dsw-alias-bg-layer-1, #26282c); --dt-surface-band: var(--dsw-alias-bg-module-platform, #2c2f34); --dt-surface-raised: var(--dsw-alias-bg-layer-2, #303339); --dt-hairline: var(--dsw-alias-border-l2, rgba(255, 255, 255, 0.12)); --dt-shadow-card: var(--dsw-elevation-soft, 0 2px 14px rgba(0, 0, 0, 0.32)); }
 body:not([data-ds-dark-theme]) .dt-page, body:not([data-ds-dark-theme]) .dt-embedded, body:not([data-ds-dark-theme]) .dt-roster, body:not([data-ds-dark-theme]) .dt-gc-shell { --dsw-alias-label-secondary: #5F6368; --dsw-alias-label-tertiary: #5F6368; --dsw-alias-label-caption: #6B7075; --dsw-alias-label-dimmed: #6B7075; --dsw-alias-label-quaternary: #6B7075; }
 .dt-empty-guidance { display: flex; flex-direction: column; gap: 4px; }
+.dt-ws-decisions { display: flex; flex-direction: column; gap: var(--dt-space-2); padding: var(--dt-space-3); border-radius: var(--dt-radius-card); background: var(--dt-surface-subtle, transparent); }
+.dt-ws-decisions-title { display: flex; align-items: center; gap: 6px; margin: 0; font-size: var(--dt-text-md, 13px); }
+.dt-ws-decision-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
+.dt-ws-decision { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: var(--dt-radius-control, 10px); background: var(--dt-surface-raised, #fff); }
+.dt-ws-decision-choices { display: flex; flex-wrap: wrap; gap: 6px; }
+.dt-ws-decision-jobs-label { margin-right: 6px; color: var(--dt-ink-muted, #6b7075); }
+.dt-ws-silence { margin: 0; }
 .dt-member-danger { display: inline-flex; margin-left: auto; }
 .dt-member-danger .dt-btn { color: var(--dsw-alias-state-error-primary); border-color: color-mix(in srgb, var(--dsw-alias-state-error-primary) 45%, transparent); }
 .dt-member-danger .dt-btn:hover:not(:disabled) { background: color-mix(in srgb, var(--dsw-alias-state-error-primary) 10%, transparent); }

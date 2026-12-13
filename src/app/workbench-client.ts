@@ -1,6 +1,6 @@
 /**
- * Direct HTTP client for 1ACP's `:36814` Workbench surface: the tasks, approvals, answer relay, rooms, `session_bind` and
- * the Server-Sent Events streams.
+ * Direct HTTP client for 1ACP's `:36814` Workbench surface: the tasks, approvals, answer relay, rooms, workspace
+ * activity, residency decisions, `session_bind` and the Server-Sent Events streams.
  *
  * dsh-superagent no longer mirrors A2A progress in its own executor: the panel and the group chat read the Workbench
  * directly through `:3082` (see `src/app/http.ts`), which keeps `:3082` usable even when `:36814` is momentarily down and
@@ -294,6 +294,54 @@ export interface RoomEventStreamRequest {
   roomId: string
   afterEventId?: number
   lastEventId?: string
+}
+
+/** How long 1ACP keeps a resident workspace active without a newer dispatch. Matches the gateway default of 30 days. */
+export const WORKSPACE_ARCHIVE_AFTER_MS = 30 * 24 * 60 * 60 * 1000
+/** The longest `ignore` silence the Workbench accepts. */
+export const WORKSPACE_SILENCE_MAX_MS = 366 * 24 * 60 * 60 * 1000
+/** The three residency choices a person can record for one workspace decision. */
+export const WORKSPACE_DECISION_CHOICES = ['promote', 'stage1-template', 'ignore'] as const
+export type WorkspaceDecisionChoice = typeof WORKSPACE_DECISION_CHOICES[number]
+
+/** One workspace `GET /workbench/activity` reports, already canonical on the gateway. */
+export interface WorkspaceActivityItem {
+  key: string
+  deviceId: string
+  cwd: string
+  lastActivatedAt: string | null
+  archived: boolean
+}
+/** The activity projection for the resident workspaces this plugin asked about. */
+export interface WorkspaceActivityView {
+  deviceId: string
+  archiveAfterMs: number
+  items: WorkspaceActivityItem[]
+}
+/** Who recorded a residency decision. The Workbench only accepts a person, from the page or this relay. */
+export interface WorkspaceDecidedBy { kind: 'person'; id: string; via: 'page' | 'relay' }
+/** One persistent residency decision. The same choice is idempotent; a different choice is a 409. */
+export interface WorkspaceDecision {
+  decisionId: string
+  deviceId: string
+  cwd: string
+  key: string
+  status: 'pending' | 'decided'
+  choice?: WorkspaceDecisionChoice
+  silenceUntil?: string
+  note?: string
+  createdAt: string
+  decidedAt?: string
+  decidedBy?: WorkspaceDecidedBy
+  triggerJobIds: string[]
+}
+/** `GET /workbench/activity/decisions`. */
+export interface WorkspaceDecisionsView { decisions: WorkspaceDecision[] }
+/** Body of `POST /workbench/activity/decisions/:id`. `silenceMs` is required for `ignore` and forbidden otherwise. */
+export interface WorkspaceDecisionRequest {
+  choice: WorkspaceDecisionChoice
+  silenceMs?: number
+  note?: string
 }
 
 /** The gateway answered with an HTTP status, or refused the request. `status` is `0` when it never answered. */
@@ -816,6 +864,92 @@ function roomPostResult(raw: unknown): RoomPostResult | undefined {
   return { ...message, roomId, ...recipients.length ? { recipients } : {}, replayed: row?.replayed === true }
 }
 
+function finiteNumber(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+function choiceOf(value: unknown): WorkspaceDecisionChoice | undefined {
+  return WORKSPACE_DECISION_CHOICES.find(choice => choice === value)
+}
+function decidedByOf(value: unknown): WorkspaceDecidedBy | undefined {
+  const row = record(value)
+  const id = text(row?.id)
+  if (!row || row.kind !== 'person' || !id || (row.via !== 'page' && row.via !== 'relay')) return undefined
+  return { kind: 'person', id, via: row.via }
+}
+/** One activity row, or undefined when a required field is missing or the wrong type. */
+function activityItem(raw: unknown): WorkspaceActivityItem | undefined {
+  const row = record(raw)
+  const key = text(row?.key)
+  const deviceId = text(row?.deviceId)
+  const cwd = text(row?.cwd)
+  const last = row?.lastActivatedAt
+  if (!row || !key || !deviceId || !cwd || typeof row.archived !== 'boolean') return undefined
+  if (last !== null && !text(last)) return undefined
+  return { key, deviceId, cwd, lastActivatedAt: last === null ? null : text(last)!, archived: row.archived }
+}
+function activityViewOf(raw: unknown, status: number): WorkspaceActivityView {
+  const row = record(raw)
+  const deviceId = text(row?.deviceId)
+  const archiveAfterMs = finiteNumber(row?.archiveAfterMs)
+  if (!row || !deviceId || archiveAfterMs === undefined || !Array.isArray(row.items)) {
+    throw new WorkbenchHttpError('The A2A Workbench returned an invalid workspace activity response', status, 'invalid_workspace_activity')
+  }
+  return { deviceId, archiveAfterMs, items: row.items.flatMap(item => activityItem(item) ?? []) }
+}
+/** One residency decision, or undefined when the body is not the contract. */
+function decisionOf(raw: unknown): WorkspaceDecision | undefined {
+  const row = record(raw)
+  const decisionId = text(row?.decisionId)
+  const deviceId = text(row?.deviceId)
+  const cwd = text(row?.cwd)
+  const key = text(row?.key)
+  const createdAt = text(row?.createdAt)
+  const status = row?.status === 'pending' || row?.status === 'decided' ? row.status : undefined
+  if (!row || !decisionId || !deviceId || !cwd || !key || !createdAt || !status || !Array.isArray(row.triggerJobIds)) return undefined
+  const triggerJobIds = row.triggerJobIds.flatMap(item => text(item) ?? [])
+  if (triggerJobIds.length !== row.triggerJobIds.length) return undefined
+  if (row.choice !== undefined && !choiceOf(row.choice)) return undefined
+  for (const field of ['silenceUntil', 'note', 'decidedAt'] as const) {
+    if (row[field] !== undefined && !text(row[field])) return undefined
+  }
+  if (row.decidedBy !== undefined && !decidedByOf(row.decidedBy)) return undefined
+  const choice = choiceOf(row.choice)
+  const silenceUntil = text(row.silenceUntil)
+  const note = text(row.note)
+  const decidedAt = text(row.decidedAt)
+  const decidedBy = row.decidedBy === undefined ? undefined : decidedByOf(row.decidedBy)
+  return {
+    decisionId, deviceId, cwd, key, status, createdAt, triggerJobIds,
+    ...choice ? { choice } : {},
+    ...silenceUntil ? { silenceUntil } : {},
+    ...note ? { note } : {},
+    ...decidedAt ? { decidedAt } : {},
+    ...decidedBy ? { decidedBy } : {},
+  }
+}
+function decisionsViewOf(raw: unknown, status: number): WorkspaceDecisionsView {
+  const row = record(raw)
+  if (!row || !Array.isArray(row.decisions)) {
+    throw new WorkbenchHttpError('The A2A Workbench returned an invalid workspace decision list', status, 'invalid_workspace_decisions')
+  }
+  return { decisions: row.decisions.flatMap(item => decisionOf(item) ?? []) }
+}
+/**
+ * `ignore` must name a positive silence within 366 days, and no other choice may carry one. Checked before the request so
+ * a bad body never leaves this process.
+ */
+function checkedDecision(input: WorkspaceDecisionRequest): { silenceMs?: number; note?: string } {
+  if (input.choice === 'ignore') {
+    if (!Number.isSafeInteger(input.silenceMs) || input.silenceMs! <= 0 || input.silenceMs! > WORKSPACE_SILENCE_MAX_MS) {
+      throw new WorkbenchHttpError('ignore requires silenceMs within 366 days', 400, 'silence_required')
+    }
+  } else if (input.silenceMs !== undefined) {
+    throw new WorkbenchHttpError('silenceMs is only valid for ignore', 400, 'silence_not_allowed')
+  }
+  const note = input.note?.trim()
+  return { ...input.choice === 'ignore' ? { silenceMs: input.silenceMs } : {}, ...note ? { note } : {} }
+}
+
 /**
  * The `:36814` Workbench client. Every method takes an optional `signal`, and the transport is injectable, so a route or a
  * test can abort a call and never touches a real gateway.
@@ -1227,9 +1361,68 @@ export class WorkbenchClient {
     return response
   }
   /**
+   * Workspace activity for the resident directories this plugin already knows, including ones it has archived. Repeated
+   * `residentCwd` query parameters are the whole set; `archiveAfterMs` is the staleness window. Bearer auth matches every
+   * other Workbench read. No page-relay header: this route is not a person's act.
+   */
+  async activity(input: { residentCwds?: readonly string[]; archiveAfterMs?: number; cwd?: string } = {},
+    options: WorkbenchCallOptions = {}): Promise<WorkspaceActivityView> {
+    const query = new URLSearchParams()
+    for (const cwd of input.residentCwds ?? []) {
+      const value = cwd.trim()
+      if (value) query.append('residentCwd', value)
+    }
+    if (input.cwd?.trim()) query.set('cwd', input.cwd.trim())
+    if (input.archiveAfterMs !== undefined) query.set('archiveAfterMs', String(input.archiveAfterMs))
+    const suffix = query.toString()
+    const { response, body } = await this.get(`/workbench/activity${suffix ? `?${suffix}` : ''}`, options)
+    if (!response.ok) {
+      throw new WorkbenchHttpError(errorOf(body) ?? `The A2A Workbench refused workspace activity (${response.status})`,
+        response.status, pick(record(body), 'code', 'status'))
+    }
+    return activityViewOf(body, response.status)
+  }
+  /** Every persistent residency decision. Same bearer read as {@link activity}, and no query string. */
+  async decisions(options: WorkbenchCallOptions = {}): Promise<WorkspaceDecisionsView> {
+    const { response, body } = await this.get('/workbench/activity/decisions', options)
+    if (!response.ok) {
+      throw new WorkbenchHttpError(errorOf(body) ?? `The A2A Workbench refused workspace decisions (${response.status})`,
+        response.status, pick(record(body), 'code', 'status'))
+    }
+    return decisionsViewOf(body, response.status)
+  }
+  /**
+   * Relay a person's residency choice. The bearer token and `X-Workbench-Page-Relay` secret travel together, and no
+   * `Origin` is set: this is a server-to-server person relay, the same shape as a room post. The same choice is the
+   * decision the gateway already stored; a different choice stays a 409.
+   */
+  async decideWorkspace(decisionId: string, input: WorkspaceDecisionRequest,
+    options: WorkbenchCallOptions = {}): Promise<WorkspaceDecision> {
+    const id = decisionId.trim()
+    if (!id) throw new WorkbenchHttpError('A workspace decision id is required', 400, 'decision_id_required')
+    const extra = checkedDecision(input)
+    const headers: Record<string, string> = { 'content-type': 'application/json' }
+    if (this.#token) headers.authorization = `Bearer ${this.#token}`
+    if (this.#pageRelaySecret) headers['x-workbench-page-relay'] = this.#pageRelaySecret
+    const { response, body } = await this.send(
+      `${this.baseUrl}/workbench/activity/decisions/${encodeURIComponent(id)}`, {
+        method: 'POST', headers,
+        body: JSON.stringify({ choice: input.choice, ...extra }),
+      }, jsonBody, options)
+    if (!response.ok) {
+      throw new WorkbenchHttpError(errorOf(body) ?? `The A2A Workbench refused the workspace decision (${response.status})`,
+        response.status, pick(record(body), 'code', 'status'))
+    }
+    const decision = decisionOf(body)
+    if (!decision) {
+      throw new WorkbenchHttpError('The A2A Workbench returned an invalid workspace decision', response.status, 'invalid_workspace_decision')
+    }
+    return decision
+  }
+  /**
    * Open the Workbench Server-Sent Events stream and hand back the streaming `Response`. The caller owns the
    * `AbortController`: aborting its signal cancels the upstream request, which is what the `:3082` proxy does when the
-   * browser closes the connection.
+   * browser closes the connection. `workspace_decision` is one event on this same stream; it is not a separate socket.
    */
   async openEventStream(input: { originSessionId?: string; jobId?: string; afterEventId?: number; includeSnapshot?: boolean
     lastEventId?: string } = {}, options: WorkbenchCallOptions = {}): Promise<Response> {

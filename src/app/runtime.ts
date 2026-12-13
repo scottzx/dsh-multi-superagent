@@ -14,9 +14,10 @@ import type {} from '@deepseek-ai/dsh-working-directory'
 import { mkdirSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, chiefSessionCapabilities, key, legacySuperagentDirectories, reasonText, sessionIdOfSuperagent, sessionWorkingDirectory,
-  superagentActive, superagentLayerOf, superagentSessionCapabilities, type ChiefAssistant, type EngineForSettings,
-  type ReceiveResult, type SessionCapabilities, type Superagent, type Ticket, type Trigger } from '../core/index.ts'
+import { Engine, buildWorkspaceTree, chiefSessionCapabilities, key, legacySuperagentDirectories, reasonText,
+  sessionIdOfSuperagent, sessionWorkingDirectory, superagentActive, superagentLayerOf, superagentSessionCapabilities,
+  type ChiefAssistant, type EngineForSettings, type ReceiveResult, type SessionCapabilities, type Superagent, type Ticket,
+  type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -54,6 +55,7 @@ import { Profiles } from './profiles.ts'
 import { superagentTools } from './tools/superagent.ts'
 import { companionSessionId, ensureCompanionSession } from './companion.ts'
 import { WorkbenchClient } from './workbench-client.ts'
+import { WorkspaceRosterService } from './workspace-roster.ts'
 import { RoomManager } from './rooms.ts'
 import { promoteSuperagent, type PromoteRequest, type PromoteResult } from './promote.ts'
 import { AcpMcpServer, registerAcpMcpProvider } from './acp-mcp.ts'
@@ -121,6 +123,8 @@ export class Runtime extends Service implements SourceHost {
   private readonly toolHost: MainToolsHost
   /** Direct `:36814` Workbench client: the `a2a/*` routes and the automatic `session_bind` both use it. */
   readonly workbench: WorkbenchClient
+  /** Resident workspaces projected from 1ACP activity, including archive and wake. */
+  readonly workspaceRoster: WorkspaceRosterService
   /** The host name every automatic `session_bind` records. */
   private readonly workbenchSessionHost: string
   /** The A2A client the executor launches, reads and cancels jobs with. */
@@ -199,6 +203,9 @@ export class Runtime extends Service implements SourceHost {
         originSessionId: ticket => workerParentSessionId(ticket, runtime.masterId, id => runtime.store.team.superagents.get(id)),
         relay: (ticketId, text) => sessions.relay(ticketId, text),
         formatInput: (ticket, inputId) => runtime.formatInput(ticket, inputId),
+        activateWorkspace: cwd => { runtime.activateWorkspace(cwd) },
+        onWorkspaceEvent: (name, data) => { runtime.workspaceRoster.noteWorkspaceEvent(name, data) },
+        warn: message => { runtime.ctx.logger.warn('%s', message) },
         ...defaultTargetId ? { defaultTargetId } : {} })
       // A superagent's own files live in the directory its Session runs in, which is where DSH reads AGENTS.md from.
       this.profiles = new Profiles(machine.stateDir)
@@ -250,6 +257,12 @@ export class Runtime extends Service implements SourceHost {
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       // One builder for a specialist's tools, shared by its native DSH Session and the ACP MCP endpoint, so both surfaces
       // always offer exactly the same org and group tools.
+      this.workspaceRoster = new WorkspaceRosterService({
+        engine, kv: store, workbench, chiefHome: this.chief.sessionCapabilities.homeCwd,
+        buildTree: buildWorkspaceTree, now,
+        ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
+        warn: message => { this.ctx.logger.warn('dsh-superagent: %s', message) },
+      })
       this.acpMcp = new AcpMcpServer({
         superagents: () => this.store.team.superagents.list(),
         port: () => ctx.webServer.port,
@@ -394,6 +407,13 @@ export class Runtime extends Service implements SourceHost {
     this.engine.updateSuperagent(superagent.id, { directory: null })
   }
   private closing(): boolean { return this.closingFlag }
+  /** Wake a resident before an external submit uses its workspace. A roster failure must not block the job. */
+  private activateWorkspace(cwd: string): void {
+    try { this.workspaceRoster.activateByAbsolutePath(cwd) }
+    catch (error) {
+      this.ctx.logger.warn('dsh-superagent could not activate workspace %s: %s', cwd, String(error))
+    }
+  }
   /** Backfill only missing Stage 1 role fields on historical roster entries; complete rows emit nothing. */
   private backfillRosterCapabilities(): void {
     for (const superagent of this.store.team.superagents.list()) {
@@ -453,6 +473,13 @@ export class Runtime extends Service implements SourceHost {
       }
     }
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
+    // Roster and Sessions exist, so a stale resident can be archived and a recently used one woken. A dark gateway only warns.
+    if (!this.closing()) {
+      try { await this.workspaceRoster.refreshActivity() }
+      catch (error) {
+        this.ctx.logger.warn('dsh-superagent could not refresh workspace activity: %s', String(error))
+      }
+    }
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return
     this.executor.resume()
@@ -492,6 +519,7 @@ export class Runtime extends Service implements SourceHost {
       promote: request => runtime.promote(request),
       delivery: runtime.delivery,
       workbench: runtime.workbench,
+      workspaceRoster: runtime.workspaceRoster,
       rooms: runtime.rooms,
       personSeatSessionId: runtime.personSeatSessionId,
       get lifetime() { return runtime.lifetime },
