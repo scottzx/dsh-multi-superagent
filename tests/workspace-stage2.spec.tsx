@@ -32,9 +32,10 @@ async function renderRoster(opened: string[]) {
   return { host, dispose: () => { act(() => { root.unmount() }); host.remove() } }
 }
 
-it('renders Chief plus active nodes, and pulls a compressed node up on a -1 line', async () => {
+it('renders Alice plus active nodes, and pulls a compressed node up on a -1 line', async () => {
   server.workspaceRoster = {
     tree: { nodes: [
+      node({ id: 'alice', name: 'Alice', level: 0, depth: 0 }),
       node({ id: 'app', name: 'App', cwd: '/work/app', summary: 'App summary', currentFocus: 'ship app', sessionId: 'session-app', superagentId: 'pm' }),
       node({ id: 'web', name: 'Web', cwd: '/work/app/web', level: 2, status: 'focused', summary: 'Web summary', currentFocus: 'fix tree',
         parentId: 'app', compressed: true, sessionId: 'session-web' }),
@@ -49,7 +50,7 @@ it('renders Chief plus active nodes, and pulls a compressed node up on a -1 line
   ] }
   const opened: string[] = []
   const view = await renderRoster(opened)
-  const direct = [...view.host.querySelectorAll<HTMLElement>('.dt-ws-chief > ul > li')].map(item => item.dataset.nodeId)
+  const direct = [...view.host.querySelectorAll<HTMLElement>('.dt-ws-root > ul > li')].map(item => item.dataset.nodeId)
   expect(direct).toContain('app')
   expect(direct).toContain('web')
   expect(direct).not.toContain('detail')
@@ -64,8 +65,14 @@ it('renders Chief plus active nodes, and pulls a compressed node up on a -1 line
   expect(view.host.querySelector('[data-node-id="app"] [data-node-id="web"]')).toBeNull()
   expect(view.host.querySelector('[data-node-id="web"] [data-node-id="detail"]')).not.toBeNull()
   expect(view.host.querySelector('.dt-ws-active')?.textContent).not.toContain('/work/old')
-  expect(view.host.textContent).toContain(zh.workspaceChief)
+  expect(view.host.textContent).toContain(zh.workspaceAlice)
+  expect(view.host.textContent).toContain(zh.workspaceAliceRole)
+  expect(view.host.querySelector('[data-node-id="alice"]')).toBeNull()
   expect(view.host.textContent).toContain(zh.rosterCompanion)
+  await act(async () => { view.host.querySelector<HTMLButtonElement>('.dt-ws-root-row')!.click() })
+  expect(opened).toEqual(['superagent-alice'])
+  await act(async () => { view.host.querySelector<HTMLButtonElement>('.dt-roster-bob')!.click() })
+  expect(opened).toEqual(['superagent-alice', 'master'])
   const webButton = [...web.querySelectorAll('button')].find(button => button.classList.contains('dt-ws-node-row'))!
   await act(async () => { webButton.click() })
   expect(opened).toContain('session-web')
@@ -97,6 +104,24 @@ it('keeps an archived workspace out of the active roster and revives it by absol
     .map(request => request.body)).toEqual([{ path: '/work/old' }])
   expect(view.host.querySelector('.dt-ws-active')?.textContent).toContain('/work/old')
   expect(view.host.querySelector('.dt-ws-active [data-node-id="old"]')).not.toBeNull()
+  view.dispose()
+})
+
+it('never renders Alice inside the archived workspace list even when archived payload contains dirty alice data', async () => {
+  server.workspaceRoster = {
+    tree: { nodes: [node({ id: 'app', name: 'App', cwd: '/work/app', sessionId: 'session-app' })] },
+    active: [node({ id: 'app', name: 'App', cwd: '/work/app' })],
+    archived: [
+      node({ id: 'alice', name: 'Alice', cwd: '/state', level: 0, status: 'archived' }),
+      node({ id: 'old', name: 'Old workspace', cwd: '/work/old', status: 'archived' }),
+    ],
+  }
+  const view = await renderRoster([])
+  const toggle = view.host.querySelector<HTMLButtonElement>('.dt-ws-archived-toggle')!
+  expect(toggle.textContent).toContain('已归档工作区 1')
+  await act(async () => { toggle.click() })
+  expect(view.host.querySelector('.dt-ws-archived [data-workspace-id="alice"]')).toBeNull()
+  expect(view.host.querySelector('.dt-ws-archived [data-workspace-id="old"]')).not.toBeNull()
   view.dispose()
 })
 

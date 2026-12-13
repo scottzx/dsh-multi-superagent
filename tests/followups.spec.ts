@@ -9,7 +9,7 @@ afterEach(async () => { await h?.stop(); h = undefined })
 const THREAD = `feishu:${CHAT}:om_1`
 const followup = (id: string, text: string, overrides: Record<string, unknown> = {}) => feishu(id, text, { mentions: [], root_id: 'om_1',
   ...overrides })
-const notices = (host: Host) => host.relays(host.runtime.masterId).filter(item => item.kind === 'follow_up')
+const notices = (host: Host) => host.relays(host.runtime.businessSessionId()).filter(item => item.kind === 'follow_up')
 /**
  * Wait a moment so the follow-up Input is recorded after the Assignment it reaches started. The executor marks exactly the
  * Inputs its launch prompt rendered as delivered, so an Input recorded in the same millisecond is no longer misread as part
@@ -67,7 +67,7 @@ it('leaves a delivered follow-up to its ticket\'s remote job: the main Session m
     h!.runtime.receive(message); await h!.runtime.idle()
     return message.id
   }
-  const master = (name: string, args: Record<string, unknown>) => h!.runTool(h!.runtime.masterId, name, args)
+  const alice = (name: string, args: Record<string, unknown>) => h!.runTool(h!.runtime.businessSessionId(), name, args)
   const decides = /its worker decides whether it belongs there/
   /** The remote job an open ticket runs now. */
   const jobOf = (ticketId: string) => h!.runtime.store.tickets.get(ticketId)!.assignments.at(-1)!.delegation!.job_id
@@ -85,7 +85,7 @@ it('leaves a delivered follow-up to its ticket\'s remote job: the main Session m
   expect(await h!.route({ kind: 'stop', ticket_id: ticket.id, trigger_id: guest })).toMatchObject({ decision: 'ignore' })
   await expect(h!.route({ kind: 'accept', trigger_id: guest, title: 'More', worktree_name: 'more', acknowledgement: 'ok' }))
     .rejects.toThrow(decides)
-  await expect(master('orchestrator_trigger_requeue', { trigger_id: guest })).rejects.toThrow(decides)
+  await expect(alice('orchestrator_trigger_requeue', { trigger_id: guest })).rejects.toThrow(decides)
   // A person may still send it to Eval from the panel.
   await requeue(guest)
   expect(h.candidates()).toContain(guest)
@@ -128,10 +128,10 @@ it('leaves a delivered follow-up to its ticket\'s remote job: the main Session m
  * whereas all steers arriving while running batch into the next step.
  */
 function modelCalls(host: Host) {
-  const master = host.agents.get(host.runtime.masterId)!
+  const alice = host.agents.get(host.runtime.businessSessionId())!
   const seen: string[] = []
-  const steer = master.steer.getMockImplementation() as (message: unknown) => void
-  master.steer.mockImplementation((message: unknown) => { seen.push(master.status); steer(message) })
+  const steer = alice.steer.getMockImplementation() as (message: unknown) => void
+  alice.steer.mockImplementation((message: unknown) => { seen.push(alice.status); steer(message) })
   return () => seen.filter(status => status === 'idle').length + (seen.includes('running') ? 1 : 0)
 }
 
@@ -139,8 +139,8 @@ it('costs the main Session one model call for a burst of follow-ups while it wor
   for (const busy of [true, false]) {
     h = await startRuntime()
     await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
-    const master = h.agents.get(h.runtime.masterId)!
-    master.status = busy ? 'running' : 'idle'
+    const alice = h.agents.get(h.runtime.businessSessionId())!
+    alice.status = busy ? 'running' : 'idle'
     h.deliveries.mockClear()
     const calls = modelCalls(h)
     for (const id of ['2', '3', '4', '5', '6']) h.runtime.receive(followup(id, `第 ${id} 条补充`, { sender_id: 'ou_guest' }))
@@ -154,7 +154,7 @@ it('keeps a follow-up\'s notice in the effect queue until the main Session takes
   h = await startRuntime()
   await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   h.deliveries.mockClear()
-  h.agents.get(h.runtime.masterId)!.steer.mockImplementationOnce(() => { throw new Error('session gone') })
+  h.agents.get(h.runtime.businessSessionId())!.steer.mockImplementationOnce(() => { throw new Error('session gone') })
   const message = followup('2', '补充一点')
   h.runtime.receive(message)
   await h.runtime.idle()
@@ -172,12 +172,12 @@ it('notes a ticket for its remote job, which the executor continues with the not
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   h.deliveries.mockClear()
   await afterAssignmentStart()
-  expect(await h.runTool(h.runtime.masterId, 'orchestrator_ticket_note', { ticket_id: ticket.id, text: 'Ticket B renamed the setting.' }))
+  expect(await h.runTool(h.runtime.businessSessionId(), 'orchestrator_ticket_note', { ticket_id: ticket.id, text: 'Ticket B renamed the setting.' }))
     .toMatchObject({ reason: 'Noted for the worker' })
   await h.runtime.idle()
-  // A note is context for the ticket's job alone, so it wakes nobody and steers no notice into the main Session.
+  // A note is context for the ticket's job alone, so it wakes nobody and steers no notice into Alice's Session.
   expect(h.a2a.continues.at(-1)!.input.prompt).toContain('Note from the orchestrator, for context only: Ticket B renamed the setting.')
-  expect(h.relays(h.runtime.masterId)).toEqual([])
+  expect(h.relays(h.runtime.businessSessionId())).toEqual([])
 })
 
 it('takes the message a follow-up answers from its Source kind, whichever kind it is', async () => {
@@ -262,7 +262,7 @@ it('shows a candidate\'s message as its workers would read it, with the message 
   // A person sends the delivered follow-up to Eval from the panel, where its candidate carries the message as they wrote it.
   expect(await h.api('POST', `triggers/${encodeURIComponent(reply.id)}/requeue`)).toMatchObject({ status: 200, body: { queued: true } })
   await h.runtime.pump(); await h.runtime.idle()
-  const card = h.relays(h.runtime.masterId).find(item => item.kind === 'candidate' && item.trigger_id === reply.id)!
+  const card = h.relays(h.runtime.businessSessionId()).find(item => item.kind === 'candidate' && item.trigger_id === reply.id)!
   expect(card).toMatchObject({ from: 'ou_alice', text: long.slice(0, 600) + '…', chars: long.length, read: `trigger/${reply.id}`,
     replies_to: { trigger_id: ticket.origin.triggerId, preview: '@bot 修一下回归' } })
   expect(card).not.toHaveProperty('triggers')
@@ -291,8 +291,8 @@ it('leaves a follow-up to its ticket\'s worker after the main Session drops the 
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const request = followup('2', '@bot 另外把导出按钮也加上', { mentions: [{ id: 'ou_bot' }] })
   h.runtime.receive(request); await h.runtime.idle()
-  const master = (name: string, args: Record<string, unknown>) => h!.runTool(h!.runtime.masterId, name, args)
-  expect(await master('orchestrator_thread_unsubscribe', { thread: THREAD })).toEqual({ removed: true, thread: THREAD })
+  const alice = (name: string, args: Record<string, unknown>) => h!.runTool(h!.runtime.businessSessionId(), name, args)
+  expect(await alice('orchestrator_thread_unsubscribe', { thread: THREAD })).toEqual({ removed: true, thread: THREAD })
   // The worker has the message and still decides it, so the main Session cannot open a second ticket for it.
   await expect(h!.route({ kind: 'accept', trigger_id: request.id, title: '导出按钮', worktree_name: 'export',
     acknowledgement: '收到，加导出按钮。' })).rejects.toThrow(/its worker decides whether it belongs there/)

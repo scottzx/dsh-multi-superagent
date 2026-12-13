@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from 'vitest'
-import { Engine, MemoryRepositories, UserError, chiefSessionCapabilities, sessionWorkingDirectory, superagentLayerOf, superagentRoleDirectory,
-  superagentSessionCapabilities, type ChiefAssistant, type Policy, type SessionCapabilities, type Superagent } from '../src/core/index.ts'
+import { Engine, MemoryRepositories, UserError, sessionWorkingDirectory, superagentLayerOf, superagentRoleDirectory,
+  superagentSessionCapabilities, type Policy, type SessionCapabilities, type Superagent } from '../src/core/index.ts'
 import { commitPromotion, type PromoteNewSuperagent, type PromoteRequest } from '../src/app/promote.ts'
 import { registerHttp, type HttpHost } from '../src/app/http.ts'
 import { leadTeamTools, superagentTools } from '../src/app/tools/superagent.ts'
@@ -11,7 +11,7 @@ const policy = (): Policy => ({ version: 'v1', paused: false, evalTimeoutMs: 60_
 
 function harness() {
   const repo = new MemoryRepositories()
-  const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy,
+  const engine = new Engine({ repo, stateDir: '/state', scope: { scope: () => ({ listened: true, observed: false }) }, policy,
     assessor: { request: vi.fn(), release: vi.fn() }, executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() },
     outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() } })
   return { repo, engine }
@@ -26,11 +26,20 @@ const errorCode = (run: () => unknown): string => {
 }
 
 describe('stage 1 explicit role model', () => {
-  it('models the Chief as an explicit level-0 assistant outside the roster', () => {
-    const chief: ChiefAssistant = { layer: 'chief', level: 0, sessionCapabilities: chiefSessionCapabilities('/srv/chief') }
-    expect(chief).toEqual({ layer: 'chief', level: 0,
-      sessionCapabilities: { pm: true, resident: true, homeCwd: '/srv/chief' } })
-    const { engine } = harness()
+  it('models Alice as the builtin level-0 PM business root and repairs historical level-1 rows', () => {
+    const { engine, repo } = harness()
+    repo.team.superagents.save({ id: 'alice', name: 'Alice', role: 'specialist', layer: 'pm', level: 1,
+      directory: '/old/project', sessionCapabilities: { pm: true, resident: true, homeCwd: '/old/project' }, createdAt: '' })
+    const alice = engine.ensureAlice('/state')
+    expect(alice).toMatchObject({ id: 'alice', layer: 'pm', level: 0, builtin: true,
+      sessionCapabilities: { pm: true, resident: true, homeCwd: '/state' } })
+    expect(alice.directory).toBeUndefined()
+    expect(sessionWorkingDirectory(alice, '/state')).toBe('/state/.1agents/roles/alice')
+    const updated = engine.updateSuperagent('alice', { name: 'Alice Root', layer: 'specialist', level: 3,
+      directory: '/other', sessionCapabilities: { pm: false, resident: true, homeCwd: '/other' } })
+    expect(updated).toMatchObject({ name: 'Alice Root', layer: 'pm', level: 0, builtin: true,
+      sessionCapabilities: { pm: true, resident: true, homeCwd: '/state' } })
+    expect(updated.directory).toBeUndefined()
     expect(engine.superagents().some(superagent => superagent.id === 'chief')).toBe(false)
   })
 

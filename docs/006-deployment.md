@@ -92,7 +92,7 @@ Copy [examples/profile.cordis.patch.yml](../examples/profile.cordis.patch.yml) t
 
 | Key | Required | Meaning |
 | --- | --- | --- |
-| `stateDir` | yes | Absolute path: the database, the lock, the command shims in `worker-bin`, the agent's git configuration, the fallback role directories under `.1agents/roles/<id>`, and, by default, the Ticket directories in `work`. A role bound to a project keeps its own files under `<project-root>/.1agents/roles/<id>` instead. Back it up before upgrades |
+| `stateDir` | yes | Absolute path: the database, the lock, the command shims in `worker-bin`, the agent's git configuration, Bob's organization Session cwd, the fallback role directories under `.1agents/roles/<id>` (including Alice's role directory `<stateDir>/.1agents/roles/alice` and its `AGENTS.md`), and, by default, the Ticket directories in `work`. A role bound to a project keeps its own files under `<project-root>/.1agents/roles/<id>` instead. Back it up before upgrades |
 | `promptMaxChars`, `admissionContextMaxPages`, `admissionContextTimeoutMs` | no | The largest saved prompt configuration, and how many Thread pages one assessment reads within what time |
 
 After the first start, edit machine limits in **Settings → Deployment** or the DeepSeek Harness Plugin Manager. Changes apply without restart. `stateDir` cannot be changed there. Invalid values or unknown configuration keys prevent startup; the log identifies the key.
@@ -107,7 +107,7 @@ The process environment connects dsh-superagent to the 1ACP Workbench and gatewa
 | `DSH_A2A_GATEWAY_URL` | Optional gateway/Workbench origin. Defaults to `http://127.0.0.1:36814`; it keeps its existing use for Workbench task, approval and event reads. |
 | `DSH_A2A_SESSION_HOST` | Optional host name recorded by automatic `session_bind`. Defaults to `dsh-superagent`. |
 
-Every non-companion managed Session is bound first and then declares its frozen capabilities. Chief and PMs declare `pm: true`; non-PMs explicitly declare `pm: false`, so the gateway continues to deny them Layer B coordinator tools.
+Every non-companion managed Session is bound first and then declares its frozen capabilities. Alice and PMs declare `pm: true`; Bob and non-PMs explicitly declare `pm: false`. Both Alice and Bob declare `homeCwd: stateDir`, while Alice's Session runs in her own role directory `<stateDir>/.1agents/roles/alice` (with her own `AGENTS.md` provisioned by `Profiles.read` and without `complete: true`) and Bob runs directly in `stateDir` with `complete: true`. Alice keeps Layer A/B for business routing and delegation, while Bob keeps Layer A only for organization work and never receives Layer B dispatch, approval or task tools. The gateway continues to deny Layer B execution for every `pm: false` Session.
 
 ## Start and stop
 
@@ -180,7 +180,7 @@ Agents may rely on these routes and fields. The other routes in `src/app/api.ts`
 
 | Request | Answer |
 | --- | --- |
-| `GET state` | What every page reads: `setup`, with `problem` and `feishuProblem`, each `null` or a setup problem with `place`, `code`, `values` and `detail`, and `accounts` once setup resolved them; `health`, an entry per part, below, with `state` (`starting`, `ready`, `paused` or `error`), `detail` and `at`; `load`, the Executor Sessions `running`, the Tickets `queued` and `maxWorkers`; `paused`; `masterId`; and `chief`, the level-0 `{ layer: 'chief', level: 0, sessionCapabilities }` identity, which is not in `superagents` |
+| `GET state` | What every page reads: `setup`, with `problem` and `feishuProblem`, each `null` or a setup problem with `place`, `code`, `values` and `detail`, and `accounts` once setup resolved them; `health`, an entry per part, below, with `state` (`starting`, `ready`, `paused` or `error`), `detail` and `at`; `load`, the Executor Sessions `running`, the Tickets `queued` and `maxWorkers`; `paused`; `masterId`, Bob's organization Session; `businessSessionId`, Alice's current L0 business-root Session (default `superagent-alice`, following promotion when rebound); and `superagents`, including built-in Alice at `layer: 'pm'`, `level: 0` |
 | `GET settings` | `blocks`: `policy`, `eval` and `executor`, each with its `value` and its `revision`; `sources`: the Source instances, each with `id`, `kind`, `installed`, its block's `value`, `{"enabled": …, "config": {…}}`, and `revision`, its kind's form, and its setup `problem` when it has one; `policyVersion`; and `environment`, the execution environment's `root` and `variables` |
 | `GET sources` | Each Source's status: `state` (`missing`, `off`, `error`, `setup`, `starting`, `paused` or `ready`), the `health` of its parts, its setup `problem`, the last day's `stats`, the Triggers it `filtered` in that day, and the messages it `dropped` in that day, newest drop first, each with its `channel`, `preview`, `ticket` (`id` and `title`) when it was for one, its `thread` when the store has it, and `dropped.at` and `dropped.reason`, `channelGone` or `channelIgnored` |
 | `PUT settings/<block>` with `{"value": …, "revision": n}` | Saves one block: `saved`, the block's new `revision`, `policy_changed` and `restarting`. `value` is the whole block, as `GET settings` holds it; a missing key takes its default |

@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { registerHttp, type HttpHost } from '../src/app/http.ts'
 import { WorkbenchHttpError } from '../src/app/workbench-client.ts'
 import { WorkspaceRosterError, type WorkspaceRosterView } from '../src/app/workspace-roster.ts'
-import { CHIEF_WORKSPACE_ID, type WorkspaceTree } from '../src/core/index.ts'
+import { WORKSPACE_ROOT_ID, type WorkspaceTree } from '../src/core/index.ts'
 
 type Handler = (req: unknown, res: unknown) => Promise<void>
 function serve(runtime: Partial<Record<keyof HttpHost, unknown>>) {
@@ -20,8 +20,8 @@ function serve(runtime: Partial<Record<keyof HttpHost, unknown>>) {
 }
 
 const tree: WorkspaceTree = {
-  root: { id: CHIEF_WORKSPACE_ID, name: 'Chief', cwd: '/chief', level: 0, status: 'active', compressed: false, depth: 0, children: [] },
-  nodes: [{ id: CHIEF_WORKSPACE_ID, name: 'Chief', cwd: '/chief', level: 0, status: 'active', compressed: false, depth: 0, children: [] }],
+  root: { id: WORKSPACE_ROOT_ID, name: 'Alice', cwd: '/alice', level: 0, status: 'active', compressed: false, depth: 0, children: [] },
+  nodes: [{ id: WORKSPACE_ROOT_ID, name: 'Alice', cwd: '/alice', level: 0, status: 'active', compressed: false, depth: 0, children: [] }],
   archived: [],
 }
 const view: WorkspaceRosterView = {

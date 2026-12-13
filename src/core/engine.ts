@@ -318,8 +318,8 @@ export class Engine {
   tasks(teamId: string): TeamTask[] { return this.teams.tasks(teamId) }
   /** The person's identity, created once at startup so every group can include it. */
   ensureHuman(): Superagent { return this.repo.atomic(() => this.teams.ensureHuman()) }
-  /** Alice, the business superagent a deployment starts with. She joins the all-hands group and owns it until the owner changes. */
-  ensureAlice(): Superagent { return this.repo.atomic(() => this.teams.ensureAlice()) }
+  /** Alice, the level-0 business root. Startup repairs her identity and capabilities against the state directory. */
+  ensureAlice(stateDir: string): Superagent { return this.repo.atomic(() => this.teams.ensureAlice(stateDir)) }
   /** The standing all-hands group: every business superagent, not Bob. */
   ensureAllHands(): Team | undefined { return this.repo.atomic(() => this.teams.ensureAllHands()) }
   /** Name a group's owner. The new owner is already a member. */

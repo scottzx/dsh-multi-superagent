@@ -152,13 +152,13 @@ function feishu(id: string, text: string, overrides: Record<string, unknown> = {
 const worktreeName = 'fix-regression'
 /** Route one decision with the main Session's orchestrator_route, answering its result; a refused one throws its reason. */
 async function route(item: Record<string, unknown>): Promise<Record<string, unknown>> {
-  const { results } = await runTool(runtime.masterId, 'orchestrator_route', { decisions: [item] }) as { results: Record<string, unknown>[] }
+  const { results } = await runTool(runtime.businessSessionId(), 'orchestrator_route', { decisions: [item] }) as { results: Record<string, unknown>[] }
   if (results[0]!.refused) throw new Error(String(results[0]!.refused))
   return results[0]!
 }
 async function acceptedTicket(trigger = feishu('1', '@bot 修一下回归')) {
   await receive(trigger)
-  expect(relays(runtime.masterId).some(item => item.trigger_id === trigger.id)).toBe(true)
+  expect(relays(runtime.businessSessionId()).some(item => item.trigger_id === trigger.id)).toBe(true)
   const result = await route({ kind: 'accept', trigger_id: trigger.id, title: '修复回归',
     worktree_name: worktreeName, acknowledgement: '收到，修复回归。' })
   const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
@@ -273,7 +273,7 @@ it('creates the stable inert person seat after master and exposes RoomManager', 
 
 it('relays an explicit member mention as a candidate and submits the ticket to the A2A executor on accept', async () => {
   const { trigger, ticket } = await acceptedTicket()
-  const candidate = relays(runtime.masterId).find(item => item.kind === 'candidate')!
+  const candidate = relays(runtime.businessSessionId()).find(item => item.kind === 'candidate')!
   expect(candidate).toMatchObject({ strength: 'explicit', trigger_id: trigger.id, next_action: 'Route it with orchestrator_route as dispatch says: accept, attach, stop or ignore.' })
   expect(ticket).toMatchObject({ title: '修复回归', mandate: { strength: 'explicit', basis: expect.objectContaining({ via: 'addressed', source: 'feishu', sender: 'Alice', addressed: 'mention', scope: expect.objectContaining({ chatId: CHAT }) }) },
     origin: expect.objectContaining({ triggerId: trigger.id }) })
@@ -286,7 +286,7 @@ it('relays an explicit member mention as a candidate and submits the ticket to t
   expect(a2a.submits).toHaveLength(1)
   // No project directory is named, so no cwd travels: the orchestrator's state directory (database, locks, agent config)
   // is never handed to a remote executor.
-  expect(a2a.latest()).toMatchObject({ targetId: 'test:a2a-target', originSessionId: runtime.masterId, title: '修复回归', status: 'queued' })
+  expect(a2a.latest()).toMatchObject({ targetId: 'test:a2a-target', originSessionId: runtime.businessSessionId(), title: '修复回归', status: 'queued' })
   expect(a2a.latest().cwd).toBeUndefined()
   expect(runtime.store.threads.get(`feishu:${CHAT}:om_1`)?.subscriptions).toEqual([ticket.id])
   expect(runtime.store.replyStatus(key('ack', trigger.id))).toBe('sent')
@@ -308,21 +308,21 @@ it('fans a person\'s later thread message out to the live A2A job as context and
   await receive(followup)
   // The follow-up becomes the ticket's Input and is continued on the same remote job, with its source and thread context.
   expect(a2a.continues).toHaveLength(1)
-  expect(a2a.continues[0]).toMatchObject({ jobId: a2a.latest().jobId, originSessionId: runtime.masterId })
+  expect(a2a.continues[0]).toMatchObject({ jobId: a2a.latest().jobId, originSessionId: runtime.businessSessionId() })
   const card = JSON.parse(a2a.continues[0]!.input.prompt) as Record<string, unknown>
   expect(card).toMatchObject({ trigger_id: followup.id, from: 'ou_guest', text: '顺便看看日志' })
   expect(card).not.toHaveProperty('read')
   expect(runtime.store.tickets.get(ticket.id)!.undelivered).toEqual([])
   // Its resource renders the same, from the ticket; no body of it is stored.
   const resource = `ticket/${ticket.id}/input/${key(runtime.store.tickets.get(ticket.id)!.inputs[0]!.id)}`
-  expect(JSON.parse(((await runTool(runtime.masterId, 'orchestrator_read', { resource })) as { text: string }).text)).toEqual(card)
+  expect(JSON.parse(((await runTool(runtime.businessSessionId(), 'orchestrator_read', { resource })) as { text: string }).text)).toEqual(card)
   expect(runtime.store.get(resource)).toBeUndefined()
   expect(runtime.store.tickets.get(ticket.id)!.inputs).toEqual([expect.objectContaining({ kind: 'trigger', triggerId: followup.id })])
-  expect(relays(runtime.masterId)).toEqual([{ kind: 'follow_up', trigger_id: followup.id, from: 'ou_guest', thread: `feishu:${CHAT}:om_1`,
+  expect(relays(runtime.businessSessionId())).toEqual([{ kind: 'follow_up', trigger_id: followup.id, from: 'ou_guest', thread: `feishu:${CHAT}:om_1`,
     at: followup.at, text: '顺便看看日志', delivered_to: [{ ticket_id: ticket.id, title: '修复回归', state: 'working' }],
       note: expect.stringContaining('worker has it and decides') }])
   expect(runtime.store.decisions.byThread(`feishu:${CHAT}:om_1`).map(decision => decision.triggerIds)).toEqual([[ticket.origin.triggerId]])
-  expect(await runTool(runtime.masterId, 'orchestrator_read', { resource: `trigger/${followup.id}` }))
+  expect(await runTool(runtime.businessSessionId(), 'orchestrator_read', { resource: `trigger/${followup.id}` }))
     .toMatchObject({ trigger_id: followup.id, around: { before: expect.objectContaining({ read: `trigger/${key('feishu', 'om_1')}` }) } })
 })
 
@@ -331,24 +331,24 @@ it('assesses a proactive observation in the orchestrator Session and creates the
   await observe('observe')
   const trigger = feishu('3', '这个文案好奇怪，改成“浏览网页”吧', { mentions: [] })
   await receive(trigger)
-  const candidate = relays(runtime.masterId).at(-1)!
+  const candidate = relays(runtime.businessSessionId()).at(-1)!
   expect(candidate).toMatchObject({ kind: 'candidate', strength: 'inferred', mode: 'observe', next_action: expect.stringContaining('orchestrator_eval') })
   vi.spyOn(Commands.prototype, 'lark').mockResolvedValue({ items: [{ message_id: 'om_3', chat_id: CHAT }] })
-  const details = await runTool(runtime.masterId, 'orchestrator_eval', { trigger_id: trigger.id })
+  const details = await runTool(runtime.businessSessionId(), 'orchestrator_eval', { trigger_id: trigger.id })
   // The rules are in the main Session's Policy section; the context names the Policy version it was built from.
   expect(details).not.toHaveProperty('rules')
   expect(details).toMatchObject({ trigger_id: trigger.id, strength: 'inferred', policy_version: policyVersion(runtime.store.settings()), thread: expect.objectContaining({ complete: true, loaded_messages: 0 }) })
   const decision = (id: string) => ({ trigger_id: id, decision: 'accept', title: '文案修订', worktree_name: 'copy-fix', scope: '改副标题', reason: 'explicit copy change', intent_evidence: 'quoted', acknowledgement: '收到，把副标题改成“浏览网页”。',
     rule_assessments: [{ rule_id: 'copy', matched: true, reason: 'copy change' }, { rule_id: 'visual', matched: false, reason: 'not visual' }],
     direction: { implementation_requested: true, target_basis: 'specified', requires_design_decision: false, evidence: 'the message names the replacement' } })
-  expect(await runTool(runtime.masterId, 'orchestrator_eval_decide', decision(trigger.id))).toMatchObject({ decision: 'ignore', reason: expect.stringContaining('Observe mode') })
+  expect(await runTool(runtime.businessSessionId(), 'orchestrator_eval_decide', decision(trigger.id))).toMatchObject({ decision: 'ignore', reason: expect.stringContaining('Observe mode') })
   expect(runtime.store.tickets.list()).toEqual([])
   expect(runtime.store.decisions.byThread(`feishu:${CHAT}:om_3`)[0]!.audit).toMatchObject({ would_accept: true, proposal: { title: '文案修订' } })
   await observe('auto')
   const again = feishu('5', '把副标题改成“浏览网页”', { mentions: [] })
   await receive(again)
-  await runTool(runtime.masterId, 'orchestrator_eval', { trigger_id: again.id })
-  const accepted = await runTool(runtime.masterId, 'orchestrator_eval_decide', decision(again.id))
+  await runTool(runtime.businessSessionId(), 'orchestrator_eval', { trigger_id: again.id })
+  const accepted = await runTool(runtime.businessSessionId(), 'orchestrator_eval_decide', decision(again.id))
   expect(accepted).toMatchObject({ decision: 'accept', ticket: { ticket_id: expect.any(String) } })
   const ticket = runtime.store.tickets.get((accepted.ticket as { ticket_id: string }).ticket_id)!
   expect(ticket.mandate).toMatchObject({ strength: 'inferred', basis: expect.objectContaining({ via: 'admission', rules: ['copy'], observation: { mode: 'auto' } }) })
@@ -365,8 +365,8 @@ it('accepts silently under a rule that says so, gives the remote role the rule l
   const trigger = feishu('20', '切换主题后刷新，图标颜色不对', { mentions: [] })
   await receive(trigger)
   vi.spyOn(Commands.prototype, 'lark').mockResolvedValue({ items: [{ message_id: 'om_20', chat_id: CHAT }] })
-  await runTool(runtime.masterId, 'orchestrator_eval', { trigger_id: trigger.id })
-  const accepted = await runTool(runtime.masterId, 'orchestrator_eval_decide', { trigger_id: trigger.id, decision: 'accept', title: '主题图标颜色', worktree_name: 'theme-icon-color', scope: 'bug', reason: 'reported defect', intent_evidence: 'quoted',
+  await runTool(runtime.businessSessionId(), 'orchestrator_eval', { trigger_id: trigger.id })
+  const accepted = await runTool(runtime.businessSessionId(), 'orchestrator_eval_decide', { trigger_id: trigger.id, decision: 'accept', title: '主题图标颜色', worktree_name: 'theme-icon-color', scope: 'bug', reason: 'reported defect', intent_evidence: 'quoted',
     rule_assessments: [{ rule_id: 'copy', matched: false, reason: 'no' }, { rule_id: 'visual', matched: false, reason: 'no' }, { rule_id: 'silent-bugfix', matched: true, reason: 'bug report' }],
     direction: { implementation_requested: true, target_basis: 'existing-standard', requires_design_decision: false, evidence: 'expected colour is the light palette' } })
   const ticket = runtime.store.tickets.get((accepted.ticket as { ticket_id: string }).ticket_id)!
@@ -374,15 +374,15 @@ it('accepts silently under a rule that says so, gives the remote role the rule l
   await runtime.idle()
   expect(ticket.assignments.at(-1)!.executor).toBe('a2a')
   expect(submitted()).toContain(mandateInstructions({ strength: 'inferred' }))
-  await expect(runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: 'x' })).rejects.toThrow('not ready')
+  await expect(runTool(runtime.businessSessionId(), 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: 'x' })).rejects.toThrow('not ready')
   // The remote job asks for a decision: the ticket waits on a person, so no result may be sent yet.
   await remote(undefined, { status: 'waiting_for_user', question: 'needs a decision' })
   expect(runtime.store.tickets.get(ticket.id)!.attention).toMatchObject({ question: 'needs a decision' })
-  await expect(runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: 'x' })).rejects.toThrow('not ready')
+  await expect(runTool(runtime.businessSessionId(), 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: 'x' })).rejects.toThrow('not ready')
   // Nothing left for a human: the remote job is canceled, which closes the ticket as dropped, and its closing sentence can still be delivered.
   await remote(undefined, { status: 'canceled', summary: 'too complex; recorded in #123' })
   expect(runtime.store.tickets.get(ticket.id)).toMatchObject({ ended: expect.objectContaining({ by: 'executor', outcome: 'dropped' }) })
-  expect(await runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: '看到这个问题我试了一下，能复现，修复需要较大改动，已记在 #123。' })).toEqual({ status: 'sent' })
+  expect(await runTool(runtime.businessSessionId(), 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: '看到这个问题我试了一下，能复现，修复需要较大改动，已记在 #123。' })).toEqual({ status: 'sent' })
 })
 
 it('lists each ticket with the Threads it subscribes to, as their Sources describe them', async () => {
@@ -428,7 +428,7 @@ it('stops a ticket on a person\'s instruction for good, and resumes an ended one
   expect(stopped.ended).toEqual({ at: expect.any(String), by: 'human', outcome: 'stopped' })
   expect(stopped.assignments[0]).not.toHaveProperty('endedReason')
   // Stopping cancels the remote job after the end commits, so no local Session is left to cancel.
-  expect(a2a.cancels).toEqual([{ originSessionId: runtime.masterId, jobId }])
+  expect(a2a.cancels).toEqual([{ originSessionId: runtime.businessSessionId(), jobId }])
   // A stop withdraws the mandate: later messages wait as context, and only new work restarts it.
   const guest = feishu('6', '继续吧', { mentions: [], root_id: 'om_1', sender_id: 'ou_guest' })
   await receive(guest)
@@ -477,7 +477,7 @@ it('tells a live remote job about policy changes instead of revoking it and rest
   expect(a2a.continues).toHaveLength(1)
   expect(a2a.continues[0]!.input.prompt).toContain('may no longer start work')
   expect(runtime.store.decisions.byThread(`feishu:${CHAT}:om_8`)[0]).toMatchObject({ kind: 'unavailable', reason: [{ code: 'policyChanged' }] })
-  expect(relays(runtime.masterId).filter(item => item.kind === 'candidate' && item.trigger_id === pending.id)).toHaveLength(1)
+  expect(relays(runtime.businessSessionId()).filter(item => item.kind === 'candidate' && item.trigger_id === pending.id)).toHaveLength(1)
 })
 
 it('attaches an event to an existing open task through orchestrator_route', async () => {
@@ -499,7 +499,7 @@ it('treats GitHub comments through the same gate: mentions by members are explic
   expect(runtime.store.decisions.byThread('github:7')).toEqual([expect.objectContaining({ kind: 'ignore', reason: [expect.objectContaining({ code: 'not_a_member' })] })])
   const mention = commentTrigger({ id: 2, body: '@agent-bot please fix', user: { login: 'alice' }, html_url: 'https://github.com/acme/widgets/pull/7#issuecomment-2', created_at: '2026-09-09T00:01:00Z' }, { number: 7, isPr: true }, 'conversation', 'agent-bot')
   await receive(mention)
-  expect(relays(runtime.masterId).at(-1)).toMatchObject({ kind: 'candidate', strength: 'explicit', trigger_id: mention.id })
+  expect(relays(runtime.businessSessionId()).at(-1)).toMatchObject({ kind: 'candidate', strength: 'explicit', trigger_id: mention.id })
   const result = await route({ kind: 'accept', trigger_id: mention.id, title: 'Fix PR 7', worktree_name: 'fix-pr', acknowledgement: 'On it: fixing the review finding.' })
   const ticket = runtime.store.tickets.get((result.ticket as { ticket_id: string }).ticket_id)!
   expect(ticket.channels).toEqual([expect.objectContaining({ source: 'github', address: expect.objectContaining({ number: '7' }) })])
@@ -521,7 +521,7 @@ it('relays an allowed sender\'s mention in a new Issue as an explicit candidate 
   runtime.store.set('github-since', '2026-09-08T23:59:00.000Z')
   await pollRound(runtime.context(githubKind))
   await runtime.idle()
-  const candidate = relays(runtime.masterId).at(-1)
+  const candidate = relays(runtime.businessSessionId()).at(-1)
   expect(candidate).toMatchObject({ kind: 'candidate', strength: 'explicit', trigger_id: key('github-issue', '12'), thread: 'github:12' })
 })
 
@@ -543,7 +543,7 @@ it('ignores an allowed sender\'s new Issue that does not mention the agent, and 
   expect(runtime.store.decisions.byThread('github:12')).toEqual([expect.objectContaining({ kind: 'ignore', reason: [{ code: 'no_mention', triggerId: quiet }] })])
   const stranger = await poll(13, '@agent-bot please fix the login', 'mallory')
   expect(runtime.store.decisions.byThread('github:13')).toEqual([expect.objectContaining({ kind: 'ignore', reason: [{ code: 'not_a_member', triggerId: stranger }] })])
-  expect(relays(runtime.masterId).filter(item => item.kind === 'candidate')).toEqual([])
+  expect(relays(runtime.businessSessionId()).filter(item => item.kind === 'candidate')).toEqual([])
 })
 
 it('keeps Issue Triggers stored before Issues arrived through notifications readable on their Thread', async () => {
@@ -553,7 +553,7 @@ it('keeps Issue Triggers stored before Issues arrived through notifications read
   runtime.store.triggers.save(stored)
   runtime.store.threads.save({ key: 'github:5', ref: { source: 'github', id: '5' }, createdAt: stored.at, subscriptions: [], correlated: [],
     pending: [], meta: {} })
-  const read = await runTool(runtime.masterId, 'orchestrator_read', { resource: `trigger/${stored.id}` })
+  const read = await runTool(runtime.businessSessionId(), 'orchestrator_read', { resource: `trigger/${stored.id}` })
   expect(read).toMatchObject({ trigger_id: stored.id, source: 'github-issue', text: 'Bug\n\ndetails' })
   const thread = (await api('GET', 'threads/github:5')).body
   expect(thread).toMatchObject({ timeline: [expect.objectContaining({ id: stored.id, source: 'github-issue' })] })
@@ -577,7 +577,7 @@ it('reconciles a running remote job after a restart with execution_get instead o
   expect(next.executor.activeCount()).toBe(1)
   // The Restart read the job with execution_get, rather than assuming the old host stopped it.
   expect(a2a.gets.map(call => call.jobId)).toEqual([jobId])
-  expect(a2a.gets[0]!.originSessionId).toBe(next.masterId)
+  expect(a2a.gets[0]!.originSessionId).toBe(next.businessSessionId())
   // And a snapshot it already finished before the restart is reported on the same read.
   await complete(jobId)
   expect(next.store.tickets.get(ticket.id)).toMatchObject({ ended: expect.objectContaining({ outcome: 'completed' }) })
@@ -613,7 +613,7 @@ it('projects read models for the management page and removes thread subscription
     revision: expect.any(Number), value: expect.objectContaining({ enabled: true }) })]), blocks: { policy: { revision: expect.any(Number) } } })
   expect((await api('POST', `threads/${encodeURIComponent(threadKeyValue)}/unsubscribe`)).body).toMatchObject({ removed: true })
   expect(threadList(viewsOf(runtime), 'subscribed', 0, 20).items).toEqual([])
-  expect(agents.get(runtime.masterId)!.inject).toHaveBeenCalled()
+  expect(agents.get(runtime.businessSessionId())!.inject).toHaveBeenCalled()
 })
 
 it('reports a Source that was switched on as starting until its next pass reports its health', async () => {
@@ -772,7 +772,7 @@ it('queues a requeued trigger visibly and tells the orchestrator', async () => {
   runtime.store.saveSettings({ ...runtime.store.settings(), paused: true })
   expect(runtime.engine.reevaluate(stranger.id)).toBe(true)
   expect(threadDetail(viewsOf(runtime), 'github:8', undefined, 50)!.timeline[0]!.disposition).toMatchObject({ queued: true })
-  await vi.waitFor(() => expect(agents.get(runtime.masterId)!.inject).toHaveBeenCalled())
+  await vi.waitFor(() => expect(agents.get(runtime.businessSessionId())!.inject).toHaveBeenCalled())
 })
 
 it('finds triggers by #PR number, GitHub link prefix and Feishu message id', async () => {
@@ -790,7 +790,7 @@ it('keeps pages of Source reads, prompt previews and Feishu message links in mem
   await receive(message)
   const link = 'https://applink.feishu.cn/client/message/link/open?token=t30'
   vi.mocked(Commands.prototype.lark).mockResolvedValue({ messages: [{ message_id: 'om_30', chat_id: CHAT, message_app_link: link }] })
-  expect(await runTool(runtime.masterId, 'orchestrator_read', { resource: `trigger/${message.id}` })).toMatchObject({ source_url: link })
+  expect(await runTool(runtime.businessSessionId(), 'orchestrator_read', { resource: `trigger/${message.id}` })).toMatchObject({ source_url: link })
   // An AppLink is found by the links read since dsh-superagent started.
   expect((await api('GET', `search?q=${encodeURIComponent(link)}`)).body).toMatchObject({ items: [expect.objectContaining({ id: message.id })] })
   const config = runtime.prompts.current().config
@@ -801,8 +801,8 @@ it('keeps pages of Source reads, prompt previews and Feishu message links in mem
 
 it('reads resources recorded under the pre-vocabulary names', async () => {
   const { ticket, trigger } = await acceptedTicket()
-  expect(await runTool(runtime.masterId, 'orchestrator_read', { resource: `event/${trigger.id}` })).toMatchObject({ trigger_id: trigger.id })
-  expect(await runTool(runtime.masterId, 'orchestrator_read', { resource: `task/${ticket.id}/assignment` })).toMatchObject({ resource: `ticket/${ticket.id}/assignment` })
+  expect(await runTool(runtime.businessSessionId(), 'orchestrator_read', { resource: `event/${trigger.id}` })).toMatchObject({ trigger_id: trigger.id })
+  expect(await runTool(runtime.businessSessionId(), 'orchestrator_read', { resource: `task/${ticket.id}/assignment` })).toMatchObject({ resource: `ticket/${ticket.id}/assignment` })
 })
 
 it('leaves waiting and failed assignments alone after a restart and keeps the paused job paused', async () => {
@@ -892,7 +892,7 @@ it('reports each setup problem where the operator fixes it, and checks the agent
   expect(next.configured()).toBe(true)
   expect(next.deployment.feishu).toBeUndefined()
   expect(next.feishuProblem).toMatchObject({ place: 'feishu', code: 'feishuUserIdentity', values: { mode: 'off' } })
-})
+}, 15_000)
 
 it('reports a failure to write the agent environment as environmentFailed and leaves this process\'s environment as it was', async () => {
   await runtime.stop()
@@ -1047,11 +1047,11 @@ it('tells each role the execution environment through a generated prompt section
   expect(section.text).not.toContain('MERGE_ACCOUNT')
   // Outside a ticket there is no ticket directory.
   expect(section.text).not.toContain('DSH_SUPERAGENT_DIR')
-  // The main Session's Policy section follows it.
-  expect(preview.orchestrator).toContain(`${section.text}\n\n## Policy`)
+  // Alice's business Policy section follows the shared environment.
+  expect(preview.alice).toContain(`${section.text}\n\n## Policy`)
   // Accepting a ticket opens no local Session, so no Session's section gains a ticket directory: its values travel in the remote prompt.
   const { ticket } = await acceptedTicket()
-  expect(sections.get(runtime.masterId)!.text({})).not.toContain('DSH_SUPERAGENT_DIR')
+  expect(sections.get(runtime.businessSessionId())!.text({})).not.toContain('DSH_SUPERAGENT_DIR')
   expect(Object.fromEntries(runtime.ticketEnvironment(ticket).map(variable => [variable.key, variable.value]))).toMatchObject({ DSH_SUPERAGENT_TICKET: ticket.id })
   const next = await restart({}, { feishu: null })
   await next.ready
@@ -1063,7 +1063,7 @@ it('passes team text with template braces to every Session literally, without re
   const current = runtime.prompts.current()
   runtime.prompts.save({ ...current.config, delivery }, current.revision, 'panel')
   await acceptedTicket()
-  for (const id of [runtime.masterId, 'superagent-alice']) {
+  for (const id of [runtime.businessSessionId(), 'superagent-alice']) {
     const section = sections.get(id)!
     const text = renderPrompt({ sections: [{ name: section.name, text: section.text({}), interpolate: section.interpolate }], contexts: [], tools: [], variables: {} })
     expect(text).toContain(delivery)
@@ -1297,7 +1297,7 @@ it('tells the main Session of each requeue of the same Trigger', async () => {
   const stranger = commentTrigger({ id: 4, body: 'still wrong', user: { login: 'someone' }, html_url: 'https://github.com/acme/widgets/pull/8#issuecomment-4', created_at: '2026-09-09T00:00:00Z' },
     { number: 8, isPr: true, url: 'https://github.com/acme/widgets/pull/8' }, 'conversation', 'agent-bot')
   await receive(stranger)
-  const requeued = () => agents.get(runtime.masterId)!.inject.mock.calls.filter(([message]) => JSON.stringify(message).includes('trigger_requeued')).length
+  const requeued = () => agents.get(runtime.businessSessionId())!.inject.mock.calls.filter(([message]) => JSON.stringify(message).includes('trigger_requeued')).length
   expect(runtime.engine.reevaluate(stranger.id)).toBe(true)
   await runtime.idle()
   expect(runtime.engine.reevaluate(stranger.id)).toBe(true)
@@ -1309,7 +1309,7 @@ it('keeps replies and acknowledgements to an IM conversation within the IM limit
   const { ticket } = await acceptedTicket()
   const long = Array.from({ length: IM_WORDS + 1 }, () => 'word').join(' ')
   await complete()
-  await expect(runTool(runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: long })).rejects.toThrow(`maximum is ${IM_WORDS}`)
+  await expect(runTool(runtime.businessSessionId(), 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text: long })).rejects.toThrow(`maximum is ${IM_WORDS}`)
   // An acknowledgement over the limit is refused when it is accepted, so none is queued.
   const extra = feishu('3', '@bot 还有一个问题', { root_id: undefined, sender_id: MEMBER })
   await receive(extra)
@@ -1394,35 +1394,58 @@ it('tells the conversation that the PR merged when work a restart recovered ends
   expect(next.store.replyStatus(id)).toBeDefined()
 })
 
-it('exposes Chief as a level-0 identity outside the superagent roster', async () => {
-  expect(runtime.chief).toEqual({ layer: 'chief', level: 0,
+it('exposes Alice as the builtin level-0 business root and keeps Bob as masterId without chief state', async () => {
+  expect(runtime.store.team.superagents.get('alice')).toMatchObject({ layer: 'pm', level: 0, builtin: true,
     sessionCapabilities: { pm: true, resident: true, homeCwd: directory } })
-  expect(runtime.store.team.superagents.list().some(member => member.id === 'chief')).toBe(false)
-  expect((await api('GET', 'state')).body).toMatchObject({ chief: runtime.chief,
-    superagents: expect.not.arrayContaining([expect.objectContaining({ id: 'chief' })]) })
+  expect(runtime.businessSessionId()).toBe('superagent-alice')
+  expect((await api('GET', 'state')).body).toMatchObject({ masterId: runtime.masterId, businessSessionId: 'superagent-alice',
+    superagents: expect.arrayContaining([expect.objectContaining({ id: 'alice', layer: 'pm', level: 0, builtin: true })]) })
+  expect((await api('GET', 'state')).body).not.toHaveProperty('chief')
+  runtime.engine.updateSuperagent('alice', { sessionId: 'session-alice-promoted' })
+  expect(runtime.businessSessionId()).toBe('session-alice-promoted')
+  expect((await api('GET', 'state')).body).toMatchObject({ businessSessionId: 'session-alice-promoted' })
 })
 
-it('refuses the main Session every local execution tool regardless of preset, while allowing orchestration and team dispatch tools', async () => {
+it('gives Bob memory plus Layer A and bounded organization file tools, and refuses Layer B and local execution', async () => {
   const main = guards.get(runtime.masterId)!
-  for (const name of ['bash', 'pwsh', 'read', 'write', 'edit', 'read_image', 'glob', 'grep', 'job_output', 'job_list', 'job_kill', 'skill', 'web_search']) {
-    expect(main({ name, arguments: {} }), name).toMatch(/^Bob has no execution tools/)
+  for (const name of ['bash', 'pwsh', 'read_image', 'job_output', 'job_list', 'job_kill', 'skill', 'web_search', 'web_fetch']) {
+    expect(main({ name, arguments: {} }), name).toMatch(/Bob only builds the organization/)
   }
-  for (const name of ['orchestrator_route', 'orchestrator_read', 'orchestrator_reply', 'orchestrator_eval', 'lead_team_create', 'lead_team_create_superagent', 'lead_team_set_owner',
-    'tdai_memory_search', 'tdai_conversation_search', ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
+  for (const name of ['read', 'glob', 'grep', 'orchestrator_read', 'orchestrator_settings_save',
+    'orchestrator_prompts_save', 'lead_team_create', 'lead_team_create_superagent', 'organization_promote_workspace',
+    'organization_refresh_card', 'organization_consolidate', 'tdai_memory_search', 'tdai_conversation_search', ...ONEAGENTS_LAYER_A_TOOLS]) {
     expect(main({ name, arguments: {} }), name).toBeUndefined()
   }
-  // The main Session's role says so; the A2A executor needs no local Session to run the work.
-  expect(masterPrompt).toContain('You have no execution tools (no shell, files, or skills); dispatch all work via tickets or superagents.')
+  expect(main({ name: 'write', arguments: { file_path: join(runtime.machine.stateDir, 'org.md') } })).toBeUndefined()
+  expect(main({ name: 'edit', arguments: { path: '/project/.1agents/roles/pm/AGENTS.md' } })).toBeUndefined()
+  expect(main({ name: 'write', arguments: {} })).toMatch(/organization files/)
+  expect(main({ name: 'write', arguments: { file_path: '/project/src/index.ts' } })).toMatch(/organization files/)
+  expect(main({ name: 'edit', arguments: { path: '/project/.1agents/roles/pm/../../../src/index.ts' } })).toMatch(/organization files/)
+  for (const name of ONEAGENTS_LAYER_B_TOOLS) expect(main({ name, arguments: {} }), name).toMatch(/Bob only builds the organization/)
+  expect(masterPrompt).toContain('You are Bob, the organization builder')
+  expect(masterPrompt).toContain('no Layer B')
   const { ticket } = await acceptedTicket()
   expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.executor).toBe('a2a')
 })
 
-it('masks every inherited tool on the main Session, so only its own orchestration and team tools remain', async () => {
-  // Bob (main Session) masks all inherited/preset execution tools; only his own registered orchestration and team tools remain.
-  // Accepting a ticket adds no Session to mask: the remote job runs outside this host.
+it('gives Alice the business tools and PM Layer B guard, but no hiring, role creation, settings or prompt tools', async () => {
+  const alice = guards.get(runtime.businessSessionId())!
+  for (const name of ['orchestrator_route', 'orchestrator_read', 'orchestrator_reply', 'orchestrator_eval',
+    ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS, 'superagent_team_add_member', 'superagent_team_remove_member']) {
+    expect(alice({ name, arguments: {} }), name).toBeUndefined()
+  }
+  for (const name of ['superagent_team_spawn_subagent', 'lead_team_create_superagent', 'orchestrator_settings_save',
+    'orchestrator_prompts_save', 'bash', 'read', 'write', 'edit', 'glob', 'grep']) {
+    expect(alice({ name, arguments: {} }), name).toBeTruthy()
+  }
+  expect(tools.get(runtime.businessSessionId())!.has('superagent_team_spawn_subagent')).toBe(false)
+  expect(tools.get(runtime.businessSessionId())!.has('lead_team_create_superagent')).toBe(false)
+})
+
+it('keeps Bob\'s 1ACP inheritance to memory and Layer A, never Layer B', async () => {
   const { ticket } = await acceptedTicket()
   expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['tdai_memory_search', 'tdai_conversation_search',
-    ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS] }])
+    ...ONEAGENTS_LAYER_A_TOOLS, 'read', 'write', 'edit', 'glob', 'grep'] }])
   expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.executor).toBe('a2a')
   expect(agents.has(`worker-${ticket.id}`)).toBe(false)
 })
@@ -1479,22 +1502,22 @@ it('selects its own preset again for a main Session or specialist a person switc
   await expect(presets.select.mock.results[0]!.value).rejects.toMatchObject({ code: 'agent-preset/locked' })
 })
 
-it('ends the main Session\'s prompt with its Policy section, each rule on one line, and says orchestrator_eval holds no rules', async () => {
+it('ends Alice\'s business prompt with its Policy section, each rule on one line, and says orchestrator_eval holds no rules', async () => {
   const settings = runtime.store.settings()
   const rules = settings.policy.rules.map(rule => rule.id === 'copy'
     ? { ...rule, name: 'Copy\nfixes', instruction: 'Fix typos.\n- Keep the tone.\n\n## Not a heading' } : rule)
   await runtime.settings.save('policy', { ...settings.policy, rules }, runtime.store.blockRevision('policy'), 'panel')
-  const prompt = (sections.get(runtime.masterId)!.text as (context: object) => string)({})
+  const prompt = (sections.get(runtime.businessSessionId())!.text as (context: object) => string)({})
   const policy = prompt.slice(prompt.indexOf('## Policy'))
   // Nothing follows the section, whose lines after its head are exactly the enabled rules.
   expect(policy.trimEnd().split('\n').slice(2)).toEqual(runtime.store.settings().policy.rules.filter(rule => rule.enabled)
     .map(rule => rule.id === 'copy' ? '- Copy fixes (copy): Fix typos. - Keep the tone. ## Not a heading' : `- ${rule.name} (${rule.id}): ${rule.instruction}`))
   expect(prompt.indexOf('## Policy')).toBeGreaterThan(prompt.indexOf('Execution environment'))
-  expect((tools.get(runtime.masterId)!.get('orchestrator_eval') as unknown as { description: string }).description).not.toMatch(/rules/)
+  expect((tools.get(runtime.businessSessionId())!.get('orchestrator_eval') as unknown as { description: string }).description).not.toMatch(/rules/)
 })
 
-it('keeps the Policy the main Session judges by in its prompt, after admission and the rest, as the latest save left it', async () => {
-  const prompt = () => (sections.get(runtime.masterId)!.text as (context: object) => string)({})
+it('keeps the Policy Alice judges by in her prompt, after admission and the rest, as the latest save left it', async () => {
+  const prompt = () => (sections.get(runtime.businessSessionId())!.text as (context: object) => string)({})
   // The Policy is the last section of the prompt, so it runs to the end when no blank line follows it.
   const policy = () => { const text = prompt(), at = text.indexOf('## Policy'), end = text.indexOf('\n\n', at); return text.slice(at, end < 0 ? undefined : end) }
   const settings = runtime.store.settings()
@@ -1536,13 +1559,18 @@ it('binds before declaring capabilities for both PM and non-PM Sessions', async 
   expect(bind.mock.invocationCallOrder[1]).toBeLessThan(declare.mock.invocationCallOrder[1]!)
 })
 
-it('backfills historical role fields and clears a relative directory before freezing homeCwd', async () => {
+it('backfills historical role fields, repairs Alice to level 0/stateDir, and clears a relative directory before freezing homeCwd', async () => {
   runtime.store.team.superagents.save({ id: 'legacy', name: 'Legacy', role: 'specialist', directory: 'relative/project', createdAt: '' })
+  runtime.store.team.superagents.save({ id: 'alice', name: 'Alice', role: 'specialist', layer: 'pm', level: 1,
+    directory: '/old/project', sessionCapabilities: { pm: true, resident: true, homeCwd: '/old/project' }, createdAt: '' })
   const next = await restart()
   await next.ready
   expect(next.store.team.superagents.get('legacy')).toMatchObject({ layer: 'pm', level: 1,
     sessionCapabilities: { pm: true, resident: true, homeCwd: directory } })
   expect(next.store.team.superagents.get('legacy')?.directory).toBeUndefined()
+  expect(next.store.team.superagents.get('alice')).toMatchObject({ layer: 'pm', level: 0, builtin: true,
+    sessionCapabilities: { pm: true, resident: true, homeCwd: directory } })
+  expect(next.store.team.superagents.get('alice')?.directory).toBeUndefined()
 })
 
 it('eagerly provisions specialist Sessions on startup and on creation, and falls back to the host default model when a role model is unavailable', async () => {

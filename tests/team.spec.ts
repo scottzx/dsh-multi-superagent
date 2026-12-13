@@ -63,17 +63,17 @@ describe('room-backed team organization metadata', () => {
 
   it('allows only the owner to manage members and preserves organization metadata on dissolve', () => {
     const { engine, repo } = harness()
-    engine.addSuperagent(member('chief'))
+    engine.addSuperagent(member('owner'))
     engine.addSuperagent(member('a'))
     engine.addSuperagent(member('b'))
-    engine.addTeam(team('t1', ['chief', 'a']))
+    engine.addTeam(team('t1', ['owner', 'a']))
     engine.setTeamRoom('t1', 'room-t1')
     expect(() => engine.addTeamMember('t1', 'a', 'b')).toThrow(UserError)
-    expect(engine.addTeamMember('t1', 'chief', 'b').memberIds).toContain('b')
-    expect(() => engine.removeTeamMember('t1', 'chief', 'chief')).toThrow(UserError)
-    expect(engine.removeTeamMember('t1', 'chief', 'a').memberIds).not.toContain('a')
+    expect(engine.addTeamMember('t1', 'owner', 'b').memberIds).toContain('b')
+    expect(() => engine.removeTeamMember('t1', 'owner', 'owner')).toThrow(UserError)
+    expect(engine.removeTeamMember('t1', 'owner', 'a').memberIds).not.toContain('a')
     engine.setTeamOwner('t1', 'b')
-    expect(() => engine.addTeamMember('t1', 'chief', 'a')).toThrow(UserError)
+    expect(() => engine.addTeamMember('t1', 'owner', 'a')).toThrow(UserError)
     expect(engine.dissolveTeam('t1', 'done')).toMatchObject({ roomId: 'room-t1', closed: { by: 'bob', summary: 'done' } })
     expect(() => engine.addTeamMember('t1', 'b', 'a')).toThrow(UserError)
     expect(repo.team).not.toHaveProperty('messages')
@@ -81,8 +81,13 @@ describe('room-backed team organization metadata', () => {
     expect(repo.team).not.toHaveProperty('cursors')
   })
 
-  it('spawns a specialist into the group without allowing nested spawning', () => {
+  it('spawns a specialist into the group without allowing nested spawning or spawning by Alice', () => {
     const { engine } = harness()
+    engine.ensureAlice('/state')
+    engine.addTeam(team('t-alice', ['alice']))
+    expect(() => engine.spawnTeamSubagent('t-alice', 'alice', { id: 'from-alice', name: 'From Alice' }))
+      .toThrow(new UserError('subagentCannotSpawn'))
+    expect(engine.superagent('from-alice')).toBeUndefined()
     engine.addSuperagent(member('lead'))
     engine.addTeam(team('t1', ['lead']))
     const first = engine.spawnTeamSubagent('t1', 'lead', { id: 'sub', name: 'Sub' })

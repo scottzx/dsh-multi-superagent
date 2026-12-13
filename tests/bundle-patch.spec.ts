@@ -51,22 +51,27 @@ it('defines the worker preset Executor Sessions run under, with a shell that mov
     '@deepseek-ai/dsh-tool-workflow', '@deepseek-ai/dsh-workflow-ptc']) expect(names).not.toContain(name)
 })
 
-it('defines the router preset the main Session runs under: dispatch-only with no shell, file, job, or skill execution tools', async () => {
+it('defines the router preset Bob runs under: bounded organization file tools only, with no shell, job, web, or skill execution tools', async () => {
   const rows = await patched()
   const router = presetOf(rows, ROUTER_PRESET), superagent = presetOf(rows, SUPERAGENT_PRESET)
   expect(router.order).toBe(91)
   const plugins = flat(router.plugins)
   const named = (preset: Row[], name: string) => preset.filter(row => row.name === name).map(row => row.config)
-  for (const name of ['@deepseek-ai/dsh-agent-instructions', '@deepseek-ai/dsh-time-context', '@deepseek-ai/dsh-compaction-basic',
-    '@deepseek-ai/dsh-compaction-tool-result-pruner']) expect(named(plugins, name).length, name).toBeGreaterThan(0)
+  // ROUTER_PRESET includes `@deepseek-ai/dsh-tool-fs` and `@deepseek-ai/dsh-tool-fs-search` so Bob can read and maintain
+  // organization files under `sessions.ts`'s path-boundary `tools.guard` (while Alice runs under `SUPERAGENT_PRESET` with
+  // all `fs` tools masked and guarded off in `sessions.ts`).
+  for (const name of ['@deepseek-ai/dsh-agent-instructions', '@deepseek-ai/dsh-time-context', '@deepseek-ai/dsh-tool-fs',
+    '@deepseek-ai/dsh-tool-fs-search', '@deepseek-ai/dsh-compaction-basic', '@deepseek-ai/dsh-compaction-tool-result-pruner']) {
+    expect(named(plugins, name).length, name).toBeGreaterThan(0)
+  }
   const names = plugins.map(row => row.name)
   for (const name of ['@deepseek-ai/dsh-bash-sandbox', '@deepseek-ai/dsh-pwsh-sandbox', '@deepseek-ai/dsh-tool-bash', '@deepseek-ai/dsh-tool-pwsh',
-    '@deepseek-ai/dsh-tool-fs', '@deepseek-ai/dsh-tool-fs-search', '@deepseek-ai/dsh-tool-jobs', '@deepseek-ai/dsh-skill-filesystem',
+    '@deepseek-ai/dsh-tool-jobs', '@deepseek-ai/dsh-skill-filesystem',
     '@deepseek-ai/dsh-tool-skill', '@deepseek-ai/dsh-tool-subagent', '@deepseek-ai/dsh-tool-subagent-control', '@deepseek-ai/dsh-tool-web',
     '@deepseek-ai/dsh-tool-todo', '@deepseek-ai/dsh-tool-ask-user', '@deepseek-ai/dsh-tool-present', '@deepseek-ai/dsh-plan-mode',
     '@deepseek-ai/dsh-plugin-manager/tools', '@deepseek-ai/dsh-plugin-market/tools', '@deepseek-ai/dsh-tool-schedule', '@deepseek-ai/dsh-tool-goal',
     '@deepseek-ai/dsh-command-goal', '@deepseek-ai/dsh-tool-workflow', '@deepseek-ai/dsh-workflow-ptc']) expect(names, name).not.toContain(name)
-  // Business superagents still keep full execution tools.
+  // Business superagents still keep full execution tools in their preset; `sessions.ts` masks/guards them off for Alice and PMs.
   const specialistPlugins = flat(superagent.plugins)
   for (const name of ['@deepseek-ai/dsh-tool-bash', '@deepseek-ai/dsh-tool-fs', '@deepseek-ai/dsh-tool-jobs',
     '@deepseek-ai/dsh-tool-skill', '@deepseek-ai/dsh-skill-filesystem']) expect(named(specialistPlugins, name).length, name).toBeGreaterThan(0)

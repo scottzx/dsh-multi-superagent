@@ -14,9 +14,9 @@ import type {} from '@deepseek-ai/dsh-working-directory'
 import { mkdirSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { Engine, buildWorkspaceTree, chiefSessionCapabilities, key, legacySuperagentDirectories, reasonText,
+import { ALICE_ID, Engine, buildWorkspaceTree, key, legacySuperagentDirectories, reasonText,
   sessionIdOfSuperagent, sessionWorkingDirectory, superagentActive, superagentLayerOf, superagentSessionCapabilities,
-  type ChiefAssistant, type EngineForSettings, type ReceiveResult, type SessionCapabilities, type Superagent, type Ticket,
+  type EngineForSettings, type ReceiveResult, type SessionCapabilities, type Superagent, type Ticket,
   type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
@@ -50,7 +50,7 @@ import { TeamMessageDelivery } from './delivery.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
 import type { ResourceHost } from './resources.ts'
-import { mainTools, type MainToolsHost } from './tools/main.ts'
+import { aliceBusinessTools, bobOrganizationTools, type MainToolsHost } from './tools/main.ts'
 import { Profiles } from './profiles.ts'
 import { superagentTools } from './tools/superagent.ts'
 import { companionSessionId, ensureCompanionSession } from './companion.ts'
@@ -108,8 +108,6 @@ export class Runtime extends Service implements SourceHost {
   readonly personSeatSessionId: string
   readonly passes: Passes
   readonly ready: Promise<void>
-  /** Chief is the level-0 orchestrator identity, separate from the business superagent roster. */
-  readonly chief: ChiefAssistant
   private readonly board = new HealthBoard()
   private readonly runtimeHealth = this.board.claim('runtime', { state: 'starting', detail: '' })
   readonly masterId: string
@@ -143,7 +141,6 @@ export class Runtime extends Service implements SourceHost {
     const runtime = this
     // Lock the state directory before opening the database so another process cannot migrate or write concurrently.
     mkdirSync(machine.stateDir, { recursive: true, mode: 0o700 })
-    this.chief = { layer: 'chief', level: 0, sessionCapabilities: chiefSessionCapabilities(machine.stateDir) }
     const compromised = (error: Error) => { this.runtimeHealth.set({ state: 'error', detail: error.message }); this.stopped.abort() }
     const release = lockSync(machine.stateDir, { stale: 30_000, onCompromised: compromised })
     this.releaseLock = async () => { release() }
@@ -182,11 +179,14 @@ export class Runtime extends Service implements SourceHost {
       const sessionHost = this.workbenchSessionHost = options.workbenchSessionHost?.trim()
         || process.env.DSH_A2A_SESSION_HOST?.trim() || 'dsh-superagent'
       const sessions = this.sessions = new Sessions({ context: ctx, workingDirectory: ctx.workingDirectory, stateDir: machine.stateDir,
-        chief: this.chief, store, prompts, effects, health: board.claim('models'), masterId,
+        store, prompts, effects, health: board.claim('models'), masterId,
+        businessSessionId: () => this.businessSessionId(),
         lifetime: this.lifetime,
         closing: () => this.closing(),
         bindSession: (sessionId, capabilities) => this.bindSession(sessionId, capabilities),
-        tools: (agent, target) => target.superagent ? this.specialistTools(target.superagent) : mainTools(this.toolHost, agent) })
+        tools: (agent, target) => target.superagent
+          ? [...this.specialistTools(target.superagent), ...(target.superagent.id === ALICE_ID ? aliceBusinessTools(this.toolHost, agent) : [])]
+          : bobOrganizationTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
         sourceHost: this, setup, requestPass: () => { this.passes.request() } })
@@ -200,7 +200,7 @@ export class Runtime extends Service implements SourceHost {
         // The same `:36814` client the panel reads through: an external job is reconciled when this stream says it moved.
         workbenchEvents: workbench,
         paused: () => runtime.paused(), closing: () => runtime.closing(), superagent: id => runtime.engine.superagent(id),
-        originSessionId: ticket => workerParentSessionId(ticket, runtime.masterId, id => runtime.store.team.superagents.get(id)),
+        originSessionId: ticket => workerParentSessionId(ticket, this.businessSessionId(), id => this.store.team.superagents.get(id)),
         relay: (ticketId, text) => sessions.relay(ticketId, text),
         formatInput: (ticket, inputId) => runtime.formatInput(ticket, inputId),
         activateWorkspace: cwd => { runtime.activateWorkspace(cwd) },
@@ -211,7 +211,7 @@ export class Runtime extends Service implements SourceHost {
       this.profiles = new Profiles(machine.stateDir)
       this.assessor = new MasterAssessor({ get engine() { return runtime.engine }, commands, get deployment() { return setup.deployment }, effects,
         settings: () => store.settings(), paused: () => this.paused(), threadContext: trigger => sources.threadContext(trigger),
-        deliver: (id, text) => sessions.prompt(masterId, id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
+        deliver: (id, text) => sessions.prompt(this.businessSessionId(), id, text, 'steer'), candidateCard: candidate => candidateCard(links, candidate) })
       const outbox = this.outbox = new Outbox({ store, effects, sources, commands, paused: () => this.paused() })
       const { assessor, executor } = this
       const policy = () => settingsPolicy(store.settings(), sources, {
@@ -219,10 +219,10 @@ export class Runtime extends Service implements SourceHost {
         task: id => store.team.tasks.get(id),
         superagent: id => store.team.superagents.get(id),
       })
-      const engine = this.engine = new Engine({ repo: store, scope: sources, policy, assessor, executor,
+      const engine = this.engine = new Engine({ repo: store, stateDir: machine.stateDir, scope: sources, policy, assessor, executor,
         outbox, leadId: masterId, prepareTicket: (ticket, outcome) => executor.prepare(ticket, outcome),
         emit: event => {
-          // Notify the main Session only about domain events it did not initiate itself.
+          // Notify Alice, the business root, only about domain events she did not initiate herself.
           const notice = this.quiet ? undefined : eventNotice(event, id => store.tickets.get(id))
           if (notice) sessions.notify(...notice)
           // A person's message that reached an open ticket is the ticket's; the main Session hears of it in the same transaction,
@@ -251,20 +251,21 @@ export class Runtime extends Service implements SourceHost {
       this.sourceDeps = { store, engine, outbox, commands, sources, get ready() { return runtime.ready },
         get deployment() { return setup.deployment }, configured: () => setup.configured(),
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
-      this.toolHost = { context: ctx, engine, store, rooms: this.rooms, prompts, sessions, settings: this.settings, assessor, resources, leadId: masterId,
-        requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
-        ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
-        quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       // One builder for a specialist's tools, shared by its native DSH Session and the ACP MCP endpoint, so both surfaces
       // always offer exactly the same org and group tools.
       this.workspaceRoster = new WorkspaceRosterService({
-        engine, kv: store, workbench, chiefHome: this.chief.sessionCapabilities.homeCwd,
+        engine, kv: store, workbench, rootHome: machine.stateDir,
         buildTree: buildWorkspaceTree, now,
         ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
         birth: cwd => workbench.workspaceBirth(cwd),
         roleDirectory: superagent => sessionWorkingDirectory(superagent, this.machine.stateDir),
         warn: message => { this.ctx.logger.warn('dsh-superagent: %s', message) },
       })
+      this.toolHost = { context: ctx, engine, store, rooms: this.rooms, prompts, sessions, settings: this.settings, assessor, resources,
+        leadId: masterId, workspaceRoster: this.workspaceRoster,
+        requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
+        ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
+        quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.acpMcp = new AcpMcpServer({
         superagents: () => this.store.team.superagents.list(),
         port: () => ctx.webServer.port,
@@ -281,6 +282,11 @@ export class Runtime extends Service implements SourceHost {
     }
   }
   get health(): Readonly<Record<string, Health>> { return this.board.all }
+  /** Alice's live Session id. Business relays and origin fallback follow a promoted/rebound Alice. */
+  businessSessionId(): string {
+    const alice = this.store.team.superagents.get(ALICE_ID)
+    return alice ? sessionIdOfSuperagent(alice) : `superagent-${ALICE_ID}`
+  }
   /** Aborted when dsh-superagent stops or loses its state directory lock, cancelling running reads and subprocesses. */
   get lifetime(): AbortSignal { return this.stopped.signal }
   context(kind: { kind: string; health: readonly string[] }): SourceContext { return sourceContextOf(this.sourceDeps, kind) }
@@ -419,7 +425,7 @@ export class Runtime extends Service implements SourceHost {
   /** Backfill only missing Stage 1 role fields on historical roster entries; complete rows emit nothing. */
   private backfillRosterCapabilities(): void {
     for (const superagent of this.store.team.superagents.list()) {
-      if (superagent.role === 'human') continue
+      if (superagent.role === 'human' || superagent.id === ALICE_ID) continue
       const layer = superagent.layer === undefined ? superagentLayerOf(superagent) : undefined
       const level = superagent.level === undefined ? 1 : undefined
       const directory = superagent.directory?.trim()
@@ -453,8 +459,8 @@ export class Runtime extends Service implements SourceHost {
     this.executor.install()
     // The person is a member of every team it joins, so it must exist before a team is created or a message is sent.
     this.engine.ensureHuman()
-    // Alice is the default business superagent. Bob, the main Session, is not a member of any group, including all-hands.
-    this.engine.ensureAlice()
+    // Alice is the level-0 business root. Bob, the main Session, only builds the organization and joins no group.
+    this.engine.ensureAlice(this.machine.stateDir)
     // A directory that names one of a specialist's own old Session directories is not a project it owns.
     for (const superagent of this.store.team.superagents.list()) this.clearLegacyDirectory(superagent)
     // Derive stamps only after legacy own-directory values were cleared, so they can never become a frozen project root.
@@ -506,7 +512,8 @@ export class Runtime extends Service implements SourceHost {
   private httpHost(): HttpHost {
     const runtime = this
     const { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, sourceLinks, setup, passes } = this
-    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId, chief: this.chief, sourceLinks,
+    return { store, sources, prompts, sessions, settings, engine, executor, health, machine, masterId,
+      businessSessionId: () => this.businessSessionId(), sourceLinks,
       // Read fresh, never captured: `httpHost()` runs from inside `initialize()`, before `this.ready` has been assigned,
       // so a snapshot taken here would be `undefined` and `await runtime.ready` would never wait for startup.
       get ready() { return runtime.ready },

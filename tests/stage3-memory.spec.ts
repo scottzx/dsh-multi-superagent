@@ -41,7 +41,7 @@ describe('birth memory and stage signals', () => {
       outbox: { send: () => {}, status: () => undefined, withdraw: () => {} } })
     const saved = new Map<string, unknown>()
     const host: WorkspaceRosterHost = {
-      engine: box, chiefHome: root, buildTree: buildWorkspaceTree, now: () => '2026-12-13T00:00:00.000Z',
+      engine: box, rootHome: root, buildTree: buildWorkspaceTree, now: () => '2026-12-13T00:00:00.000Z',
       kv: { get: <V>(key: Key<V>) => saved.get(key) as V | undefined, set: <V>(key: Key<V>, value: V) => { saved.set(key, value) } },
       workbench: { activity: vi.fn(), decisions: vi.fn(), decideWorkspace: vi.fn(async () => ({ decisionId: 'wsd-1', deviceId: 'local', cwd: project, key: 'k', status: 'decided' as const, choice: 'promote' as const, createdAt: '2026-12-13T00:00:00.000Z', triggerJobIds: ['j1'] })) },
       birth: async () => [{ title: 'First job', traceId: 't1', resultDigest: 'd'.repeat(64), artifacts: [] }],

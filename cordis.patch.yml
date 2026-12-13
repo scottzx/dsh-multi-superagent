@@ -122,16 +122,16 @@
             config:
               fetch: false
               searchTimeoutMs: 60000
-    # The agent preset of the main Session (ROUTER_PRESET in src/app/sessions.ts). Bob only orchestrates and dispatches work
-    # through his own orchestration and team tools: no shell, files, jobs, skills, subagents, web, todo list, questions to a
-    # person, presenting, plan mode, plugin manager, scheduling, goals or workflows. No persona: the main Session's prompt is
-    # complete, so it has no other section.
+    # The agent preset of the main Session (ROUTER_PRESET in src/app/sessions.ts). Bob only builds the organization:
+    # settings, prompts, roster/rooms, workspace promotion and consolidation. His router preset has bounded file tools
+    # for organization files, but no shell, jobs, skills, subagents, web, todo list, Layer B task tools, questions to a
+    # person, presenting, plan mode, plugin manager, scheduling, goals or workflows. No persona: Bob's prompt is complete.
     - id: dsh-superagent-router-preset
       name: '@deepseek-ai/dsh-agent-preset'
       config:
         id: dsh-superagent-router
         name: dsh-superagent 主 Session
-        description: dsh-superagent 的主 Session 专用，不供手动选择。不含本地执行工具，仅通过编排与派单工具调度任务。
+        description: dsh-superagent 的 Bob 组织建设 Session 专用，不供手动选择。仅含组织工具与受限文件工具，不含本地执行或 Layer B 业务派单工具。
         order: 91
         plugins:
           - id: agent-instructions
@@ -140,6 +140,12 @@
               maxBytes: 65536
           - id: time-context
             name: '@deepseek-ai/dsh-time-context'
+          - id: tool-fs
+            name: '@deepseek-ai/dsh-tool-fs'
+          - id: tool-fs-search
+            name: '@deepseek-ai/dsh-tool-fs-search'
+            config:
+              sampleOverCapGlobResults: false
           - id: compaction
             name: cordis:group
             group: true

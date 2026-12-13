@@ -8,7 +8,7 @@ import { COMPANION_PROMPT } from '../src/app/companion.ts'
 import { USER_ERRORS, UserError } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { SettingsSchema, policyVersion } from '../src/policy.ts'
-import { guides, handoffPolicy, mainAdmissionPolicy, masterPrompt, sharedPrompt, workerPrompt } from '../src/app/context.ts'
+import { guides, handoffPolicy, mainAdmissionPolicy, masterPrompt, sharedPrompt, superagentPrompt, workerPrompt } from '../src/app/context.ts'
 import { promptFile } from '../src/app/skill-files.ts'
 import { packagePath } from '../src/infra/paths.ts'
 import type { Variable } from '../src/app/execution-environment.ts'
@@ -47,27 +47,55 @@ it('saves team sections and skills as versions that survive a restart, with hist
 
 it('assembles every role from fixed sections around the team sections, whatever the configuration says', () => {
   const config = { communication: 'Say little.', scope: '', delivery: 'Attach screenshots.', skills: {} }
-  for (const role of ['orchestrator', 'worker'] as const) {
-    const names = promptParts(config, role, 'env').map(part => part.name)
-    expect(names).toEqual(['runtime/shared', `runtime/${role}`, 'communication', 'delivery', 'runtime/subscriptions', 'runtime/replies', role === 'orchestrator' ? 'runtime/dispatch' : 'runtime/work', ...role === 'orchestrator' ? ['runtime/admission'] : [], 'runtime/handoff', 'runtime/environment'])
-    const prompt = composePrompt(config, role)
-    for (const fixed of [sharedPrompt, role === 'orchestrator' ? masterPrompt : workerPrompt, guides.subscriptions!, guides.replies!, handoffPolicy(role)]) expect(prompt).toContain(fixed)
-    expect(prompt.endsWith(handoffPolicy(role))).toBe(true)
+  expect(promptParts(config, 'alice', 'env').map(part => part.name)).toEqual([
+    'runtime/shared', 'runtime/superagent', 'communication', 'delivery', 'runtime/subscriptions', 'runtime/replies',
+    'runtime/dispatch', 'runtime/admission', 'runtime/handoff', 'runtime/environment',
+  ])
+  expect(promptParts(config, 'worker', 'env').map(part => part.name)).toEqual([
+    'runtime/shared', 'runtime/worker', 'communication', 'delivery', 'runtime/subscriptions', 'runtime/replies',
+    'runtime/work', 'runtime/handoff', 'runtime/environment',
+  ])
+  expect(promptParts(config, 'orchestrator', 'env').map(part => part.name)).toEqual([
+    'runtime/shared', 'runtime/orchestrator', 'communication', 'delivery', 'runtime/environment',
+  ])
+  const alicePrompt = composePrompt(config, 'alice')
+  for (const fixed of [sharedPrompt, superagentPrompt, guides.subscriptions!, guides.replies!, guides.dispatch!, mainAdmissionPolicy,
+    handoffPolicy('orchestrator')]) expect(alicePrompt).toContain(fixed)
+  expect(alicePrompt.endsWith(handoffPolicy('orchestrator'))).toBe(true)
+  const workerComposed = composePrompt(config, 'worker')
+  for (const fixed of [sharedPrompt, workerPrompt, guides.subscriptions!, guides.replies!, guides.work!, handoffPolicy('worker')]) {
+    expect(workerComposed).toContain(fixed)
   }
-  expect(composePrompt(config, 'orchestrator')).toContain(mainAdmissionPolicy)
-  expect(composePrompt(config, 'worker')).not.toContain(mainAdmissionPolicy)
+  expect(workerComposed.endsWith(handoffPolicy('worker'))).toBe(true)
+  expect(workerComposed).not.toContain(mainAdmissionPolicy)
+  // Bob (orchestrator) gets only organization-builder instructions, never business dispatch, admission, subscriptions, replies, handoff or policy.
+  const bobPrompt = composePrompt(config, 'orchestrator')
+  expect(bobPrompt).toContain(sharedPrompt)
+  expect(bobPrompt).toContain(masterPrompt)
+  for (const absent of [guides.subscriptions, guides.replies, guides.dispatch, mainAdmissionPolicy, handoffPolicy('orchestrator')]) {
+    expect(bobPrompt).not.toContain(absent)
+  }
 })
 
-it('keeps a pure-orchestrator superagent to role and team sections, without the worker or Channel parts', () => {
+it('keeps a pure-orchestrator superagent to role and team sections, and maps built-in part roles cleanly between Alice, Bob and workers', () => {
   const config = { communication: 'Say little.', scope: 'Finish the task.', delivery: 'Report back.', skills: {} }
   expect(promptParts(config, 'superagent', 'env').map(part => part.name)).toEqual([
     'runtime/shared', 'runtime/superagent', 'communication', 'scope', 'delivery', 'runtime/handoff', 'runtime/environment',
   ])
   const prompt = composePrompt(config, 'superagent')
-  for (const absent of [guides.subscriptions, guides.replies, guides.work]) expect(prompt).not.toContain(absent)
-  expect(prompt).toContain('The orchestrator decides candidates: accept new work')
-  expect(builtInPart('runtime/subscriptions')?.roles).toEqual(['orchestrator', 'worker'])
-  expect(builtInPart('runtime/replies')?.roles).toEqual(['orchestrator', 'worker'])
+  for (const absent of [guides.subscriptions, guides.replies, guides.dispatch, guides.work, mainAdmissionPolicy]) expect(prompt).not.toContain(absent)
+  expect(prompt).toContain('Alice is the level-0 business root:')
+  expect(prompt).toContain('Bob is the organization builder:')
+  expect(builtInPart('runtime/orchestrator')?.roles).toEqual(['orchestrator'])
+  expect(builtInPart('runtime/superagent')?.roles).toEqual(['superagent', 'alice'])
+  expect(builtInPart('runtime/subscriptions')?.roles).toEqual(['alice', 'worker'])
+  expect(builtInPart('runtime/replies')?.roles).toEqual(['alice', 'worker'])
+  expect(builtInPart('runtime/dispatch')?.roles).toEqual(['alice'])
+  expect(builtInPart('runtime/admission')?.roles).toEqual(['alice'])
+  expect(builtInPart('runtime/handoff/orchestrator')?.roles).toEqual(['alice'])
+  expect(builtInPart('runtime/handoff/superagent')?.roles).toEqual(['superagent'])
+  expect(builtInPart('runtime/policy')?.roles).toEqual(['alice'])
+  expect(builtInPart('runtime/policy/none')?.roles).toEqual(['alice'])
   expect(builtInPart('runtime/work')?.roles).toEqual(['worker'])
   expect(builtInPart('runtime/companion')?.roles).toEqual(['companion'])
   expect(builtInPart('runtime/companion')?.placeholders).toEqual(['{who}'])
@@ -91,18 +119,29 @@ it('leaves the UI before-and-after evidence to the delivery requirements, which 
   for (const role of ['orchestrator', 'worker'] as const) expect(composePrompt(config, role)).not.toContain('Before and After visual evidence')
 })
 
-it.each(['orchestrator', 'worker'] as const)('ends the %s prompt with the fixed handoff rules and the execution environment, and the main Session\'s with its Policy', role => {
+it.each(['alice', 'orchestrator', 'worker', 'superagent'] as const)('ends the %s prompt with its expected trailing sections, and only Alice carries Policy', role => {
   withStore(store => {
     const prompts = promptsOf(store)
     const preview = prompts.preview(defaultPrompts())
-    expect(promptParts(defaultPrompts(), role).at(-1)).toEqual({ name: 'runtime/handoff', kind: 'fixed', key: `runtime/handoff/${role}`,
-      text: handoffPolicy(role) })
     expect(preview[role]).toBe(prompts.compose(defaultPrompts(), role))
-    expect(preview[role]).toContain(`${handoffPolicy(role)}\n\nExecution environment`)
-    if (role === 'worker') expect(preview[role].endsWith(ENVIRONMENT_LINE)).toBe(true)
-    // Nothing follows the main Session's Policy section, so a Policy change leaves the rest of its prompt as it was.
-    else expect(preview[role].endsWith(`${ENVIRONMENT_LINE}\n\n${policySection(store.settings()).text}`)).toBe(true)
-    expect(preview.parts[role].at(-1)!.name).toBe(role === 'orchestrator' ? 'runtime/policy' : 'runtime/environment')
+    if (role === 'orchestrator') {
+      expect(preview[role].endsWith(ENVIRONMENT_LINE)).toBe(true)
+      expect(preview[role]).not.toContain('## Policy')
+      expect(preview.parts[role].at(-1)!.name).toBe('runtime/environment')
+      return
+    }
+    const handoffKey = role === 'alice' ? 'orchestrator' : role
+    expect(promptParts(defaultPrompts(), role).at(-1)).toEqual({ name: 'runtime/handoff', kind: 'fixed', key: `runtime/handoff/${handoffKey}`,
+      text: handoffPolicy(handoffKey) })
+    expect(preview[role]).toContain(`${handoffPolicy(handoffKey)}\n\nExecution environment`)
+    if (role === 'alice') {
+      // Nothing follows Alice's Policy section, so a Policy change leaves the rest of her prompt as it was.
+      expect(preview[role].endsWith(`${ENVIRONMENT_LINE}\n\n${policySection(store.settings()).text}`)).toBe(true)
+      expect(preview.parts[role].at(-1)!.name).toBe('runtime/policy')
+    } else {
+      expect(preview[role].endsWith(ENVIRONMENT_LINE)).toBe(true)
+      expect(preview.parts[role].at(-1)!.name).toBe('runtime/environment')
+    }
   })
 })
 
@@ -148,16 +187,20 @@ describe('overrides of built-in parts', () => {
       const prompts = promptsOf(store)
       const edited = prompts.validate(config({ 'runtime/shared': { text: 'Shared, the team way.' }, 'runtime/dispatch': { text: '## dispatch\nRoute well.' },
         'runtime/handoff/worker': { text: 'Hand off as a worker.' }, 'skill/github': { text: 'GitHub, the team way.' } }))
-      const main = prompts.compose(edited, 'orchestrator'), worker = prompts.compose(edited, 'worker')
-      for (const prompt of [main, worker]) expect(prompt.startsWith('Shared, the team way.\n\n')).toBe(true)
-      expect(main).toContain('## dispatch\nRoute well.')
-      expect(main).not.toContain(guides.dispatch)
+      const bob = prompts.compose(edited, 'orchestrator'), alice = prompts.compose(edited, 'alice'), worker = prompts.compose(edited, 'worker')
+      for (const prompt of [bob, alice, worker]) expect(prompt.startsWith('Shared, the team way.\n\n')).toBe(true)
+      expect(alice).toContain('## dispatch\nRoute well.')
+      expect(alice).not.toContain(guides.dispatch)
+      expect(bob).not.toContain('## dispatch\nRoute well.')
       expect(worker).toContain('Hand off as a worker.')
-      expect(main).toContain(handoffPolicy('orchestrator'))
+      expect(alice).toContain(handoffPolicy('orchestrator'))
+      expect(bob).not.toContain(handoffPolicy('orchestrator'))
       expect(prompts.skills(edited)).toContainEqual(['github', 'GitHub, the team way.'])
       // The parts say what they are edited by.
       expect(promptParts(edited, 'worker').find(part => part.name === 'runtime/handoff')).toMatchObject({ key: 'runtime/handoff/worker',
         text: 'Hand off as a worker.' })
+      expect(promptParts(edited, 'alice').find(part => part.name === 'runtime/handoff')).toMatchObject({ key: 'runtime/handoff/orchestrator',
+        text: handoffPolicy('orchestrator') })
     })
   })
   it('fill the templates of the generated parts with the data, which stays generated', () => {

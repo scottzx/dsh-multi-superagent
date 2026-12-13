@@ -2,7 +2,7 @@ import { mkdtempSync, mkdirSync, realpathSync, rmSync, symlinkSync, writeFileSyn
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import { CHIEF_WORKSPACE_ID, buildWorkspaceTree, canonicalWorkspacePath, nearestActiveAncestor, workspaceOwnerOf,
+import { WORKSPACE_ROOT_ID, buildWorkspaceTree, canonicalWorkspacePath, nearestActiveAncestor, workspaceOwnerOf,
   type Superagent, type WorkspaceResident, type WorkspaceTree, type WorkspaceTreeNode } from '../src/core/index.ts'
 
 let root = ''
@@ -124,10 +124,10 @@ function preorder(item: WorkspaceTreeNode): WorkspaceTreeNode[] {
 function assertNoOrphans(tree: WorkspaceTree): void {
   const activeIds = new Set(tree.nodes.map(item => item.id))
   const archivedIds = new Set(tree.archived.map(item => item.id))
-  expect(activeIds.has(CHIEF_WORKSPACE_ID)).toBe(true)
+  expect(activeIds.has(WORKSPACE_ROOT_ID)).toBe(true)
   expect([...activeIds].some(id => archivedIds.has(id))).toBe(false)
   for (const item of tree.nodes) {
-    if (item.id === CHIEF_WORKSPACE_ID) {
+    if (item.id === WORKSPACE_ROOT_ID) {
       expect(item.parentId).toBeUndefined()
       expect(item.depth).toBe(0)
       expect(item.level).toBe(0)
@@ -170,6 +170,18 @@ describe('path-compressed workspace tree', () => {
     expect(listed.summary).toBe('ships the tree')
   })
 
+  it('uses Alice as the root without duplicating her roster entry and accepts her display name', () => {
+    const tree = buildWorkspaceTree([
+      resident('alice', home, { name: 'Alice Prime', level: 0 }),
+      resident('app', app),
+    ], home, 'Alice Prime')
+    assertNoOrphans(tree)
+    expect(tree.root).toMatchObject({ id: 'alice', name: 'Alice Prime', cwd: home, level: 0, parentId: undefined })
+    expect(tree.nodes.map(item => item.id)).toEqual(['alice', 'app'])
+    expect(tree.nodes.filter(item => item.id === 'alice')).toEqual([tree.root])
+    expect(node(tree, 'app').parentId).toBe('alice')
+  })
+
   it('compresses empty directories and hangs each active resident on its nearest ancestor', () => {
     const tree = buildWorkspaceTree([
       resident('company', org, { name: 'Company', level: 1, summary: 'org', currentFocus: 'platform', updatedAt: '2026-01-02T00:00:00.000Z' }),
@@ -178,11 +190,11 @@ describe('path-compressed workspace tree', () => {
       resident('blank', '   '),
     ], home)
     assertNoOrphans(tree)
-    expect(tree.root).toMatchObject({ id: 'chief', name: 'Chief', cwd: home, level: 0, depth: 0, compressed: false })
-    expect(tree.nodes.map(item => item.id)).toEqual(['chief', 'company', 'app'])
+    expect(tree.root).toMatchObject({ id: 'alice', name: 'Alice', cwd: home, level: 0, depth: 0, compressed: false })
+    expect(tree.nodes.map(item => item.id)).toEqual(['alice', 'company', 'app'])
     expect(tree.nodes.map(item => item.cwd)).not.toContain(team)
     expect(node(tree, 'company')).toMatchObject({
-      parentId: 'chief', depth: 1, level: 1, compressed: false, status: 'active', summary: 'org',
+      parentId: 'alice', depth: 1, level: 1, compressed: false, status: 'active', summary: 'org',
       currentFocus: 'platform', updatedAt: '2026-01-02T00:00:00.000Z',
     })
     expect(node(tree, 'app')).toMatchObject({ parentId: 'company', depth: 2, level: 2, compressed: true, status: 'active' })
@@ -192,9 +204,9 @@ describe('path-compressed workspace tree', () => {
     expect(nearestActiveAncestor(join(app, 'src'), [
       resident('company', org), resident('app', app),
     ], home).id).toBe('app')
-    expect(nearestActiveAncestor(org, [resident('company', org), resident('app', app)], home).id).toBe('chief')
+    expect(nearestActiveAncestor(org, [resident('company', org), resident('app', app)], home).id).toBe('alice')
     expect(workspaceOwnerOf(join(app, 'src', 'main.ts'), [resident('company', org), resident('app', app)], home).id).toBe('app')
-    expect(workspaceOwnerOf(outside, [resident('company', org)], home).id).toBe('chief')
+    expect(workspaceOwnerOf(outside, [resident('company', org)], home).id).toBe('alice')
   })
 
   it('rehangs descendants when a middle resident appears', () => {
@@ -220,7 +232,7 @@ describe('path-compressed workspace tree', () => {
       resident('out', outside),
     ], home)
     assertNoOrphans(tree)
-    expect(tree.nodes.map(item => item.id)).toEqual(['chief', 'out', 'company', 'app'])
+    expect(tree.nodes.map(item => item.id)).toEqual(['alice', 'out', 'company', 'app'])
     expect(node(tree, 'app').parentId).toBe('company')
     expect(node(tree, 'app').compressed).toBe(true)
     expect(tree.archived.map(item => item.id)).toEqual(['team'])
@@ -234,32 +246,32 @@ describe('path-compressed workspace tree', () => {
     ], home).id).toBe('company')
   })
 
-  it('breaks same-path ties by id and does not let a resident replace Chief', () => {
+  it('breaks same-path ties by id and does not let a resident replace Alice', () => {
     const shared = '/ws/org/company/app'
     const tree = buildWorkspaceTree([
       resident('b', shared, { name: 'Bee' }),
       resident('a', shared, { name: 'Aye' }),
-      resident('chief', '/ws/org/stolen', { name: 'Not Chief' }),
+      resident('alice', '/ws/org/stolen', { name: 'Not Alice' }),
       resident('a', '/ws/org/duplicate', { name: 'Second' }),
       resident('out', outside, { directory: '/ignored', cwd: outside }),
     ], home)
     assertNoOrphans(tree)
-    expect(tree.root).toMatchObject({ id: 'chief', cwd: home })
+    expect(tree.root).toMatchObject({ id: 'alice', cwd: home })
     expect(tree.root.parentId).toBeUndefined()
-    expect(tree.nodes.filter(item => item.id === 'chief')).toEqual([tree.root])
+    expect(tree.nodes.filter(item => item.id === 'alice')).toEqual([tree.root])
     expect(tree.nodes.some(item => item.cwd === '/ws/org/stolen' || item.cwd === '/ws/org/duplicate')).toBe(false)
-    expect(node(tree, 'a').parentId).toBe('chief')
-    expect(node(tree, 'b').parentId).toBe('chief')
+    expect(node(tree, 'a').parentId).toBe('alice')
+    expect(node(tree, 'b').parentId).toBe('alice')
     const child = '/ws/org/company/app/web'
     const residents = [resident('b', shared), resident('a', shared)]
     expect(nearestActiveAncestor(child, residents, home).id).toBe('a')
     expect(workspaceOwnerOf(shared, residents, home).id).toBe('a')
     expect(workspaceOwnerOf(child, residents, home).id).toBe('a')
-    expect(node(tree, 'out').parentId).toBe('chief')
+    expect(node(tree, 'out').parentId).toBe('alice')
     expect(node(tree, 'out').compressed).toBe(true)
   })
 
-  it('keeps Chief as the root when a resident path contains the Chief home', () => {
+  it('keeps Alice as the root when a resident path contains the Alice home', () => {
     const tree = buildWorkspaceTree([
       resident('above', '/ws', { level: 1 }),
       resident('inside', '/ws/org/app'),
@@ -269,14 +281,14 @@ describe('path-compressed workspace tree', () => {
     assertNoOrphans(tree)
     expect(tree.root.parentId).toBeUndefined()
     expect(tree.root.cwd).toBe(home)
-    expect(node(tree, 'above').parentId).toBe('chief')
+    expect(node(tree, 'above').parentId).toBe('alice')
     expect(node(tree, 'inside').parentId).toBe('same')
-    expect(node(tree, 'same').parentId).toBe('chief')
+    expect(node(tree, 'same').parentId).toBe('alice')
     expect(node(tree, 'above').children.map(item => item.id)).toEqual([])
     expect(node(tree, 'same').cwd).toBe(home)
-    expect(node(tree, 'dir')).toMatchObject({ parentId: 'chief', cwd: outside, level: 1 })
+    expect(node(tree, 'dir')).toMatchObject({ parentId: 'alice', cwd: outside, level: 1 })
     expect(workspaceOwnerOf(home, [resident('same', home)], home).id).toBe('same')
-    expect(nearestActiveAncestor(home, [resident('same', home)], home).id).toBe('chief')
+    expect(nearestActiveAncestor(home, [resident('same', home)], home).id).toBe('alice')
     expect(tree.archived).toEqual([])
   })
 
@@ -286,11 +298,11 @@ describe('path-compressed workspace tree', () => {
     writeWorktree(main, worktree)
     const residents = [resident('pm', main, { name: 'PM' })]
     expect(workspaceOwnerOf(join(worktree, 'src', 'index.ts'), residents, main).id).toBe('pm')
-    expect(nearestActiveAncestor(worktree, residents, main).id).toBe('chief')
+    expect(nearestActiveAncestor(worktree, residents, main).id).toBe('alice')
     const tree = buildWorkspaceTree([resident('pm', main), resident('wt', worktree, { name: 'WT' })], main)
     assertNoOrphans(tree)
     expect(node(tree, 'pm').cwd).toBe(resolved(main))
     expect(node(tree, 'wt').cwd).toBe(resolved(main))
-    expect(node(tree, 'wt').parentId).toBe('chief')
+    expect(node(tree, 'wt').parentId).toBe('alice')
   })
 })

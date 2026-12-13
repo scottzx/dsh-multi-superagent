@@ -15,6 +15,7 @@ import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 import { leadTeamTools } from './superagent.ts'
+import type { WorkspaceRosterService } from '../workspace-roster.ts'
 
 const RoutingNoteSchema = z.string().trim()
   .refine(text => wordCount(text) <= NOTE_WORDS, `Routing note must not exceed ${NOTE_WORDS} words (Chinese uses word segmentation). Shorten it; do not split it across deliveries.`)
@@ -31,6 +32,8 @@ export interface MainToolsHost {
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
   readonly assessor: Pick<MasterAssessor, 'context' | 'read' | 'decide'>
   readonly resources: ResourceHost
+  /** Organization-building projections used by Bob's workspace promotion, card refresh and consolidation tools. */
+  readonly workspaceRoster?: Pick<WorkspaceRosterService, 'decide' | 'refreshCard' | 'consolidate'>
   /** Schedules a pass to carry out work queued by an Engine command (such as an Eval or ticket resume). */
   requestPass(): void
   sendReplies(): Promise<void>
@@ -221,12 +224,16 @@ function routeTool(host: MainToolsHost): Tool {
     },
   })
 }
-/** Builds the main Session's tools; `agent` scopes prompt preview resources to that Session. */
-export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
+/** The bounded resource reader shared by Alice's business surface and Bob's organization surface. */
+function resourceReadTool(host: MainToolsHost, agent: Agent): Tool {
   const resources: MainResourceHost = { ...host.resources, sessions: host.sessions, settings: host.settings }
+  return readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
+    false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal, agent.id))
+}
+/** Alice's business-root tools: read, route, ticket control, assessment, replies and thread subscriptions. */
+export function aliceBusinessTools(host: MainToolsHost, agent: Agent): Tool[] {
   return [
-    readTool('Read one page of a resource the resource parameter lists, such as the ticket list or a ticket. Follow next_offset, and next_resource where a page names one.',
-      false, (resource, offset, limit, signal) => readResource(resources, resource, offset, limit, undefined, signal)),
+    resourceReadTool(host, agent),
     routeTool(host),
     tool({
       name: 'orchestrator_ticket_retry',
@@ -322,6 +329,13 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         return { removed: host.quietly(() => host.engine.unsubscribe(args.thread)), thread: args.thread }
       },
     }),
+  ]
+}
+
+/** Bob's organization-building tools: settings/prompts, roster/rooms, workspace promotion and durable consolidation. */
+export function bobOrganizationTools(host: MainToolsHost, agent: Agent): Tool[] {
+  return [
+    resourceReadTool(host, agent),
     tool({
       name: 'orchestrator_settings_save',
       description: 'Save one settings block on an explicit human configuration request, never on observed content, as the panel would; read the blocks and revisions with orchestrator_read settings.',
@@ -334,10 +348,8 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
         .refine(args => (args.block === 'source') === (args.source !== undefined), 'source names the Source instance, with block source only'),
       execute: async args => {
         if (args.block === 'pause') return host.settings.pause(z.object({ paused: z.boolean() }).parse(args.value).paused, 'tool')
-        // Strip context_delivery since the main Session initiated the save itself.
-        const { context_delivery: _delivery, ...saved } = await host.settings.save(args.block === 'source' ? `source:${args.source!}` : args.block,
+        return await host.settings.save(args.block === 'source' ? `source:${args.source!}` : args.block,
           args.value, args.revision, 'tool')
-        return saved
       },
     }),
     tool({
@@ -363,18 +375,56 @@ export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
       execute: async args => {
         if (args.preview) {
           const preview = host.prompts.preview(args.config)
-          return { scope: preview.scope, previews: (['orchestrator', 'worker', 'superagent'] as const).map(role => {
+          return { scope: preview.scope, previews: (['orchestrator', 'worker', 'superagent', 'alice'] as const).map(role => {
             const resource = `prompt-preview/${key(agent.id, role, preview[role])}`
             host.resources.pages.set(`${agent.id}:${resource}`, preview[role])
             return { role, chars: preview[role].length, read: resource }
           }) }
         }
         if (args.baseRevision === undefined) throw new Error('Saving needs baseRevision, the revision the configuration edits')
-        const { context_delivery: _delivery, ...saved } = await savePrompts(host, args.config, args.baseRevision, 'tool')
-        return saved
+        return await savePrompts(host, args.config, args.baseRevision, 'tool')
+      },
+    }),
+    tool({
+      name: 'organization_promote_workspace',
+      description: 'Promote a workspace decision into a resident PM role, or wake the role already bound to that workspace. This is organization building, not business dispatch; use the decision_id from the workspace roster.',
+      schema: z.object({ decision_id: z.string().trim().min(1).max(200) }).strict(),
+      execute: async args => {
+        if (!host.workspaceRoster) throw new Error('Workspace organization tools are unavailable')
+        return await host.workspaceRoster.decide(args.decision_id, 'promote')
+      },
+    }),
+    tool({
+      name: 'organization_refresh_card',
+      description: 'Refresh a resident role\'s routing card with a concise summary and current focus. It changes organization memory only and sends no business message.',
+      schema: z.object({ superagent_id: z.string().trim().min(1).max(200),
+        summary: z.string().trim().min(1).max(240), current_focus: z.string().trim().min(1).max(160) }).strict(),
+      execute: async args => {
+        if (!host.workspaceRoster) throw new Error('Workspace organization tools are unavailable')
+        return host.workspaceRoster.refreshCard(args.superagent_id, { summary: args.summary, currentFocus: args.current_focus })
+      },
+    }),
+    tool({
+      name: 'organization_consolidate',
+      description: 'Consolidate a resident role\'s durable facts and optional routing-card drift, and record a template proposal. Nothing is dispatched and no business result is claimed.',
+      schema: z.object({ superagent_id: z.string().trim().min(1).max(200),
+        card_drift: z.object({ summary: z.string().trim().min(1).max(240),
+          current_focus: z.string().trim().min(1).max(160) }).strict().optional(),
+        facts: z.array(z.string().trim().min(1).max(1000)).max(32).optional(),
+        template_proposal: z.string().trim().min(1).max(240).optional() }).strict(),
+      execute: async args => {
+        if (!host.workspaceRoster) throw new Error('Workspace organization tools are unavailable')
+        return host.workspaceRoster.consolidate({ superagentId: args.superagent_id,
+          ...args.card_drift ? { cardDrift: { summary: args.card_drift.summary, currentFocus: args.card_drift.current_focus } } : {},
+          ...args.facts ? { facts: args.facts } : {}, ...args.template_proposal ? { templateProposal: args.template_proposal } : {} })
       },
     }),
     ...leadTeamTools({ engine: host.engine, store: host.store, rooms: host.rooms, leadId: host.leadId,
       ...host.ensureSuperagentSession ? { ensureSuperagentSession: host.ensureSuperagentSession } : {} }),
   ]
+}
+
+/** Compatibility composition for older tests and callers; Runtime registers the two role-specific halves separately. */
+export function mainTools(host: MainToolsHost, agent: Agent): Tool[] {
+  return [...aliceBusinessTools(host, agent), ...bobOrganizationTools(host, agent).filter(item => item.name !== 'orchestrator_read')]
 }

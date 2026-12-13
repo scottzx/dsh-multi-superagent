@@ -13,6 +13,8 @@ export interface EngineOptions {
   executor: Executor
   /** The deployment's own lead: the main Session's identity, which leads the standing all-hands group. */
   leadId?: string
+  /** The deployment state directory. Alice's level-0 identity is repaired against this root at startup. */
+  stateDir?: string
   outbox: Outbox
   prepareTicket?: (ticket: Ticket, outcome: Extract<AssessmentOutcome, { kind: 'accept' }>) => Ticket
   now?: () => string

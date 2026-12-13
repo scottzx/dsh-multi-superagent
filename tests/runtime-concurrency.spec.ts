@@ -67,7 +67,7 @@ describe('a paused host', () => {
     await h.runtime.settings.pause(false, 'panel'); await h.runtime.idle()
     expect(h.runtime.effects.pending('a2a-launch')).toBe(false)
     expect(h.a2a.submits).toHaveLength(1)
-    expect(h.a2a.submits[0]).toMatchObject({ originSessionId: h.runtime.masterId, targetId: 'test:a2a-target', title: 'fix',
+    expect(h.a2a.submits[0]).toMatchObject({ originSessionId: h.runtime.businessSessionId(), targetId: 'test:a2a-target', title: 'fix',
       clientRequestId: `a2a-submit:${ticketId}:${ticket().assignments[0]!.id}` })
     expect(ticket().assignments[0]).toMatchObject({ state: 'running', executor: 'a2a', delegation: { job_id: 'job-1', status: 'queued' } })
   })
@@ -82,7 +82,7 @@ describe('a paused host', () => {
     await h.runtime.settings.pause(false, 'panel'); await h.runtime.idle()
     expect(h.runtime.effects.pending('a2a-delivery')).toBe(false)
     expect(h.a2a.continues).toHaveLength(1)
-    expect(h.a2a.continues[0]).toMatchObject({ jobId: 'job-1', originSessionId: h.runtime.masterId })
+    expect(h.a2a.continues[0]).toMatchObject({ jobId: 'job-1', originSessionId: h.runtime.businessSessionId() })
     expect(h.a2a.continues[0]!.input.prompt).toContain('按钮再大一点')
     expect(h.runtime.store.tickets.get(ticketId)!.undelivered).toEqual([])
   })
@@ -155,7 +155,7 @@ describe('a stop', () => {
     expect(ticket().assignments[0]!.state).toBe('running')
     h.runtime.engine.stopTicket(ticketId)
     await waitUntil(() => h.a2a.cancels.length === 1)
-    expect(h.a2a.cancels[0]).toEqual({ originSessionId: h.runtime.masterId, jobId })
+    expect(h.a2a.cancels[0]).toEqual({ originSessionId: h.runtime.businessSessionId(), jobId })
     expect(h.runtime.store.tickets.get(ticketId)).toMatchObject({ ended: { by: 'human', outcome: 'stopped' }, assignments: [{ state: 'ended' }] })
   })
 
@@ -168,7 +168,7 @@ describe('a stop', () => {
     expect(ticket().ended).toBeUndefined()
     h.runtime.engine.stopTicket(ticketId)
     await waitUntil(() => h.a2a.cancels.length === 1)
-    expect(h.a2a.cancels[0]).toEqual({ originSessionId: h.runtime.masterId, jobId: 'job-1' })
+    expect(h.a2a.cancels[0]).toEqual({ originSessionId: h.runtime.businessSessionId(), jobId: 'job-1' })
     expect(h.runtime.store.tickets.get(ticketId)).toMatchObject({ ended: { by: 'human' }, assignments: [{ state: 'ended' }] })
     // The ended ticket is not read or launched again, and its job is cancelled once.
     const reads = h.a2a.gets.length
@@ -190,7 +190,7 @@ describe('a person\'s message on a running job', () => {
     h.runtime.receive(message); await h.runtime.idle()
     expect(h.a2a.submits).toHaveLength(1)
     expect(h.a2a.continues).toHaveLength(1)
-    expect(h.a2a.continues[0]).toMatchObject({ jobId: 'job-1', originSessionId: h.runtime.masterId,
+    expect(h.a2a.continues[0]).toMatchObject({ jobId: 'job-1', originSessionId: h.runtime.businessSessionId(),
       clientRequestId: `a2a-continue:${ticketId}:${ticket().assignments[0]!.id}:${ticket().inputs.find(input => input.kind === 'trigger')!.id}` })
     // The prompt is the Trigger as the host renders it: its author, thread and text, which the job continues with.
     const input = ticket().inputs.find(item => item.kind === 'trigger')!
@@ -237,7 +237,7 @@ describe('a person\'s message on an ended ticket', () => {
     expect(resumed.undelivered).toEqual([])
     // The new job names the finished one it replaces, and its prompt carries the resumed marker and the person's message.
     expect(h.a2a.submits).toHaveLength(2)
-    expect(h.a2a.submits[1]).toMatchObject({ replacesJobRef: { sourceId: ticketId, jobId: 'job-1' }, originSessionId: h.runtime.masterId })
+    expect(h.a2a.submits[1]).toMatchObject({ replacesJobRef: { sourceId: ticketId, jobId: 'job-1' }, originSessionId: h.runtime.businessSessionId() })
     expect(h.a2a.submits[1]!.input.prompt).toContain('resumed it under the same mandate')
     expect(h.a2a.submits[1]!.input.prompt).toContain('再改一下')
   })
@@ -267,7 +267,7 @@ it('reads a running job on resume without submitting it again, and keeps its pro
   h.a2a.update(undefined, { status: 'running' })
   h.runtime.executor.resume()
   await h.runtime.executor.settled()
-  expect(h.a2a.gets).toEqual([{ originSessionId: h.runtime.masterId, jobId: 'job-1' }])
+  expect(h.a2a.gets).toEqual([{ originSessionId: h.runtime.businessSessionId(), jobId: 'job-1' }])
   expect(h.a2a.submits).toHaveLength(1)
   expect(ticket().assignments[0]).toMatchObject({ state: 'running', delegation: { status: 'running' } })
   // Progress is mirror-only: the ticket says nothing new.

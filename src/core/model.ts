@@ -518,13 +518,6 @@ export type SuperagentRole = 'specialist' | 'human'
 export type SuperagentLayer = 'pm' | 'specialist'
 /** The Session capabilities declared by a superagent; once stored, this value is frozen. */
 export interface SessionCapabilities { pm: boolean; resident: boolean; homeCwd: string }
-/**
- * The Chief is the level-0 orchestrator assistant, not a roster member. It keeps an explicit capability declaration without
- * widening `SuperagentLayer`, whose values describe only hired PM and specialist roles.
- */
-export interface ChiefAssistant { layer: 'chief'; level: 0; sessionCapabilities: SessionCapabilities }
-/** The Chief's fixed Session capabilities. Its home is supplied by the orchestrator rather than a roster project binding. */
-export const chiefSessionCapabilities = (homeCwd: string): SessionCapabilities => ({ pm: true, resident: true, homeCwd })
 /** The id of Alice, the business superagent every deployment starts with. Her name can change; she cannot be removed. */
 export const ALICE_ID = 'alice'
 /**
@@ -549,13 +542,13 @@ export interface Superagent {
   role: SuperagentRole
   /** Explicit capability layer. Absent on historical entries, which are PMs. */
   layer?: SuperagentLayer
-  /** Explicit capability level. Absent on historical entries, which default to level 1. */
+  /** Explicit capability level. Absent on historical entries defaults to 1; Alice is the level-0 business root. */
   level?: number
   /** Explicit Session capabilities. Absent means the compatibility defaults in `superagentSessionCapabilities`. */
   sessionCapabilities?: SessionCapabilities
   /**
-   * The default business superagent. Her name can change. She cannot be disabled or removed, and she is otherwise the
-   * same kind of member as anyone hired later.
+   * The level-0 business root. Her name can change. She cannot be disabled or removed, has no project binding, and keeps
+   * `layer: 'pm'` so she can dispatch business through Layer B.
    */
   builtin?: boolean
   /** Capabilities are prompt text an owner uses to divide work; the core does not interpret them. */
@@ -627,8 +620,8 @@ export const superagentRoleDirectory = (superagent: Superagent | undefined, stat
   superagent === undefined ? stateDir : join(stateDir, '.agents', 'role', checkedSuperagentId(superagent.id))
 /**
  * The Session working directory shared by PMs and specialists: a project-bound role keeps its files under the project at
- * `.1agents/roles/<id>`; a role with no project uses the state directory as its default root. Chief is not a roster entry
- * and therefore never passes through this helper. The legacy `.agents/role/<id>` path is read only by migration helpers.
+ * `.1agents/roles/<id>`; a role with no project uses the state directory as its default root. Alice's frozen home is the
+ * state directory, but her Session still uses her own role directory rather than Bob's top-level `AGENTS.md`.
  */
 export const sessionWorkingDirectory = (superagent: Superagent, stateDir: string): string => {
   const stampedRoot = superagent.sessionCapabilities?.homeCwd

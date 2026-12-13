@@ -31,7 +31,7 @@ const isObject = (value: unknown): value is Stored => !!value && typeof value ==
 const text = (value: unknown): string | undefined => typeof value === 'string' && value ? value : undefined
 
 /**
- * Drop the lead role. Bob is the orchestrator session and is not a member of any group; Chief was a second lead of that
+ * Drop the lead role. Bob is the orchestrator session and is not a member of any group; legacy lead rows were a second lead of that
  * same session. Both identities leave the superagent table and every group's membership. A group whose owner was one of
  * them keeps the first remaining business member as owner.
  */

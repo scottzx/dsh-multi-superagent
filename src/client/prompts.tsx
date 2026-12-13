@@ -149,14 +149,19 @@ function BuiltInEditor({ config, view, part, onEdit }: {
   // The built-in text the override was edited from, when this installation kept that one.
   const base = config.overrides?.[part.key]?.base
   const previous = view.defaultChanged.find(item => item.part === part.key && item.base === base)?.previous
-  const readBy = part.key.startsWith('skill/') ? 'promptReadBy.skill' : part.roles.length > 1 ? 'promptReadBy.both'
-    : `promptReadBy.${part.roles[0]!}` as const
+  const readByText = part.key.startsWith('skill/')
+    ? t('promptReadBy.skill')
+    : part.roles.length === 1
+      ? t(`promptReadBy.${part.roles[0]!}`)
+      : part.roles.length >= 4
+        ? t('promptReadBy.both')
+        : t('promptReadBy.roles', { roles: part.roles.map(role => valueLabel(t, 'promptRole', role)).join(t('listSeparator')) })
   return <div className="dt-prompt-main">
     <div className="dt-subhead"><h3 className="dt-section-title">{sectionLabel(t, view, name)}</h3>
       <span className="dt-actions"><ConfirmButton variant="outline" icon="refresh" label={t('promptResetSection')}
         title={t('promptResetSectionTitle')} message={t('promptResetSectionConfirm')} disabled={!config.overrides?.[part.key]}
         onConfirm={async () => reset()} /></span></div>
-    <Hint>{t(readBy)}</Hint>
+    <Hint>{readByText}</Hint>
     {part.placeholders && <Hint>{t('promptTemplateHint', { placeholders: part.placeholders.join(t('listSeparator')) })}</Hint>}
     {updated(config, part) && <section className="dt-default-updated" aria-label={t('promptDefaultUpdated')}>
       <b>{t('promptDefaultUpdated')}</b>
@@ -175,7 +180,7 @@ function BuiltInEditor({ config, view, part, onEdit }: {
 }
 
 type Preview = ApiResponse<'POST prompts/preview'>
-type Target = 'orchestrator' | 'worker' | `skill/${string}`
+type Target = 'orchestrator' | 'alice' | 'worker' | `skill/${string}`
 const KIND_LABEL = { team: 'promptPartTeam', fixed: 'promptPartFixed', generated: 'promptPartGenerated' } as const
 function FullPrompt({ config, view, dirty, revision, onEdit }: {
   config: PromptConfig; view: PromptsView; dirty: boolean; revision: number; onEdit: (name: string) => void
@@ -198,13 +203,14 @@ function FullPrompt({ config, view, dirty, revision, onEdit }: {
   const team = isSkill(target) && Object.hasOwn(preview.config.skills, target.slice(6))
   const parts: { name: string; kind: 'team' | 'fixed' | 'generated'; key?: string; heading?: string; text: string }[] = isSkill(target)
     ? [{ name: target, kind: team ? 'team' : 'fixed', ...team ? {} : { key: target }, text: preview.value.skills[target.slice(6)] ?? '' }]
-    : preview.value.parts[target]
+    : preview.value.parts[target] ?? []
   const builtIn = (key: string) => view.parts.find(part => part.key === key)
   return <>
     <div className="dt-subhead">
       <select className="dt-select dt-inline-select" aria-label={t('promptPreviewTarget')} value={target}
         onChange={event => setTarget(event.target.value as Target)}>
         <option value="orchestrator">{valueLabel(t, 'promptRole', 'orchestrator')}</option>
+        <option value="alice">{valueLabel(t, 'promptRole', 'alice')}</option>
         <option value="worker">{valueLabel(t, 'promptRole', 'worker')}</option>
         {Object.keys(preview.value.skills).map(name => <option key={name} value={`skill/${name}`}>{sectionLabel(t, view,
           `skill/${name}`)}</option>)}

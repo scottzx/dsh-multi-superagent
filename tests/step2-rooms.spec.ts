@@ -18,7 +18,7 @@ function harness() {
   const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy, assessor, executor,
     outbox: { send: message => { outbox.push(message) }, status: () => undefined, withdraw: () => {} } })
   engine.ensureHuman()
-  engine.ensureAlice()
+  engine.ensureAlice('/state')
   const message = (input: RoomPostRequest, authorKind: RoomMessage['authorKind']): RoomPostResult => ({
     seq: 1, messageId: input.messageId ?? 'message-1', fromSessionId: input.sessionId, fromHost: input.host,
     text: input.text, mentions: [], createdAt: at, authorKind, wake: 'none', roomId: input.roomId, replayed: false,

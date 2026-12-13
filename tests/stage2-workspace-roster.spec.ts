@@ -55,7 +55,7 @@ describe('WorkspaceRosterService', () => {
     const ensure = vi.fn(async () => {})
     const warn = vi.fn()
     const host: WorkspaceRosterHost = {
-      engine: box, kv: store, chiefHome: '/chief', buildTree: buildWorkspaceTree,
+      engine: box, kv: store, rootHome: '/alice', buildTree: buildWorkspaceTree,
       workbench: { activity, decisions: vi.fn(), decideWorkspace },
       now: options.now ?? (() => clock), ensureSuperagentSession: ensure, warn,
     }
@@ -85,6 +85,7 @@ describe('WorkspaceRosterService', () => {
     })
     expect(box.superagents()).toHaveLength(before)
     const view = roster.list()
+    expect(view.tree.root).toMatchObject({ id: 'alice', name: 'Alice', cwd: '/alice', level: 0, depth: 0 })
     expect(view.active.map(row => row.id)).toEqual(['live'])
     expect(view.active[0]).toMatchObject({ cwd: canonicalWorkspacePath(live), status: 'active', updatedAt: '2026-12-11T00:00:00.000Z' })
     expect(view.archived.map(row => row.id)).toEqual(['stale'])
@@ -142,6 +143,39 @@ describe('WorkspaceRosterService', () => {
     expect(decideWorkspace).toHaveBeenLastCalledWith('wsd-4', { choice: 'ignore', silenceMs: 60_000, note: 'not now' })
     expect(store.get(KV.workspace.stage1Templates)?.['wsd-4']).toBeUndefined()
     expect(box.superagents().filter(agent => agent.directory === canonical)).toHaveLength(1)
+  })
+
+  it('keeps Alice resident and never archives or matches her during activity scans, wakes, or promotions', async () => {
+    const stateDir = directory('state')
+    const canonicalState = canonicalWorkspacePath(stateDir)
+    const live = directory('live')
+    const { box, store, activity, decideWorkspace, roster } = service({ activity: {
+      deviceId: 'local', archiveAfterMs: WORKSPACE_ARCHIVE_AFTER_MS, items: [
+        { key: 'k-alice', deviceId: 'local', cwd: canonicalState, lastActivatedAt: '2025-01-01T00:00:00.000Z', archived: true },
+        { key: 'k-live', deviceId: 'local', cwd: canonicalWorkspacePath(live), lastActivatedAt: '2026-12-11T00:00:00.000Z', archived: false },
+      ],
+    } })
+    box.ensureAlice(stateDir)
+    box.updateSuperagent('alice', { name: 'Alice Root' })
+    box.addSuperagent(resident('live', live))
+    // Seed a historical dirty archived entry for Alice in KV.
+    store.set(KV.workspace.residency, { alice: { status: 'archived', updatedAt: '2025-01-01T00:00:00.000Z' } })
+
+    await roster.refreshActivity()
+    expect(activity).toHaveBeenCalledWith({
+      residentCwds: [canonicalWorkspacePath(live)],
+      archiveAfterMs: WORKSPACE_ARCHIVE_AFTER_MS,
+    })
+    const view = roster.list()
+    expect(view.tree.root).toMatchObject({ id: 'alice', name: 'Alice Root', status: 'active', level: 0 })
+    expect(view.active.map(row => row.id)).toEqual(['live'])
+    expect(view.archived).toEqual([])
+    expect(view.tree.archived).toEqual([])
+    // `activateByAbsolutePath(stateDir)` and `promote(stateDir)` must never match Alice.
+    expect(roster.activateByAbsolutePath(stateDir)).toBeUndefined()
+    decideWorkspace.mockResolvedValueOnce(decision('promote', canonicalState))
+    const promoted = await roster.decide('wsd-state', 'promote')
+    expect(promoted.superagent?.id).not.toBe('alice')
   })
 
   it('warns when an event refresh fails and does not reject the caller', async () => {

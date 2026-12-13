@@ -1,10 +1,10 @@
 /**
- * Stage 1 Session isolation: the frozen 1ACP coordinator contract, Chief/PM/non-PM allow-lists and guards, automatic
+ * Stage 1 Session isolation: the frozen 1ACP coordinator contract, Bob/Alice/PM/non-PM allow-lists and guards, automatic
  * Workbench binding/declaration, the non-PM tool builder, and the late-oneagents-acp refresh seam.
  */
 import { Context } from '@deepseek-ai/cordis'
 import { bindScopeParent } from '@deepseek-ai/dsh-scope'
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -14,14 +14,15 @@ import { ONEAGENTS_LAYER_A_TOOLS, ONEAGENTS_LAYER_B_TOOLS, PERSON_PRESET, Sessio
   type SessionsHost } from '../src/app/sessions.ts'
 import { superagentTools, type SuperagentToolsHost } from '../src/app/tools/superagent.ts'
 import { tool } from '../src/app/tools/tool.ts'
-import { chiefSessionCapabilities, sessionWorkingDirectory, superagentSessionCapabilities, type SessionCapabilities, type Superagent } from '../src/core/index.ts'
+import { sessionWorkingDirectory, superagentSessionCapabilities, type SessionCapabilities, type Superagent } from '../src/core/index.ts'
 import { workingDirectoryFake } from './fixtures/working-directory.ts'
 
 const MEMORY_TOOLS = ['tdai_memory_search', 'tdai_conversation_search']
 const LOCAL_TOOLS = ['bash', 'pwsh', 'read', 'read_image', 'write', 'edit', 'glob', 'grep', 'web_search', 'web_fetch', 'skill',
   'job_output', 'job_list', 'job_kill', 'subagent', 'plugin_manager']
 const EXECUTION_TOOLS = LOCAL_TOOLS
-const GROUP_TOOLS = ['superagent_team_add_member', 'superagent_team_spawn_subagent', 'superagent_team_remove_member']
+const GROUP_TOOLS = ['superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent']
+const ALICE_GROUP_TOOLS = GROUP_TOOLS.filter(name => name !== 'superagent_team_spawn_subagent')
 const NON_PM_GROUP_TOOLS: string[] = []
 const RETIRED_TOOLS = ['superagent_delegate', 'superagent_ticket_inspect', 'superagent_ticket_approve',
   'superagent_ticket_reopen', 'superagent_ticket_stop_or_escalate', 'superagent_targets', 'superagent_exemplar_capture',
@@ -48,7 +49,7 @@ function harness(options: {
   const roster = options.roster ?? [alice]
   const pool = [...options.pool ?? [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS, ...EXECUTION_TOOLS]]
   const allows = new Map<string, string[]>()
-  const guards = new Map<string, (execution: { name: string }) => string | undefined>()
+  const guards = new Map<string, (execution: { name: string; arguments?: unknown }) => string | undefined>()
   const registered = new Map<string, string[]>()
   const restrictionReleases = new Map<string, number>()
   const presets = new Map<string, string>()
@@ -78,7 +79,7 @@ function harness(options: {
           allows.set(sessionId, rule.allow)
           return () => { restrictionReleases.set(sessionId, (restrictionReleases.get(sessionId) ?? 0) + 1) }
         },
-        guard: (check: (execution: { name: string }) => string | undefined) => { guards.set(sessionId, check); return () => {} },
+        guard: (check: (execution: { name: string; arguments?: unknown }) => string | undefined) => { guards.set(sessionId, check); return () => {} },
       })
       agentCtx.reflect.provide('systemPrompt', { section: (section: { name: string }) => {
         promptSections.set(sessionId, section.name)
@@ -112,20 +113,24 @@ function harness(options: {
     context: ctx,
     workingDirectory,
     stateDir,
-    chief: { layer: 'chief', level: 0, sessionCapabilities: chiefSessionCapabilities(stateDir) },
     store,
     prompts: { current: () => ({ revision: 1, config: { skills: {} } }), version: () => { throw new Error('unused') },
       compose: () => '', skills: () => [] },
     effects: { enqueue: () => {}, handle: () => {}, idle: async () => {}, pending: () => false },
     health: { get: () => undefined, set: () => {}, release: () => {} },
-    masterId: 'master', lifetime: new AbortController().signal, closing: () => false,
+    masterId: 'master', businessSessionId: () => 'superagent-alice', lifetime: new AbortController().signal, closing: () => false,
     bindSession,
-    tools: (_agent: unknown, target: { superagent?: Superagent }) => target.superagent
-      ? superagentTools({ engine: {} as unknown as SuperagentToolsHost['engine'],
+    tools: (_agent: unknown, target: { superagent?: Superagent }) => {
+      if (!target.superagent) return ['orchestrator_read', 'orchestrator_settings_save', 'orchestrator_prompts_save',
+        'organization_promote_workspace', 'organization_refresh_card', 'organization_consolidate', 'lead_team_create'].map(name => tool({ name,
+        description: `${name} for Bob`, schema: z.object({}).strict(), execute: async () => ({ ok: true }) }))
+      const tools = superagentTools({ engine: {} as unknown as SuperagentToolsHost['engine'],
         rooms: { sync: async team => team, removeMember: async () => { throw new Error('unused') } }, superagent: target.superagent,
         ...options.allowGroupCreation === undefined ? {} : { allowGroupCreation: options.allowGroupCreation } })
-      : ['orchestrator_route', 'lead_team_create'].map(name => tool({ name, description: `${name} for Chief`,
-        schema: z.object({}).strict(), execute: async () => ({ ok: true }) })),
+      return target.superagent.id === 'alice'
+        ? [...tools, tool({ name: 'orchestrator_route', description: 'Alice business routing', schema: z.object({}).strict(), execute: async () => ({ ok: true }) })]
+        : tools
+    },
   } as unknown as SessionsHost
   return { sessions: new Sessions(host), host, ctx, stateDir, roster, pool, allows, guards, registered,
     restrictionReleases, bindSession, workspaceCreate, presets, promptSections, permissionSet, resolveCallConfig }
@@ -142,35 +147,68 @@ describe('the frozen 1ACP Step 1 coordinator allow-lists', () => {
   })
 })
 
-describe('Chief, PM, and non-PM Session surfaces', () => {
-  it('gives Chief memory plus both coordinator layers, while its guard keeps own main tools and refuses local execution', async () => {
+describe('Bob, Alice, PM, and non-PM Session surfaces', () => {
+  it('gives Bob memory plus Layer A and bounded file tools, never Layer B, while allowing own organization tools', async () => {
     const { sessions, host, stateDir, allows, guards, registered, bindSession } = harness()
     await sessions.ensure(host.masterId, stateDir, 'Bob', 'orchestrator')
-    expect(allows.get(host.masterId)).toEqual([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS])
-    expect(registered.get(host.masterId)).toEqual(['orchestrator_route', 'lead_team_create'])
+    expect(allows.get(host.masterId)).toEqual([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, 'read', 'write', 'edit', 'glob', 'grep'])
+    const bobOwn = ['orchestrator_read', 'orchestrator_settings_save', 'orchestrator_prompts_save',
+      'organization_promote_workspace', 'organization_refresh_card', 'organization_consolidate', 'lead_team_create']
+    expect(registered.get(host.masterId)).toEqual(bobOwn)
     const guard = guards.get(host.masterId)!
-    for (const name of ['orchestrator_route', 'lead_team_create', ...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
+    for (const name of [...bobOwn, 'read', 'glob', 'grep', ...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS]) {
       expect(guard({ name }), name).toBeUndefined()
     }
-    for (const name of EXECUTION_TOOLS) expect(guard({ name }), name).toMatch(/^Bob has no execution tools/)
-    expect(bindSession).toHaveBeenCalledWith(host.masterId, { pm: true, resident: true, homeCwd: stateDir })
+    // Bob's write/edit tools require paths inside stateDir or a `<project>/.1agents/roles/<id>/...` directory.
+    expect(guard({ name: 'write', arguments: { file_path: join(stateDir, 'org.md') } })).toBeUndefined()
+    expect(guard({ name: 'edit', arguments: { path: join(stateDir, '.1agents', 'roles', 'alice', 'AGENTS.md') } })).toBeUndefined()
+    expect(guard({ name: 'write', arguments: { file_path: '/project/.1agents/roles/pm/AGENTS.md' } })).toBeUndefined()
+    expect(guard({ name: 'edit', arguments: { path: '/project/.1agents/roles/pm/tdai-memory/durable.md' } })).toBeUndefined()
+    // Ordinary project source files, `..` traversal, and missing paths are refused fail-closed.
+    expect(guard({ name: 'write' })).toMatch(/organization files/)
+    expect(guard({ name: 'write', arguments: { file_path: '/project/src/index.ts' } })).toMatch(/organization files/)
+    expect(guard({ name: 'edit', arguments: { path: '/project/src/index.ts' } })).toMatch(/organization files/)
+    expect(guard({ name: 'write', arguments: { file_path: '/project/.1agents/roles/pm/../../../src/index.ts' } })).toMatch(/organization files/)
+    expect(guard({ name: 'edit', arguments: { file_path: '../outside/index.ts' } })).toMatch(/organization files/)
+    // Database files in stateDir root and symlink escapes out of stateDir are also refused.
+    for (const dbFile of ['orchestrator.sqlite', 'orchestrator.sqlite-wal', 'orchestrator.sqlite-shm', 'orchestrator.sqlite-journal']) {
+      expect(guard({ name: 'write', arguments: { file_path: join(stateDir, dbFile) } }), dbFile).toMatch(/organization files/)
+    }
+    const outside = mkdtempSync(join(tmpdir(), 'sessions-outside-'))
+    cleanup.push(outside)
+    symlinkSync(outside, join(stateDir, 'escape-link'))
+    expect(guard({ name: 'write', arguments: { file_path: join(stateDir, 'escape-link', 'index.ts') } })).toMatch(/organization files/)
+    for (const name of ['orchestrator_route', ...ONEAGENTS_LAYER_B_TOOLS, ...EXECUTION_TOOLS.filter(name => !['read', 'write', 'edit', 'glob', 'grep'].includes(name))]) {
+      expect(guard({ name }), name).toMatch(/Bob only builds the organization/)
+    }
+    expect(bindSession).toHaveBeenCalledWith(host.masterId, { pm: false, resident: true, homeCwd: stateDir })
     sessions.dispose()
   })
 
-  it('gives a PM memory plus both coordinator layers and the organization tools, with no local execution', async () => {
+  it('gives Alice PM coordination and business tools, but no spawn/hiring or local execution', async () => {
     const { sessions, stateDir, allows, guards, registered, bindSession } = harness()
     await sessions.ensure('superagent-alice', sessionWorkingDirectory(alice, stateDir), 'Alice', 'superagent')
     expect(allows.get('superagent-alice')).toEqual([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS])
-    expect(registered.get('superagent-alice')).toEqual(GROUP_TOOLS)
+    expect(registered.get('superagent-alice')).toEqual([...ALICE_GROUP_TOOLS, 'orchestrator_route'])
     const guard = guards.get('superagent-alice')!
+    for (const name of [...ALICE_GROUP_TOOLS, 'orchestrator_route', ...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
+      expect(guard({ name }), name).toBeUndefined()
+    }
+    expect(guard({ name: 'superagent_team_spawn_subagent' })).toMatch(/Bob handles hiring/)
+    for (const name of LOCAL_TOOLS) expect(guard({ name }), name).toContain('task_dispatch')
+    expect(bindSession).toHaveBeenCalledWith('superagent-alice', superagentSessionCapabilities(alice, stateDir))
+    sessions.dispose()
+  })
+
+  it('gives an ordinary PM memory plus both coordinator layers and the spawning organization tool, with no local execution', async () => {
+    const { sessions, stateDir, allows, guards, registered } = harness({ roster: [{ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' }] })
+    await sessions.ensure('superagent-pm', sessionWorkingDirectory({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' }, stateDir), 'PM', 'superagent')
+    expect(allows.get('superagent-pm')).toEqual([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS])
+    expect(registered.get('superagent-pm')).toEqual(['superagent_team_add_member', 'superagent_team_spawn_subagent', 'superagent_team_remove_member'])
+    const guard = guards.get('superagent-pm')!
     for (const name of [...GROUP_TOOLS, ...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
       expect(guard({ name }), name).toBeUndefined()
     }
-    for (const name of LOCAL_TOOLS) {
-      expect(guard({ name }), name).toContain('task_dispatch')
-      expect(guard({ name }), name).toMatch(/dispatch/i)
-    }
-    expect(bindSession).toHaveBeenCalledWith('superagent-alice', superagentSessionCapabilities(alice, stateDir))
     sessions.dispose()
   })
 
@@ -200,9 +238,10 @@ describe('Chief, PM, and non-PM Session surfaces', () => {
     cleanup.push(root)
     const { host } = harness({ roster: [alice, worker(root)] })
     const store = host.store as unknown as Parameters<typeof superagentToolRefusal>[0]
-    for (const name of [...GROUP_TOOLS, ...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
+    for (const name of [...ALICE_GROUP_TOOLS, 'orchestrator_route', ...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
       expect(superagentToolRefusal(store, 'alice', name), name).toBeUndefined()
     }
+    expect(superagentToolRefusal(store, 'alice', 'superagent_team_spawn_subagent')).toMatch(/Bob handles hiring/)
     expect(superagentToolRefusal(store, 'alice', 'bash')).toContain('task_dispatch')
     for (const name of [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
       expect(superagentToolRefusal(store, 'worker', name), name).toBeUndefined()
@@ -218,9 +257,10 @@ describe('the plugin-owned group tool builder', () => {
     superagent, ...allowGroupCreation === undefined ? {} : { allowGroupCreation },
   }).map(item => item.name)
 
-  it('keeps the PM organization surface and never duplicates Layer A/B', () => {
-    expect(surface(alice).sort()).toEqual(GROUP_TOOLS.slice().sort())
-    expect(surface(alice, true).sort()).toEqual([...GROUP_TOOLS, 'superagent_team_create_group'].sort())
+  it('keeps Alice\'s PM surface without spawning, while ordinary PMs keep it', () => {
+    expect(surface(alice).sort()).toEqual(ALICE_GROUP_TOOLS.slice().sort())
+    expect(surface(alice, true).sort()).toEqual([...ALICE_GROUP_TOOLS, 'superagent_team_create_group'].sort())
+    expect(surface({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' }).sort()).toEqual(GROUP_TOOLS.slice().sort())
     for (const name of [...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS, ...RETIRED_TOOLS]) {
       expect(surface(alice), name).not.toContain(name)
     }
@@ -232,7 +272,7 @@ describe('the plugin-owned group tool builder', () => {
     expect(surface(member, true).sort()).toEqual(NON_PM_GROUP_TOOLS.slice().sort())
   })
 
-  it('lists the same PM surface over ACP MCP tools/list', async () => {
+  it('lists the same Alice surface without spawning over ACP MCP tools/list', async () => {
     const server = new AcpMcpServer({ superagents: () => [alice], port: () => 4321, toolsFor: member => superagentTools({
       engine: {} as unknown as SuperagentToolsHost['engine'], rooms: { sync: async team => team, removeMember: async () => { throw new Error('unused') } }, superagent: member }) })
     const headers = { authorization: `Bearer ${server.token('superagent-alice')}`, 'x-superagent-session': 'superagent-alice',
@@ -244,12 +284,12 @@ describe('the plugin-owned group tool builder', () => {
     await server.handle(req as never, res as never)
     expect(status).toBe(200)
     const names = (JSON.parse(text) as { result: { tools: { name: string }[] } }).result.tools.map(item => item.name)
-    expect(names.sort()).toEqual(GROUP_TOOLS.slice().sort())
+    expect(names.sort()).toEqual(ALICE_GROUP_TOOLS.slice().sort())
   })
 })
 
 describe('automatic Workbench binding and role directories', () => {
-  it('binds Chief, PM and non-PM with their capabilities, and never a companion', async () => {
+  it('binds Bob as a non-PM and binds PM/non-PM roster roles, never a companion', async () => {
     const root = mkdtempSync(join(tmpdir(), 'sessions-worker-'))
     cleanup.push(root)
     const member = worker(root)
@@ -259,7 +299,7 @@ describe('automatic Workbench binding and role directories', () => {
     await sessions.ensure('superagent-worker', sessionWorkingDirectory(member, stateDir), 'Worker', 'superagent')
     await sessions.ensure('superagent-companion-alice', sessionWorkingDirectory(alice, stateDir), 'Alice companion', 'companion')
     expect(bindSession.mock.calls).toEqual([
-      [host.masterId, { pm: true, resident: true, homeCwd: stateDir }],
+      [host.masterId, { pm: false, resident: true, homeCwd: stateDir }],
       ['superagent-alice', superagentSessionCapabilities(alice, stateDir)],
       ['superagent-worker', member.sessionCapabilities],
     ])

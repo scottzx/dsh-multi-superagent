@@ -10,8 +10,8 @@ import { EnginePart, type EngineOptions } from './part.ts'
 export const HUMAN_ID = 'me'
 /** The name the standing all-hands group is stored under; the panel shows its own wording for it. */
 export const ALL_HANDS_NAME = 'All-hands'
-/** Who Alice is until someone renames her. Bob hires everyone else; she is already here. */
-const ALICE_PERSONA = '你是 Alice，本部署默认的业务 superagent，和之后招募的业务成员同一位置。Bob 建群并把一件事交给群主；你在任何所在群里都可以发言，当群主时还负责加人、踢人，并用 room_* 与 task_* 协作推进工作。你不能建群，也不能解散群。'
+/** Who Alice is until someone renames her. She is the level-0 business root; Bob builds the organization around her. */
+const ALICE_PERSONA = '你是 Alice，本部署的 L0 业务总助理与业务树根。你直接面对人承接正常业务，理解请求、拆解工作，并通过 Layer B 的 room_* 与 task_* 把实现和研究交给业务 PM；你不做本地执行，不负责招聘、建角色或组织建设。Bob 负责组织建设与沉淀，需要组织结构调整时把具体诉求交给他。'
 
 /**
  * The `Teams` part owns superagent identities and room-backed team organization metadata. Conversation history, mentions,
@@ -41,7 +41,7 @@ export class Teams extends EnginePart {
       delete value.sessionCapabilities
     } else {
       const layer = value.layer ?? 'pm'
-      const level = checkedSuperagentLevel(value.level ?? 1)
+      const level = checkedSuperagentLevel(value.level ?? 1, value.id === ALICE_ID)
       const sessionCapabilities = value.sessionCapabilities === undefined ? undefined
         : checkedSessionCapabilities(value.sessionCapabilities, layer)
       checkedCapabilityProjectRoot(value.directory, sessionCapabilities)
@@ -57,19 +57,22 @@ export class Teams extends EnginePart {
     return value
   }
   /**
-   * Alice, the business superagent a deployment starts with. Created once; a later start keeps the name and persona someone
-   * gave her and only restores the protection that she cannot be disabled. She is the first owner of the all-hands group.
-   * She carries no directory: a directory names the project she is responsible for, and she has none.
+   * Alice is the level-0 business root. Every startup repairs historical level-1 rows and capability stamps to the
+   * deployment state directory while preserving her name, persona and system-created role files. She has no project
+   * binding: her Session lives in `<stateDir>/.1agents/roles/alice`, never in Bob's top-level state directory.
    */
-  ensureAlice(): Superagent {
+  ensureAlice(stateDir: string): Superagent {
+    const capabilities: SessionCapabilities = { pm: true, resident: true, homeCwd: stateDir }
     const existing = this.repo.team.superagents.get(ALICE_ID)
     if (existing) {
-      const next: Superagent = { ...existing, role: 'specialist', builtin: true }
+      const next: Superagent = { ...existing, role: 'specialist', layer: 'pm', level: 0, builtin: true, sessionCapabilities: capabilities }
+      delete next.directory
       this.repo.team.superagents.save(next)
       this.ensureAllHands()
       return next
     }
-    return this.addSuperagent({ id: ALICE_ID, name: 'Alice', role: 'specialist', builtin: true, persona: ALICE_PERSONA, createdAt: '' })
+    return this.addSuperagent({ id: ALICE_ID, name: 'Alice', role: 'specialist', layer: 'pm', level: 0,
+      builtin: true, sessionCapabilities: capabilities, persona: ALICE_PERSONA, createdAt: '' })
   }
   /**
    * The standing all-hands group: every business superagent belongs to it, and the person does too. Bob does not. Its owner
@@ -106,7 +109,17 @@ export class Teams extends EnginePart {
     const current = this.repo.team.superagents.get(id)
     if (!current) throw new UserError('unknownSuperagent', { superagent: id })
     const next: Superagent = { ...current }
-    if (next.role === 'human') {
+    const aliceRoot = current.id === ALICE_ID && current.role !== 'human'
+    if (aliceRoot) {
+      // Alice's root identity is not a normal editable role declaration: configuration tools cannot demote or rebind her.
+      next.role = 'specialist'
+      next.layer = 'pm'
+      next.level = 0
+      next.builtin = true
+      const homeCwd = this.options.stateDir ?? current.sessionCapabilities?.homeCwd
+      if (homeCwd) next.sessionCapabilities = { pm: true, resident: true, homeCwd }
+      delete next.directory
+    } else if (next.role === 'human') {
       // Updating the person's display fields must not introduce or retain organization-level metadata.
       delete next.layer
       delete next.level
@@ -141,7 +154,7 @@ export class Teams extends EnginePart {
     if (change.skills === null) delete next.skills
     else if (change.skills) next.skills = [...change.skills]
     if (change.directory === null) delete next.directory
-    else if (change.directory !== undefined) next.directory = change.directory
+    else if (change.directory !== undefined && !aliceRoot) next.directory = change.directory
     if (change.repository === null) delete next.repository
     else if (change.repository !== undefined) next.repository = change.repository
     if (change.feishuCli === null) delete next.feishuCli
@@ -225,6 +238,8 @@ export class Teams extends EnginePart {
    * @throws UserError when caller is not the open group's owner, caller is a spawned subagent, the id exists, or the group is full.
    */
   spawnSubagent(teamId: string, by: string, spec: SubagentSpawnSpec): { superagent: Superagent; team: Team } {
+    // Defense in depth: Alice is the level-0 business root and never spawns or hires roles (Bob handles organization building).
+    if (by === ALICE_ID) throw new UserError('subagentCannotSpawn')
     const team = this.ownedGroup(teamId, by)
     const caller = this.superagent(by)
     if (!caller) throw new UserError('unknownSuperagent', { superagent: by })
@@ -364,9 +379,9 @@ export function checkedSessionId(sessionId: string, options: { role?: Superagent
   if (taken) throw new UserError('sessionIdTaken', { sessionId: value })
   return value
 }
-/** Capability levels are positive safe integers at every write boundary, not only in HTTP and tool schemas. */
-function checkedSuperagentLevel(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) throw new UserError('invalidSuperagentLevel')
+/** Capability levels are non-negative safe integers at every write boundary; only Alice may be level 0. */
+function checkedSuperagentLevel(value: unknown, allowZero = false): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < (allowZero ? 0 : 1)) throw new UserError('invalidSuperagentLevel')
   return value
 }
 /** Validate and copy an explicit Session capability declaration, including its layer invariant. */

@@ -44,35 +44,37 @@ export const defaultPrompts = (): PromptConfig => ({ ...teamDefaults, skills: {}
 
 const ENVIRONMENT_HEADING = 'Execution environment (from this installation\'s settings; it takes precedence over any repository or account named elsewhere in these instructions; an empty value means that part is not configured here). The prepare command of a ticket directory reads the same variables:'
 const POLICY_HEAD = '## Policy\nPolicy version {version}; accept mode {mode}. The accept mode and the rules decide proactive candidates only: an explicit request is routed as dispatch says, in any mode and whatever the rules.'
-type Role = 'orchestrator' | 'worker' | 'superagent'
+type Role = 'orchestrator' | 'worker' | 'superagent' | 'alice'
 /** A built-in part is read by role Sessions, or by a specialist's read-only companion Session. */
 type PartRole = Role | 'companion'
 /** A built-in part a team may override: the roles that read it, its text, and the placeholders a template's override keeps. */
 interface BuiltInPart { roles: readonly PartRole[]; text: string; placeholders?: readonly string[] }
-const BOTH: readonly PartRole[] = ['orchestrator', 'worker', 'superagent'], MAIN: readonly PartRole[] = ['orchestrator'], WORKER: readonly PartRole[] = ['worker'],
-  SUPER: readonly PartRole[] = ['superagent'], MAIN_WORKER: readonly PartRole[] = ['orchestrator', 'worker'], COMPANION: readonly PartRole[] = ['companion']
+const ALL_ROLES: readonly PartRole[] = ['orchestrator', 'worker', 'superagent', 'alice'], BOB: readonly PartRole[] = ['orchestrator'],
+  ALICE: readonly PartRole[] = ['alice'], WORKER: readonly PartRole[] = ['worker'],
+  SUPERAGENT_ONLY: readonly PartRole[] = ['superagent'], SUPER: readonly PartRole[] = ['superagent', 'alice'],
+  ALICE_WORKER: readonly PartRole[] = ['alice', 'worker'], COMPANION: readonly PartRole[] = ['companion']
 let parts: Readonly<Record<PartKey, BuiltInPart>> | undefined
 /**
  * The built-in parts of the role prompts and the companion Session, the two Source skills, and the templates of the generated parts, whose data the
  * system fills in, by the key an override names them by. Built on first use, as the texts it reads are imported in a cycle.
  */
 export const builtInParts = (): Readonly<Record<PartKey, BuiltInPart>> => parts ??= {
-  'runtime/shared': { roles: BOTH, text: sharedPrompt }, 'runtime/orchestrator': { roles: MAIN, text: masterPrompt },
+  'runtime/shared': { roles: ALL_ROLES, text: sharedPrompt }, 'runtime/orchestrator': { roles: BOB, text: masterPrompt },
   'runtime/worker': { roles: WORKER, text: workerPrompt }, 'runtime/superagent': { roles: SUPER, text: superagentPrompt },
-  'runtime/subscriptions': { roles: MAIN_WORKER, text: `## subscriptions\n${guides.subscriptions}` },
-  'runtime/replies': { roles: MAIN_WORKER, text: `## replies\n${guides.replies}` },
-  'runtime/dispatch': { roles: MAIN, text: `## dispatch\n${guides.dispatch}` }, 'runtime/work': { roles: WORKER, text: `## work\n${guides.work}` },
-  'runtime/admission': { roles: MAIN, text: mainAdmissionPolicy },
-  'runtime/handoff/orchestrator': { roles: MAIN, text: handoffPolicy('orchestrator') },
+  'runtime/subscriptions': { roles: ALICE_WORKER, text: `## subscriptions\n${guides.subscriptions}` },
+  'runtime/replies': { roles: ALICE_WORKER, text: `## replies\n${guides.replies}` },
+  'runtime/dispatch': { roles: ALICE, text: `## dispatch\n${guides.dispatch}` }, 'runtime/work': { roles: WORKER, text: `## work\n${guides.work}` },
+  'runtime/admission': { roles: ALICE, text: mainAdmissionPolicy },
+  'runtime/handoff/orchestrator': { roles: ALICE, text: handoffPolicy('orchestrator') },
   'runtime/handoff/worker': { roles: WORKER, text: handoffPolicy('worker') },
-  'runtime/handoff/superagent': { roles: SUPER, text: handoffPolicy('superagent') },
-  'runtime/environment': { roles: BOTH, text: `${ENVIRONMENT_HEADING}\n{variables}`, placeholders: ['{variables}'] },
-  'runtime/policy': { roles: MAIN, text: `${POLICY_HEAD} The enabled rules, by name and id:\n{rules}`, placeholders: ['{version}', '{mode}', '{rules}'] },
-  'runtime/policy/none': { roles: MAIN, text: `${POLICY_HEAD} No rule is enabled: a proactive candidate can only be ignored.`,
+  'runtime/handoff/superagent': { roles: SUPERAGENT_ONLY, text: handoffPolicy('superagent') },
+  'runtime/environment': { roles: ALL_ROLES, text: `${ENVIRONMENT_HEADING}\n{variables}`, placeholders: ['{variables}'] },
+  'runtime/policy': { roles: ALICE, text: `${POLICY_HEAD} The enabled rules, by name and id:\n{rules}`, placeholders: ['{version}', '{mode}', '{rules}'] },
+  'runtime/policy/none': { roles: ALICE, text: `${POLICY_HEAD} No rule is enabled: a proactive candidate can only be ignored.`,
     placeholders: ['{version}', '{mode}'] },
   'runtime/companion': { roles: COMPANION, text: COMPANION_PROMPT, placeholders: ['{who}'] },
-  'skill/feishu': { roles: BOTH, text: `${sourceSkills.feishu}\n\n## CLI usage\n${cliNotes}` },
-  'skill/github': { roles: BOTH, text: `${sourceSkills.github}\n\n## CLI usage\n${cliNotes}` },
+  'skill/feishu': { roles: ALL_ROLES, text: `${sourceSkills.feishu}\n\n## CLI usage\n${cliNotes}` },
+  'skill/github': { roles: ALL_ROLES, text: `${sourceSkills.github}\n\n## CLI usage\n${cliNotes}` },
 }
 /** The key of a built-in text, which an override's `base` records. */
 export const builtInBase = (text: string): string => key('prompt-built-in', text)
@@ -117,15 +119,17 @@ export function promptParts(config: PromptConfig, role: Role, environment?: stri
   const fixed = (name: string, part = name) => ({ name, kind: 'fixed' as const, key: part, text: builtIn(config, part as PartKey) })
   const team = (name: TeamSection) => ({ name, kind: 'team' as const, heading: `## ${TEAM_HEADINGS[name]}`,
     text: config[name] ? `## ${TEAM_HEADINGS[name]}\n${config[name]}` : '' })
+  const handoffPart = role === 'alice' ? 'runtime/handoff/orchestrator'
+    : role === 'worker' ? 'runtime/handoff/worker'
+      : role === 'superagent' ? 'runtime/handoff/superagent' : undefined
   return [
-    fixed('runtime/shared'), fixed(`runtime/${role}`),
+    fixed('runtime/shared'), fixed(`runtime/${role === 'alice' ? 'superagent' : role}`),
     ...TEAM_SECTIONS.map(team),
-    ...role === 'superagent' ? [] : ['subscriptions', 'replies'].map(name => fixed(`runtime/${name}`)),
-    ...role === 'orchestrator' ? [fixed('runtime/dispatch')] : role === 'worker' ? [fixed('runtime/work')] : [],
-    ...role === 'orchestrator' ? [fixed('runtime/admission')] : [],
-    fixed('runtime/handoff', `runtime/handoff/${role}`),
+    ...role === 'alice' || role === 'worker' ? ['subscriptions', 'replies'].map(name => fixed(`runtime/${name}`)) : [],
+    ...role === 'alice' ? [fixed('runtime/dispatch'), fixed('runtime/admission')] : role === 'worker' ? [fixed('runtime/work')] : [],
+    ...handoffPart ? [fixed('runtime/handoff', handoffPart)] : [],
     ...environment ? [{ name: 'runtime/environment', kind: 'generated' as const, key: 'runtime/environment', text: environment }] : [],
-    ...role === 'orchestrator' && policy ? [{ name: 'runtime/policy', kind: 'generated' as const, ...policy }] : [],
+    ...role === 'alice' && policy ? [{ name: 'runtime/policy', kind: 'generated' as const, ...policy }] : [],
   ].filter(part => part.text)
 }
 export function composePrompt(config: PromptConfig, role: Role, environment?: string, policy?: { key: string; text: string }): string {
@@ -152,9 +156,9 @@ export class Prompts {
     private readonly feishu: () => boolean) {
     this.versions = new Versions(store, KV.prompts.revision, KV.prompts.version)
   }
-  /** A role's prompt; the main Session's Policy section follows the settings as they are now, at each model request. */
+  /** A role's prompt; Alice's Policy section follows the settings as they are now, at each model request. */
   compose(config: PromptConfig, role: Role, variables = this.environment()): string {
-    return composePrompt(config, role, environmentSection(config, variables), role === 'orchestrator' ? policySection(this.store.settings(), config) : undefined)
+    return composePrompt(config, role, environmentSection(config, variables), role === 'alice' ? policySection(this.store.settings(), config) : undefined)
   }
   /** Returns skills to register in every Session: built-in Source skills (`feishu` only when a Feishu bot is configured) followed by team skills. */
   skills(config: PromptConfig): [string, string][] {
@@ -209,10 +213,10 @@ export class Prompts {
   preview(value: unknown) {
     const config = this.validate(value)
     const environment = environmentSection(config, this.environment()), policy = policySection(this.store.settings(), config)
-    return { orchestrator: composePrompt(config, 'orchestrator', environment, policy), worker: composePrompt(config, 'worker', environment),
-      superagent: composePrompt(config, 'superagent', environment),
-      parts: { orchestrator: promptParts(config, 'orchestrator', environment, policy), worker: promptParts(config, 'worker', environment),
-        superagent: promptParts(config, 'superagent', environment) },
+    return { orchestrator: composePrompt(config, 'orchestrator', environment), worker: composePrompt(config, 'worker', environment),
+      superagent: composePrompt(config, 'superagent', environment), alice: composePrompt(config, 'alice', environment, policy),
+      parts: { orchestrator: promptParts(config, 'orchestrator', environment), worker: promptParts(config, 'worker', environment),
+        superagent: promptParts(config, 'superagent', environment), alice: promptParts(config, 'alice', environment, policy) },
       skills: Object.fromEntries(this.skills(config)), scope: 'Team sections, skills, and overrides of built-in parts, which follow their built-in text until overridden. Workers additionally inherit the host prompt and repository AGENTS.md. Prompt text changes what the agents are told, not what dsh-superagent allows: tool permissions, the gate and account wrappers stay.' }
   }
   save(value: unknown, baseRevision: number, source: SettingsOrigin): PromptVersion {
@@ -251,12 +255,12 @@ export class Prompts {
     return { revisions, next_offset: offset + revisions.length <= current.revision ? offset + revisions.length : null }
   }
 }
-/** Save a new prompt revision and notify the main Session when the change originated outside its own tool call. */
+/** Save a new prompt revision and notify Alice (the business root); Bob's tool saves also notify Alice. */
 export async function savePrompts(host: { store: Pick<Store, 'atomic'>; prompts: Pick<Prompts, 'save'>; sessions: Pick<Sessions, 'notify' | 'delivery'> },
   config: unknown, baseRevision: number, origin: SettingsOrigin) {
   const version = host.store.atomic(() => {
     const saved = host.prompts.save(config, baseRevision, origin)
-    if (origin !== 'tool') host.sessions.notify(...promptsNotice(saved.revision))
+    host.sessions.notify(...promptsNotice(saved.revision))
     return saved
   })
   return { revision: version.revision, effect: 'next-request' as const, context_delivery: await host.sessions.delivery('prompts') }

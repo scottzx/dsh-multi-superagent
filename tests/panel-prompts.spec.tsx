@@ -19,7 +19,7 @@ it('lists the team sections, then the built-in parts, edits and saves them separ
   await click(tab(zh.promptViewFull))
   // The full prompt shows every part, team or built in, as editable, in the order the Session reads them.
   const parts = all('.dt-preview-part').map(part => [part.querySelector('b')?.textContent, part.hasAttribute('data-editable')])
-  expect(parts.slice(0, 5)).toEqual([['共享约定', true], ['主 Session 角色', true], ['沟通方式', true], ['工单范围', true], ['交付要求', true]])
+  expect(parts.slice(0, 5)).toEqual([['共享约定', true], [zh['promptPart.runtime/orchestrator'], true], ['沟通方式', true], ['工单范围', true], ['交付要求', true]])
   expect(text()).toContain('Custom communication rule')
   await click(all('.dt-preview-part').find(part => part.querySelector('b')?.textContent === '沟通方式')!.querySelector('button')!)
   await click(zh.promptResetSection)
@@ -145,7 +145,31 @@ it('says which placeholders a template keeps', async () => {
   await mount()
   await click(builtInItem(zh['promptPart.runtime/policy']))
   expect(text()).toContain('这是模板：保留占位符 {version}、{mode}、{rules}，由系统填入内容。')
+  expect(text()).toContain(zh['promptReadBy.alice'])
+})
+
+it('previews Alice in the full prompt selector and distinguishes single-role and multi-role built-in readers', async () => {
+  server.prompts = {
+    ...server.prompts,
+    parts: server.prompts.parts.map(part =>
+      part.key === 'runtime/admission' ? { ...part, roles: ['alice'] }
+        : part.key === 'runtime/subscriptions' ? { ...part, roles: ['alice', 'worker'] }
+          : part),
+  }
+  at({ page: 'settings', query: { group: 'prompts' } })
+  await mount()
+  await click(builtInItem(zh['promptPart.runtime/orchestrator']))
   expect(text()).toContain(zh['promptReadBy.orchestrator'])
+  await click(builtInItem(zh['promptPart.runtime/admission']))
+  expect(text()).toContain(zh['promptReadBy.alice'])
+  await click(builtInItem(zh['promptPart.runtime/subscriptions']))
+  expect(text()).toContain(`${zh['promptRole.alice']}、${zh['promptRole.worker']} 会读到。`)
+  await click(tab(zh.promptViewFull))
+  const select = field<HTMLSelectElement>(zh.promptPreviewTarget)
+  expect([...select.options].map(option => option.value)).toContain('alice')
+  expect([...select.options].find(option => option.value === 'alice')?.textContent).toBe(zh['promptRole.alice'])
+  await act(async () => { select.value = 'alice'; select.dispatchEvent(new Event('change', { bubbles: true })) }); await settle()
+  expect(all('.dt-preview-part').length).toBeGreaterThan(0)
 })
 
 it('marks an override whose built-in text an upgrade changed, shows how it changed, and keeps the team\'s text or takes the new one', async () => {

@@ -10,7 +10,7 @@ import { Sessions, type SessionsHost } from '../src/app/sessions.ts'
 import { builtInParts, defaultPrompts } from '../src/app/prompts.ts'
 import { Store } from '../src/app/store.ts'
 import { superagentList } from '../src/app/views/teams.ts'
-import { ALL_HANDS_ID, Engine, MemoryRepositories, UserError, chiefSessionCapabilities, type Assessor, type Executor, type OutboundMessage, type Policy, type Ticket } from '../src/core/index.ts'
+import { ALL_HANDS_ID, Engine, MemoryRepositories, UserError, type Assessor, type Executor, type OutboundMessage, type Policy, type Ticket } from '../src/core/index.ts'
 import { KV } from '../src/kv.ts'
 import { workingDirectoryFake } from './fixtures/working-directory.ts'
 
@@ -105,7 +105,6 @@ describe('companion session guard', () => {
       context: ctx,
       workingDirectory,
       stateDir,
-      chief: { layer: 'chief', level: 0, sessionCapabilities: chiefSessionCapabilities(stateDir) },
       store: { tickets: { get: () => undefined, list: () => [] }, settings: () => ({ eval: { model: null }, executor: { model: null } }),
         team: { superagents: { get: (id: string) => id === 'pm' ? pm : undefined, list: () => [pm] },
           teams: { list: () => [] }, tasks: { list: () => [] } },
@@ -113,7 +112,7 @@ describe('companion session guard', () => {
       prompts: { current: () => ({ revision: 1, config }), version: () => { throw new Error('unused') }, compose: () => '', skills: () => [] },
       effects: { enqueue: () => {}, handle: () => {}, idle: async () => {}, pending: () => false },
       health: { get: () => undefined, set: () => {}, release: () => {} },
-      masterId: 'master', lifetime: new AbortController().signal, closing: () => false, environment: () => [], tools: () => [],
+      masterId: 'master', businessSessionId: () => 'superagent-pm', lifetime: new AbortController().signal, closing: () => false, environment: () => [], tools: () => [],
     } as unknown as SessionsHost
     const sessions = new Sessions(host)
     await sessions.ensure('superagent-companion-pm', join(stateDir, '.1agents', 'roles', 'pm'), 'PM companion', 'companion')
@@ -188,7 +187,7 @@ describe('companion session guard', () => {
         compose: (_config: unknown, role: string) => role === 'superagent' ? builtInParts()['runtime/superagent'].text : '', skills: () => [['github', 'Skill body']] },
       effects: { enqueue: () => {}, handle: () => {}, idle: async () => {}, pending: () => false },
       health: { get: () => undefined, set: () => {}, release: () => {} },
-      masterId: 'master', lifetime: new AbortController().signal, closing: () => false, environment: () => [], tools: () => [],
+      masterId: 'master', businessSessionId: () => 'superagent-pm', lifetime: new AbortController().signal, closing: () => false, environment: () => [], tools: () => [],
     } as unknown as SessionsHost
     const sessions = new Sessions(host)
     await sessions.ensure('superagent-pm', join(stateDir, '.1agents', 'roles', 'pm'), 'PM', 'superagent')

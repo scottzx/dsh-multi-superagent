@@ -26,7 +26,7 @@ import { testMachine } from './fixtures/deployment.ts'
 import { fakeA2AGateway, type FakeA2AJob } from './fixtures/host.ts'
 import { workingDirectoryFake } from './fixtures/working-directory.ts'
 
-type Role = 'orchestrator' | 'superagent'
+type Role = 'orchestrator' | 'alice' | 'superagent'
 /** `worker` is the remote agent a ticket runs on: no Session here, only the prompt the executor sends it. */
 type SurfaceRole = Role | 'both' | 'worker'
 interface Surface { where: string; owner: string; role: SurfaceRole; text: string }
@@ -50,7 +50,7 @@ interface Skill { name: string; description: string; content: string }
  * delegation and coach tools that the lead and its temporary workers used to split, and has no execution tools of its own.
  * Its prompt and tool schema measure 37,151 characters (24,443 + 12,708), so 39,000 leaves the same ~5% headroom.
  */
-const BUDGET: Record<Role, number> = { orchestrator: 64_500, superagent: 39_000 }
+const BUDGET: Record<Role, number> = { orchestrator: 36_000, alice: 64_500, superagent: 39_000 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts'
 const EXECUTOR = 'src/executor/a2a.ts', ERRORS = 'src/core/errors.ts'
@@ -173,11 +173,13 @@ async function start() {
   const feishuSource = { enabled: true, config: { cli: BOT, chats: [{ chatId: CHAT, listen: 'all' }], directMessages: true } }
   runtime.store.saveSettings({ ...settings, policy: { ...settings.policy, sources: allowed }, eval: { ...settings.eval, mode: 'auto' },
     sources: { ...settings.sources, feishu: feishuSource } })
-  // The resident specialist the runtime knows: its Session carries the superagent prompt and tool surface a delegation is launched from.
+  // Alice (the level-0 business root) and an ordinary business PM: both carry superagent prompts; Alice also carries
+  // the business routing/assessment/reply surface while Bob (`masterId`) carries organization building only.
   const specialist = runtime.engine.superagent('alice')!
   expect(specialist.role).toBe('specialist')
-  const alice = join(directory, 'specialists', 'alice')
-  await runtime.sessions.ensure(superagentSessionId('alice'), alice, 'Alice', 'superagent')
+  const pm = runtime.engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' })
+  await runtime.ensureSuperagentSession(pm)
+  await runtime.sessions.ensure(superagentSessionId('alice'), join(directory, 'specialists', 'alice'), 'Alice', 'superagent')
   const run = async (sessionId: string, name: string, args: unknown) =>
     await tools.get(sessionId)!.get(name)!.execute(args, { signal: new AbortController().signal }) as Record<string, unknown>
   /** Complete `jobId` with a frozen result, accepted by review unless `accepted` is false, and read it back. */
@@ -206,12 +208,12 @@ type Host = Awaited<ReturnType<typeof start>>
  */
 async function drive(host: Host) {
   const { runtime, run } = host
-  const master = runtime.masterId
-  // Candidates wait, which the main Session decides in one call: a request it accepts, thanks it ignores, and plain chat in the
-  // channel, a proactive candidate whose card shows it touches no rule, which it ignores from its card.
+  const alice = runtime.businessSessionId()
+  // Candidates wait, which Alice decides in one call: a request she accepts, thanks she ignores, and plain chat in the
+  // channel, a proactive candidate whose card shows it touches no rule, which she ignores from its card.
   const request = feishu('1', '@bot 修一下回归'), thanks = feishu('3', '@bot 谢谢'), chat = feishu('4', '中午吃什么', { mentions: [] })
   await runtime.receive(request); await runtime.receive(thanks); await runtime.receive(chat)
-  const routed = await run(master, 'orchestrator_route', { decisions: [
+  const routed = await run(alice, 'orchestrator_route', { decisions: [
     { kind: 'accept', trigger_id: request.id, title: '修复回归', worktree_name: 'fix-regression', acknowledgement: '收到，修复回归。' },
     { kind: 'ignore', trigger_id: thanks.id, reason: 'Thanks only.' }, { kind: 'ignore', trigger_id: chat.id, reason: 'Lunch chat.' }] }) as
     { results: { decision?: string; reason?: string; ticket?: { ticket_id: string } }[] }
@@ -219,12 +221,12 @@ async function drive(host: Host) {
   expect(routed.results[2]!.reason).toMatch(/^Ignored from its card/)
   const a = routed.results[0]!.ticket!.ticket_id
   const answer = { trigger_id: request.id, purpose: 'answer', text: '是配置。' }
-  const refusal = await run(master, 'orchestrator_reply', answer).then(() => '', (error: Error) => error.message)
+  const refusal = await run(alice, 'orchestrator_reply', answer).then(() => '', (error: Error) => error.message)
   const proposal = feishu('5', '把副标题改成“浏览网页”', { mentions: [] })
   await runtime.receive(proposal)
   vi.spyOn(Commands.prototype, 'lark').mockResolvedValue({ items: [{ message_id: 'om_5', chat_id: CHAT }] })
-  await run(master, 'orchestrator_eval', { trigger_id: proposal.id })
-  const proactive = (await run(master, 'orchestrator_eval_decide', { trigger_id: proposal.id, decision: 'accept', title: '文案修订', worktree_name: 'copy-fix',
+  await run(alice, 'orchestrator_eval', { trigger_id: proposal.id })
+  const proactive = (await run(alice, 'orchestrator_eval_decide', { trigger_id: proposal.id, decision: 'accept', title: '文案修订', worktree_name: 'copy-fix',
     scope: '改副标题', reason: 'explicit copy change', intent_evidence: 'quoted', acknowledgement: '收到，把副标题改成“浏览网页”。',
     rule_assessments: [{ rule_id: 'copy', matched: true, reason: 'copy change' }, { rule_id: 'visual', matched: false, reason: 'not visual' }],
     direction: { implementation_requested: true, target_basis: 'specified', requires_design_decision: false, evidence: 'it names the text' } })).ticket as { ticket_id: string }
@@ -240,7 +242,7 @@ async function drive(host: Host) {
   // A second thread is attached to the first ticket, whose worker keeps running, then found unrelated.
   const other = feishu('9', '@bot 顺便看看这个')
   await runtime.receive(other)
-  await run(master, 'orchestrator_route', { decisions: [{ kind: 'attach', ticket_id: a, trigger_id: other.id }] })
+  await run(alice, 'orchestrator_route', { decisions: [{ kind: 'attach', ticket_id: a, trigger_id: other.id }] })
   await runtime.idle()
   // The attached message reached the running remote worker as the same text `inputMessage` renders for that Input.
   const attached = runtime.store.tickets.get(a)!.inputs.find(input => input.kind === 'trigger' && input.triggerId === other.id)!
@@ -248,7 +250,7 @@ async function drive(host: Host) {
   expect(JSON.parse(continued)).toMatchObject({ trigger_id: other.id, text: other.text })
   expect(inputMessage(attached, JSON.parse(continued))).toBe(continued)
   await runtime.engine.markUnrelated(a, `feishu:${CHAT}:om_9`, 'It asks for something else.')
-  // A person's message on the ticket's own thread is the ticket's: its worker reads it and the main Session hears of it.
+  // A person's message on the ticket's own thread is the ticket's: its worker reads it and Alice hears of it.
   const beyond = feishu('8', '另外把导出也做了', { mentions: [], root_id: 'om_1' })
   await runtime.receive(beyond)
   await runtime.idle()
@@ -257,14 +259,14 @@ async function drive(host: Host) {
   const delivered = host.promptsOf(a).at(-1)!
   expect(JSON.parse(delivered)).toMatchObject({ trigger_id: beyond.id, text: beyond.text })
   expect(inputMessage(follow, JSON.parse(delivered))).toBe(delivered)
-  await run(master, 'orchestrator_ticket_note', { ticket_id: a, text: 'Ticket B changes the same settings page.' })
+  await run(alice, 'orchestrator_ticket_note', { ticket_id: a, text: 'Ticket B changes the same settings page.' })
   await runtime.pump()
   await runtime.idle()
-  // A remote job that waits for a person: the main Session can ask it for a status report, which reaches it as an Input.
+  // A remote job that waits for a person: Alice can ask it for a status report, which reaches it as an Input.
   host.gateway.update(host.jobOf(b).jobId, { status: 'waiting_for_user', question: 'Copy or visual?' })
   await runtime.executor.pollOnce()
   await runtime.idle()
-  expect(await run(master, 'orchestrator_ticket_request_status', { ticket_id: b })).toMatchObject({ reason: expect.stringContaining('status report') })
+  expect(await run(alice, 'orchestrator_ticket_request_status', { ticket_id: b })).toMatchObject({ reason: expect.stringContaining('status report') })
   await runtime.idle()
   const policy = runtime.store.settings().policy
   // The rule ticket b was accepted under changes, so its remote worker is told how; the one it was not is disabled, which tells no one.
@@ -298,9 +300,9 @@ function collect(host: Host, { a, b, refusal }: Awaited<ReturnType<typeof drive>
   const { runtime } = host
   const surfaces: Surface[] = []
   const config = runtime.prompts.current().config
-  // The sections both roles read from the same text: the shared part and the team's own sections.
+  // The sections every role reads from the same text: the shared part and the team's own sections.
   const shared = new Set(['runtime/shared', 'communication', 'scope', 'delivery'])
-  const roles = [['orchestrator', runtime.masterId], ['superagent', superagentSessionId('alice')]] as const
+  const roles = [['orchestrator', runtime.masterId], ['alice', runtime.businessSessionId()], ['superagent', superagentSessionId('pm')]] as const
   for (const [role, sessionId] of roles) {
     const parts = promptParts(config, role)
     for (const { name, text } of parts) {
@@ -317,14 +319,14 @@ function collect(host: Host, { a, b, refusal }: Awaited<ReturnType<typeof drive>
       surfaces.push({ where: `${role} tool ${tool.name}`, owner: TOOLS, role, text: descriptions.join('\n') })
     }
   }
-  // No Session carries a skill scope any more: the A2A cutover leaves the orchestrator and the specialists without workers' skills.
+  // No Session carries a skill scope any more: the A2A cutover leaves Bob, Alice and PMs without workers' skills.
   for (const [, sessionId] of roles) expect(host.skills.get(sessionId)).toEqual([])
-  surfaces.push({ where: 'orchestrator tool orchestrator_reply error', owner: ERRORS, role: 'orchestrator', text: refusal })
-  for (const { text } of host.inputs.filter(input => input.sessionId === runtime.masterId)) {
+  surfaces.push({ where: 'alice tool orchestrator_reply error', owner: ERRORS, role: 'alice', text: refusal })
+  for (const { text } of host.inputs.filter(input => input.sessionId === runtime.businessSessionId())) {
     const value = JSON.parse(text) as Record<string, unknown>
     const kind = String(value.kind ?? Object.keys(value)[0])
     const owner = kind === 'candidate' ? LINKS : NOTICES
-    surfaces.push({ where: `orchestrator input ${kind}`, owner, role: 'orchestrator', text })
+    surfaces.push({ where: `alice input ${kind}`, owner, role: 'alice', text })
   }
   // The worker runs remotely: what its model reads is the prompt the executor submitted, and each prompt that continues it.
   for (const [id, strength] of [[a, 'explicit'], [b, 'inferred']] as const) {
@@ -351,20 +353,21 @@ beforeAll(async () => {
   surfaces = collect(host, sessions)
 }, 30_000)
 afterAll(async () => { await host?.stop() })
-const sessionOf = (role: Role) => role === 'orchestrator' ? host.runtime.masterId : superagentSessionId('alice')
+const sessionOf = (role: Role) => role === 'orchestrator' ? host.runtime.masterId
+  : role === 'alice' ? host.runtime.businessSessionId() : superagentSessionId('pm')
 const toolsOf = (role: Role) => host.tools.get(sessionOf(role))!
 
 /** Check collected surfaces for unregistered tools, invalid enum options, legacy terms, banned phrases, and cross-role tool references. */
 function failures(): Map<string, string> {
   const found = new Map<string, string>()
   const options = new Map<string, Set<string>>()
-  const schemas = [...toolsOf('orchestrator').values(), ...toolsOf('superagent').values()].map(tool => tool.parameters)
+  const schemas = [...toolsOf('orchestrator').values(), ...toolsOf('alice').values(), ...toolsOf('superagent').values()].map(tool => tool.parameters)
   walk(schemas, (node, property) => {
     if (property && Array.isArray(node.enum)) options.set(property, new Set([...options.get(property) ?? [], ...node.enum.map(String)]))
   })
   for (const name of ['decision', 'purpose', 'kind']) expect(options.has(name), `${name} has options`).toBe(true)
-  const tools = { orchestrator: new Set(toolsOf('orchestrator').keys()), superagent: new Set(toolsOf('superagent').keys()) }
-  const registered = (token: string) => tools.orchestrator.has(token) || tools.superagent.has(token)
+  const tools = { orchestrator: new Set(toolsOf('orchestrator').keys()), alice: new Set(toolsOf('alice').keys()), superagent: new Set(toolsOf('superagent').keys()) }
+  const registered = (token: string) => tools.orchestrator.has(token) || tools.alice.has(token) || tools.superagent.has(token)
   const variables = new Set(host.runtime.ticketEnvironment(host.runtime.store.tickets.get(sessions.a)!).map(variable => variable.key))
   for (const { where, owner, role, text } of surfaces) {
     const fail = (problem: string) => found.set(`${where}: ${problem}`, owner)
@@ -386,33 +389,41 @@ function failures(): Map<string, string> {
       const name = found.replace(/[.:]+$/, '')
       if (!RESOURCE_NAMES.some(pattern => pattern.test(name))) fail(`${name} is not a resource orchestrator_read reads`)
     }
-    // Text only one role reads names the other role's tools only in a sentence that says the other role uses them.
-    const other = role === 'orchestrator' ? 'superagent' : role === 'superagent' ? 'orchestrator' : undefined
-    const names = other === 'superagent' ? /\b(superagents?|specialists?|teams?)\b/i : /\b(orchestrator|main session)\b/i
+    // Text only one role reads names another role's tools only in a sentence that says the other role uses them.
+    const checkedRole = role === 'orchestrator' || role === 'alice' || role === 'superagent' ? role : undefined
+    const namesOther = checkedRole === 'orchestrator' ? /\b(alice|superagents?|specialists?|teams?)\b/i
+      : checkedRole === 'alice' ? /\b(bob|orchestrator|main session)\b/i
+        : /\b(alice|bob|orchestrator|main session)\b/i
     for (const sentence of sentences(text)) {
       for (const [, count] of sentence.matchAll(/\b(\d+)[- ]words?\b/g)) {
         const limit = /routing/i.test(sentence) ? NOTE_WORDS : IM_WORDS
         if (Number(count) !== limit) fail(`"${count} words" is not ${limit}`)
       }
-      for (const [token] of other && !names.test(sentence) ? sentence.matchAll(/\borchestrator_[a-z_]+/g) : []) {
-        if (!registered(token) || tools[role as Role].has(token)) continue
-        fail(`tells the ${role} to use ${token}, which only the ${other} has`)
+      for (const [token] of checkedRole && !namesOther.test(sentence) ? sentence.matchAll(/\borchestrator_[a-z_]+/g) : []) {
+        if (!checkedRole || !registered(token) || tools[checkedRole].has(token)) continue
+        fail(`tells the ${checkedRole} to use ${token}, which it does not have`)
       }
     }
   }
   return found
 }
 
-it('collects both roles\' tools, prompts and inputs, and the prompt a ticket runs remotely', () => {
-  expect([...toolsOf('orchestrator').keys()]).toEqual(expect.arrayContaining(['orchestrator_route', 'orchestrator_eval_decide', 'orchestrator_reply']))
+it('collects Bob, Alice and PM tools, prompts and inputs, and the prompt a ticket runs remotely', () => {
+  expect([...toolsOf('alice').keys()]).toEqual(expect.arrayContaining(['orchestrator_route', 'orchestrator_eval_decide', 'orchestrator_reply']))
+  expect([...toolsOf('orchestrator').keys()]).toEqual(expect.arrayContaining(['orchestrator_read', 'orchestrator_settings_save',
+    'orchestrator_prompts_save', 'lead_team_create_superagent', 'organization_promote_workspace']))
+  for (const name of ['orchestrator_route', 'orchestrator_eval_decide', 'orchestrator_reply']) {
+    expect(toolsOf('orchestrator').has(name), name).toBe(false)
+  }
   // The one routing tool takes the place of four.
   for (const name of ['orchestrator_ticket_accept', 'orchestrator_ticket_attach', 'orchestrator_ticket_stop', 'orchestrator_trigger_ignore']) {
-    expect(toolsOf('orchestrator').has(name)).toBe(false)
+    expect(toolsOf('alice').has(name)).toBe(false)
   }
   // A resident specialist orchestrates its group and dispatches with 1ACP's own coordinator tools; it has no execution
-  // tools itself and does not route for the main Session. The retired proxy tools must not reappear on this surface.
+  // tools itself and does not route for Alice. The retired proxy tools must not reappear on this surface.
   expect([...toolsOf('superagent').keys()]).toEqual(expect.arrayContaining(['superagent_team_add_member', 'superagent_team_remove_member',
     'superagent_team_spawn_subagent']))
+  expect(toolsOf('alice').has('superagent_team_spawn_subagent')).toBe(false)
   for (const name of ['superagent_team_message', 'superagent_team_read', 'superagent_team_report', 'superagent_team_propose',
     'superagent_team_dispatch', 'superagent_delegate', 'superagent_ticket_inspect', 'superagent_ticket_approve', 'superagent_targets',
     'superagent_exemplar_capture', 'superagent_exemplars', 'superagent_companion_note']) {
@@ -422,12 +433,16 @@ it('collects both roles\' tools, prompts and inputs, and the prompt a ticket run
     expect(toolsOf('superagent').has(name)).toBe(false)
   }
   const wheres = new Set(surfaces.map(surface => surface.where))
-  for (const where of ['orchestrator prompt runtime/dispatch', 'superagent prompt runtime/superagent', 'superagent prompt runtime/handoff',
-    'orchestrator prompt runtime/admission', 'orchestrator input candidate', 'orchestrator input thread_unrelated',
-    'orchestrator input ticket_ended', 'orchestrator input settings_saved', 'orchestrator input follow_up',
+  for (const where of ['orchestrator prompt runtime/orchestrator', 'alice prompt runtime/dispatch', 'alice prompt runtime/admission',
+    'alice prompt runtime/handoff', 'superagent prompt runtime/superagent', 'superagent prompt runtime/handoff',
+    'alice input candidate', 'alice input thread_unrelated', 'alice input ticket_ended', 'alice input settings_saved', 'alice input follow_up',
     'worker input a2a launch (explicit)', 'worker input a2a launch (inferred)', 'worker input a2a continue (trigger)',
     'worker input a2a continue (note)', 'worker input a2a continue (policy-changed)', 'worker input a2a continue (status)',
-    'orchestrator tool orchestrator_reply error']) expect(wheres).toContain(where)
+    'alice tool orchestrator_reply error']) expect(wheres).toContain(where)
+  // Bob never receives business dispatch, admission, or policy sections.
+  for (const absent of ['orchestrator prompt runtime/dispatch', 'orchestrator prompt runtime/admission', 'orchestrator prompt runtime/handoff']) {
+    expect(wheres).not.toContain(absent)
+  }
   expect(sessions.refusal).not.toBe('')
 })
 
@@ -472,7 +487,7 @@ it('enforces the word limits the text states', async () => {
   expect(checkedImText(words(IM_WORDS))).toBe(words(IM_WORDS))
   expect(() => checkedImText(words(IM_WORDS + 1))).toThrow(`maximum is ${IM_WORDS}`)
   const attach = (note: string) =>
-    host.run(host.runtime.masterId, 'orchestrator_route', { decisions: [{ kind: 'attach', ticket_id: 'unknown', trigger_id: 'unknown', note }] })
+    host.run(host.runtime.businessSessionId(), 'orchestrator_route', { decisions: [{ kind: 'attach', ticket_id: 'unknown', trigger_id: 'unknown', note }] })
   // A note over the limit refuses its item alone; one at the limit goes on to the Engine, which knows no such ticket.
   expect(await attach(words(NOTE_WORDS + 1))).toEqual({ results: [expect.objectContaining({ refused: expect.stringContaining(`${NOTE_WORDS} words`) })] })
   expect(await attach(words(NOTE_WORDS))).toEqual({ results: [expect.objectContaining({ refused: expect.stringMatching(/Unknown (ticket|trigger)/) })] })
@@ -480,7 +495,7 @@ it('enforces the word limits the text states', async () => {
 
 /** The enabled rules' lines of the main Session's Policy section, as the settings hold them now. */
 const ruleLines = () => host.runtime.store.settings().policy.rules.filter(rule => rule.enabled).map(rule => `- ${rule.name} (${rule.id}): ${rule.instruction}`)
-it.each(['orchestrator', 'superagent'] as const)('keeps the %s within its character budget', role => {
+it.each(['orchestrator', 'alice', 'superagent'] as const)('keeps the %s within its character budget', role => {
   const ids = [sessionOf(role)]
   // Strip machine-dependent variable values (such as directory paths), and the team's rules, before measuring prompt length.
   const builtIn = (text: string) => ruleLines().reduce((rest, line) => rest.replace(line, ''), text).replace(/ = "[^"\n]*"/g, ' = ""')
@@ -490,16 +505,18 @@ it.each(['orchestrator', 'superagent'] as const)('keeps the %s within its charac
   expect(prompt + tools, `${prompt} characters of prompt and ${tools} of tools`).toBeLessThanOrEqual(BUDGET[role])
 })
 
-it('keeps the routing rules in dispatch, which says the main Session may accept the rest of a stop message as new work', () => {
-  const route = toolsOf('orchestrator').get('orchestrator_route')!.description
-  const dispatch = surfaces.find(surface => surface.where === 'orchestrator prompt runtime/dispatch')!.text
+it('keeps the routing rules in dispatch, which says Alice may accept the rest of a stop message as new work', () => {
+  const route = toolsOf('alice').get('orchestrator_route')!.description
+  const dispatch = surfaces.find(surface => surface.where === 'alice prompt runtime/dispatch')!.text
   expect(dispatch).toContain('you may accept the rest of the message as new work')
   expect(dispatch).toContain('decide those whose card already settles them in one orchestrator_route call')
   expect(route).not.toMatch(/needs a new ticket on another explicit instruction/)
 })
 
-it('lists in the main Session\'s Policy section exactly the enabled rules, as the drive\'s save left them', () => {
-  const text = host.sections.get(host.runtime.masterId)!({}), at = text.indexOf('## Policy'), end = text.indexOf('\n\n', at)
+it('lists in Alice\'s Policy section exactly the enabled rules, as the drive\'s save left them, and omits Policy from Bob', () => {
+  const bobText = host.sections.get(host.runtime.masterId)!({})
+  expect(bobText).not.toContain('## Policy')
+  const text = host.sections.get(host.runtime.businessSessionId())!({}), at = text.indexOf('## Policy'), end = text.indexOf('\n\n', at)
   // The Policy section is the last one: nothing follows it, so it may end the prompt rather than a blank line.
   const listed = text.slice(at, end < 0 ? undefined : end).split('\n').filter(line => line.startsWith('- '))
   expect(listed).toEqual(ruleLines())

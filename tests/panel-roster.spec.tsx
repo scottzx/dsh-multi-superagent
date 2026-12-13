@@ -117,6 +117,92 @@ it('sends ACP and companion roles when creating a specialist, and omits them whe
   view.dispose()
 })
 
+it('renders Alice as the single workspace root and keeps Bob as a separate Session entry', async () => {
+  server.superagents = { superagents: [
+    { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+    { id: 'alice', name: 'Alice', role: 'specialist', sessionId: 'superagent-alice', builtin: true },
+    { id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'superagent-pm' },
+  ] }
+  // An empty mounted roster exercises the flat fallback: Alice must not be repeated as a child.
+  server.workspaceRoster = { tree: { nodes: [] }, active: [], archived: [] }
+  const opened: string[] = []
+  const wide = await render(true, opened)
+  const root = wide.host.querySelector<HTMLButtonElement>('.dt-ws-root-row')!
+  expect(root.textContent).toContain(zh.workspaceAlice)
+  expect(root.textContent).toContain(zh.workspaceAliceRole)
+  expect(wide.host.querySelector('[data-node-id="alice"]')).toBeNull()
+  expect(wide.host.querySelector('.dt-roster-bob')?.textContent).toContain(zh.bobName)
+  await act(async () => { root.click() })
+  await act(async () => { wide.host.querySelector<HTMLButtonElement>('.dt-roster-bob')!.click() })
+  expect(opened).toEqual(['superagent-alice', 'master'])
+  wide.dispose()
+
+  const rail = await render(false, opened)
+  const bob = rail.host.querySelector<HTMLButtonElement>('.dt-roster-mark-bob')!
+  const alice = rail.host.querySelector<HTMLButtonElement>('.dt-roster-mark-alice')!
+  expect(bob.title).toContain(zh.bobName)
+  expect(alice.title).toContain(zh.workspaceAlice)
+  await act(async () => { bob.click() })
+  await act(async () => { alice.click() })
+  expect(opened).toEqual(['superagent-alice', 'master', 'master', 'superagent-alice'])
+  rail.dispose()
+})
+
+it('shows Alice presence and active state in both wide tree root and narrow rail, and prefers backend root.name', async () => {
+  server.superagents = { superagents: [
+    { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+    { id: 'alice', name: 'Alice', role: 'specialist', sessionId: 'superagent-alice', builtin: true },
+  ] }
+  server.workspaceRoster = {
+    tree: {
+      root: { id: 'alice', name: '总助理阿丽丝', cwd: '/state', level: 0, status: 'active', compressed: false, depth: 0 },
+      nodes: [{ id: 'alice', name: '总助理阿丽丝', cwd: '/state', level: 0, status: 'active', compressed: false, depth: 0 }],
+    } as typeof server.workspaceRoster extends infer T ? T extends { tree: infer U } ? U : never : never,
+    active: [],
+    archived: [],
+  }
+  const sessions = {
+    list: {
+      getSnapshot: () => ({ byId: { 'superagent-alice': { running: true, retainedBy: { mainView: 1 } } } }),
+      subscribe: () => () => {},
+    },
+  }
+  const opened: string[] = []
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => {
+      root.render(<PanelProvider t={translator(zh)} openSession={async id => { opened.push(id) }}>
+        <Roster wide sessions={sessions} />
+      </PanelProvider>)
+    })
+    await settle()
+    const rootBtn = host.querySelector<HTMLButtonElement>('.dt-ws-root-row')!
+    expect(rootBtn.textContent).toContain('总助理阿丽丝')
+    expect(rootBtn.dataset.active).toBe('true')
+    expect(rootBtn.dataset.presence).toBe('working')
+    expect(rootBtn.querySelector('.dt-roster-presence')?.getAttribute('data-state')).toBe('working')
+
+    await act(async () => {
+      root.render(<PanelProvider t={translator(zh)} openSession={async id => { opened.push(id) }}>
+        <Roster wide={false} sessions={sessions} />
+      </PanelProvider>)
+    })
+    await settle()
+    const railAlice = host.querySelector<HTMLButtonElement>('.dt-roster-mark-alice')!
+    expect(railAlice.title).toContain('总助理阿丽丝')
+    expect(railAlice.getAttribute('aria-label')).toContain(zh['rosterStatus.working'])
+    expect(railAlice.dataset.active).toBe('true')
+    expect(railAlice.querySelector('.dt-roster-presence')?.getAttribute('data-state')).toBe('working')
+    await act(async () => { railAlice.click() })
+    expect(opened).toEqual(['superagent-alice'])
+  } finally {
+    act(() => { root.unmount() })
+    host.remove()
+  }
+})
+
 it('keeps the narrow rail to marks and does not show the worker tree', async () => {
   pm()
   const view = await render(false, [])

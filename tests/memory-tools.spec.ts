@@ -17,7 +17,7 @@ const MEMORY_TOOLS = ['tdai_memory_search', 'tdai_conversation_search']
 /** A Session harness that records each Session's `restrict` allow-list and its guard, as DSH would apply them. */
 function harness() {
   const allows = new Map<string, string[]>()
-  const guards = new Map<string, (execution: { name: string }) => string | undefined>()
+  const guards = new Map<string, (execution: { name: string; arguments?: unknown }) => string | undefined>()
   const agents = new Map<string, { id: string; status: string; ctx: Context; session: { id: string; header: object; snapshotEvents: () => [] } }>()
   // The inherited surface: the profile's preset tools plus the two memory tools.
   const inherited = ['read', 'read_image', 'glob', 'grep', 'bash', 'write', 'edit', 'web_search', 'web_fetch',
@@ -41,7 +41,7 @@ function harness() {
           allows.set(sessionId, rule.allow)
           return () => {}
         },
-        guard: (check: (execution: { name: string }) => string | undefined) => { guards.set(sessionId, check); return () => {} },
+        guard: (check: (execution: { name: string; arguments?: unknown }) => string | undefined) => { guards.set(sessionId, check); return () => {} },
       })
       agentCtx.reflect.provide('systemPrompt', { section: () => () => {} })
       agentCtx.reflect.provide('skills', { register: () => () => {} })
@@ -62,7 +62,6 @@ function harness() {
     context: ctx,
     workingDirectory,
     stateDir: '/state',
-    chief: { layer: 'chief', level: 0, sessionCapabilities: { pm: true, resident: true, homeCwd: '/state' } },
     store: {
       tickets: { get: (id: string) => id === ticket.id ? ticket : undefined, list: () => [] },
       settings: () => ({ eval: { model: null }, executor: { model: null } }),
@@ -77,7 +76,7 @@ function harness() {
       compose: () => '', skills: () => [] },
     effects: { enqueue: () => {}, handle: () => {}, idle: async () => {}, pending: () => false },
     health: { get: () => undefined, set: () => {}, release: () => {} },
-    masterId: 'master', lifetime: new AbortController().signal, closing: () => false, environment: () => [], tools: () => [],
+    masterId: 'master', businessSessionId: () => 'superagent-pm', lifetime: new AbortController().signal, closing: () => false, environment: () => [], tools: () => [],
   } as unknown as SessionsHost
   return { sessions: new Sessions(host), host, allows, guards }
 }
@@ -95,15 +94,20 @@ describe('cross-store memory search tools', () => {
     sessions.dispose()
   })
 
-  it('lets Bob search memory and still refuses every execution tool', async () => {
+  it('lets Bob search memory and use bounded organization file tools while refusing shell and research execution', async () => {
     const { sessions, host, allows, guards } = harness()
     await sessions.ensure(host.masterId, '/state', 'Bob', 'orchestrator')
 
-    // Bob masks every inherited/preset execution tool; the two memory searches are the exception.
-    expect(allows.get(host.masterId)).toEqual(MEMORY_TOOLS)
+    // Bob keeps only memory, Layer A when installed, and the router's bounded file tools.
+    expect(allows.get(host.masterId)).toEqual([...MEMORY_TOOLS, 'read', 'write', 'edit', 'glob', 'grep'])
     const guard = guards.get(host.masterId)!
     for (const name of MEMORY_TOOLS) expect(guard({ name }), name).toBeUndefined()
-    for (const name of ['bash', 'pwsh', 'read', 'write', 'edit', 'web_search', 'skill']) expect(guard({ name }), name).toMatch(/^Bob has no execution tools/)
+    for (const name of ['bash', 'pwsh', 'web_search', 'skill']) expect(guard({ name }), name).toMatch(/Bob only builds the organization/)
+    for (const name of ['read', 'glob', 'grep']) expect(guard({ name }), name).toBeUndefined()
+    expect(guard({ name: 'write', arguments: { file_path: '/state/org.md' } })).toBeUndefined()
+    expect(guard({ name: 'edit', arguments: { path: '/project/.1agents/roles/pm/AGENTS.md' } })).toBeUndefined()
+    expect(guard({ name: 'write' })).toMatch(/organization files/)
+    expect(guard({ name: 'edit', arguments: { file_path: '/project/src/index.ts' } })).toMatch(/organization files/)
     sessions.dispose()
   })
 })

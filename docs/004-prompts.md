@@ -2,6 +2,8 @@
 
 This document explains what the agents read, what a team can edit, and when changes take effect. It builds on [000 Philosophy](000-philosophy.md) through [003 Execution](003-execution.md). Prompt text is written in English.
 
+Two root Sessions have separate jobs. **Alice** is the level-0 business root: she admits and routes external work, manages Ticket/Eval follow-up, and replies to sources. **Bob** is the organization builder: he hires, manages groups and owners, promotes workspaces, refreshes cards, and consolidates organization memory. The panel addresses Alice through `businessSessionId` and Bob through `masterId`; Alice is the workspace-tree root, while Bob has his own wide-bar and narrow-rail entry.
+
 ## What a team writes
 
 A team can edit three team sections, add skills, and override every built-in system-prompt part. Most defaults live under `prompts/` and `skills/`. Tool descriptions, notices and cards remain in code and cannot be edited through prompt settings. The specialist's coordinator tools are 1ACP's, registered on its Session by `oneagents-acp` (`session_identity`, `session_bind`, `conversation_send`, `conversation_reply`, `conversation_inbox`, `role_rules_get`, `room_create`, `room_members`, `room_post`, `room_history`, `task_dispatch`, `task_get`, `task_list`, `task_continue`, `task_cancel`, `task_review`, `approval_list`, `approval_answer`, `target_list`, `exemplar_capture`, `telemetry_read`, `todo_list`, `todo_update`), so their schemas are not this plugin's to edit either; group conversation and task execution stay in 1ACP's `room_*` and `task_*` tools.
@@ -35,30 +37,29 @@ The generated sections are editable templates. They must retain these placeholde
 
 Editing a part changes the instructions the model receives. It does not change the gate, Mandates, tool checks or account wrappers, which remain enforced by code.
 
-On an explicit human request, the main Session can also save overrides with `orchestrator_prompts_save`. If a save omits an override's `base`, it keeps the saved base. A removed part already present in the saved configuration is dropped on save; any other unknown part is refused.
+On an explicit human request, Bob's organization Session can also save overrides with `orchestrator_prompts_save`. If a save omits an override's `base`, it keeps the saved base. A removed part already present in the saved configuration is dropped on save; any other unknown part is refused. Alice has no settings or prompt-save tools.
 
 An override records which built-in text it was based on. Upgrades preserve the team's text. If the default changes, the panel marks the part **Default updated** and shows the difference beside the team's text. The team can keep its text, use the new default or edit it. Parts without overrides automatically follow new defaults.
 
-The main Session can read affected part names in `orchestrator_read prompts`, under `default_changed`.
+Either root Session can read affected part names in `orchestrator_read prompts`, under `default_changed`; only Bob can save them.
 
 ## Assembly and precedence
 
 The system prompt is assembled in this order:
 
-1. Shared instructions and the role.
+1. Shared instructions and Alice's business role (`runtime/superagent`), Bob's organization role (`runtime/orchestrator`), or an Executor's worker role.
 2. The three team sections.
-3. Subscriptions and replies.
-4. Dispatch for the main Session, or work instructions for an Executor.
-5. `runtime/admission`, for the main Session only.
-6. Handoff instructions.
-7. `runtime/environment`.
-8. `runtime/policy`, for the main Session only.
+3. Subscriptions and replies, for Alice and Executors.
+4. Dispatch (`runtime/dispatch`) and admission (`runtime/admission`) for Alice, or work instructions (`runtime/work`) for an Executor.
+5. Handoff instructions.
+6. `runtime/environment`.
+7. `runtime/policy`, for Alice's admission decisions.
 
-Admission instructions come from `prompts/admission.md`. They describe proactive assessment and when an irrelevant candidate can be ignored from its card. `orchestrator_eval` returns context rather than repeating these instructions.
+Admission instructions come from `prompts/admission.md`. They describe proactive assessment and when an irrelevant candidate can be ignored from its card. Alice's `orchestrator_eval` returns context rather than repeating these instructions.
 
-The environment section gives the main Session deployment-wide values and each Executor its Ticket-specific values. The Policy section is regenerated from settings on every model request. It contains the Policy version, accept mode, the explicit-request exemption, and enabled rules as `- <name> (<id>): <instruction>`, or a statement that none is enabled. It is last so a Policy change leaves the preceding prompt text unchanged.
+The environment section gives Alice and Bob deployment-wide values and each Executor its Ticket-specific values. The Policy section is regenerated from settings on every model request. It contains the Policy version, accept mode, the explicit-request exemption, and enabled rules as `- <name> (<id>): <instruction>`, or a statement that none is enabled. It is last so a Policy change leaves the preceding prompt text unchanged.
 
-Executors also read DeepSeek Harness's coding prompt and the repository's `AGENTS.md`; the main Session does not. An inferred Ticket adds a final note limiting its Executor to the matched rules. Assignments and incoming messages arrive inline as Trigger cards, with resource pointers only for truncated content.
+Executors also read DeepSeek Harness's coding prompt and the repository's `AGENTS.md`. Bob's organization Session runs in `stateDir` with `complete: true` and reads neither. Alice is a resident superagent whose Session runs in her own role directory `<stateDir>/.1agents/roles/alice` (with `homeCwd` set to `stateDir`) and does not set `complete: true`; `Profiles.read` provisions her own `AGENTS.md` in that role directory, and she never reads a project repository's `AGENTS.md`. An inferred Ticket adds a final note limiting its Executor to the matched rules. Assignments and incoming messages arrive inline as Trigger cards, with resource pointers only for truncated content.
 
 Executors work unattended. Their tools exclude those that ask a person, present UI to them or change the profile, such as `ask_user_question`, `present` and `plugin_manager`.
 
@@ -74,14 +75,14 @@ From strongest to weakest:
 
 These apply [000 Philosophy](000-philosophy.md) to the agents:
 
-- **Separate roles.** The main Session only routes: it forwards the original Trigger and the routing facts, and makes no technical decisions, through one routing tool that takes the decisions on several waiting candidates in one call. A routing note has at most 30 words. The Executor reads the original sources, judges the scope, implements and verifies.
-- **The main Session does not wait.** Reports, follow-up notices, candidates and completed background jobs arrive automatically as messages. It ends the turn when nothing remains to do. A guard refuses `sleep`, shell timeouts over 30 seconds and job waits over 5 seconds, because a blocked step delays new candidates. These instructions replace DeepSeek Harness's own job-notification note in the main Session's complete prompt.
+- **Separate roles.** Alice only routes business work: she forwards the original Trigger and the routing facts, and makes no technical decisions, through one routing tool that takes the decisions on several waiting candidates in one call. A routing note has at most 30 words. Bob only builds and consolidates the organization; he does not admit, dispatch, or execute business work. The Executor reads the original sources, judges the scope, implements and verifies.
+- **Alice does not wait.** Reports, follow-up notices, candidates and completed background jobs arrive automatically as messages. She ends the turn when nothing remains to do. A guard refuses `sleep`, shell timeouts over 30 seconds and job waits over 5 seconds, because a blocked step delays new candidates. Only Bob's organization Session sets `complete: true`; Alice keeps her role directory's `AGENTS.md` alongside her composed business prompt.
 - **Message only when a person must act or can use a result:** a result can be reviewed or used, a decision or resource is needed, or the work cannot be finished. Chat messages are one sentence by default, with a hard limit of 100 words.
-- **Executors decide their follow-ups.** Each Executor handles and acknowledges in-scope requests, and hands back requests beyond its Ticket or for another Ticket. A message becomes new work only after all its owners hand it back or end without taking it up. The main Session receives follow-up notices but may act on them only to stop work. Handed-back messages then arrive as candidates with the Executors' reasons.
-- **Coordinate through subscriptions and the main Session.** An Executor follows related Threads for context. The main Session can send a fact from another Ticket in a note of at most 100 words. Neither the Subscription nor the note grants authority.
+- **Executors decide their follow-ups.** Each Executor handles and acknowledges in-scope requests, and hands back requests beyond its Ticket or for another Ticket. A message becomes new work only after all its owners hand it back or end without taking it up. Alice receives follow-up notices but may act on them only to stop work. Handed-back messages then arrive as candidates with the Executors' reasons.
+- **Coordinate through subscriptions and Alice.** An Executor follows related Threads for context. Alice can send a fact from another Ticket in a note of at most 100 words. Neither the Subscription nor the note grants authority.
 - **Attach only on an explicit reference.** A message must point to a Ticket's pull request, Issue, source message or acknowledgement, or to a recent change with exactly one matching Ticket. Topic similarity alone is not enough. Attachment subscribes the Ticket to the entire Thread; an Executor finding it unrelated reports the thread key and a one-sentence reason, and does not answer there.
 - **Confirm concretely, once.** Before substantial work, the Executor confirms each new request and names the object and the expected result, as a reply under the original message.
-- **Ask through `human_action`.** The Executor puts one concrete question in its Report, and the main Session forwards it unchanged. If a person's message prompted the question, it names that message and the host asks there. Otherwise it asks in the Ticket's original conversation. Already authorized work can continue meanwhile.
+- **Ask through `human_action`.** The Executor puts one concrete question in its Report, and Alice forwards it unchanged. If a person's message prompted the question, it names that message and the host asks there. Otherwise it asks in the Ticket's original conversation. Already authorized work can continue meanwhile.
 - **Honest delivery.** Opening a pull request is not readiness; a draft is marked unfinished; a UI change without a real before screenshot is not ready.
 - **A person's pause holds** across follow-ups, new Executor Sessions and restarts until a person lifts it. Automatic feedback never resumes paused work.
 - **Examples only show format.** An example sentence is not a fact the agent may claim.

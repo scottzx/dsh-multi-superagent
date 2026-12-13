@@ -7,7 +7,7 @@
  */
 import { createHash } from 'node:crypto'
 import { basename, isAbsolute } from 'node:path'
-import { ALICE_ID, CHIEF_WORKSPACE_ID, HUMAN_ID, canonicalWorkspacePath, clashesWithCompanion,
+import { ALICE_ID, HUMAN_ID, canonicalWorkspacePath, clashesWithCompanion,
   type ResidentStatus, type Superagent, type WorkspaceResident, type WorkspaceTree } from '../core/index.ts'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { birthCard, durableFacts, genesisFiles, parentOf, sanitizeBirthJobs, stageSignalKind, type LivingCard } from './memory-consolidation.ts'
@@ -63,9 +63,9 @@ export interface WorkspaceRosterHost {
     set<V>(key: Key<V>, value: V): void
   }
   workbench: Pick<WorkbenchClient, 'activity' | 'decisions' | 'decideWorkspace'>
-  /** Chief's home. The tree hangs every unmatched active resident from it. */
-  chiefHome: string
-  buildTree(residents: readonly WorkspaceResident[], chiefHome: string): WorkspaceTree
+  /** Alice's home. The tree hangs every unmatched active resident from it. */
+  rootHome: string
+  buildTree(residents: readonly WorkspaceResident[], rootHome: string, rootName?: string): WorkspaceTree
   /** Clock for `updatedAt` and template marks. Defaults to the wall clock. */
   now?: () => string
   /** Staleness window sent as `archiveAfterMs`. Defaults to 30 days. */
@@ -88,8 +88,7 @@ export function stableWorkspaceRoleId(cwd: string, taken: ReadonlySet<string>): 
   const base = basename(cwd)
   const stem = base.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 48) || 'workspace'
   const digest = createHash('sha256').update(cwd).digest('hex').slice(0, 4)
-  const reserved = (id: string) => taken.has(id) || id === CHIEF_WORKSPACE_ID || id === ALICE_ID || id === HUMAN_ID
-    || clashesWithCompanion(id)
+  const reserved = (id: string) => taken.has(id) || id === ALICE_ID || id === HUMAN_ID || clashesWithCompanion(id)
   let id = reserved(stem) ? `${stem}-${digest}` : stem
   let n = 2
   while (reserved(id)) id = `${stem}-${digest}-${n++}`
@@ -100,9 +99,9 @@ function roleName(cwd: string): string {
   const base = basename(cwd)
   return base && base !== '/' && base !== '.' && base !== '..' ? base : 'workspace'
 }
-/** Absolute project root a business superagent is bound to, directory first, then its frozen home. */
+/** Absolute project root a business superagent is bound to, directory first, then its frozen home. Alice (L0 root) is never a workspace resident. */
 function boundWorkspace(superagent: Superagent): string | undefined {
-  if (superagent.role === 'human') return undefined
+  if (superagent.role === 'human' || superagent.id === ALICE_ID || superagent.level === 0) return undefined
   const directory = superagent.directory?.trim()
   if (directory && isAbsolute(directory)) return directory
   const home = superagent.sessionCapabilities?.homeCwd?.trim()
@@ -129,18 +128,23 @@ export class WorkspaceRosterService {
   private now(): string { return this.host.now?.() ?? new Date().toISOString() }
   private warn(message: string): void { this.host.warn?.(message) }
   private presence(): Record<string, WorkspacePresence> {
-    return { ...(this.host.kv.get(KV.workspace.residency) ?? {}) }
+    const stored = { ...(this.host.kv.get(KV.workspace.residency) ?? {}) }
+    // Defensive guard: historical KV snapshots must never surface Alice as archived.
+    if (stored[ALICE_ID]?.status === 'archived') delete stored[ALICE_ID]
+    return stored
   }
   private writePresence(id: string, next: WorkspacePresence): void {
+    if (id === ALICE_ID && next.status === 'archived') return
     const current = this.presence()
     const previous = current[id]
     if (previous?.status === next.status && previous.updatedAt === next.updatedAt) return
     current[id] = next
     this.host.kv.set(KV.workspace.residency, current)
   }
-  /** Business superagents bound to an absolute workspace, archived ones included. */
+  /** Business superagents bound to an absolute workspace, archived ones included. Excludes Alice (L0 root). */
   private residents(): Superagent[] {
-    return this.host.engine.superagents().filter(agent => canonicalAbsolute(boundWorkspace(agent) ?? '') !== undefined)
+    return this.host.engine.superagents().filter(agent =>
+      agent.id !== ALICE_ID && agent.level !== 0 && canonicalAbsolute(boundWorkspace(agent) ?? '') !== undefined)
   }
   private canonicalOf(superagent: Superagent): string | undefined {
     const bound = boundWorkspace(superagent)
@@ -196,6 +200,7 @@ export class WorkspaceRosterService {
     return view
   }
   private applyActivity(agent: Superagent, archived: boolean, lastActivatedAt: string | null): void {
+    if (agent.id === ALICE_ID || agent.level === 0) return
     const stored = this.presence()[agent.id]
     const updatedAt = stored?.updatedAt ?? agent.updatedAt
     if (archived) {
@@ -226,8 +231,9 @@ export class WorkspaceRosterService {
   list(): WorkspaceRosterView {
     const residents = this.projected()
     const rows = residents.flatMap(resident => resident.cwd ? [rowOf(resident, resident.cwd)] : [])
+    const rootName = this.host.engine.superagents().find(agent => agent.id === ALICE_ID)?.name ?? 'Alice'
     return {
-      tree: this.host.buildTree(residents, this.host.chiefHome),
+      tree: this.host.buildTree(residents, this.host.rootHome, rootName),
       active: rows.filter(row => row.status === 'active'),
       archived: rows.filter(row => row.status === 'archived'),
       activity: this.activity,

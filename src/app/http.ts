@@ -18,7 +18,7 @@ import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, b
 import { policyVersion } from '../policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
-import { ALL_HANDS_ID, UserError, key, openTeam, sessionIdOfSuperagent, superagentActive, type ChiefAssistant, type EngineForPeople,
+import { ALL_HANDS_ID, UserError, key, openTeam, sessionIdOfSuperagent, superagentActive, type EngineForPeople,
   type EngineForTeamPanel, type Superagent, type Team, type Ticket } from '../core/index.ts'
 import { KV } from '../kv.ts'
 import { clashesWithCompanion } from './companion.ts'
@@ -74,9 +74,10 @@ export interface HttpHost {
   /** Aborted when dsh-superagent stops; the SSE proxy cancels its upstream request with it. */
   readonly lifetime: AbortSignal
   readonly machine: Machine
+  /** Bob, the organization-building main Session. */
   readonly masterId: string
-  /** Chief is the level-0 orchestrator identity, not a member of the superagent roster. */
-  readonly chief: ChiefAssistant
+  /** Alice's current Session, the level-0 business root. */
+  businessSessionId(): string
   /** Resolves once startup finishes or setup determines what is still missing. */
   readonly ready: Promise<void>
   /** Resolved deployment; throws if read while waiting for setup (`!configured()`). */
@@ -181,7 +182,7 @@ export function stateView(runtime: HttpHost) {
   const workbench = workbenchOrigin()
   return { setup: setupView(runtime), load: { ...executorLoad(runtime.store, runtime.executor.activeCount()),
     maxWorkers: settings.executor.maxWorkers },
-    masterId: runtime.masterId, chief: runtime.chief, paused: settings.paused, health: runtime.health, a2aWorkbenchUrl: workbench,
+    masterId: runtime.masterId, businessSessionId: runtime.businessSessionId(), paused: settings.paused, health: runtime.health, a2aWorkbenchUrl: workbench,
     superagents: superagentList(runtime.store, workbench).superagents }
 }
 const views = (runtime: HttpHost): ViewHost => ({ store: runtime.store, sources: runtime.sources, links: runtime.links(),

@@ -51,8 +51,8 @@ describe('Track 2 policy and assessment schemas', () => {
     expect(section.text).toContain('(route -> business-lead)')
     expect(section.text).not.toContain('retired-lead')
     expect(section.text).not.toMatch(/- Visual fixes/)
-    // The generated section still ends the main Session's prompt, as in prompts.spec.ts.
-    expect(composePrompt(config, 'orchestrator', undefined, section).endsWith(section.text)).toBe(true)
+    // The generated section still ends Alice's prompt, as in prompts.spec.ts.
+    expect(composePrompt(config, 'alice', undefined, section).endsWith(section.text)).toBe(true)
   })
 
   it('accepts a valid target_superagent_id in an assessment and records it in the Decision audit', () => {
@@ -160,12 +160,12 @@ describe('Track 2 tool-level intake routing', () => {
   const proactive = (id: string) => feishu(id, '把标题改短一点', { mentions: [] })
   const addCandidate = async (trigger: Trigger) => { h.runtime.receive(trigger); await h.runtime.idle() }
   const routeAccept = async (triggerId: string, target?: string) => {
-    const { results } = await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: triggerId,
+    const { results } = await h.runTool(h.runtime.businessSessionId(), 'orchestrator_route', { decisions: [{ kind: 'accept', trigger_id: triggerId,
       title: 'Fix title', worktree_name: 'fix-title', acknowledgement: '收到。', ...target ? { target_superagent_id: target } : {} }] }) as
       { results: Record<string, unknown>[] }
     return results[0]!
   }
-  const evalAccept = async (triggerId: string, target?: string) => h.runTool(h.runtime.masterId, 'orchestrator_eval_decide', {
+  const evalAccept = async (triggerId: string, target?: string) => h.runTool(h.runtime.businessSessionId(), 'orchestrator_eval_decide', {
     trigger_id: triggerId, decision: 'accept', title: 'Retitle', worktree_name: 'retitle', scope: 'short title',
     reason: 'asked', intent_evidence: 'quoted', acknowledgement: '收到。',
     rule_assessments: [{ rule_id: 'copy', matched: true, reason: 'copy change' }, { rule_id: 'visual', matched: false, reason: 'not visual' }],
@@ -319,9 +319,9 @@ describe('Track 2 tool-level intake routing', () => {
     const refused = { decision: 'ignore', title: 'No work', scope: 'short', reason: 'needs no ticket',
       rule_assessments: [{ rule_id: 'copy', matched: false, reason: 'no copy change' }, { rule_id: 'visual', matched: false, reason: 'no visual change' }],
       direction, target_superagent_id: leadId }
-    await expect(h.runTool(h.runtime.masterId, 'orchestrator_eval_decide', { trigger_id: first.id, ...refused }))
+    await expect(h.runTool(h.runtime.businessSessionId(), 'orchestrator_eval_decide', { trigger_id: first.id, ...refused }))
       .rejects.toThrow(new UserError('targetOnNonAccept'))
-    await expect(h.runTool(h.runtime.masterId, 'orchestrator_eval_decide', { trigger_id: second.id, ...refused, decision: 'unavailable' }))
+    await expect(h.runTool(h.runtime.businessSessionId(), 'orchestrator_eval_decide', { trigger_id: second.id, ...refused, decision: 'unavailable' }))
       .rejects.toThrow(new UserError('targetOnNonAccept'))
     expect(addTeam).not.toHaveBeenCalled()
     expect(h.runtime.store.tickets.list()).toEqual([])

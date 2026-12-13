@@ -194,8 +194,8 @@ describe('an external Eval Ticket on the A2A executor', () => {
     await h.runtime.idle()
     // The Feishu reader answers the Trigger's own message when the assessment reads it.
     vi.spyOn((await import('../src/infra/commands.ts')).Commands.prototype, 'lark').mockResolvedValue({ items: [{ message_id: 'om_30', chat_id: CHAT }] })
-    await h.runTool(h.runtime.masterId, 'orchestrator_eval', { trigger_id: trigger.id })
-    const accepted = await h.runTool(h.runtime.masterId, 'orchestrator_eval_decide', {
+    await h.runTool(h.runtime.businessSessionId(), 'orchestrator_eval', { trigger_id: trigger.id })
+    const accepted = await h.runTool(h.runtime.businessSessionId(), 'orchestrator_eval_decide', {
       trigger_id: trigger.id, decision: 'accept', title: '文案修订', worktree_name: 'copy-fix', scope: '改副标题', reason: 'explicit copy change',
       intent_evidence: 'quoted', acknowledgement: '收到，把副标题改成“浏览网页”。',
       rule_assessments: [{ rule_id: 'copy', matched: true, reason: 'copy change' }, { rule_id: 'visual', matched: false, reason: 'not visual' }],
@@ -219,9 +219,9 @@ describe('an external Eval Ticket on the A2A executor', () => {
     // never the orchestrator's state directory, which holds its database and locks.
     expect(submitted.input.cwd).toBeUndefined()
     expect(submitted.input.roleId).toBeUndefined()
-    // A remote result reaches the main Session, which is what a person talks to.
+    // A remote result reaches Alice (the business root), which is what a person talks to.
     await h.complete()
-    expect(h.relays(h.runtime.masterId).some(item => item.kind === 'worker_report' && item.state === 'ready')).toBe(true)
+    expect(h.relays(h.runtime.businessSessionId()).some(item => item.kind === 'worker_report' && item.state === 'ready')).toBe(true)
   }, 15_000)
 })
 

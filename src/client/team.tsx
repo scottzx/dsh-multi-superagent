@@ -1,4 +1,4 @@
-/** Team page: HR-orchestrator (Bob), business specialists, and room-backed group organization metadata. */
+/** Team page: organization builder (Bob), business specialists, and room-backed group organization metadata. */
 import { useState } from 'react'
 import type { SuperagentRow, TeamDetailView, TeamListView, TeamSummary } from '../app/views/teams.ts'
 import { ALL_HANDS_ID } from '../core/model.ts'
@@ -53,8 +53,8 @@ function BobCard({ specialistCount, activeGroupCount }: { specialistCount: numbe
     <div className="dt-org-bob-foot">
       <div className="dt-org-caps">
         <Tag tone="neutral">{t('bobCapHire')}</Tag>
-        <Tag tone="neutral">{t('bobCapGroup')}</Tag>
         <Tag tone="neutral">{t('bobCapHandoff')}</Tag>
+        <Tag tone="neutral">{t('bobCapGroup')}</Tag>
         <Tag tone="neutral">{t('bobCapDissolve')}</Tag>
       </div>
       <div className="dt-stats">
@@ -409,7 +409,7 @@ function TeamDetail({ id }: { id: string }) {
   </>
 }
 
-/** The team tab: Bob (HR-orchestrator), business specialists, group list, or one group's tasks and chat. */
+/** The team tab: Bob (organization builder), business specialists, group list, or one group's tasks and chat. */
 export function TeamPage({ id, openGroup }: { id?: string; openGroup?: (id: string) => void }) {
   return id === undefined ? <TeamHome openGroup={openGroup} /> : <TeamDetail id={id} />
 }

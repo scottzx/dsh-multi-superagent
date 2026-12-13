@@ -31,7 +31,7 @@ flowchart TB
 
 `Runtime` is the composition root; it contains no domain rules. Its constructor locks the state directory, opens the Store and builds each component. If construction fails, it closes the Store and releases the lock.
 
-Startup registers management routes and runs Setup. After setup resolves, it installs Session and Executor hooks, ensures the main Session exists, starts Policy syncs, resumes interrupted Assignments, and starts passes and effects. `ready` marks completion of startup.
+Startup registers management routes and runs Setup. After setup resolves, it installs Session and Executor hooks, ensures Bob's organization Session and Alice's business-root Session exist, starts Policy syncs, resumes interrupted Assignments, and starts passes and effects. `ready` marks completion of startup.
 
 Shutdown cancels turns, waits for passes, effects and agents, restores the process environment, closes the Store and releases the lock. Source plugins inject Runtime as the `orchestrator` service through the narrow `SourceHost` interface.
 
@@ -40,7 +40,7 @@ Shutdown cancels turns, waits for passes, effects and agents, restores the proce
 | Setup | `src/app/setup.ts` | Resolves the repository and the accounts by probing their CLIs the way worker shells run them, writes and applies the workers' environment and command shims, and keeps the setup problems; Settings checks a changed account through it, and restarts through it, which runs setup again |
 | Passes | `src/app/passes.ts` | One pass at a time, every two seconds and whenever a command asks: the due effects, then `Engine.evaluateDue`; a Source's Trigger reaches the Engine through it |
 | Outbox | `src/app/outbox.ts` | The Engine's `Outbox` port, and the only writer of the receipts: `send` keeps a message's receipt and queues its `reply` effect in one transaction, and the effect's handler sends it through `SourceRegistry.send`; a message waits while its Source is off, and is dropped when the conversation is gone or not listened to |
-| Notices | `src/app/notices.ts` | Converts domain events and worker activity into main-Session messages. `eventNotice` handles domain notices; `reportRelay` forwards questions immediately, keeps ordinary progress on its Ticket, and relays other reports; `followupRelay` names the Tickets that own a human follow-up. Relays arriving during a turn are delivered together at its next step through the DeepSeek Harness inbox |
+| Notices | `src/app/notices.ts` | Converts domain events and worker activity into Alice's business-root Session messages. `eventNotice` handles domain notices; `reportRelay` forwards questions immediately, keeps ordinary progress on its Ticket, and relays other reports; `followupRelay` names the Tickets that own a human follow-up. Relays arriving during a turn are delivered together at its next step through the DeepSeek Harness inbox |
 
 ### Engine
 
@@ -69,13 +69,13 @@ Callers receive only their role's `Pick` of the Engine: `EngineForSources`, `Eng
 | Sources | `receive(trigger)` | Stores a Trigger once and answers `stored`, `duplicate`, or `filtered` when no Source receives it; fans it out to the Tickets subscribed to its Threads, where a person's message resumes an ended Ticket at once unless processing is paused, and queues it for Eval on its primary Thread, unless it is a person's message that reached a Ticket, which stays that Ticket's |
 | Sources | `bindThread(ticketId, thread, own)` | Makes an open Ticket follow one of the Source's Threads, such as a pull request's, `own` when the Ticket opened it; a closed Thread bound again is open again. The Threads' closes, not a `ready` Report, end the Ticket |
 | Sources | `threadClosed(thread, outcome, at)` | A Thread closed: each open Ticket that follows it records the close, and ends once it is done with the Threads it follows (`followsDone`): no Thread it opened is open, or, when it opened none, every Thread it follows closed. It ends `merged` or `closed` as the latest of those closes did, unless work resumed after the close has not reported `ready`, or its Executor took up, by acknowledging or answering it, a person's follow-up it decides after its latest Report other than `progress`, or the end of its last turn; a `dropped` Report then ends it as the close did |
-| Main Session | `candidate(triggerId)` | The Eval that holds a Trigger, as its assessor sees it |
-| Main Session | `candidateDelivered(evalId)` | The Eval's candidate reached the main Session: its deadline counts from now |
-| Main Session | `decide(triggerId, outcome)` | Records an Eval Decision, or a direct Decision for an explicit request. Accept creates the Ticket, Mandate, Assignment, Subscriptions and acknowledgement atomically. An inferred candidate ignored from its card records `ignoredFromCard` before the supplied reason. While `followupOwners` still owns a human follow-up, only stop is allowed |
-| Main Session | `attach(ticketId, triggerId, note?)` | Routes a Trigger to a Ticket it points at, whose Executor then decides it as a follow-up, and ends the Eval that holds it, whose other Triggers wait for a fresh Eval; an ended Ticket resumes under its Mandate at once unless processing is paused. A follow-up an Executor still decides is refused, as is one routed back to the Ticket that handed it back |
-| Main Session | `requestStatus(ticketId)` | Asks a waiting Executor Session for its status, and answers whether it asked |
-| Main Session | `note(ticketId, text)` | Gives a Ticket's Executor a fact from other work as a text Input, which grants nothing |
-| Main Session, Executor | `reply(request)` | Queues a message for the Channel its purpose names: `acknowledgement`, `answer`, `result` or `attention` |
+| Alice | `candidate(triggerId)` | The Eval that holds a Trigger, as its assessor sees it |
+| Alice | `candidateDelivered(evalId)` | The Eval's candidate reached Alice's business-root Session: its deadline counts from now |
+| Alice | `decide(triggerId, outcome)` | Records an Eval Decision, or a direct Decision for an explicit request. Accept creates the Ticket, Mandate, Assignment, Subscriptions and acknowledgement atomically. An inferred candidate ignored from its card records `ignoredFromCard` before the supplied reason. While `followupOwners` still owns a human follow-up, only stop is allowed |
+| Alice | `attach(ticketId, triggerId, note?)` | Routes a Trigger to a Ticket it points at, whose Executor then decides it as a follow-up, and ends the Eval that holds it, whose other Triggers wait for a fresh Eval; an ended Ticket resumes under its Mandate at once unless processing is paused. A follow-up an Executor still decides is refused, as is one routed back to the Ticket that handed it back |
+| Alice | `requestStatus(ticketId)` | Asks a waiting Executor Session for its status, and answers whether it asked |
+| Alice | `note(ticketId, text)` | Gives a Ticket's Executor a fact from other work as a text Input, which grants nothing |
+| Alice, Executor | `reply(request)` | Queues a message for the Channel its purpose names: `acknowledgement`, `answer`, `result` or `attention` |
 | People | `stopTicket(ticketId, reason?)` | A person's stop, which withdraws the Mandate |
 | People | `retryTicket(ticketId)` | Ends the stalled Assignment of a Ticket that waits for a person after a `failed` or `blocked` Report, or whose Input delivery failed (`canRetry`), and starts a new one |
 | People | `reevaluate(triggerId)` | Queues a stored Trigger for a fresh Eval |
@@ -91,7 +91,7 @@ Callers receive only their role's `Pick` of the Engine: `EngineForSources`, `Eng
 | Executor | `followForContext(ticketId, thread)` | Subscribes an open Ticket to a related Thread for context: its messages reach the Ticket but lend it no follow-up strength and do not resume it |
 | Executor | `handback(ticketId, triggerId, reason)` | Records that the Ticket hands back a Trigger that reached it, with the reason its candidate carries, and queues it for a fresh Eval once no other Ticket decides it, if this Ticket did; it answers whether it queued it. A Ticket hands back each Trigger once and keeps its Subscription |
 | Executor | `assignmentInterrupted(ticketId, assignmentId)` | An Assignment was running when the host stopped: one interrupted mid-work, or one that received an Input after its latest Report, starts again with a recovery note and the Inputs delivered to it that its Executor Session did not take, as a retry does; one that had reported since keeps its Session. The A2AExecutor never interrupts a live remote job: at start (`resume`) it reads each running `a2a` job again with `execution_get` and queues again the launches that wait, oldest Ticket first |
-| Passes | `evaluateDue()` | Unless processing is paused: starts the Evals of the Threads whose queued Triggers wait, one per Thread with the Triggers queued meanwhile as one batch; queues the Triggers of an Eval past its deadline again, twice in a row, and records it `unavailable` the third time; and resumes the ended Tickets a person's message reached during a pause, if their Mandates still hold. An Eval whose candidate has not reached the main Session does not expire. While processing is paused, no Eval expires, and once it resumes each deadline moves later by the pause's length |
+| Passes | `evaluateDue()` | Unless processing is paused: starts the Evals of the Threads whose queued Triggers wait, one per Thread with the Triggers queued meanwhile as one batch; queues the Triggers of an Eval past its deadline again, twice in a row, and records it `unavailable` the third time; and resumes the ended Tickets a person's message reached during a pause, if their Mandates still hold. An Eval whose candidate has not reached Alice's business-root Session does not expire. While processing is paused, no Eval expires, and once it resumes each deadline moves later by the pause's length |
 | Settings | `policyChanged(from, to, effects)` | Tells each live Ticket the change bears on how (`policyEffects` in `src/policy.ts`: a rule it was accepted under changed or no longer applies, its requester may no longer start work, or proactive work is no longer accepted), and restarts the Evals in progress under the new version |
 
 The Engine keeps batching, authorization, fan-out, resume and attention lifecycle rules private. Several shared predicates make these rules consistent:
@@ -117,7 +117,7 @@ The core's codes, such as `timeout`, `policyChanged`, `routed` and `startedTicke
 
 A Ticket keeps each fact once. It is open while it has no `ended`, which records when, by whom, why and with what outcome it ended; what it last said is its latest Assignment Report (`latestReport`); and the Executor Session history names it (`workerSessionId` in `src/executor/messages.ts`, display only since the A2A cutover).
 
-`ChiefAssistant` is the level-0 orchestrator identity: `{ layer: 'chief', level: 0, sessionCapabilities }`. It is exposed by `Runtime.chief` and `GET state`, but is never a row in the superagent roster. A roster `Superagent` carries `layer: 'pm' | 'specialist'` and a positive `level`; historical rows default to level-1 PMs. `sessionCapabilities` is the frozen `{ pm, resident, homeCwd }` declaration, with `pm` matching the layer. `superagentSessionCapabilities` derives the compatibility declaration without mutating the roster, while startup and Session provisioning explicitly backfill missing fields. `sessionWorkingDirectory` computes every PM and non-PM Session cwd as `<project-root>/.1agents/roles/<id>/`; `homeCwd` is the project root, and a role with no project falls back to `<stateDir>/.1agents/roles/<id>/`. Chief is not a roster entry and uses `stateDir` directly.
+Alice is the level-0 business root and a built-in roster `Superagent`: `{ id: 'alice', layer: 'pm', level: 0, sessionCapabilities }`. She is also the stable workspace-tree root (`WORKSPACE_ROOT_ID`, `id: 'alice'`), so the tree renderer must not repeat her as a child. `Runtime.businessSessionId()` resolves her current Session, including a promoted Session id, and `GET state` exposes it as `businessSessionId`. Bob is the separate organization builder addressed by `masterId`; he is neither the workspace root nor a roster member. A roster `Superagent` carries `layer: 'pm' | 'specialist'` and a non-negative `level`; historical non-root rows default to level-1 PMs. `sessionCapabilities` is the frozen `{ pm, resident, homeCwd }` declaration, with `pm` matching the layer. `superagentSessionCapabilities` derives the compatibility declaration without mutating the roster, while startup and Session provisioning explicitly backfill missing fields. `sessionWorkingDirectory` computes every roster Session cwd—including Alice (L0) and every positive-level PM and non-PM—as `<project-root>/.1agents/roles/<id>/`, falling back to `<stateDir>/.1agents/roles/<id>/` when no project is bound. Alice's frozen `homeCwd` is `stateDir`, so her Session runs in `<stateDir>/.1agents/roles/alice/` with her own `AGENTS.md` provisioned by `Profiles.read` (and without `complete: true`); only Bob (`masterId`) runs directly in `stateDir` with `complete: true` on his system prompt.
 
 Its fields are typed: `origin`, the admissible Trigger that gave its Eval's batch its strength and the batch itself (`triggerId`, `triggerIds`); `execution`, what the Executor chose (`name`, `directory` and `assignment`); `delivery`, the last failed Input delivery (`error`, `at`), until a delivery succeeds, a new Assignment starts or the Ticket ends; and `follows`, the Threads a Source made it follow, each `{thread, own, closed?}`: `own` when the Ticket opened it, and `closed` with `at` and `outcome` once it closed. Tickets alone writes `follows`; the GitHub Source reads its pull requests with `pullsOf` and `pullOf` (`src/sources/github-pull.ts`).
 
@@ -174,11 +174,11 @@ Failures retry with exponential backoff. Throwing `Later` defers work without co
 
 | Kind | Handler | Does | At once | Retry |
 | --- | --- | --- | --- | --- |
-| `assessment` | MasterAssessor | Steers an Eval's candidate card into the main Session's turn, then tells the Engine it was delivered, which starts the Eval's deadline | 4, none while paused | 2 s doubling to 60 s |
+| `assessment` | MasterAssessor | Steers an Eval's candidate card into Alice's business-root Session's turn, then tells the Engine it was delivered, which starts the Eval's deadline | 4, none while paused | 2 s doubling to 60 s |
 | `a2a-launch` | A2AExecutor | Submits a remote job for a pending Assignment, or continues the one before it, with the Ticket's request and an inferred Mandate's limits | 4, none while paused | 5 s doubling to 300 s; a definite rejection (no target, invalid parameters, a `4xx` other than `408`/`429`) becomes a `failed` Report on the Ticket, while a transient failure (network, timeout, `408`/`429`/`5xx`) retries |
 | `a2a-delivery` | A2AExecutor | Continues the running remote job with a Ticket's waiting Inputs, in order | 4, none while paused | 2 s doubling to 60 s; a failure is recorded as the Ticket's `delivery` rather than a `failed` Report, and a transient one retries |
-| `relay` | Sessions | Steers a worker's report or question, or a person's follow-up, into the main Session's turn | 1, in queue order | 2 s doubling to 60 s |
-| `notice` | Sessions | Injects a notice into the main Session without waking it | 1, in queue order | 2 s doubling to 60 s |
+| `relay` | Sessions | Steers a worker's report or question, or a person's follow-up, into Alice's business-root Session's turn | 1, in queue order | 2 s doubling to 60 s |
+| `notice` | Sessions | Injects a notice into Alice's business-root Session without waking it | 1, in queue order | 2 s doubling to 60 s |
 | `reply` | Outbox | Sends a message for a Channel through its Source, after the earlier messages of its Ticket to its conversation that have not failed three times; withdrawing the message cancels it | 1, none while paused | 5 s doubling to 300 s; one whose Source is off, or behind an earlier message, tries again after 5 s |
 
 Each kind has a health entry under its name. It reports an error once one of its effects failed three times in a row, except `delivery`, whose failures show on their Ticket instead. Relays keep their order, and so do notices; a failed one holds back the later ones of its kind.
@@ -227,7 +227,7 @@ There is no quiet-poll rule left to enforce, because there is no poll and nothin
 
 The gateway is the only source of state. `execution_get` snapshots become Reports through `mapExecutionToReport`: `queued` and `running` stay quiet, a `completed` job with an accepted frozen result is `ready`, `waiting_for_user` with a question is `waiting`, a dual-key proposal or an escalation is `blocked`, `failed` is `failed` and `canceled` is `dropped`. The `delegationMirror` is written before any later await, so `session_id` is durable as soon as the gateway returns it. A Ticket whose delegation names no target and whose Runtime has no `DSH_A2A_TARGET_ID` fails with a Report naming both, and never falls back to a local run.
 
-Every Ticket Report is recorded on its Assignment and relayed to the main Session, so a question, result, or failure reaches the person. Room conversation and task follow-up stay in 1ACP; the Engine writes no local team message or inbox row. `activeCount` counts open Tickets with a running A2A Assignment for the panel's load. `resume` reads each running `a2a` job again with `execution_get` and relaunches pending `a2a` Assignments, never interrupting them; `executor` absent means a historical local `dsh` Assignment, the same rule the panel's `ticketExecutor` applies, so a pending one is not launched and a running one is interrupted, which restarts the Ticket as a new A2A Assignment with a recovery note instead of leaving it `working` forever. `stop` cancels the remote job after the ending transaction commits, except for a retry (which continues that job), a completed Ticket, and an Assignment whose report is already `ready`; that same commit also closes the event stream when the Ticket it ended was the last one an external Assignment was running.
+Every Ticket Report is recorded on its Assignment and relayed to Alice's business-root Session, so a question, result, or failure reaches the person. Room conversation and task follow-up stay in 1ACP; the Engine writes no local team message or inbox row. `activeCount` counts open Tickets with a running A2A Assignment for the panel's load. `resume` reads each running `a2a` job again with `execution_get` and relaunches pending `a2a` Assignments, never interrupting them; `executor` absent means a historical local `dsh` Assignment, the same rule the panel's `ticketExecutor` applies, so a pending one is not launched and a running one is interrupted, which restarts the Ticket as a new A2A Assignment with a recovery note instead of leaving it `working` forever. `stop` cancels the remote job after the ending transaction commits, except for a retry (which continues that job), a completed Ticket, and an Assignment whose report is already `ready`; that same commit also closes the event stream when the Ticket it ended was the last one an external Assignment was running.
 
 #### Process requests: `ask_user_question`
 
@@ -245,7 +245,7 @@ The panel renders the same request inline. `PendingRequestList` draws the struct
 
 ### MasterAssessor
 
-`MasterAssessor` (`src/app/assessment.ts`) lets the main Session assess proactive candidates. `request` queues an assessment effect; `release` drops cached state when its Eval ends.
+`MasterAssessor` (`src/app/assessment.ts`) lets Alice's business-root Session assess proactive candidates. `request` queues an assessment effect; `release` drops cached state when its Eval ends.
 
 Its `context`, `read` and `decide` methods serve `orchestrator_eval`, `orchestrator_eval_read` and `orchestrator_eval_decide`. They provide bounded Thread context through `SourceRegistry.threadContext`, repository context, and decision submission. A kind without a context reader supplies only the Trigger and batch.
 
@@ -271,34 +271,35 @@ A resident superagent reads no local `work`, subscription or reply instructions:
 
 ### Sessions
 
-`Sessions` (`src/app/sessions.ts`) manages the DeepSeek Harness Session identities the plugin owns: Chief's orchestrator Session (Bob), each resident PM or non-PM superagent, each specialist's companion, and the inert person seat. `ensure` initializes the Session's role model and decorates it; callers provision the role directory first (`Profiles.read` in Runtime before a direct ensure). Chief runs in `stateDir`; every roster role runs in `sessionWorkingDirectory(superagent, stateDir)`. A specialist addresses its own `Superagent.sessionId` when one was set, such as after a promotion from an ordinary Session, and `superagent-<id>` otherwise; every lookup (`superagentOf`, the `agent-preset/selected` listener, `recoveryRole`, delivery, the A2A origin and the roster) goes through `sessionIdOfSuperagent` or `findSuperagentBySession` rather than reading a prefix.
+`Sessions` (`src/app/sessions.ts`) manages the DeepSeek Harness Session identities the plugin owns: Alice's business-root Session (`businessSessionId`), Bob's organization Session (`masterId`), each other resident PM or non-PM superagent, each specialist's companion, and the inert person seat. `ensure` initializes the Session's role model and decorates it; callers provision the role directory first (`Profiles.read` in Runtime before a direct ensure). Bob runs directly in `stateDir` (and sets `complete: true` on his system prompt); Alice and every other roster role run in `sessionWorkingDirectory(superagent, stateDir)` (so Alice runs in `<stateDir>/.1agents/roles/alice/` with her own `AGENTS.md` provisioned by `Profiles.read`, without `complete: true`). A specialist addresses its own `Superagent.sessionId` when one was set, such as after a promotion from an ordinary Session, and `superagent-<id>` otherwise; every lookup (`superagentOf`, the `agent-preset/selected` listener, `recoveryRole`, delivery, the A2A origin and the roster) goes through `sessionIdOfSuperagent` or `findSuperagentBySession` rather than reading a prefix.
 
 The inherited tool surface is layer-specific. `restrict` is the visibility lock and `tools.guard` is the execution lock, so a tool registered later cannot widen either surface.
 
 | Session | Inherited allow-list | Plugin-owned tools | Local execution |
 | --- | --- | --- | --- |
-| Chief | memory (2) + Layer A (10) + Layer B (13) | main orchestration and lead-team tools | Refused |
+| Alice (L0 business root) | memory (2) + Layer A (10) + Layer B (13) | business routing, Ticket, Eval, reply and unsubscribe tools; no local writes, hiring, spawn, settings/prompt saves or `lead_team_*` | Refused |
+| Bob (organization builder) | memory (2) + Layer A (10); no Layer B | settings/prompt/policy tools, `lead_team_*`, workspace promotion, card refresh and consolidation; bounded `read`/`write`/`edit`/`glob`/`grep` | Shell and delegated execution refused; organization-file writes allowed |
 | PM | memory (2) + Layer A (10) + Layer B (13) | add/remove/spawn organization tools, plus create_group when enabled | Refused |
-| Non-PM | memory (2) + Layer A (10) + Layer B (13) | none | Refused |
+| Non-PM | memory (2) + Layer A (10) + Layer B (13) names | none; `pm: false` makes the gateway deny Layer B execution | Refused |
 | Companion | its read-only set | none | Refused |
 
-Layer A is the frozen 10-name set `session_identity`, `session_bind`, `conversation_send`, `conversation_reply`, `conversation_inbox`, `role_rules_get`, `room_create`, `room_members`, `room_post`, `room_history`. Layer B is the frozen 13-name set `task_dispatch`, `task_get`, `task_list`, `task_continue`, `task_cancel`, `task_review`, `approval_list`, `approval_answer`, `target_list`, `exemplar_capture`, `telemetry_read`, `todo_list`, `todo_update`. Both PM and non-PM Sessions inherit both layers; the plugin owns no parallel conversation or task-execution tools. The ACP MCP endpoint runs the same guard. If `oneagents-acp` arrives after decoration, the `oneagentsAcpMcp` injection lifts the old mask and recomputes it with `inheritedTools`, so late coordinator names become visible without ever naming an unknown tool.
+Layer A is the frozen 10-name set `session_identity`, `session_bind`, `conversation_send`, `conversation_reply`, `conversation_inbox`, `role_rules_get`, `room_create`, `room_members`, `room_post`, `room_history`. Layer B is the frozen 13-name set `task_dispatch`, `task_get`, `task_list`, `task_continue`, `task_cancel`, `task_review`, `approval_list`, `approval_answer`, `target_list`, `exemplar_capture`, `telemetry_read`, `todo_list`, `todo_update`. Alice and PM Sessions inherit both layers; Bob inherits Layer A only and never receives dispatch, approval or task tools. Non-PM Sessions retain the inherited names but declare `pm: false`, so the gateway denies Layer B execution. The plugin owns no parallel conversation or task-execution tools. The ACP MCP endpoint runs the same guard. If `oneagents-acp` arrives after decoration, the `oneagentsAcpMcp` injection lifts the old mask and recomputes it with `inheritedTools`, so late coordinator names become visible without ever naming an unknown tool.
 
-Every non-companion Session is bound in the Workbench and then receives `session_capability_declare`: Chief and PMs declare `pm: true`, non-PMs explicitly declare `pm: false`, and `homeCwd` is the project root (Chief uses `stateDir`). Provisioning awaits the attempt so the first turn cannot start before the stamp was tried; a failure is logged and never prevents the Session from being returned. `Runtime.startup` backfills missing historical `layer`, `level` and `sessionCapabilities` fields once, and `ensureSuperagentSession` does the same for newly created roles before binding.
+Every non-companion Session is bound in the Workbench and then receives `session_capability_declare`: Alice and PMs declare `pm: true`; Bob and non-PMs explicitly declare `pm: false`, and `homeCwd` is `stateDir` for Alice and Bob (while Alice's Session working directory is `<stateDir>/.1agents/roles/alice/`) and the project root for positive-level roster roles. Provisioning awaits the attempt so the first turn cannot start before the stamp was tried; a failure is logged and never prevents the Session from being returned. `Runtime.startup` backfills missing historical `layer`, `level` and `sessionCapabilities` fields once, and `ensureSuperagentSession` does the same for newly created roles before binding.
 
-`prompt` delivers once per request id. `relay` and `notify` enqueue main-Session messages handled by the `relay` and `notice` effects. `src/app/notices.ts` defines their content; `delivery` checks whether a message arrived.
+`prompt` delivers once per request id. `relay` and `notify` enqueue Alice's business-root Session messages handled by the `relay` and `notice` effects. `src/app/notices.ts` defines their content; `delivery` checks whether a message arrived.
 
-Each model request binds the Session to the current prompt revision. The revisions it used are stored durably: `promptVersion` identifies the active one and `mayRead` restricts which versions a worker can inspect. Registrations are tracked in one map per agent. A companion Session reads `runtime/companion` from that same current version at each request, so an override applies on the next turn. No Session binds a runtime skill scope any more: with no local Executor Sessions there is nobody to load those skills. A Session of the profile that is none of the three is left exactly as it is. `personaOf` adds the superagent's name, role, capabilities, skills, repository, Feishu CLI, project directory and default ACP execution target/role to its composed prompt; it does not repeat the removed-tool warning from `prompts/superagent.md`.
+Each model request binds the Session to the current prompt revision. The revisions it used are stored durably: `promptVersion` identifies the active one and `mayRead` restricts which versions a worker can inspect. Registrations are tracked in one map per agent. A companion Session reads `runtime/companion` from that same current version at each request, so an override applies on the next turn. No Session binds a runtime skill scope any more: with no local Executor Sessions there is nobody to load those skills. A Session of the profile that is none of those roles is left exactly as it is. `personaOf` adds the superagent's name, role, capabilities, skills, repository, Feishu CLI, project directory and default ACP execution target/role to its composed prompt; it does not repeat the removed-tool warning from `prompts/superagent.md`.
 
-`status` and `promptVersion` serve prompt pages. Saves go through `Prompts.save` and notify the main Session. `modelRetry` exposes model-budget retry state.
+`status` and `promptVersion` serve prompt pages. Saves go through `Prompts.save` and notify Alice's business-root Session. `modelRetry` exposes model-budget retry state.
 
 ### Glue
 
 | Glue | Translates |
 | --- | --- |
 | `src/app/runtime.ts` | The composition root: builds the parts with the interfaces they use, registers the routes and the Source host, and starts and stops dsh-superagent |
-| `src/app/notices.ts` | Domain events and worker reports into notices and relays for the main Session |
-| `src/app/tools/main.ts` | Tool arguments of the main Session into calls of the core classes, and their results into cards |
+| `src/app/notices.ts` | Domain events and worker reports into notices and relays for Alice's business-root Session |
+| `src/app/tools/main.ts` | Tool arguments of Alice's and Bob's root Sessions into calls of the core classes, and their results into cards |
 | `src/app/http.ts`, `src/app/views/`, `src/app/api.ts` | HTTP requests into calls, and Store reads into the panel's views; `api.ts` types every route for the panel |
 | `src/app/resources.ts`, `src/app/links.ts`, `src/app/cards.ts` | Resource names into reads, source messages into links, records into compact cards for models |
 | `src/sources/github*.ts`, `src/sources/feishu*.ts`, `src/sources/poll.ts` | GitHub and Feishu payloads into Triggers and Thread facts, and messages into CLI calls |
@@ -347,7 +348,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/mcp/client.ts` | `SuperagentApiClient`: the loopback management API the MCP bridge calls |
 | `src/mcp/server.ts` | `SuperagentCommsMcp`: the JSON-RPC MCP server for those tools |
 | `src/deployment.ts` | The plugin `Config` and `Machine`; `resolveDeployment` and `resolveFeishuBot` read the repository and the accounts from the Source settings, each CLI run as Executor shells run it; `SETUP_FIELDS` lists the Source fields setup reads. The code names no person, account or organization |
-| `src/setup.ts` | Setup problems: `SetupError`, with a code, the place that fixes it and the English text the log, the main Session and the panel share |
+| `src/setup.ts` | Setup problems: `SetupError`, with a code, the place that fixes it and the English text the log, both root Sessions and the panel share |
 | `src/policy.ts` | The Policy: the settings schemas by block, the Policy version, the gate and Mandate revalidation |
 | `src/admission.ts` | The admission table's values, each cell's options and defaults, shared with the panel |
 | `src/limits.ts` | The limits of the values a person sets, which the settings schemas check and the panel's fields offer |
@@ -373,7 +374,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/setup.ts` | Setup, and `setupChanged`, whether a save changes a field setup reads |
 | `src/app/passes.ts` | Passes, the pass scheduler |
 | `src/app/outbox.ts` | The Outbox: the Engine's `Outbox` port, the receipts and the `reply` effects that send them |
-| `src/app/notices.ts` | The main Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
+| `src/app/notices.ts` | Alice's business-root Session's notices and relays: `eventNotice`, `reportRelay`, `resultRelay` and `followupRelay` |
 | `src/app/store.ts` | The Store, and `Receipt`, a message of the outbox |
 | `src/app/store-read.ts` | `storeReads`: the Store's read queries for the views, the tools and the Sources' polls, which never write |
 | `src/app/migration.ts` | The schema 11 record migration and additive team schema migrations; legacy message/inbox/cursor tables may remain but are not active repositories |
@@ -385,7 +386,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/prompts.ts` | Prompts, `builtInParts`, the built-in parts a team may override, `promptParts`, the order of a role's prompt sections, and `companionSection`, the current `{who}` companion template |
 | `src/app/context.ts` | The built-in prompt text, read from `prompts/`, and the transcript entries Sessions read |
 | `src/app/skill-files.ts` | Packaged text: `promptFile`, which joins a file's one-sentence lines into paragraphs, and the bundled skills |
-| `src/app/sessions.ts` | Sessions: role prompts, persona attributes and tool guards for the orchestrator, specialist and companion Sessions |
+| `src/app/sessions.ts` | Sessions: role prompts, persona attributes and tool guards for Alice's business-root Session, Bob's organization Session, specialists and companions |
 | `src/app/missing-tool-recovery.ts` | `MissingToolRecovery`: bounded corrections (at most two consecutive) when a gateway replaces a missing tool call with its plain-text stop |
 | `src/app/companion.ts` | Companion session ids, the built-in `{who}` companion prompt template, and the standing norms Session for a specialist that set `companionRoleId`; it is not a superagent and it is not in all-hands |
 | `src/app/delivery.ts` | `AgentDelivery`: once-per-request Session delivery across restarts; `TeamMessageDelivery`: direct 1:1 external-event delivery only |
@@ -399,7 +400,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/cards.ts` | Compact cards of Triggers, Tickets, Threads and Decisions for models, the closed set of ticket card states `TICKET_STATES`, and `textPage` |
 | `src/app/resources.ts` | `RESOURCES` and `readResource`: what `orchestrator_read` reads, for each role |
 | `src/app/tools/tool.ts` | The `Tool` type, `readTool`, the `orchestrator_read` of both roles, and `AcknowledgementSchema` |
-| `src/app/tools/main.ts` | The main Session's tools: read-only intake target validation before a Decision, a room-backed handoff written only for a new accept, and a routing target restricted to accepts |
+| `src/app/tools/main.ts` | Alice's business routing/Ticket/Eval tools and Bob's settings, prompt, policy, organization, promotion and consolidation tools |
 | `src/app/tools/superagent.ts` | Roster and room-backed organization tools: hire/list/update, create, set owner, dissolve, read metadata, membership, and subagent spawn. Conversation and task execution are inherited from 1ACP |
 | `src/app/workbench-client.ts` | The direct `:36814` Workbench client: task and approval reads, `task_get`-shaped detail with its receipt, gate, artifacts and pending request, the answer relay with `decidedBy: { kind: 'person' }` and the `X-Workbench-Page-Relay` secret, `session_bind`, frozen `session_capability_declare`, the Server-Sent Events stream, and the sanitizers of all of them |
 | `src/app/sse.ts` | `text/event-stream` framing shared by the proxy and the executor: `SseParser` (chunk-safe frames that keep their original text), `originSessionsOf` (the origin Sessions a payload names, at its top level or under `task`/`request`), and `frameBelongsTo` (whether a frame is meant for the Sessions a page asked about) |
@@ -490,7 +491,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | --- | --- |
 | `tests/core-engine.spec.ts` | Domain rules on in-memory repositories: receiving, Eval, fan-out, resume and stop, interrupted Assignments, the pause, Policy changes, reports and outcomes, attaching, replies, failed deliveries and dismissed problems |
 | `tests/team.spec.ts` | Roster and room-backed organization metadata, membership and limits, Session ids, and read-only legacy TeamTask queries |
-| `tests/a2a-executor.spec.ts` | A2A job boundaries, the L2 to L1 mapping, session write-back, executor pinning, prompt rendering with `formatInput` and an inferred Mandate, the absolute-directory fallback, fail-closed target selection, resume reconciliation, prefixed `acpRoleId` resolution and main-Session report relay without local team state |
+| `tests/a2a-executor.spec.ts` | A2A job boundaries, the L2 to L1 mapping, session write-back, executor pinning, prompt rendering with `formatInput` and an inferred Mandate, the absolute-directory fallback, fail-closed target selection, resume reconciliation, prefixed `acpRoleId` resolution and Alice's business-root Session report relay without local team state |
 | `tests/a2a-only.spec.ts` | The A2A cutover: every new Ticket runs as an A2A job with `executor: 'a2a'` pinned, an external Eval Ticket carries its full Trigger, source link and inferred limits without ever sending a repository slug as `cwd`, a missing target fails closed, and a historical local-executor Ticket still renders read-only |
 | `tests/mcp.spec.ts` | The MCP bridge: the management API client and the stdio JSON-RPC server |
 | `tests/stage.spec.ts` | The Ticket stages, row by row |
@@ -507,19 +508,19 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/outbox.spec.ts` | The Outbox on a running Runtime: messages wait while processing is paused or their Source is not installed |
 | `tests/cache.spec.ts` | `TextCache` |
 | `tests/queue.spec.ts` | The Runtime's work through the effect queue, and what earlier versions stored |
-| `tests/followups.spec.ts` | A person's follow-up on a Ticket's Thread: its notice to the main Session, the tools that act on it, what a burst costs, the continue it sends to the running A2A job, and the main Session's note |
+| `tests/followups.spec.ts` | A person's follow-up on a Ticket's Thread: its notice to Alice's business-root Session, the tools that act on it, what a burst costs, the continue it sends to the running A2A job, and Alice's business-root Session's note |
 | `tests/health.spec.ts` | One health entry per part, each cleared by its own next success |
 | `tests/delivery.spec.ts` | `AgentDelivery` |
 | `tests/retry-health.spec.ts`, `tests/role-models.spec.ts` | Model budget retries, and the models of the two roles |
 | `tests/runtime.spec.ts` | The whole application on a simulated DeepSeek Harness host and in-memory A2A gateway, through tools and HTTP |
-| `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for the main Session, and the shapes and checks of the other main Session tools |
+| `tests/tools.spec.ts` | The Sessions' tools: what `orchestrator_read` reads for Alice's business-root Session and Bob's organization Session, and the shapes and checks of their root tools |
 | `tests/runtime-concurrency.spec.ts` | Work that overlaps: Triggers during a pass, a pause that holds an A2A launch or delivery, an effect retried after a transient gateway failure, a cancel that waits for the ending transaction, and the message each kind of Input renders |
 | `tests/http.spec.ts` | The same-origin and loopback checks, the status of each kind of failure, the body limit, path parameters and queries |
 | `tests/acp-mcp.spec.ts` | The Streamable HTTP MCP surface an external ACP superagent Session uses: the `oneagentsAcpMcp` provider (an active superagent's default or promoted Session is offered the endpoint; an ordinary Session, the person, a companion, a disabled superagent and an agent without HTTP MCP are not), the request fence (`405`, `403`, `401`, and access lost the moment a superagent is disabled or rebound), and the JSON-RPC loop on a running Runtime: `initialize`, a `202` notification, `ping`, `tools/list` with the same schemas the native Session registers, a real `superagent_team_add_member` that syncs the superagent's Workbench room, `-32602` for an unknown tool, and an `isError` result for bad arguments |
 | `tests/companion.spec.ts` | Companion session ids, the norms prompt and its hot override, superagent persona attributes, and that the companion is not a superagent or an all-hands member |
 | `tests/memory-tools.spec.ts` | The cross-store memory search tools: Bob and every roster role may call them; each role's complete inherited allow-list is pinned in `tests/step1-sessions-allowlist.spec.ts` |
 | `tests/missing-tool-recovery.spec.ts` | A missing-tool stop queues at most two corrections for master, superagent, and companion Sessions, and does not loop; the composed superagent prompt carries the warning once |
-| `tests/panel-roster.spec.tsx` | The sidebar tree: companion and worker rows, archive and unarchive, title tooltips and the initial-load skeleton |
+| `tests/panel-roster.spec.tsx` | The sidebar tree: Alice as the single workspace root opening her business Session, Bob's separate wide/rail entry, companion and worker rows, archive and unarchive, title tooltips and the initial-load skeleton |
 | `tests/promote-superagent.spec.ts`, `tests/promote-superagent.spec.tsx` | Forking an ordinary Session into a business superagent: the `Superagent.sessionId` rules (uniqueness, reserved prefixes, the person), `POST superagents/promote` in `fork` and `bind` mode, validation that short-circuits before `fork()` so no orphan Session is created, the inherited project directory, and the whole chain that then addresses the new Session — `TeamMessageDelivery`, `workerParentSessionId` and the roster the panel reads — plus, in the jsdom half, the panel's fork offer and the full inspector a promoted `session-<uuid>` opens |
 | `tests/room-live.spec.tsx` | Room live snapshots, SSE updates, mention/wake rendering, and bounded history |
 | `tests/room-view.spec.ts` | Pure room message, member, and transcript projections |
@@ -529,8 +530,8 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/stage2-workspace-api.spec.ts` | Workspace roster and decision HTTP routes |
 | `tests/stage2-workspace-roster.spec.ts` | Activity archive, absolute-path wake, and promote/template/ignore choices |
 | `tests/workspace-roster.spec.ts` | Roster projection against canonical activity and card updates |
-| `tests/workspace-stage2.spec.tsx` | Compressed tree rendering, archived revival, and decision cards without polling |
-| `tests/workspace-tree.spec.ts` | Canonical paths, path compression, reparenting, archive collapse, and Chief as root |
+| `tests/workspace-stage2.spec.tsx` | Alice-rooted compressed tree rendering and Session navigation, archived revival, and decision cards without polling |
+| `tests/workspace-tree.spec.ts` | Canonical paths, path compression, reparenting, archive collapse, and Alice as root |
 | `tests/stage3-memory.spec.ts` | Birth sanitizing, non-destructive genesis files, sleep facts, and stage signals |
 | `tests/step2-tool-migration.spec.ts` | Organization-only tool surface with inherited room/task coordination |
 | `tests/step2-workbench-client.spec.ts` | Workbench room REST/SSE client contracts and sanitizers |
@@ -544,7 +545,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/pr16-5-premain-polish.spec.tsx` | Pre-main QA polish: overflow-safe inspector labels and team-card paths, the guide-chain session takeover with native quick actions, narrow group-chat backdrop and Escape dismissal, contrast-token fixes, localized read-only probe errors, and the zero-result search ARIA guard |
 | `tests/stage1-role-model.spec.ts` | Stage 1 role identity and capability fields: historical PM defaults, shared role directories, frozen declarations, API/tool/promote pass-through, and the non-PM's empty plugin-owned tool surface |
 | `tests/step1-workbench-client.spec.ts` | The direct `:36814` Workbench client and the `:3082` proxy: the task/approval/answer wire calls, the `resultArtifacts` → `artifactLinks` fallback (including an empty primary list) and the unsafe-scheme filter on a `path`, the `suggestedNextSteps` completion gate, the `Authorization` bearer plus `X-Workbench-Page-Relay` headers, `decidedBy: { kind: 'person' }`, `canceled` → `cancelled`, the live-kind check that refuses a kind the Workbench contradicts, `already_decided` on 200/409 versus an `attempt_mismatch` conflict, the idempotent `session_bind` cache, the per-call timeout and a caller's own abort, graceful degradation when the Workbench is down, the SSE proxy's stream headers, query whitelist, page-origin fence and upstream abort, its multi-Session frame filter (one upstream stream for a whole group), and a client that leaves during the handshake (no 502 written) |
-| `tests/step1-sessions-allowlist.spec.ts` | The frozen 1ACP Step 1 tool contract: Layer A (10) and Layer B (13) verbatim; Chief, PM and non-PM `restrict` allow-lists and guards; the PM organization-tool builder and empty non-PM builder; automatic bind plus capability declaration for every non-companion role; provisioned-cwd handoff and mask release; and the late `oneagents-acp` refresh |
+| `tests/step1-sessions-allowlist.spec.ts` | The frozen 1ACP Step 1 tool contract: Layer A (10) and Layer B (13) verbatim; Alice/Bob/PM/non-PM `restrict` allow-lists and guards; the PM organization-tool builder and empty non-PM builder; automatic bind plus capability declaration for every non-companion role; provisioned-cwd handoff and mask release; and the late `oneagents-acp` refresh |
 | `tests/step1-ui-live.spec.tsx` | The live `:3082` A2A surfaces in both languages: the approval card leading with `toolTitle`/`toolDetail`, single/multi/free-text questions, the answer posted to the asking job (no ticket id), `already_decided`, two cards for the same approval keeping separate radio groups, the inspector's receipt/badge rows and lazy job detail with both halves of the suggestion gate, the Ticket page's live task read and its inline answer card, the group chat's docked approvals, one connection naming every member with one debounced refresh per SSE burst and no polling, and the unavailable-Workbench note |
 | `tests/pr22-stage1-ui.spec.tsx` | The Stage 1 panel surfaces in both languages: the compact atomic task receipt section with its gate, checks, rubric, safe artifact links and read-only suggestions, the suggestions hidden on FAIL, and the read-only / atomic task / gate badges in the inspector rows |
 | `tests/settings.spec.ts` | Settings saves that race a model or account check, a Policy sync that a save outran, and the refusals of the pause, a sync and a block |
@@ -582,7 +583,7 @@ One SQLite file, `<stateDir>/orchestrator.sqlite`, which only the Store opens.
 | `thread` | Threads: Subscriptions, the Tickets that follow it for context, queued Triggers, the Eval in progress, the count of its expiries and `meta`; the generated columns `active`, set while Triggers are queued or an Eval runs, and `subscribed`, its Source while a Ticket subscribes to it | Engine; Sources write `meta` |
 | `ticket` | Tickets with their Mandate, origin, execution, Assignments, Channels, Inputs and the Threads they follow; the generated columns `open`, set while it has not ended, and `active`, set while Inputs are undelivered or the latest Assignment is pending or running | Engine |
 | `decision` | Decisions, by Thread | Engine |
-| `effect` | The effect queue: per kind and key, the payload, its order, failed attempts with the last error, and when it is due | Effects; the schema 11 record migration queues what earlier versions kept for the main Session |
+| `effect` | The effect queue: per kind and key, the payload, its order, failed attempts with the last error, and when it is due | Effects; the schema 11 record migration queues what earlier versions kept for Alice's business-root Session |
 | `outbox` | The receipt of each message for a Channel, by id, with the Ticket it is for and its `status`, `pending`, `sent` or `dropped`, kept so an id is never queued twice; for a dropped message, when and why, as the generated column `dropped`, its time, and a reason code. A message that waits has a `reply` effect, which holds its attempts | The Outbox |
 | `superagent` | Roster identities and their Session/capability metadata | Engine |
 | `team` | Room-backed organization metadata and `roomId` | Engine |
@@ -599,7 +600,7 @@ A generated column is computed from its row's JSON and is empty outside its set,
 | Schema | Current schema version |
 | Settings versions | `settings-revision`, `settings-version:<n>`, `settings-block-revision:<block>`; snapshots include origin, Policy version and affected Tickets |
 | Prompt versions | `prompt-revision`, `prompt-version:<n>` |
-| Main Session | `master-id` |
+| Bob organization Session | `master-id` |
 | Session prompt history | `session-prompts:<session id>` |
 | Source state | Read positions such as `github-cursor:<number>`, PR CI fingerprints and seen Feishu-topic messages; keys begin with the kind or `thread-` plus a Thread key |
 | Display names | `source-labels:<source id>` |
@@ -614,9 +615,9 @@ Nothing deletes old records yet, so these grow without bound: the `trigger`, `di
 
 ## Model-facing interfaces
 
-### Main Session tools
+### Root Session tools
 
-The main Session has 14 application tools:
+Alice's business-root Session has 11 application tools:
 
 | Purpose | Tools |
 | --- | --- |
@@ -625,17 +626,16 @@ The main Session has 14 application tools:
 | Re-evaluate | `orchestrator_trigger_requeue` |
 | Assess proactive work | `orchestrator_eval`, `orchestrator_eval_read`, `orchestrator_eval_decide` |
 | Communicate and unsubscribe | `orchestrator_reply`, `orchestrator_thread_unsubscribe` |
-| Configure | `orchestrator_settings_save`, `orchestrator_policy_sync`, `orchestrator_prompts_save` |
 
-`orchestrator_route` accepts 1–20 decisions in order. Each accept, attach, stop or ignore runs as a separate Engine command. It also permits ignoring an inferred candidate directly from its card. `orchestrator_ticket_note` sends a fact as context, not authority.
+`orchestrator_route` accepts 1–20 decisions in order. Each accept, attach, stop or ignore runs as a separate Engine command. It also permits ignoring an inferred candidate directly from its card. `orchestrator_ticket_note` sends a fact as context, not authority. Alice has no local file-writing, hiring or role-spawning tools; implementation and research go to business PMs through Layer B.
 
-Settings saves select `policy`, `eval`, `executor`, `pause`, or `source`; the last also names its Source id. A prompt save with `preview: true` composes text without saving.
+Bob's organization Session has no routing, Ticket, Eval or Layer B tools. Its application surface is `orchestrator_read`, `orchestrator_settings_save`, `orchestrator_policy_sync`, `orchestrator_prompts_save`, the `lead_team_*` organization tools, and `organization_promote_workspace`, `organization_refresh_card`, and `organization_consolidate` for promotion and organization-memory sedimentation. Settings saves select `policy`, `eval`, `executor`, `pause`, or `source`; the last also names its Source id. A prompt save with `preview: true` composes text without saving.
 
-The main Session has no DeepSeek Harness execution tools. Its inherited mask keeps only the two memory searches and 1ACP Layer A/B; its guard admits its own `orchestrator_*` and `lead_team_*` tools plus those coordinator names, and refuses shell, file, job, skill, web and subagent tools.
+The two roots have deliberately different inherited masks and guards. Alice keeps the two memory searches and 1ACP Layer A/B, plus her business tools and no organization-builder tools. Bob keeps the two memory searches and Layer A only, plus his own organization tools and bounded `read`/`write`/`edit`/`glob`/`grep` access for organization files. Neither root gets a shell, job, web, skill or subagent tools; Bob's file writes do not grant him business dispatch.
 
 ### Presets
 
-New main Sessions use `dsh-superagent-router` (`ROUTER_PRESET`), and roster roles use `dsh-superagent-superagent` (`SUPERAGENT_PRESET`). If the Web UI selects another preset before the first turn, `Sessions` restores the role's preset. Chief alone receives the `danger-full-access` permission preset; that permission does not widen its tool mask or guard. PMs, non-PMs and companions keep their preset's own permission.
+New Bob Sessions use `dsh-superagent-router` (`ROUTER_PRESET`), whose bounded file tools support organization work; Alice and other roster roles use `dsh-superagent-superagent` (`SUPERAGENT_PRESET`). If the Web UI selects another preset before the first turn, `Sessions` restores the role's preset. Bob alone receives the `danger-full-access` permission preset; that permission does not widen his tool mask or guard. Alice, other roster roles and companions keep their preset's own permission.
 
 ### Executor reporting
 
@@ -643,9 +643,9 @@ No Executor runs locally. A team job is 1ACP's and this plugin never opens it; a
 
 A launch prompt is the Assignment's source Trigger or Input as the host renders it, with `mandateInstructions` in `src/executor/messages.ts` adding an inferred mandate's limits and `delegationPrompt` appending the mode, checks and outputs. Later Inputs continue the same job as `execution_continue` prompts.
 
-This plugin decorates four kinds of Session: Chief's main Session, with the routing tools listed above; a roster role's, with the layer-specific surface in the Sessions section; a companion's, restricted to the read-only set in `src/app/sessions.ts`; and an inert person seat with no tools or model turns. 1ACP's Layer A (`session_identity`, `session_bind`, `conversation_send`, `conversation_reply`, `conversation_inbox`, `role_rules_get`) and Layer B (`task_dispatch`, `task_get`, `task_list`, `task_continue`, `task_cancel`, `task_review`, `approval_list`, `approval_answer`, `target_list`, `exemplar_capture`, `telemetry_read`, `todo_list`, `todo_update`) are registered on the same Session by `oneagents-acp`, on DSH `ctx.tools` and on `/1agents-acp/mcp`; the Session mask decides which layer sees them. An Executor is none of them: its target runs the agent remotely, and this host registers no tools for it. The plugin keeps no coach-tool layer of its own: dispatch, review, approval, targets, exemplars, telemetry and todos are 1ACP's. Group conversation uses 1ACP's `room_*` tools; this plugin keeps only roster and organization tools.
+This plugin decorates five kinds of Session: Alice's business-root Session, with the routing and Ticket tools listed above; Bob's organization Session, with settings, organization, promotion, consolidation and bounded file tools; another roster role's, with the layer-specific surface in the Sessions section; a companion's, restricted to the read-only set in `src/app/sessions.ts`; and an inert person seat with no tools or model turns. 1ACP's Layer A (`session_identity`, `session_bind`, `conversation_send`, `conversation_reply`, `conversation_inbox`, `role_rules_get`) and Layer B (`task_dispatch`, `task_get`, `task_list`, `task_continue`, `task_cancel`, `task_review`, `approval_list`, `approval_answer`, `target_list`, `exemplar_capture`, `telemetry_read`, `todo_list`, `todo_update`) are registered on the same Session by `oneagents-acp`, on DSH `ctx.tools` and on `/1agents-acp/mcp`; the Session mask decides which layer sees them. An Executor is none of them: its target runs the agent remotely, and this host registers no tools for it. The plugin keeps no coach-tool layer of its own: dispatch, review, approval, targets, exemplars, telemetry and todos are 1ACP's. Group conversation uses 1ACP's `room_*` tools; this plugin keeps only roster and organization tools.
 
-Reporting is the job's result, not a tool call. `mapExecutionToReport` maps the snapshot's `status`, `review_status`, `escalated`, `requires_user_action` and `summary` onto one report state, `progress`, `waiting`, `ready`, `blocked`, `failed` or `dropped`, and the host records it as the Assignment's Report and relays it to the main Session through `reportRelay` in `src/app/notices.ts`. Every report is relayed to the main Session; no local team notification is written. When the gateway sends no `summary`, the mapped state supplies a fixed sentence.
+Reporting is the job's result, not a tool call. `mapExecutionToReport` maps the snapshot's `status`, `review_status`, `escalated`, `requires_user_action` and `summary` onto one report state, `progress`, `waiting`, `ready`, `blocked`, `failed` or `dropped`, and the host records it as the Assignment's Report and relays it to Alice's business-root Session through `reportRelay` in `src/app/notices.ts`. Every report is relayed to Alice's business-root Session; no local team notification is written. When the gateway sends no `summary`, the mapped state supplies a fixed sentence.
 
 The worker preset remains declared in `cordis.patch.yml` for Sessions created before the A2A cutover; `WORKER_PRESET` in `src/app/sessions.ts` keeps its name, and no new Session runs under it.
 
@@ -698,16 +698,16 @@ The names `event/`, `task/` and `observation/` of earlier versions still resolve
 
 ### Messages delivered to Sessions
 
-These messages are steered into the main Session's turn:
+These messages are steered into Alice's business-root Session's turn:
 
 | Message | Content |
 | --- | --- |
 | Candidate | Batch Trigger cards, Thread, `related_tickets`, `tickets_total`, `delivered_to`, referenced Tickets from Issue/PR links, `handed_back` reasons and the next action |
-| `follow_up` | One message as its Executor sees it, `replies_to`, receiving Tickets, and the reminder that Executors decide it while the main Session may only stop work |
+| `follow_up` | One message as its Executor sees it, `replies_to`, receiving Tickets, and the reminder that Executors decide it while Alice's business-root Session may only stop work |
 | `worker_report` | Ticket card, originating Trigger, state and summary up to 600 characters; `chars` and a read pointer when truncated |
 | `worker_attention` | Ticket card carrying the question |
 
-Other notices are injected without waking the main Session: `ticket_ended`, `settings_saved`, prompt saves, Trigger requeues, dropped Subscriptions and context follows. A settings notice names the block, changed paths and `read: settings/<block>`. The main Session receives no redundant notice for a save, requeue, unsubscribe or attach it performed itself.
+Other notices are injected without waking Alice's business-root Session: `ticket_ended`, `settings_saved`, prompt saves, Trigger requeues, dropped Subscriptions and context follows. A settings notice names the block, changed paths and `read: settings/<block>`. Alice's business-root Session receives no redundant notice for a save, requeue, unsubscribe or attach it performed itself.
 
 Workers receive assignments and Inputs inline. The first message includes the title, up to 1,500 characters of assignment text and the source Trigger card. Inputs carry a Trigger card with up to 600 characters and `replies_to`, or plain Input text. Read pointers appear only for truncated content.
 
@@ -727,7 +727,7 @@ A settings save that changes a Source field setup reads, such as an account's CL
 
 ## Reviewing a change against real data
 
-Point `DSH_HOME` at a temporary directory and create a new profile there. Copy the database from a backup, disable every Source, pause processing and remove the main Session id. Give the GitHub and Feishu CLIs read-only stand-ins.
+Point `DSH_HOME` at a temporary directory and create a new profile there. Copy the database from a backup, disable every Source, pause processing and remove Bob's `master-id` record. Give the GitHub and Feishu CLIs read-only stand-ins.
 
 ## Open questions
 

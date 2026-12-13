@@ -5,10 +5,10 @@ import type { MessageId } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
-import { dirname } from 'node:path'
+import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
-import { key, superagentActive, superagentLayerOf, superagentSessionCapabilities,
-  type ChiefAssistant, type SessionCapabilities, type Superagent } from '../core/index.ts'
+import { ALICE_ID, key, superagentActive, superagentLayerOf, superagentSessionCapabilities,
+  type SessionCapabilities, type Superagent } from '../core/index.ts'
 import { pmOfCompanionSession } from './companion.ts'
 import { findSuperagentBySession } from '../executor/superagent.ts'
 import type { HealthEntry } from '../infra/health.ts'
@@ -47,8 +47,8 @@ export interface SessionsHost {
   readonly workingDirectory: WorkingDirectory
   /** Deployment state directory, the fallback project root for a role with no explicit project. */
   readonly stateDir: string
-  /** Chief is the level-0 orchestrator identity; it is never a roster superagent. */
-  readonly chief: ChiefAssistant
+  /** Alice's current Session, the business root that receives relays, notices and assessment cards. */
+  businessSessionId(): string
   readonly store: Pick<Store, 'settings' | 'team' | 'get' | 'set' | 'keys'>
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'compose' | 'skills'>
   readonly effects: Pick<Effects, 'enqueue' | 'handle' | 'idle' | 'pending'>
@@ -86,13 +86,11 @@ declare module '@deepseek-ai/cordis' {
     'agent-preset/selected'(sessionId: string, agentPreset: string): void
   }
 }
-/** What the main Session (Bob) is told if anything attempts a local execution tool outside his orchestration/dispatch tools. */
-const DISPATCH_ONLY = 'Bob has no execution tools; dispatch work through a ticket or a superagent group instead of running commands or reading files directly.'
-
+/** What Bob is told if a tool outside organization work and bounded workspace reads is attempted. */
+const BOB_ORGANIZATION_ONLY = 'Bob only builds the organization and consolidates role memory. Use the organization tools and bounded read/write/edit/glob/grep workspace access; dispatch and business execution belong to Alice and her PMs.'
 /**
  * The two memory search tools inherited from the tdai-memory profile plugin. Memory is written per agent but readable
- * across every specialist's store, so Bob and each specialist may call them with `scope: all`; they are the only inherited
- * tools Bob gets, while a specialist also inherits 1ACP's coordinator tools below.
+ * across every specialist's store. Bob keeps memory and Layer A only; Layer B belongs to Alice and business PMs.
  */
 const MEMORY_TOOLS = ['tdai_memory_search', 'tdai_conversation_search']
 const MEMORY_TOOL_SET = new Set<string>(MEMORY_TOOLS)
@@ -110,17 +108,84 @@ export const ONEAGENTS_LAYER_A_TOOLS = ['session_identity', 'session_bind', 'con
  */
 export const ONEAGENTS_LAYER_B_TOOLS = ['task_dispatch', 'task_get', 'task_list', 'task_continue', 'task_cancel', 'task_review',
   'approval_list', 'approval_answer', 'target_list', 'exemplar_capture', 'telemetry_read', 'todo_list', 'todo_update'] as const
-/** Every superagent inherits memory and both 1ACP coordinator layers; rooms and tasks are never proxied locally. */
-const CHIEF_INHERITED_TOOLS = [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]
+/** Bob's router file tools are the only preset execution tools he keeps; 1ACP inheritance is memory plus Layer A, never Layer B. */
+const BOB_WORKSPACE_TOOLS = ['read', 'write', 'edit', 'glob', 'grep'] as const
+export const BOB_INHERITED_TOOLS = [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...BOB_WORKSPACE_TOOLS] as const
+/** The plugin-owned business tools Alice may call in addition to her PM organization surface. */
+const ALICE_BUSINESS_TOOL_SET = new Set<string>(['orchestrator_read', 'orchestrator_route', 'orchestrator_ticket_retry',
+  'orchestrator_ticket_request_status', 'orchestrator_ticket_note', 'orchestrator_trigger_requeue', 'orchestrator_eval',
+  'orchestrator_eval_read', 'orchestrator_eval_decide', 'orchestrator_reply', 'orchestrator_thread_unsubscribe'])
 const PM_INHERITED_TOOLS = [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]
 const NON_PM_INHERITED_TOOLS = [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]
-/** The plugin-owned organization tools a PM may call. Group creation is registered only when the host enables it. */
+/** The plugin-owned organization tools a PM may call. Alice never receives the spawning/recruiting tool. */
 const PM_GROUP_TOOLS = ['superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent',
   'superagent_team_create_group'] as const
 const PM_TOOL_SET = new Set<string>([...PM_INHERITED_TOOLS, ...PM_GROUP_TOOLS])
 const NON_PM_TOOL_SET = new Set<string>(NON_PM_INHERITED_TOOLS)
-const LAYER_B_TOOL_SET = new Set<string>(ONEAGENTS_LAYER_B_TOOLS)
 const LAYER_A_TOOL_SET = new Set<string>(ONEAGENTS_LAYER_A_TOOLS)
+/** Bob's router preset exposes bounded filesystem tools for organization files, never a shell or research tools. */
+const BOB_WORKSPACE_TOOL_SET = new Set<string>(BOB_WORKSPACE_TOOLS)
+/** File-mutating workspace tools that Bob may invoke only inside organization directories. */
+const BOB_WRITE_TOOLS = new Set<string>(['write', 'edit'])
+const BOB_ORGANIZATION_PATH_ONLY = 'Bob may only write or edit organization files inside the deployment state directory or a .1agents/roles/ directory, never ordinary project source files.'
+
+function toolTargetPath(args: unknown): string | undefined {
+  if (!args || typeof args !== 'object') return undefined
+  const record = args as Record<string, unknown>
+  for (const field of ['file_path', 'path', 'filePath', 'target_path', 'targetPath']) {
+    const value = record[field]
+    if (typeof value === 'string' && value.trim()) return value.trim()
+  }
+  return undefined
+}
+
+function resolveWithExistingRealpath(path: string): string {
+  const normalized = resolve(path)
+  const tail: string[] = []
+  let current = normalized
+  while (true) {
+    try {
+      const real = realpathSync(current)
+      return tail.length ? resolve(real, ...tail.reverse()) : real
+    } catch {
+      const parent = dirname(current)
+      if (parent === current) return normalized
+      tail.push(basename(current))
+      current = parent
+    }
+  }
+}
+
+function insideDirectory(target: string, root: string): boolean {
+  const diff = relative(root, target)
+  return diff === '' || (diff !== '..' && !diff.startsWith(`..${sep}`) && !isAbsolute(diff))
+}
+
+function insideOrganizationRolesDir(target: string): boolean {
+  const segments = target.split(/[/\\]+/).filter(Boolean)
+  for (let index = 0; index < segments.length - 1; index++) {
+    if (segments[index] === '.1agents' && segments[index + 1] === 'roles' && index + 2 < segments.length) return true
+  }
+  return false
+}
+
+/** Deployment database files in `stateDir` root that Bob's file tools must never overwrite directly. */
+const PROTECTED_STATE_FILES = new Set(['orchestrator.sqlite', 'orchestrator.sqlite-wal', 'orchestrator.sqlite-shm', 'orchestrator.sqlite-journal'])
+
+function isProtectedStateDatabaseFile(realTarget: string, realState: string): boolean {
+  const diff = relative(realState, realTarget)
+  return !diff.includes('/') && !diff.includes('\\') && PROTECTED_STATE_FILES.has(diff)
+}
+
+/** Whether Bob's write/edit target path resolves inside `stateDir` (excluding SQLite DB files) or a `<project>/.1agents/roles/<id>/...` directory. */
+export function bobWritePathAllowed(rawPath: string | undefined, baseCwd: string, stateDir: string): boolean {
+  if (!rawPath || !rawPath.trim()) return false
+  const resolved = resolve(baseCwd || stateDir, rawPath.trim())
+  const realTarget = resolveWithExistingRealpath(resolved)
+  const realState = resolveWithExistingRealpath(stateDir)
+  if (isProtectedStateDatabaseFile(realTarget, realState)) return false
+  return insideDirectory(realTarget, realState) || insideOrganizationRolesDir(realTarget)
+}
 /** Read-only tools for a companion Session. It does not get a shell or file writes. */
 const COMPANION_TOOLS = ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'skill']
 const COMPANION_TOOL_SET = new Set<string>(COMPANION_TOOLS)
@@ -136,9 +201,13 @@ const NON_PM_TOOLS_ONLY = 'This non-PM Session has no local execution tools. Use
  * organization tools; non-PMs keep memory and both coordinator layers, with no plugin-owned team tools. Local execution is
  * refused for both layers.
  */
-export function superagentToolGuard(input: { member: Pick<Superagent, 'disabled' | 'layer'> | undefined; tool: string }): string | undefined {
+export function superagentToolGuard(input: { member: Pick<Superagent, 'id' | 'disabled' | 'layer'> | undefined; tool: string }): string | undefined {
   if (!input.member || !superagentActive(input.member)) return SUPERAGENT_DISABLED
+  if (input.member.id === ALICE_ID && input.tool === 'superagent_team_spawn_subagent') {
+    return 'Alice is the business root, not the organization builder. Bob handles hiring and role creation; dispatch implementation and research to business PMs with task_dispatch.'
+  }
   const pm = superagentLayerOf(input.member) === 'pm'
+  if (pm && input.member.id === ALICE_ID && ALICE_BUSINESS_TOOL_SET.has(input.tool)) return undefined
   if (pm ? PM_TOOL_SET.has(input.tool) : NON_PM_TOOL_SET.has(input.tool)) return undefined
   return pm ? SUPERAGENT_DELEGATE_ONLY : NON_PM_TOOLS_ONLY
 }
@@ -166,12 +235,12 @@ export class Sessions {
   private readonly missingTools = new MissingToolRecovery(requestId => String(this.promptedId(requestId)))
   private readonly ctx: Context
   private acpInjection?: ReturnType<Context['inject']>
-  /** Registers ordered `relay` and `notice` effect handlers that deliver to the main Session. */
+  /** Registers ordered `relay` and `notice` effect handlers that deliver to Alice, the business root. */
   constructor(private readonly host: SessionsHost) {
     this.ctx = host.context
     this.agentDelivery = new AgentDelivery(host.context)
-    // Deliver relays and notices to the main Session in the order they were queued.
-    host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.masterId, requestId, text, 'steer'), { ordered: true })
+    // Deliver relays and notices to Alice, the business root, in the order they were queued.
+    host.effects.handle('relay', ({ text }, requestId) => this.prompt(host.businessSessionId(), requestId, text, 'steer'), { ordered: true })
     host.effects.handle('notice', ({ value, summary }, name) => this.inject(name, value, summary), { ordered: true })
   }
   /** Subscribes to host agent and session events so newly created sessions are decorated and model-budget retries are reflected in health. Call once at startup. */
@@ -240,7 +309,8 @@ export class Sessions {
     if (existed && (role === 'superagent' || role === 'companion' || role === 'person')) await this.moveTo(agent, cwd)
     if (role !== 'person') {
       const settings = this.host.store.settings()
-      const model = role === 'orchestrator' ? settings.eval.model : settings.executor.model
+      const member = role === 'superagent' ? this.superagentOf(agent) : undefined
+      const model = role === 'orchestrator' || member?.id === ALICE_ID ? settings.eval.model : settings.executor.model
       try {
         await initializeRoleModel(ctx, agent, model)
       } catch (error) {
@@ -251,14 +321,15 @@ export class Sessions {
     }
     await this.decorate(agent)
     // A companion and a resident superagent stay on the preset's own permission. They never receive `danger-full-access`.
+    // Bob receives `danger-full-access` only so approved organization writes do not stall on UI prompts; `tools.guard` runs
+    // monotonically after permission presets and enforces both his tool allow-list and his organization-path write boundary.
     if (role === 'orchestrator') ctx.permissionPresets.set(agent.session, 'danger-full-access')
     await ctx.sessionController.rename({ sessionId: id as SessionId, title })
-    // Chief and every roster role are Workbench routing targets; a companion is not. The callback binds first and then
-    // declares the frozen capabilities (`pm: true` for Chief/PM, `pm: false` for a non-PM). Every role awaits the attempt so
-    // its first turn cannot start before the stamp was tried. A Workbench failure never breaks Session provisioning.
+    // Bob and every roster role are Workbench routing targets; a companion is not. Bob is a non-PM organization
+    // resident; roster roles keep their frozen capability stamp. Every role awaits the bind/declare attempt.
     const member = role === 'superagent' ? this.superagentOf(agent) : undefined
     const capabilities: SessionCapabilities | undefined = role === 'orchestrator'
-      ? this.host.chief.sessionCapabilities
+      ? { pm: false, resident: true, homeCwd: this.host.stateDir }
       : member ? superagentSessionCapabilities(member, this.host.stateDir) : undefined
     if (role !== 'companion' && role !== 'person' && capabilities && this.host.bindSession) {
       await Promise.resolve().then(() => this.host.bindSession!(id, capabilities)).catch(error => {
@@ -371,28 +442,27 @@ export class Sessions {
     }
     return { status, messages: rows.slice(-limit) }
   }
-  /** Enqueues a steering relay to the main Session; relays are durable and retried by `Effects` until delivered, at most once per `requestId`. */
+  /** Enqueues a steering relay to Alice, the business root; relays are durable and retried by `Effects` until delivered, at most once per `requestId`. */
   relay(requestId: string, text: string): void { this.host.effects.enqueue('relay', requestId, { text }) }
-  /** Enqueues a durable background notice for injection into the main Session; a new notice with the same `name` replaces a still-waiting notice of that `name`. */
+  /** Enqueues a durable background notice for injection into Alice, the business root; a new notice with the same `name` replaces a still-waiting notice of that `name`. */
   notify(name: string, value: Record<string, unknown>, summary: string): void { this.host.effects.enqueue('notice', name, { value, summary }) }
-  /** Waits for currently runnable `notice` effects to settle and returns `'injected'` if notice `name` has reached the main Session or `'pending'` if it is still queued. */
+  /** Waits for currently runnable `notice` effects to settle and returns `'injected'` if notice `name` has reached Alice or `'pending'` if it is still queued. */
   async delivery(name: string): Promise<'injected' | 'pending'> {
     await this.host.effects.idle('notice')
     return this.host.effects.pending('notice', name) ? 'pending' : 'injected'
   }
   /**
-   * Injects a notice into the main Session without waking it; no-op if the main Session does not exist yet.
-   * The main Session is always the orchestrator (never an `origin: 'subagent'` worker), so the ordinary
-   * `sessionController` route is correct here.
+   * Injects a notice into Alice, the business root, without waking her; no-op if her Session does not exist yet.
+   * `businessSessionId()` is read at delivery time so a promoted/rebound Alice remains the target.
    */
   private async inject(name: string, value: Record<string, unknown>, summary: string): Promise<void> {
-    const resolved = await this.ctx.sessionController.resolveAgent(this.host.masterId as SessionId)
+    const resolved = await this.ctx.sessionController.resolveAgent(this.host.businessSessionId() as SessionId)
     if ('error' in resolved) return
     // Deduplicate by notice name and payload hash so retries are idempotent while updated payloads still deliver.
     const text = JSON.stringify(value)
     await this.agentDelivery.send(resolved.agent, `notice:${name}:${key(text)}`, text, { inject: summary }, this.host.lifetime)
   }
-  /** Returns the current prompt revision, the active prompt revision of each loaded Session, and whether the main Session still has a pending `'prompts'` notice. */
+  /** Returns the current prompt revision, the active prompt revision of each loaded Session, and whether Alice still has a pending `'prompts'` notice. */
   status() {
     const { store, prompts, effects } = this.host
     const sessions = store.keys(KV.sessions.prompts).flatMap(name => {
@@ -455,9 +525,10 @@ export class Sessions {
     this.updateModelHealth()
     binding.disposers.push(agent.ctx.systemPrompt.section({ name: 'dsh-superagent-policy', order: 9999, interpolate: false, text: context => {
       const version = this.promptFor(agent, context.signal !== undefined)
-      const composed = host.prompts.compose(version.config, role)
+      const promptRole = master ? 'orchestrator' : superagent?.id === ALICE_ID ? 'alice' : 'superagent'
+      const composed = host.prompts.compose(version.config, promptRole)
       const who = superagent ? this.personaOf(superagent.id) : ''
-      return `[dsh-superagent prompt revision ${version.revision}]\n${composed}${who}`
+      return `[dsh-superagent prompt revision ${version.revision}]\n${who ? `${who.trim()}\n\n` : ''}${composed}`
     }, ...(master ? { complete: true } : {}) }))
     const ownTools = new Set<string>()
     const register = this.registerTool(agent, binding)
@@ -466,12 +537,22 @@ export class Sessions {
       register(tool.name, tool.description, tool.schema, tool.execute)
     }
     if (master) {
-      // Chief inherits only memory and 1ACP coordination. Its own orchestration/team tools are scoped registrations and
-      // remain visible; the guard admits those by name while refusing every local execution tool.
-      this.restrictInherited(agent, binding, CHIEF_INHERITED_TOOLS)
-      binding.disposers.push(agent.ctx.tools.guard(execution => ownTools.has(execution.name)
-        || MEMORY_TOOL_SET.has(execution.name) || LAYER_A_TOOL_SET.has(execution.name)
-        || LAYER_B_TOOL_SET.has(execution.name) ? undefined : DISPATCH_ONLY))
+      // Bob inherits memory and Layer A only. His own organization tools and bounded router file tools are admitted by
+      // name; every Layer B, shell, research and other execution tool is refused even if a preset registers it later.
+      // File writes/edits are additionally bounded to organization directories (`stateDir` or `/.1agents/roles/`).
+      this.restrictInherited(agent, binding, BOB_INHERITED_TOOLS)
+      binding.disposers.push(agent.ctx.tools.guard(execution => {
+        if (ownTools.has(execution.name) || MEMORY_TOOL_SET.has(execution.name) || LAYER_A_TOOL_SET.has(execution.name)) {
+          return undefined
+        }
+        if (!BOB_WORKSPACE_TOOL_SET.has(execution.name)) return BOB_ORGANIZATION_ONLY
+        if (BOB_WRITE_TOOLS.has(execution.name)) {
+          const baseCwd = this.host.workingDirectory.get(agent.session) || this.host.stateDir
+          const targetPath = toolTargetPath(execution.arguments)
+          if (!bobWritePathAllowed(targetPath, baseCwd, this.host.stateDir)) return BOB_ORGANIZATION_PATH_ONLY
+        }
+        return undefined
+      }))
     } else if (superagent) {
       this.superagentOnly(agent, binding, superagent.id)
     }
@@ -531,7 +612,7 @@ export class Sessions {
     for (const [agent, binding] of this.bindings) {
       if (binding.role === 'companion') continue
       try {
-        if (binding.role === 'orchestrator') this.restrictInherited(agent, binding, CHIEF_INHERITED_TOOLS)
+        if (binding.role === 'orchestrator') this.restrictInherited(agent, binding, BOB_INHERITED_TOOLS)
         else if (binding.superagentId) {
           const superagent = this.host.store.team.superagents.get(binding.superagentId)
           this.restrictInherited(agent, binding, this.inheritedSuperagentTools(agent, superagent))

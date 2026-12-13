@@ -14,7 +14,7 @@ beforeEach(async () => { h = await startRuntime() })
 afterEach(async () => { await h.stop() })
 const words = (count: number) => Array.from({ length: count }, () => 'word').join(' ')
 const read = (resource: string, page: { offset?: number; limit?: number } = {}) =>
-  h.runTool(h.runtime.masterId, 'orchestrator_read', { resource, ...page })
+  h.runTool(h.runtime.businessSessionId(), 'orchestrator_read', { resource, ...page })
 
 it('reads the lists, a ticket, a decision, the settings, the prompts and the models as resources', async () => {
   const { ticket, trigger } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
@@ -60,7 +60,7 @@ it('reads the lists, a ticket, a decision, the settings, the prompts and the mod
 })
 
 it('lists in prompts the built-in parts whose text changed since the team overrode them, and the built-in parts in prompts/defaults', async () => {
-  const read = (resource: string, offset = 0) => h.runTool(h.runtime.masterId, 'orchestrator_read', { resource, offset, limit: 8000 })
+  const read = (resource: string, offset = 0) => h.runTool(h.runtime.businessSessionId(), 'orchestrator_read', { resource, offset, limit: 8000 })
   expect(await read('prompts')).not.toHaveProperty('default_changed')
   // An override edited from the built-in text of an earlier version.
   h.runtime.prompts.save({ ...defaultPrompts(), overrides: { 'runtime/dispatch': { text: '## dispatch\nOurs.', base: 'earlier' } } }, 0, 'panel')
@@ -97,7 +97,7 @@ it('saves with the prompt save tool an override without its base, refuses a part
 it('answers every routing tool in one shape: the decision it recorded, why, and the ticket card', async () => {
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const card = expect.objectContaining({ ticket_id: ticket.id })
-  const run = (name: string, args: unknown) => h.runTool(h.runtime.masterId, name, args)
+  const run = (name: string, args: unknown) => h.runTool(h.runtime.businessSessionId(), name, args)
   const route = async (item: Record<string, unknown>) => ((await run('orchestrator_route', { decisions: [item] })).results as unknown[])[0]
   const other = feishu('3', '@bot 顺便看看这个')
   h.runtime.receive(other); await h.runtime.idle()
@@ -138,7 +138,7 @@ it('routes several triggers in one call, in order, and answers a refused or fail
     if (triggerId === more.id) throw new Error('database is locked')
     return attach(ticketId, triggerId, note)
   })
-  const { results } = await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [
+  const { results } = await h.runTool(h.runtime.businessSessionId(), 'orchestrator_route', { decisions: [
     { kind: 'ignore', trigger_id: thanks.id, reason: 'Thanks only.' },
     // A stop without its ticket is refused, alone.
     { kind: 'stop', trigger_id: request.id },
@@ -163,7 +163,7 @@ it('refuses alone an item that lacks a field its kind needs or breaks a field\'s
   await h.runtime.idle()
   const [a, b, c, d, e] = triggers.map(trigger => trigger.id) as [string, string, string, string, string]
   const accept = { kind: 'accept', title: 'Fix', acknowledgement: '收到。' }
-  const { results } = await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [
+  const { results } = await h.runTool(h.runtime.businessSessionId(), 'orchestrator_route', { decisions: [
     { ...accept, trigger_id: a },
     { ...accept, trigger_id: b, worktree_name: 'one-two-three-four-five' },
     { ...accept, trigger_id: c, worktree_name: 'fix-c', note: words(NOTE_WORDS + 1) },
@@ -188,7 +188,7 @@ it('decides a candidate\'s batch with its card\'s trigger: a second accept keeps
   await h.runtime.settings.pause(false, 'panel')
   await h.runtime.pump(); await h.runtime.idle()
   const accept = { kind: 'accept', worktree_name: 'retitle', acknowledgement: '收到。' }
-  const { results } = await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [
+  const { results } = await h.runTool(h.runtime.businessSessionId(), 'orchestrator_route', { decisions: [
     { ...accept, trigger_id: first.id, title: 'Retitle' },
     { ...accept, trigger_id: second.id, title: 'Another title' },
     { kind: 'ignore', trigger_id: second.id, reason: 'chat' },
@@ -204,7 +204,7 @@ it('decides a candidate\'s batch with its card\'s trigger: a second accept keeps
 
 it('states each routing field\'s limit in its description, which the schema leaves to the item\'s check', () => {
   type Schema = { parameters: { properties: { decisions: { items: { properties: Record<string, { description?: string }> } } } } }
-  const fields = (h.tools.get(h.runtime.masterId)!.get('orchestrator_route') as unknown as Schema).parameters.properties.decisions.items.properties
+  const fields = (h.tools.get(h.runtime.businessSessionId())!.get('orchestrator_route') as unknown as Schema).parameters.properties.decisions.items.properties
   const limits: Record<string, string[]> = { title: ['200 characters'], worktree_name: ['kebab-case', '32 characters'],
     acknowledgement: [`${IM_WORDS} words`], note: [`${NOTE_WORDS} words`, 'Never add implementation instructions'], reason: ['500 characters'] }
   for (const [field, phrases] of Object.entries(limits)) for (const phrase of phrases) expect(fields[field]!.description, field).toContain(phrase)
@@ -217,7 +217,7 @@ it('stops one follow-up for each ticket it reached, in one call', async () => {
   h.runtime.engine.bindThread(two.ticket.id, { source: 'feishu', id: `${CHAT}:om_1` }, false)
   const stop = feishu('7', '都先停一下', { mentions: [], root_id: 'om_1' })
   h.runtime.receive(stop); await h.runtime.idle()
-  const { results } = await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [
+  const { results } = await h.runTool(h.runtime.businessSessionId(), 'orchestrator_route', { decisions: [
     { kind: 'stop', trigger_id: stop.id, ticket_id: one.ticket.id }, { kind: 'stop', trigger_id: stop.id, ticket_id: two.ticket.id }] }) as
     { results: Record<string, unknown>[] }
   expect(results.map(result => result.decision)).toEqual(['stop', 'stop'])
@@ -228,7 +228,7 @@ it('ignores a proactive candidate from its card beside other decisions, marked s
   const chat = feishu('2', '中午吃什么', { mentions: [] }), thanks = feishu('3', '@bot 谢谢'), proposal = feishu('4', '把标题改短一点', { mentions: [] })
   for (const trigger of [chat, thanks, proposal]) h.runtime.receive(trigger)
   await h.runtime.pump(); await h.runtime.idle()
-  const { results } = await h.runTool(h.runtime.masterId, 'orchestrator_route', { decisions: [
+  const { results } = await h.runTool(h.runtime.businessSessionId(), 'orchestrator_route', { decisions: [
     { kind: 'ignore', trigger_id: chat.id, reason: 'Lunch chat.' },
     { kind: 'ignore', trigger_id: thanks.id, reason: 'Thanks only.' },
     { kind: 'accept', trigger_id: proposal.id, title: 'Shorter title', worktree_name: 'short-title', acknowledgement: '收到。' },
@@ -244,7 +244,7 @@ it('returns where a reply stands: sent, or dropped when its conversation can no 
   const { ticket } = await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   // The remote job's accepted result is the ready report a result reply answers.
   await h.complete()
-  const reply = (text: string) => h.runTool(h.runtime.masterId, 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text })
+  const reply = (text: string) => h.runTool(h.runtime.businessSessionId(), 'orchestrator_reply', { ticket_id: ticket.id, purpose: 'result', text })
   expect(await reply('修好了。')).toEqual({ status: 'sent' })
   vi.mocked(Commands.prototype.lark).mockRejectedValue(new CliError('the message was withdrawn', 230011))
   expect(await reply('修好了，请看 PR。')).toEqual({ status: 'dropped' })
@@ -271,18 +271,48 @@ it('saves a settings block by name, a Source\'s block with the Source\'s id', as
 
 it('previews a prompt configuration without saving it, and saves one only against the revision it edits', async () => {
   const save = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', args)
+  const readAsBob = (resource: string, page: { offset?: number; limit?: number } = {}) =>
+    h.runTool(h.runtime.masterId, 'orchestrator_read', { resource, ...page })
   const config = { ...h.runtime.prompts.current().config, scope: 'Finish what was asked.' }
   const preview = await save({ config, preview: true }) as { previews: { role: string; read: string }[] }
-  expect(preview.previews.map(item => item.role)).toEqual(['orchestrator', 'worker', 'superagent'])
+  expect(preview.previews.map(item => item.role)).toEqual(['orchestrator', 'worker', 'superagent', 'alice'])
   let text = '', offset: number | null = 0
   while (offset !== null) {
-    const page = await read(preview.previews[1]!.read, { offset, limit: 8000 }) as { text: string; next_offset: number | null }
+    const page = await readAsBob(preview.previews[1]!.read, { offset, limit: 8000 }) as { text: string; next_offset: number | null }
     text += page.text; offset = page.next_offset
   }
   expect(text).toContain('## Ticket scope\nFinish what was asked.')
+  // Bob's preview cache is isolated from Alice's Session.
+  await expect(read(preview.previews[1]!.read)).rejects.toThrow('Unknown preview for this Session')
   expect(h.runtime.prompts.current().revision).toBe(0)
   await expect(save({ config })).rejects.toThrow('baseRevision')
   expect(await save({ config, baseRevision: 0 })).toMatchObject({ revision: 1 })
+})
+
+it('isolates orchestrator_read prompts/current between Alice and Bob', async () => {
+  const signal = new AbortController().signal
+  // Bind Bob to revision 0 on a model request.
+  h.sections.get(h.runtime.masterId)!({ signal })
+  // Save revision 1 and bind Alice to revision 1 on a model request.
+  const config = { ...h.runtime.prompts.current().config, scope: 'Alice revision 1.' }
+  await h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { config, baseRevision: 0 })
+  h.sections.get(h.runtime.businessSessionId())!({ signal })
+  // Save revision 2 without binding either Session yet.
+  await h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { config: { ...config, scope: 'Latest revision 2.' }, baseRevision: 1 })
+  const readAll = async (sessionId: string, resource: string) => {
+    let text = '', offset: number | null = 0, resolvedResource = resource
+    while (offset !== null) {
+      const page = await h.runTool(sessionId, 'orchestrator_read', { resource, offset, limit: 8000 }) as { resource: string; text: string; next_offset: number | null }
+      resolvedResource = page.resource; text += page.text; offset = page.next_offset
+    }
+    return { resource: resolvedResource, body: JSON.parse(text) as Record<string, unknown> }
+  }
+  const bobCurrent = await readAll(h.runtime.masterId, 'prompts/current')
+  const aliceCurrent = await readAll(h.runtime.businessSessionId(), 'prompts/current')
+  expect(bobCurrent.resource).toBe('prompts/0')
+  expect(bobCurrent.body).toMatchObject({ revision: 0 })
+  expect(aliceCurrent.resource).toBe('prompts/1')
+  expect(aliceCurrent.body).toMatchObject({ revision: 1, config: { scope: 'Alice revision 1.' } })
 })
 
 it('releases the tools it registered for a Session once its agent is disposed, and leaves the other Sessions\' tools', async () => {
@@ -360,8 +390,8 @@ it('reads a trigger once with the message it replies to and the messages around 
   expect(page).not.toHaveProperty('read')
 })
 
-const relaysOf = (kind: string) => h.relays(h.runtime.masterId).filter(item => item.kind === kind)
-const notices = () => h.agents.get(h.runtime.masterId)!.inject.mock.calls
+const relaysOf = (kind: string) => h.relays(h.runtime.businessSessionId()).filter(item => item.kind === kind)
+const notices = () => h.agents.get(h.runtime.businessSessionId())!.inject.mock.calls
   .map(([message]) => JSON.parse(message.content.map(block => block.type === 'text' ? block.text : '').join('')) as Record<string, unknown>)
 
 it('shows a candidate with its thread\'s tickets open first, the tickets it reached, those its text names, and a short next step', async () => {
@@ -408,29 +438,69 @@ it('records a remote job\'s question on the ticket and ends it with the ready re
   expect(notices().at(-1)).toMatchObject({ ticket_ended: { ticket_id: ticket.id, state: 'completed' } })
 })
 
-it('tells the main Session of the settings, prompts, requeues and unsubscriptions others made, never of its own', async () => {
+it('tells Alice of the settings and prompts saved by panel or Bob, never of her own requeues and unsubscriptions', async () => {
   const save = (args: Record<string, unknown>) => h.runTool(h.runtime.masterId, 'orchestrator_settings_save', args)
   const evaluation = h.runtime.store.settings().eval
   await h.runtime.settings.save('eval', { ...evaluation, mode: 'observe' }, h.runtime.store.blockRevision('eval'), 'panel')
   await h.runtime.idle()
   expect(notices().at(-1)).toEqual({ settings_saved: 'eval', changed: ['eval.mode'], read: 'settings/eval' })
-  const before = notices().length
-  expect(await save({ block: 'eval', value: { ...evaluation, mode: 'auto' }, revision: h.runtime.store.blockRevision('eval') })).not.toHaveProperty('context_delivery')
+  // Bob saves settings and prompts through tools; because Alice is a separate Session, she receives those notices.
+  const beforeBob = notices().length
+  expect(await save({ block: 'eval', value: { ...evaluation, mode: 'auto', timeoutSeconds: evaluation.timeoutSeconds + 10 }, revision: h.runtime.store.blockRevision('eval') }))
+    .toMatchObject({ saved: true, context_delivery: 'injected' })
   const config = { ...h.runtime.prompts.current().config, scope: 'Finish what was asked.' }
-  expect(await h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { config, baseRevision: 0 })).not.toHaveProperty('context_delivery')
+  expect(await h.runTool(h.runtime.masterId, 'orchestrator_prompts_save', { config, baseRevision: 0 }))
+    .toMatchObject({ revision: 1, context_delivery: 'injected' })
+  await h.runtime.idle()
+  expect(notices().slice(beforeBob)).toEqual([
+    { settings_saved: 'eval', changed: ['eval.mode', 'eval.timeoutSeconds'], read: 'settings/eval' },
+    { prompt_config_saved: 1, effect: 'next-request', read: 'prompts/1' },
+  ])
+  // Alice's own quiet business actions (requeue and unsubscribe) still emit no self-notifications to Alice.
   await h.acceptedTicket(feishu('1', '@bot 修一下回归'))
   const thanks = feishu('5', '@bot 谢谢')
   h.runtime.receive(thanks); await h.runtime.idle()
   await h.route({ kind: 'ignore', trigger_id: thanks.id, reason: 'thanks' })
-  expect(await h.runTool(h.runtime.masterId, 'orchestrator_trigger_requeue', { trigger_id: thanks.id })).toEqual({ queued: true })
-  expect(await h.runTool(h.runtime.masterId, 'orchestrator_thread_unsubscribe', { thread: `feishu:${CHAT}:om_1` })).toEqual({ removed: true, thread: `feishu:${CHAT}:om_1` })
+  const beforeAlice = notices().length
+  expect(await h.runTool(h.runtime.businessSessionId(), 'orchestrator_trigger_requeue', { trigger_id: thanks.id })).toEqual({ queued: true })
+  expect(await h.runTool(h.runtime.businessSessionId(), 'orchestrator_thread_unsubscribe', { thread: `feishu:${CHAT}:om_1` })).toEqual({ removed: true, thread: `feishu:${CHAT}:om_1` })
   await h.runtime.idle()
-  expect(notices().slice(before).filter(notice => !('ticket_ended' in notice))).toEqual([])
+  expect(notices().slice(beforeAlice).filter(notice => !('ticket_ended' in notice))).toEqual([])
 })
 
 it('answers a policy sync with the counts and what changed, not the whole list', async () => {
   vi.mocked(Commands.prototype.lark).mockResolvedValue({ users: [{ member_id: 'ou_alice', name: 'Alice' }, { member_id: 'ou_bob', name: 'Bob' }], has_more: false })
   expect(await h.runTool(h.runtime.masterId, 'orchestrator_policy_sync', { source: 'feishu' })).toEqual({ source: 'feishu', allowed: 2, added: ['Bob'], removed: [] })
+})
+
+it('keeps Alice business tools separate from Bob organization tools', async () => {
+  const alice = h.tools.get(h.runtime.businessSessionId())!
+  const bob = h.tools.get(h.runtime.masterId)!
+  for (const name of ['orchestrator_route', 'orchestrator_ticket_retry', 'orchestrator_eval', 'orchestrator_reply']) {
+    expect(alice.has(name), name).toBe(true)
+    expect(bob.has(name), name).toBe(false)
+  }
+  for (const name of ['orchestrator_settings_save', 'orchestrator_prompts_save', 'lead_team_create_superagent',
+    'organization_promote_workspace', 'organization_refresh_card', 'organization_consolidate']) {
+    expect(bob.has(name), name).toBe(true)
+    expect(alice.has(name), name).toBe(false)
+  }
+})
+
+it('runs Bob workspace promotion, routing-card refresh and durable consolidation tools', async () => {
+  const decide = vi.spyOn(h.runtime.workspaceRoster, 'decide').mockResolvedValue({ decision: { decisionId: 'd1' } } as never)
+  expect(await h.runTool(h.runtime.masterId, 'organization_promote_workspace', { decision_id: 'd1' }))
+    .toMatchObject({ decision: { decisionId: 'd1' } })
+  expect(decide).toHaveBeenCalledWith('d1', 'promote')
+  expect(await h.runTool(h.runtime.masterId, 'organization_refresh_card', { superagent_id: 'alice',
+    summary: 'Business root', current_focus: 'Routing requests' })).toMatchObject({ summary: 'Business root', currentFocus: 'Routing requests' })
+  expect(await h.runTool(h.runtime.masterId, 'organization_consolidate', { superagent_id: 'alice',
+    facts: ['Alice is the builtin business root.'], template_proposal: 'Reusable intake triage' })).toMatchObject({
+    facts: ['Alice is the builtin business root.'], proposal: 'Reusable intake triage',
+  })
+  expect(h.runtime.store.get(KV.workspace.proposals)).toEqual([
+    expect.objectContaining({ superagentId: 'alice', text: 'Reusable intake triage' }),
+  ])
 })
 
 it('keeps the other messages of the request its ticket was accepted from on its ticket', async () => {

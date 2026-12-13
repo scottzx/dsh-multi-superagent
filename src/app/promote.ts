@@ -5,7 +5,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
-import { checkedSessionId, sessionIdOfSuperagent, superagentActive, superagentSessionCapabilities, UserError,
+import { ALICE_ID, checkedSessionId, sessionIdOfSuperagent, superagentActive, superagentSessionCapabilities, UserError,
   type EngineForTeamPanel, type SessionCapabilities, type Superagent, type SuperagentLayer } from '../core/index.ts'
 import type { Store } from './store.ts'
 
@@ -268,6 +268,11 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
   }
   const target = resolveTarget(host, request, mode === 'bind' ? sourceSessionId : undefined)
   const existing = 'createdAt' in target ? target : undefined
+  const isAlice = existing?.id === ALICE_ID
+  // Alice is the level-0 business root (homeCwd: stateDir) and is never bound to a project directory.
+  if (isAlice && request.directory?.trim()) {
+    throw new PromoteError(400, 'Alice is the level-0 business root and cannot be bound to a project directory')
+  }
   if (mode === 'bind') {
     const resolved = await controller.resolveAgent(sourceSessionId as SessionId)
     if ('error' in resolved) {
@@ -280,8 +285,8 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
       throw new PromoteError(404, `Session ${sourceSessionId} was not found`)
     }
   }
-  const inherited = liveDirectory(host, sourceSessionId)
-  const intendedDirectory = effectiveDirectory(request.directory, existing, inherited)
+  const inherited = isAlice ? undefined : liveDirectory(host, sourceSessionId)
+  const intendedDirectory = isAlice ? undefined : effectiveDirectory(request.directory, existing, inherited)
   // Validate frozen capabilities before creating anything. A mismatch would otherwise fail only after the fork exists.
   assertPromotionCapabilities(target, existing, intendedDirectory)
 
@@ -300,7 +305,7 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
 
   // 3. The project directory the fork inherited from the Session it was cut from, when it is a real project.
   let directory = intendedDirectory
-  if (mode === 'fork') {
+  if (mode === 'fork' && !isAlice) {
     directory = effectiveDirectory(request.directory, existing, liveDirectory(host, childId) ?? inherited)
     try { assertPromotionCapabilities(target, existing, directory) } catch (error) {
       // The fork exists now, so a capability mismatch discovered from its actual workspace must not leave it orphaned.

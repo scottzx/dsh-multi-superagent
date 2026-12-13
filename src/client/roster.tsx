@@ -14,7 +14,7 @@ import { requestGroupChat, requestTeam } from './route.ts'
 import { Field } from './settings-kit.tsx'
 import { errorText, teamName } from './text.ts'
 import { WorkspaceTree } from './workspace-tree.tsx'
-import { activateWorkspace, activeTreeNodes, fetchWorkspaceRoster, useWorkspaceQuery, type WorkspaceTreeNode } from './workspace-model.ts'
+import { activateWorkspace, activeTreeNodes, fetchWorkspaceRoster, useWorkspaceQuery, WORKSPACE_ROOT_ID, workspaceRootNode, type WorkspaceTreeNode } from './workspace-model.ts'
 import { notifyWorkspaceChanged } from './a2a-live.ts'
 
 const REQUESTS = new Set(['approval', 'plan-review', 'question'])
@@ -114,9 +114,9 @@ function lampClass(shape: ReturnType<typeof lampShape>): string {
 function matchesFilter(value: string | undefined, filter: string): boolean {
   return !filter || (value ?? '').toLocaleLowerCase().includes(filter)
 }
-/** Specialists drawn as a flat Chief tree when the workspace roster route is not available yet. */
+/** Specialists drawn as a flat Alice tree when the workspace roster route is not available yet. */
 function fallbackNodes(members: readonly SuperagentRow[]): WorkspaceTreeNode[] {
-  return members.map(member => ({
+  return members.filter(member => member.id !== WORKSPACE_ROOT_ID).map(member => ({
     id: member.id, name: member.name, cwd: member.directory ?? '', level: member.level ?? 1,
     status: member.disabled ? 'disabled' : 'active', updatedAt: '', parentId: null, compressed: false, depth: 1,
     sessionId: member.sessionId || `superagent-${member.id}`, superagentId: member.id,
@@ -239,7 +239,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
     .sort((a, b) => Number(!!b.builtin) - Number(!!a.builtin) || Number(!!a.disabled) - Number(!!b.disabled))
   const rosterView = workspace.unavailable ? undefined : workspace.data
   const treeNodes = rosterView ? activeTreeNodes(rosterView) : []
-  // An empty or missing roster keeps today's specialists under Chief. A non-empty tree replaces that flat list.
+  // An empty or missing roster keeps today's specialists under Alice. A non-empty tree replaces that flat list.
   const sourceNodes = treeNodes.length > 0 ? treeNodes : fallbackNodes(ranked)
   const memberOf = (node: WorkspaceTreeNode) => ranked.find(member => member.id === (node.superagentId || node.id))
   const visibleNodes = sourceNodes.filter(node => {
@@ -255,8 +255,16 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
   const nodeSession = (node: WorkspaceTreeNode) => node.sessionId || (node.superagentId ? `superagent-${node.superagentId}` : undefined)
   const bobRow = rowOf(sessions, masterId)
   const bobKey = masterId ?? 'bob'
+  const aliceMember = ranked.find(member => member.id === WORKSPACE_ROOT_ID)
+  const aliceSessionId = state?.businessSessionId
+    ?? aliceMember?.sessionId
+    ?? `superagent-${WORKSPACE_ROOT_ID}`
+  const aliceRoot = workspaceRootNode(rosterView)
+  const aliceName = aliceRoot?.name?.trim() || aliceMember?.name?.trim() || t('workspaceAlice')
+  const aliceRow = rowOf(sessions, aliceSessionId)
   const entries = [
     { id: bobKey, request: requested(status, masterId), running: bobRow?.running === true, open: (bobRow?.retainedBy?.mainView ?? 0) > 0 },
+    { id: aliceSessionId, request: requested(status, aliceSessionId), running: aliceRow?.running === true, open: (aliceRow?.retainedBy?.mainView ?? 0) > 0 },
     ...sourceNodes.flatMap(node => {
       const id = nodeSession(node)
       if (!id) return []
@@ -271,6 +279,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
   const presence = usePresence(entries)
   const label = (value: Presence) => t(`rosterStatus.${value}`)
   const bobPresence = presence[bobKey] ?? 'idle'
+  const alicePresence = presence[aliceSessionId] ?? 'idle'
   const openBob = () => {
     if (!masterId) return
     void openSession(masterId).catch((error: unknown) => {
@@ -287,6 +296,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
     })
   }
   const openAny = (id: string) => openMember({ id, name: id, role: 'specialist', sessionId: id }, id)
+  const openRoot = () => openAny(aliceSessionId)
   const openNode = (node: WorkspaceTreeNode) => {
     const member = memberOf(node)
     const session = node.sessionId?.trim() || member?.sessionId?.trim()
@@ -311,13 +321,19 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
     else { requestTeam(teamId); openTeam?.() }
   }
   const bobActive = inConversation && (bobRow?.retainedBy?.mainView ?? 0) > 0
+  const aliceActive = inConversation && (aliceRow?.retainedBy?.mainView ?? 0) > 0
   if (!wide) return <div className="dt-roster dt-roster-rail" aria-label={t('superagentsTitle')}>
     <button type="button" className="dt-roster-mark dt-roster-mark-bob" title={`${t('bobName')} · ${t('bobRole')}`}
       aria-label={`${t('bobName')} · ${label(bobPresence)}`}
       data-active={bobActive ? 'true' : undefined} disabled={!masterId} onClick={openBob}>
       <Avatar name={t('bobName')} id="bob" presence={bobPresence} label={label(bobPresence)} bob />
     </button>
-    {sourceNodes.length > 0 && <span className="dt-roster-rail-sep" aria-hidden />}
+    <span className="dt-roster-rail-sep" aria-hidden />
+    <button type="button" className="dt-roster-mark dt-roster-mark-alice" title={`${aliceName} · ${t('workspaceAliceRole')}`}
+      aria-label={`${aliceName} · ${label(alicePresence)}`}
+      data-active={aliceActive ? 'true' : undefined} onClick={openRoot}>
+      <Avatar name={aliceName} id={WORKSPACE_ROOT_ID} presence={alicePresence} label={label(alicePresence)} />
+    </button>
     {sourceNodes.slice(0, 6).map(node => {
       const id = nodeSession(node)
       const member = memberOf(node)
@@ -371,7 +387,10 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       <Create onDone={() => list.reload()} />
     </div>
     {visibleNodes.length === 0 && <p className="dt-roster-empty">{normalized ? t('rosterNoMatch') : t('rosterEmpty')}</p>}
-    <WorkspaceTree nodes={visibleNodes} archived={archivedRows} onOpenChief={openBob} onOpenNode={openNode} onActivate={activate}
+    <WorkspaceTree root={{ name: aliceName }} rootActive={aliceActive} rootPresence={alicePresence}
+      rootPresenceLabel={label(alicePresence)}
+      rootAvatar={<Avatar name={aliceName} id={WORKSPACE_ROOT_ID} presence={alicePresence} label={label(alicePresence)} />}
+      nodes={visibleNodes} archived={archivedRows} onOpenRoot={openRoot} onOpenNode={openNode} onActivate={activate}
       renderLeaves={node => {
         const member = memberOf(node)
         if (!member || (!member.companionSessionId && !(member.workers?.length))) return null

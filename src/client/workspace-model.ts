@@ -27,6 +27,7 @@ export interface WorkspaceTreeNode {
 }
 
 export interface WorkspaceTreeView {
+  root?: WorkspaceTreeNode
   nodes: WorkspaceTreeNode[]
 }
 
@@ -133,6 +134,7 @@ function rowToNode(row: WorkspaceRosterRow): WorkspaceTreeNode {
 export function normalizeRoster(value: unknown): WorkspaceRosterView {
   const row = record(value) ?? {}
   const tree = record(row.tree)
+  const root = workspaceNode(tree?.root)
   const nodes = (Array.isArray(tree?.nodes) ? tree.nodes : []).flatMap(item => {
     const node = workspaceNode(item)
     return node ? [node] : []
@@ -147,7 +149,7 @@ export function normalizeRoster(value: unknown): WorkspaceRosterView {
   })
   const activity = record(row.activity)
   return {
-    tree: { nodes }, active, archived,
+    tree: { ...root ? { root } : {}, nodes }, active, archived,
     ...activity ? { activity: {
       ...optionalText(activity.at) ? { at: optionalText(activity.at) } : {},
       ...optionalText(activity.summary) ? { summary: optionalText(activity.summary) } : {},
@@ -178,16 +180,29 @@ export function normalizeDecisions(value: unknown): WorkspaceDecisionListView {
   return { decisions }
 }
 
+/** The stable Alice root id; it is rendered by the UI rather than duplicated as a child node. */
+export const WORKSPACE_ROOT_ID = 'alice'
+
+/** Alice's workspace root node from the roster tree or active list, when present. */
+export function workspaceRootNode(view: WorkspaceRosterView | undefined): WorkspaceTreeNode | undefined {
+  if (!view) return undefined
+  const root = view.tree.root ?? view.tree.nodes.find(node => node.id === WORKSPACE_ROOT_ID)
+  if (root) return root
+  const active = view.active.find(row => row.id === WORKSPACE_ROOT_ID)
+  return active ? rowToNode(active) : undefined
+}
+
 /** Active dispatch nodes. Archived rows never stay in the tree, even if the server also listed them there. */
 export function activeTreeNodes(view: WorkspaceRosterView): WorkspaceTreeNode[] {
   const archived = new Set(view.archived.map(row => row.id))
-  const nodes = view.tree.nodes.filter(node => node.id !== 'chief' && node.level !== 0 && !archived.has(node.id) && node.status !== 'archived')
+  const active = (node: WorkspaceTreeNode) => node.id !== WORKSPACE_ROOT_ID && node.level !== 0 && !archived.has(node.id) && node.status !== 'archived'
+  const nodes = view.tree.nodes.filter(active)
   if (nodes.length > 0) return nodes
-  return view.active.filter(row => row.status !== 'archived' && !archived.has(row.id)).map(rowToNode)
+  return view.active.filter(row => row.id !== WORKSPACE_ROOT_ID && row.level !== 0 && row.status !== 'archived' && !archived.has(row.id)).map(rowToNode)
 }
 
 /**
- * Compressed nodes attach directly to Chief (the `-1` line). Everyone else nests under `parentId`
+ * Compressed nodes attach directly to Alice (the `-1` line). Everyone else nests under `parentId`
  * when that parent is in the active set.
  */
 export function placeWorkspaceNodes(nodes: readonly WorkspaceTreeNode[]): PlacedWorkspaceNode[] {

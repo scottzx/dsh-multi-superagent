@@ -128,7 +128,7 @@ function promoteHarness(options: { fork?: boolean | { code: string; sessionId?: 
   const engine = new Engine({ repo, scope: { scope: () => ({ listened: true, observed: false }) }, policy,
     assessor: { request: vi.fn(), release: vi.fn() }, executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() },
     outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() } })
-  engine.ensureAlice()
+  engine.ensureAlice('/state')
   engine.addSuperagent({ id: 'pm-1acp', name: '1ACP PM', role: 'specialist', createdAt: '' })
   const sessions = new Map<string, { id: string; cwd: string }>()
   sessions.set('session-267d01f9', { id: 'session-267d01f9', cwd: '/Users/scott/src/1acp' })
@@ -401,6 +401,29 @@ describe('POST superagents/promote', () => {
     const fresh = promoteHarness()
     await promoteSuperagent(fresh.host as never, { sourceSessionId: 'session-plain', targetSuperagentId: 'pm-1acp' })
     expect(fresh.released).toEqual([])
+  })
+
+  it('promotes an ordinary project Session into Alice without inheriting its directory, and refuses an explicit directory for Alice', async () => {
+    const { host, engine, controller, forks, released } = promoteHarness()
+    controller.resolveAgent.mockClear()
+    // Explicit non-empty directory for Alice is refused before resolving or forking.
+    await expect(promoteSuperagent(host as never, { sourceSessionId: 'session-plain', mode: 'bind', targetSuperagentId: 'alice',
+      directory: '/Users/scott/src/widgets' })).rejects.toMatchObject({ status: 400 })
+    await expect(promoteSuperagent(host as never, { sourceSessionId: 'session-plain', mode: 'fork', targetSuperagentId: 'alice',
+      directory: '/Users/scott/src/widgets' })).rejects.toMatchObject({ status: 400 })
+    expect(controller.resolveAgent).not.toHaveBeenCalled()
+    expect(forks).toEqual([])
+    // Forking a plain project Session into Alice succeeds without binding Alice to that project.
+    const forked = await promoteSuperagent(host as never, { sourceSessionId: 'session-plain', mode: 'fork', targetSuperagentId: 'alice' })
+    expect(forked).toEqual({ id: 'alice', sessionId: 'session-fork-1', sourceSessionId: 'session-plain', mode: 'fork' })
+    expect(engine.superagent('alice')).toMatchObject({ sessionId: 'session-fork-1', level: 0,
+      sessionCapabilities: { pm: true, resident: true, homeCwd: '/state' } })
+    expect(engine.superagent('alice')?.directory).toBeUndefined()
+    // Rebinding Alice onto another project Session also keeps Alice unbound and releases her previous Session.
+    const rebound = await promoteSuperagent(host as never, { sourceSessionId: 'session-267d01f9', mode: 'bind', targetSuperagentId: 'alice' })
+    expect(rebound).toEqual({ id: 'alice', sessionId: 'session-267d01f9', sourceSessionId: 'session-267d01f9', mode: 'bind' })
+    expect(engine.superagent('alice')?.directory).toBeUndefined()
+    expect(released).toEqual(['session-fork-1'])
   })
 
   it('proves the target before resolving a bound Session, so a refused bind never wakes it', async () => {

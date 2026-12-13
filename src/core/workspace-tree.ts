@@ -1,10 +1,10 @@
-/** Path-compressed workspace tree. Chief is the only root; empty directories are not nodes. */
+/** Path-compressed workspace tree. Alice is the only root; empty directories are not nodes. */
 import { dirname, isAbsolute, sep } from 'node:path'
 import { canonicalWorkspacePath } from '../infra/workspace-path.ts'
-import type { ResidentStatus } from './model.ts'
+import { ALICE_ID, type ResidentStatus } from './model.ts'
 
-/** Id of the level-0 Chief node. A resident cannot occupy it. */
-export const CHIEF_WORKSPACE_ID = 'chief'
+/** Id of the level-0 Alice node. A resident cannot occupy it twice. */
+export const WORKSPACE_ROOT_ID = ALICE_ID
 
 /**
  * One workspace resident supplied to the tree. A Superagent satisfies this: its project `directory` is the workspace
@@ -31,25 +31,25 @@ export interface WorkspaceTreeNode {
   id: string
   name: string
   cwd: string
-  /** Capability level. Chief is 0. */
+  /** Capability level. Alice is 0. */
   level: number
   status: ResidentStatus
   summary?: string
   currentFocus?: string
   updatedAt?: string
-  /** Logical parent. Absent on Chief and on archived residents. */
+  /** Logical parent. Absent on Alice and on archived residents. */
   parentId?: string
   /** True when the physical parent directory is not the logical parent's workspace. */
   compressed: boolean
-  /** Depth in the logical tree. Chief is 0. Archived residents are 0 because they are not in the tree. */
+  /** Depth in the logical tree. Alice is 0. Archived residents are 0 because they are not in the tree. */
   depth: number
   children: WorkspaceTreeNode[]
 }
 
-/** Chief at the root, every active resident reachable from it, and archived residents kept beside the tree. */
+/** Alice at the root, every active resident reachable from it, and archived residents kept beside the tree. */
 export interface WorkspaceTree {
   root: WorkspaceTreeNode
-  /** Preorder, Chief first. The same objects as `root` and `children`. */
+  /** Preorder, Alice first. The same objects as `root` and `children`. */
   nodes: WorkspaceTreeNode[]
   /** Archived residents. They are not parents and not reachable from `root`. */
   archived: WorkspaceTreeNode[]
@@ -81,11 +81,11 @@ function placedFrom(resident: WorkspaceResident, cwd: string, status: ResidentSt
   }
 }
 
-/** Active and archived placements. Relative paths, blank ids and duplicate ids are left out. Chief's id is reserved. */
+/** Active and archived placements. Relative paths, blank ids and duplicate ids are left out. Alice's id is reserved. */
 function placements(residents: readonly WorkspaceResident[]): { active: Placed[]; archived: Placed[] } {
   const active: Placed[] = []
   const archived: Placed[] = []
-  const seen = new Set<string>([CHIEF_WORKSPACE_ID])
+  const seen = new Set<string>([WORKSPACE_ROOT_ID])
   const list = Array.isArray(residents) ? residents : []
   for (const resident of list) {
     if (!resident || typeof resident.id !== 'string') continue
@@ -135,27 +135,27 @@ function nodeFrom(placed: Placed, status: ResidentStatus): WorkspaceTreeNode {
   }
 }
 
-function chiefNode(chiefHome: string): WorkspaceTreeNode {
-  const cwd = canonicalWorkspacePath(typeof chiefHome === 'string' && chiefHome.trim() ? chiefHome : '.')
+function rootNode(rootHome: string, rootName: string): WorkspaceTreeNode {
+  const cwd = canonicalWorkspacePath(typeof rootHome === 'string' && rootHome.trim() ? rootHome : '.')
   return {
-    id: CHIEF_WORKSPACE_ID, name: 'Chief', cwd: isAbsolute(cwd) ? cwd : cwd || '.', level: 0, status: 'active',
-    compressed: false, depth: 0, children: [],
+    id: WORKSPACE_ROOT_ID, name: rootName, cwd: isAbsolute(cwd) ? cwd : cwd || '.', level: 0, status: 'active',
+    parentId: undefined, compressed: false, depth: 0, children: [],
   }
 }
 
-function linkActive(active: readonly Placed[], chief: WorkspaceTreeNode): WorkspaceTreeNode[] {
+function linkActive(active: readonly Placed[], root: WorkspaceTreeNode): WorkspaceTreeNode[] {
   const nodes = active.map(placed => nodeFrom(placed, 'active'))
   const byId = new Map(nodes.map(node => [node.id, node]))
   for (const node of nodes) {
-    let parent = chief
+    let parent = root
     let best: Placed | undefined
     for (const candidate of active) {
       if (candidate.id === node.id || !strictPrefix(candidate.cwd, node.cwd)) continue
-      // Chief is the global organizational root. A resident whose path contains Chief's home is still Chief's child.
-      if (strictPrefix(candidate.cwd, chief.cwd)) continue
+      // Alice is the global organizational root. A resident whose path contains Alice's home is still Alice's child.
+      if (strictPrefix(candidate.cwd, root.cwd)) continue
       if (nearer(candidate, best)) best = candidate
     }
-    if (best) parent = byId.get(best.id) ?? chief
+    if (best) parent = byId.get(best.id) ?? root
     node.parentId = parent.id
     node.compressed = dirname(node.cwd) !== parent.cwd
     parent.children.push(node)
@@ -165,32 +165,32 @@ function linkActive(active: readonly Placed[], chief: WorkspaceTreeNode): Worksp
     node.children.sort(byPathThenId)
     for (const child of node.children) walk(child, depth + 1)
   }
-  walk(chief, 0)
+  walk(root, 0)
   const flat: WorkspaceTreeNode[] = []
   const visit = (node: WorkspaceTreeNode): void => {
     flat.push(node)
     for (const child of node.children) visit(child)
   }
-  visit(chief)
+  visit(root)
   return flat
 }
 
 /**
  * Build the logical workspace tree.
  *
- * Chief is always the level-0 root, even when some resident path contains `chiefHome` and even when a resident is not
+ * Alice is always the level-0 root, even when some resident path contains `rootHome` and even when a resident is not
  * under that home. Only active residents become nodes. Each hangs from the active resident with the longest canonical
- * path that strictly contains it, or from Chief when there is none. Equal paths are siblings; the smallest id wins a
+ * path that strictly contains it, or from Alice when there is none. Equal paths are siblings; the smallest id wins a
  * tie for descendants. `compressed` is set when that logical parent is not the physical parent directory, which is how
  * an empty intermediate directory disappears instead of becoming a shell node. Archived residents are returned beside
  * the tree so a later rebuild collapses their children upward.
  */
-export function buildWorkspaceTree(residents: readonly WorkspaceResident[], chiefHome: string): WorkspaceTree {
-  const chief = chiefNode(chiefHome)
+export function buildWorkspaceTree(residents: readonly WorkspaceResident[], rootHome: string, rootName = 'Alice'): WorkspaceTree {
+  const root = rootNode(rootHome, rootName)
   const { active, archived } = placements(residents)
-  const nodes = linkActive(active, chief)
+  const nodes = linkActive(active, root)
   const archivedNodes = archived.sort(byPathThenId).map(placed => nodeFrom(placed, 'archived'))
-  return { root: chief, nodes, archived: archivedNodes }
+  return { root, nodes, archived: archivedNodes }
 }
 
 function ancestorPlacement(cwd: string, active: readonly Placed[]): Placed | undefined {
@@ -205,24 +205,24 @@ function ancestorPlacement(cwd: string, active: readonly Placed[]): Placed | und
 
 /**
  * The active resident whose workspace strictly contains `cwd`, preferring the longest path and then the smallest id.
- * Chief when no active resident does. A resident does not count as an ancestor of its own workspace.
+ * Alice when no active resident does. A resident does not count as an ancestor of its own workspace.
  */
-export function nearestActiveAncestor(cwd: string, residents: readonly WorkspaceResident[], chiefHome: string): WorkspaceTreeNode {
-  const tree = buildWorkspaceTree(residents, chiefHome)
-  const best = ancestorPlacement(cwd, tree.nodes.filter(node => node.id !== CHIEF_WORKSPACE_ID))
+export function nearestActiveAncestor(cwd: string, residents: readonly WorkspaceResident[], rootHome: string): WorkspaceTreeNode {
+  const tree = buildWorkspaceTree(residents, rootHome)
+  const best = ancestorPlacement(cwd, tree.nodes.filter(node => node.id !== WORKSPACE_ROOT_ID))
   return tree.nodes.find(node => node.id === best?.id) ?? tree.root
 }
 
 /**
  * The active resident that owns `path`: the longest canonical workspace equal to it or strictly containing it.
- * Chief only when no active resident matches. A resident at the same path as Chief wins over Chief.
+ * Alice only when no active resident matches. A resident at the same path as Alice wins over Alice.
  */
-export function workspaceOwnerOf(path: string, residents: readonly WorkspaceResident[], chiefHome: string): WorkspaceTreeNode {
-  const tree = buildWorkspaceTree(residents, chiefHome)
+export function workspaceOwnerOf(path: string, residents: readonly WorkspaceResident[], rootHome: string): WorkspaceTreeNode {
+  const tree = buildWorkspaceTree(residents, rootHome)
   const canonical = canonicalWorkspacePath(path)
   let best: WorkspaceTreeNode | undefined
   for (const node of tree.nodes) {
-    if (node.id === CHIEF_WORKSPACE_ID) continue
+    if (node.id === WORKSPACE_ROOT_ID) continue
     if (node.cwd !== canonical && !strictPrefix(node.cwd, canonical)) continue
     if (!best || node.cwd.length > best.cwd.length || (node.cwd.length === best.cwd.length && node.id < best.id)) best = node
   }

@@ -210,8 +210,7 @@ function sourceStatuses(): SourceStatusRow[] {
 }
 const stateView = (): StateView => ({
   setup: server.setup, load: { running: server.setup.problem ? 0 : 2, queued: 0, a2aRunning: 0, maxWorkers: server.settings.executor.maxWorkers },
-  masterId: 'master', chief: { layer: 'chief', level: 0,
-    sessionCapabilities: { pm: true, resident: true, homeCwd: server.setup.machine.stateDir } },
+  masterId: 'master', businessSessionId: 'superagent-alice',
   paused: server.settings.paused, superagents: server.superagents.superagents, a2aWorkbenchUrl: server.a2aWorkbenchUrl,
   // The panel does not read health; the service script does.
   health: {},
@@ -592,7 +591,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET workspace-roster': { answer: () => {
     const stored = server.workspaceRoster as ApiResponse<'GET workspace-roster'> | undefined
     if (stored) return stored
-    const root = { id: 'chief', name: 'Chief', cwd: '/state', level: 0, status: 'active' as const, compressed: false, depth: 0, children: [] } as ApiResponse<'GET workspace-roster'>['tree']['root']
+    const root = { id: 'alice', name: 'Alice', cwd: '/state', level: 0, status: 'active' as const, compressed: false, depth: 0, children: [] } as ApiResponse<'GET workspace-roster'>['tree']['root']
     return { tree: { root, nodes: [root], archived: [] }, active: [], archived: [], activity: null }
   } },
   'POST workspace-roster/activate': { body: true, answer: ({ body }) => ({ id: 'workspace', name: body.path, status: 'active' as const, cwd: body.path }) },
@@ -610,10 +609,11 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
       composeSkill(body, name)])
     // The generated parts from their templates, without variables or rules.
     const environment = environmentSection(body, []), policy = policySection(SettingsSchema.parse({ policy: { rules: [] } }), body)
-    return { parts: { orchestrator: promptParts(body, 'orchestrator', environment, policy), worker: promptParts(body, 'worker', environment),
-      superagent: promptParts(body, 'superagent', environment) },
+    return { orchestrator: composePrompt(body, 'orchestrator', environment, policy), worker: composePrompt(body, 'worker', environment),
+      superagent: composePrompt(body, 'superagent', environment), alice: composePrompt(body, 'alice', environment, policy),
+      parts: { orchestrator: promptParts(body, 'orchestrator', environment, policy), worker: promptParts(body, 'worker', environment),
+        superagent: promptParts(body, 'superagent', environment), alice: promptParts(body, 'alice', environment, policy) },
       skills: Object.fromEntries(skills),
-      orchestrator: composePrompt(body, 'orchestrator'), worker: composePrompt(body, 'worker'), superagent: composePrompt(body, 'superagent'),
       scope: '' }
   } },
 }

@@ -14,7 +14,7 @@ function harness(workbench: Partial<Pick<WorkbenchClient, 'activity' | 'decision
     engine: { superagents: () => [...residents.values()], addSuperagent: superagent => { residents.set(superagent.id, superagent); return superagent } },
     kv: { get: key => values.get(key) as never, set: (key, value) => { values.set(key, value) } },
     workbench: workbench as Pick<WorkbenchClient, 'activity' | 'decisions' | 'decideWorkspace'>,
-    chiefHome: '/state', buildTree: buildWorkspaceTree, now: () => '2026-12-12T00:00:00.000Z',
+    rootHome: '/alice', buildTree: buildWorkspaceTree, now: () => '2026-12-12T00:00:00.000Z',
   })
   return { residents, values, roster }
 }
@@ -29,6 +29,7 @@ describe('workspace roster', () => {
     const { values, roster } = harness({ activity: async () => pending.shift()! })
     await roster.refreshActivity()
     expect(values.get(KV.workspace.residency)).toMatchObject({ mobile: { status: 'archived' } })
+    expect(roster.list().tree.root).toMatchObject({ id: 'alice', name: 'Alice', cwd: '/alice', level: 0 })
     expect(roster.list().tree.nodes.map(node => node.id)).not.toContain('mobile')
     await roster.refreshActivity()
     expect(values.get(KV.workspace.residency)).toMatchObject({ mobile: { status: 'active', updatedAt: '2026-12-12T00:00:00.000Z' } })
@@ -49,5 +50,31 @@ describe('workspace roster', () => {
     const recorded = await roster.decide('wsd-2', 'stage1-template')
     expect(recorded.recorded).toBe(true)
     expect(values.get(KV.workspace.stage1Templates)).toMatchObject({ 'wsd-1': { cwd: '/workspace/template' } })
+  })
+
+  it('ignores historical archived residency for Alice and keeps her out of activity scans', async () => {
+    const seenCwds: (readonly string[] | undefined)[] = []
+    const { residents, values, roster } = harness({
+      activity: async input => {
+        seenCwds.push(input?.residentCwds)
+        return {
+          deviceId: 'local', archiveAfterMs: 1000, items: [
+            { key: 'k-alice', deviceId: 'local', cwd: '/alice', lastActivatedAt: null, archived: true },
+            { key: 'k-mobile', deviceId: 'local', cwd: '/workspace/packages/apps/mobile', lastActivatedAt: null, archived: false },
+          ],
+        }
+      },
+    })
+    residents.set('alice', {
+      id: 'alice', name: 'Alice', role: 'specialist', layer: 'pm', level: 0, builtin: true,
+      sessionCapabilities: { pm: true, resident: true, homeCwd: '/alice' }, createdAt: '2026-01-01T00:00:00.000Z',
+    })
+    values.set(KV.workspace.residency, { alice: { status: 'archived', updatedAt: '2025-01-01T00:00:00.000Z' } })
+    await roster.refreshActivity()
+    expect(seenCwds).toEqual([['/workspace/packages/apps/mobile']])
+    const view = roster.list()
+    expect(view.tree.root).toMatchObject({ id: 'alice', name: 'Alice', status: 'active', level: 0 })
+    expect(view.archived).toEqual([])
+    expect(roster.activateByAbsolutePath('/alice')).toBeUndefined()
   })
 })

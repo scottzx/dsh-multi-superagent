@@ -248,5 +248,6 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
         return { team }
       },
     })] : [],
-  ]
+  // Alice is the business root. Hiring and role creation belong to Bob, so she never receives the spawn tool.
+  ].filter(item => superagent.id !== ALICE_ID || item.name !== 'superagent_team_spawn_subagent')
 }

@@ -1,14 +1,20 @@
-/** Chief-rooted workspace tree: active nodes, compressed `-1` links, and an archived fold. */
+/** Alice-rooted workspace tree: active nodes, compressed `-1` links, and an archived fold. */
 import { useState, type ReactNode } from 'react'
 import { Button, Input } from './controls.tsx'
+import type { Presence } from './presence.ts'
 import { usePanel } from './provider.tsx'
-import { isAbsoluteWorkspacePath, placeWorkspaceNodes, type PlacedWorkspaceNode, type WorkspaceRosterRow, type WorkspaceTreeNode } from './workspace-model.ts'
+import { isAbsoluteWorkspacePath, placeWorkspaceNodes, WORKSPACE_ROOT_ID, type PlacedWorkspaceNode, type WorkspaceRosterRow, type WorkspaceTreeNode } from './workspace-model.ts'
 
-export function WorkspaceTree({ nodes, archived, onOpenNode, onOpenChief, onActivate, renderLeaves }: {
+export function WorkspaceTree({ root, rootActive, rootPresence, rootPresenceLabel, rootAvatar, nodes, archived, onOpenNode, onOpenRoot, onActivate, renderLeaves }: {
+  root?: Pick<WorkspaceTreeNode, 'name'>
+  rootActive?: boolean
+  rootPresence?: Presence
+  rootPresenceLabel?: string
+  rootAvatar?: ReactNode
   nodes: readonly WorkspaceTreeNode[]
   archived: readonly WorkspaceRosterRow[]
   onOpenNode: (node: WorkspaceTreeNode) => void
-  onOpenChief?: () => void
+  onOpenRoot?: () => void
   onActivate: (path: string) => Promise<void> | void
   renderLeaves?: (node: WorkspaceTreeNode) => ReactNode
 }) {
@@ -18,6 +24,12 @@ export function WorkspaceTree({ nodes, archived, onOpenNode, onOpenChief, onActi
   const [pathError, setPathError] = useState(false)
   const [busy, setBusy] = useState(false)
   const placed = placeWorkspaceNodes(nodes)
+  // Defense-in-depth: Alice is the permanent L0 root and must never appear in archived workspaces.
+  const archivedRows = archived.filter(row => row.id !== WORKSPACE_ROOT_ID)
+  const rootName = root?.name?.trim() || t('workspaceAlice')
+  const rootRole = rootPresence && rootPresence !== 'idle' && rootPresenceLabel
+    ? `${t('workspaceAliceRole')} · ${rootPresenceLabel}`
+    : t('workspaceAliceRole')
   const submit = async (value: string) => {
     const next = value.trim()
     if (!isAbsoluteWorkspacePath(next)) { setPathError(true); return }
@@ -28,11 +40,15 @@ export function WorkspaceTree({ nodes, archived, onOpenNode, onOpenChief, onActi
   }
   return <div className="dt-ws">
     <ul className="dt-ws-active dt-roster-list">
-      <li className="dt-ws-chief">
-        <button type="button" className="dt-roster-row dt-ws-chief-row" onClick={onOpenChief}>
+      <li className="dt-ws-root">
+        <button type="button" className="dt-roster-row dt-ws-root-row"
+          data-active={rootActive ? 'true' : undefined}
+          data-presence={rootPresence}
+          onClick={onOpenRoot}>
+          {rootAvatar}
           <span className="dt-roster-copy">
-            <span className="dt-roster-name"><span title={t('workspaceChief')}>{t('workspaceChief')}</span></span>
-            <span className="dt-roster-role">{t('workspaceChiefRole')}</span>
+            <span className="dt-roster-name"><span title={rootName}>{rootName}</span></span>
+            <span className="dt-roster-role dt-roster-status" title={rootRole}>{rootRole}</span>
           </span>
         </button>
         {placed.length > 0 && <ul className="dt-ws-children">
@@ -40,13 +56,13 @@ export function WorkspaceTree({ nodes, archived, onOpenNode, onOpenChief, onActi
         </ul>}
       </li>
     </ul>
-    {archived.length > 0 && <div className="dt-ws-archived-wrap">
+    {archivedRows.length > 0 && <div className="dt-ws-archived-wrap">
       <button type="button" className="dt-roster-archived dt-ws-archived-toggle" aria-expanded={showArchived}
         onClick={() => setShowArchived(value => !value)}>
-        {t('workspaceArchived', { count: archived.length })}
+        {t('workspaceArchived', { count: archivedRows.length })}
       </button>
       {showArchived && <ul className="dt-ws-archived dt-roster-list">
-        {archived.map(row => <li key={row.id} className="dt-ws-archived-row" data-workspace-id={row.id}>
+        {archivedRows.map(row => <li key={row.id} className="dt-ws-archived-row" data-workspace-id={row.id}>
           <span className="dt-roster-copy">
             <span className="dt-roster-name"><span title={row.name}>{row.name}</span></span>
             <span className="dt-roster-role dt-mono" title={row.cwd}>{row.cwd}</span>
