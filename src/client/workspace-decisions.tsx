@@ -6,6 +6,30 @@ import { errorText } from './text.ts'
 import { notifyWorkspaceChanged } from './a2a-live.ts'
 import { fetchWorkspaceDecisions, submitWorkspaceDecision, useWorkspaceQuery, type WorkspaceDecisionChoice, type WorkspaceDecisionView } from './workspace-model.ts'
 
+export function StageSignals() {
+  const { t, call, notify } = usePanel()
+  const query = useWorkspaceQuery('workspace-signals', async caller => {
+    const loose = caller as unknown as (route: string, request?: { id?: string; body?: unknown }) => Promise<{ signals?: Array<{ id: string; kind: string; cwd: string; status: string }> }>
+    return loose('GET workspace-signals')
+  })
+  const signals = query.data?.signals ?? []
+  const pending = signals.filter(signal => signal.kind === 'downgrade-candidate' && signal.status === 'pending')
+  const reverted = signals.filter(signal => signal.kind === 'revert-to-stage0' && signal.status === 'applied')
+  if (query.loading || query.unavailable || (!pending.length && !reverted.length)) return null
+  const resolve = async (id: string, action: 'confirm' | 'dismiss') => {
+    try {
+      await (call as unknown as (route: string, request: { id: string; body: unknown }) => Promise<unknown>)('POST workspace-signals/:id', { id, body: { action } })
+      notifyWorkspaceChanged()
+    } catch (error) { notify(errorText(error)) }
+  }
+  return <section className="dt-ws-decisions" aria-label={t('stageSignalsTitle')}>
+    {reverted.map(signal => <p key={signal.id}>{t('stageRevertApplied', { cwd: signal.cwd })}</p>)}
+    {pending.map(signal => <p key={signal.id}>{t('stageDowngradeCandidate', { cwd: signal.cwd })}
+      <Button onClick={() => { void resolve(signal.id, 'confirm') }}>{t('stageDowngradeConfirm')}</Button>
+      <Button variant="ghost" onClick={() => { void resolve(signal.id, 'dismiss') }}>{t('stageDowngradeDismiss')}</Button></p>)}
+  </section>
+}
+
 export function WorkspaceDecisions() {
   const { t } = usePanel()
   const query = useWorkspaceQuery('workspace-decisions', fetchWorkspaceDecisions)

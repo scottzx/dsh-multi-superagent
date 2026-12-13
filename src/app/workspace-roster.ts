@@ -9,6 +9,8 @@ import { createHash } from 'node:crypto'
 import { basename, isAbsolute } from 'node:path'
 import { ALICE_ID, CHIEF_WORKSPACE_ID, HUMAN_ID, canonicalWorkspacePath, clashesWithCompanion,
   type ResidentStatus, type Superagent, type WorkspaceResident, type WorkspaceTree } from '../core/index.ts'
+import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { birthCard, durableFacts, genesisFiles, parentOf, sanitizeBirthJobs, stageSignalKind, type LivingCard } from './memory-consolidation.ts'
 import { KV, type Key } from '../kv.ts'
 import { WORKSPACE_ARCHIVE_AFTER_MS, type WorkspaceActivityView, type WorkspaceDecision, type WorkspaceDecisionChoice,
   type WorkbenchClient } from './workbench-client.ts'
@@ -70,6 +72,10 @@ export interface WorkspaceRosterHost {
   archiveAfterMs?: number
   /** Open the resident's Session after a promote. A failure is warned and does not undo the role. */
   ensureSuperagentSession?: (superagent: Superagent) => Promise<void>
+  /** Read-only birth view. Absent until 1acp PR-3a is wired; promote still succeeds. */
+  birth?: (cwd: string) => Promise<unknown>
+  /** Role directory for genesis files. Existing README.md and AGENTS.md are never overwritten. */
+  roleDirectory?: (superagent: Superagent) => string
   warn?: (message: string) => void
 }
 
@@ -144,11 +150,14 @@ export class WorkspaceRosterService {
   private project(superagent: Superagent, cwd: string): WorkspaceResident {
     const stored = this.presence()[superagent.id]
     const status = stored?.status ?? superagent.status ?? 'active'
-    const updatedAt = stored?.updatedAt ?? superagent.updatedAt
+    const card = this.cards()[superagent.id]
+    const updatedAt = card?.updatedAt ?? stored?.updatedAt ?? superagent.updatedAt
+    const summary = card?.summary ?? superagent.summary
+    const currentFocus = card?.currentFocus ?? superagent.currentFocus
     return {
       id: superagent.id, name: superagent.name, cwd, directory: superagent.directory, level: superagent.level ?? 1, status,
-      ...superagent.summary ? { summary: superagent.summary } : {},
-      ...superagent.currentFocus ? { currentFocus: superagent.currentFocus } : {},
+      ...summary ? { summary } : {},
+      ...currentFocus ? { currentFocus } : {},
       ...updatedAt ? { updatedAt } : {},
     }
   }
@@ -250,7 +259,8 @@ export class WorkspaceRosterService {
     return { decision }
   }
   /** `task_updated` and `workspace_decision` refresh activity. A failed refresh is a warning, not a failed execution. */
-  noteWorkspaceEvent(name: string, _data: string): void {
+  noteWorkspaceEvent(name: string, data: string): void {
+    this.noteStageSignal(name, stageSignalData(data))
     if (name !== 'task_updated' && name !== 'workspace_decision') return
     void this.refreshActivity().catch(error => {
       this.warn(`dsh-superagent could not refresh workspace activity after ${name}: ${error instanceof Error ? error.message : String(error)}`)
@@ -264,6 +274,7 @@ export class WorkspaceRosterService {
       this.writePresence(existing.id, { status: 'active', updatedAt: this.now() })
       const current = this.host.engine.superagents().find(agent => agent.id === existing.id) ?? existing
       await this.ensure(current)
+      await this.rememberBirth(current)
       return current
     }
     const taken = new Set(this.host.engine.superagents().map(agent => agent.id))
@@ -274,7 +285,72 @@ export class WorkspaceRosterService {
     })
     this.writePresence(created.id, { status: 'active', updatedAt: created.updatedAt ?? this.now() })
     await this.ensure(created)
+    await this.rememberBirth(created)
     return created
+  }
+  /** Replace the routing card without sending a message to the parent conversation. */
+  refreshCard(id: string, card: Pick<LivingCard, 'summary' | 'currentFocus'>): LivingCard {
+    const next = { summary: card.summary.trim().slice(0, 240), currentFocus: card.currentFocus.trim().slice(0, 160), updatedAt: this.now() }
+    const cards = this.cards()
+    cards[id] = next
+    this.host.kv.set(KV.workspace.cards, cards)
+    return next
+  }
+  /** Sleep consolidation: silent card drift, short facts, and a recorded template proposal. Nothing is dispatched. */
+  consolidate(input: { superagentId: string; cardDrift?: Pick<LivingCard, 'summary' | 'currentFocus'>; facts?: string[]; templateProposal?: string }): { facts: string[]; proposal?: string } {
+    if (input.cardDrift?.summary.trim() && input.cardDrift.currentFocus.trim()) this.refreshCard(input.superagentId, input.cardDrift)
+    const facts = durableFacts(input.facts)
+    const role = this.host.roleDirectory?.(this.host.engine.superagents().find(agent => agent.id === input.superagentId) ?? { id: input.superagentId, name: input.superagentId, role: 'specialist', createdAt: this.now() })
+    if (role && facts.length) this.writeNew(joinMemory(role), `# Durable facts\n\n${facts.map(fact => `- ${fact}`).join('\n')}\n`)
+    const proposal = input.templateProposal?.trim().slice(0, 240)
+    if (proposal) {
+      const proposals = [...(this.host.kv.get(KV.workspace.proposals) ?? [])]
+      proposals.push({ id: `proposal-${proposals.length + 1}`, superagentId: input.superagentId, text: proposal, at: this.now() })
+      this.host.kv.set(KV.workspace.proposals, proposals)
+    }
+    return { facts, ...proposal ? { proposal } : {} }
+  }
+  /** Apply an automatic stage-0 stop, or keep a downgrade candidate for a person. No model or template is changed. */
+  noteStageSignal(name: string, data: { cwd?: string; atomicTaskId?: string; consecutiveFailures?: number }): void {
+    const kind = stageSignalKind(name, data.consecutiveFailures)
+    if (!kind) return
+    const id = `${kind}:${data.atomicTaskId ?? data.cwd ?? this.now()}`
+    const signals = { ...(this.host.kv.get(KV.workspace.signals) ?? {}) }
+    signals[id] = { id, kind, cwd: data.cwd ?? '', ...data.atomicTaskId ? { atomicTaskId: data.atomicTaskId } : {},
+      status: kind === 'revert-to-stage0' ? 'applied' : 'pending', at: this.now() }
+    this.host.kv.set(KV.workspace.signals, signals)
+  }
+  signals(): Array<{ id: string; kind: string; cwd: string; status: string; atomicTaskId?: string }> {
+    return Object.values(this.host.kv.get(KV.workspace.signals) ?? {})
+  }
+  resolveSignal(id: string, action: 'confirm' | 'dismiss'): void {
+    const signals = { ...(this.host.kv.get(KV.workspace.signals) ?? {}) }
+    const current = signals[id]
+    if (!current || current.kind !== 'downgrade-candidate') return
+    current.status = action === 'confirm' ? 'confirmed' : 'dismissed'
+    this.host.kv.set(KV.workspace.signals, signals)
+  }
+  private cards(): Record<string, LivingCard> { return { ...(this.host.kv.get(KV.workspace.cards) ?? {}) } }
+  private async rememberBirth(superagent: Superagent): Promise<void> {
+    if (!this.host.birth) return
+    try {
+      const jobs = sanitizeBirthJobs(await this.host.birth(this.canonicalOf(superagent) ?? superagent.directory ?? ''))
+      if (!jobs.length) return
+      this.refreshCard(superagent.id, birthCard(jobs, this.now()))
+      const role = this.host.roleDirectory?.(superagent)
+      if (!role) return
+      for (const file of genesisFiles(role, jobs, existsSync)) {
+        mkdirSync(parentOf(file.path), { recursive: true })
+        if (!existsSync(file.path)) writeFileSync(file.path, file.content)
+      }
+    } catch (error) {
+      this.warn(`dsh-superagent could not initialize birth memory for ${superagent.id}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  private writeNew(path: string, content: string): void {
+    if (existsSync(path)) return
+    mkdirSync(parentOf(path), { recursive: true })
+    writeFileSync(path, content)
   }
   private async ensure(superagent: Superagent): Promise<void> {
     if (!this.host.ensureSuperagentSession) return
@@ -285,6 +361,15 @@ export class WorkspaceRosterService {
   }
 }
 
+function joinMemory(roleDir: string): string { return `${roleDir}/tdai-memory/durable.md` }
+function stageSignalData(data: string): { cwd?: string; atomicTaskId?: string; consecutiveFailures?: number } {
+  try {
+    const parsed = JSON.parse(data) as Record<string, unknown>
+    return { ...typeof parsed.cwd === 'string' ? { cwd: parsed.cwd } : {},
+      ...typeof parsed.atomicTaskId === 'string' ? { atomicTaskId: parsed.atomicTaskId } : {},
+      ...typeof parsed.consecutiveFailures === 'number' ? { consecutiveFailures: parsed.consecutiveFailures } : {} }
+  } catch { return {} }
+}
 function rowOf(resident: WorkspaceResident, cwd: string): WorkspaceRosterRow {
   return {
     id: resident.id, name: resident.name, cwd, status: resident.status ?? 'active', level: resident.level ?? 1,

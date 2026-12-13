@@ -226,6 +226,10 @@ export interface Api {
     body: { choice: 'promote' | 'stage1-template' | 'ignore'; silenceMs?: number; note?: string }
     response: WorkspaceDecisionResult
   }
+  'GET workspace-signals': { response: { signals: Array<{ id: string; kind: string; cwd: string; status: string; atomicTaskId?: string }> } }
+  'POST workspace-signals/:id': { body: { action: 'confirm' | 'dismiss' }; response: { id: string; action: 'confirm' | 'dismiss' } }
+  'POST workspace-cards/:id': { body: { summary: string; currentFocus: string }; response: { summary: string; currentFocus: string; updatedAt: string } }
+  'POST workspace-consolidation': { body: { superagentId: string; facts?: string[]; templateProposal?: string }; response: { facts: string[]; proposal?: string } }
 }
 /**
  * Room routes are implemented by the host alongside `Api`. They stay a separate contract because EventSource streaming is not

@@ -915,7 +915,7 @@ export class A2AExecutor {
    * whole set of running jobs is read again; an event that names a job only triggers a pass when this executor runs it.
    */
   private onEvent(name: string | undefined, data: string): void {
-    if (name === 'task_updated' || name === 'workspace_decision') this.forwardWorkspaceEvent(name, data)
+    if (name === 'task_updated' || name === 'workspace_decision' || name === 'revert-to-stage0' || name === 'downgrade-candidate') this.forwardWorkspaceEvent(name, data)
     if (!name || !WATCH_EVENTS.has(name)) return
     if (name === 'resync_required') { void this.pollOnce(); return }
     const jobId = eventJobId(data)

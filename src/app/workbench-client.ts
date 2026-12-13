@@ -1419,6 +1419,14 @@ export class WorkbenchClient {
     }
     return decision
   }
+  /** Read the compact birth view for one canonical workspace. The path is the PR-3a adapter seam. */
+  async workspaceBirth(cwd: string, options: WorkbenchCallOptions = {}): Promise<unknown> {
+    const query = new URLSearchParams({ cwd })
+    const { response, body } = await this.get(`/workbench/birth?${query}`, options)
+    if (!response.ok) throw new WorkbenchHttpError(errorOf(body) ?? `The A2A Workbench refused the birth view (${response.status})`,
+      response.status, errorOf(body))
+    return record(body)?.jobs ?? body
+  }
   /**
    * Open the Workbench Server-Sent Events stream and hand back the streaming `Response`. The caller owns the
    * `AbortController`: aborting its signal cancels the upstream request, which is what the `:3082` proxy does when the

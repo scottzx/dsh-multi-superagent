@@ -609,6 +609,23 @@ function routes(runtime: HttpHost): Routes {
         ...row?.updatedAt ? { updatedAt: row.updatedAt } : {} }
     },
     'GET workspace-decisions': () => runtime.workbench.decisions(),
+    'GET workspace-signals': () => ({ signals: runtime.workspaceRoster.signals() }),
+    'POST workspace-signals/:id': async ({ params, body }) => {
+      const action = z.object({ action: z.enum(['confirm', 'dismiss']) }).parse(await body()).action
+      runtime.workspaceRoster.resolveSignal(params.id, action)
+      return { id: params.id, action }
+    },
+    'POST workspace-cards/:id': async ({ params, body }) => {
+      const card = z.object({ summary: z.string().trim().min(1).max(240), currentFocus: z.string().trim().min(1).max(160) }).parse(await body())
+      return runtime.workspaceRoster.refreshCard(params.id, card)
+    },
+    'POST workspace-consolidation': async ({ body }) => {
+      const request = z.object({ superagentId: z.string().trim().min(1).max(200),
+        cardDrift: z.object({ summary: z.string().trim().min(1).max(240), currentFocus: z.string().trim().min(1).max(160) }).optional(),
+        facts: z.array(z.string().trim().min(1).max(240)).max(5).optional(),
+        templateProposal: z.string().trim().min(1).max(240).optional() }).parse(await body())
+      return runtime.workspaceRoster.consolidate(request)
+    },
     'POST workspace-decisions/:id': async ({ params, body }) => {
       const request = z.object({
         choice: z.enum(['promote', 'stage1-template', 'ignore']),

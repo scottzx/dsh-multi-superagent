@@ -47,6 +47,9 @@ export const KV = {
   workspace: {
     residency: record<Record<string, { status: 'active' | 'archived'; updatedAt: string }>>('workspace:residency'),
     stage1Templates: record<Record<string, { decisionId: string; cwd: string; recordedAt: string; note?: string }>>('workspace:stage1-templates'),
+    cards: record<Record<string, { summary: string; currentFocus: string; updatedAt: string }>>('workspace:cards'),
+    signals: record<Record<string, { id: string; kind: 'revert-to-stage0' | 'downgrade-candidate'; cwd: string; atomicTaskId?: string; status: 'applied' | 'pending' | 'confirmed' | 'dismissed'; at: string }>>('workspace:stage-signals'),
+    proposals: record<Array<{ id: string; superagentId: string; text: string; at: string }>>('workspace:template-proposals'),
   },
   /**
    * GitHub Source: notification cursor and pending retries; per-Issue/PR read cursor shared by notification and polled reads;

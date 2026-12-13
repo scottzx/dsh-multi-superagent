@@ -597,6 +597,10 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   } },
   'POST workspace-roster/activate': { body: true, answer: ({ body }) => ({ id: 'workspace', name: body.path, status: 'active' as const, cwd: body.path }) },
   'GET workspace-decisions': { answer: () => (server.workspaceDecisions as ApiResponse<'GET workspace-decisions'> | undefined) ?? { decisions: [] } },
+  'GET workspace-signals': { answer: () => ({ signals: [] }) },
+  'POST workspace-signals/:id': { body: true, answer: ({ params, body }) => ({ id: params.id, action: body.action }) },
+  'POST workspace-cards/:id': { body: true, answer: ({ body }) => ({ ...body, updatedAt: '2026-12-13T00:00:00.000Z' }) },
+  'POST workspace-consolidation': { body: true, answer: () => ({ facts: [] }) },
   'POST workspace-decisions/:id': { body: true, answer: ({ params, body }) => ({
     decision: { decisionId: params.id, deviceId: 'local', cwd: '/workspace', key: params.id, status: 'decided' as const,
       choice: body.choice, createdAt: '2026-09-23T00:00:00.000Z', triggerJobIds: [] as string[] },

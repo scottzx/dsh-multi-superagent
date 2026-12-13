@@ -261,6 +261,8 @@ export class Runtime extends Service implements SourceHost {
         engine, kv: store, workbench, chiefHome: this.chief.sessionCapabilities.homeCwd,
         buildTree: buildWorkspaceTree, now,
         ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
+        birth: cwd => workbench.workspaceBirth(cwd),
+        roleDirectory: superagent => sessionWorkingDirectory(superagent, this.machine.stateDir),
         warn: message => { this.ctx.logger.warn('dsh-superagent: %s', message) },
       })
       this.acpMcp = new AcpMcpServer({

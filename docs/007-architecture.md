@@ -405,6 +405,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/sse.ts` | `text/event-stream` framing shared by the proxy and the executor: `SseParser` (chunk-safe frames that keep their original text), `originSessionsOf` (the origin Sessions a payload names, at its top level or under `task`/`request`), and `frameBelongsTo` (whether a frame is meant for the Sessions a page asked about) |
 | `src/app/rooms.ts` | Durable Workbench room provisioning, membership sync, person-seat posts, and history; 1ACP owns conversation state |
 | `src/app/workspace-roster.ts` | Active resident roster: activity archive and wake, path-compressed tree projection, and residency decisions |
+| `src/app/memory-consolidation.ts` | Birth cards, genesis files, sleep consolidation, and stage-signal interpretation |
 | `src/core/workspace-tree.ts` | Path-compressed workspace tree: nearest active ancestor, dynamic reparenting, and archive collapse |
 | `src/infra/workspace-path.ts` | Canonical workspace paths, including live and deleted git worktree folding |
 | `src/app/http.ts` | The `/orchestrator/api` routes: the same-origin check, request limits and one status per kind of failure, the authenticated `/orchestrator/mcp` endpoint routed before that check, the `a2a/*` reads and answer relay that stream from the Workbench, and the `/orchestrator/api/a2a/events` SSE proxy fenced on the page origin |
@@ -530,6 +531,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/workspace-roster.spec.ts` | Roster projection against canonical activity and card updates |
 | `tests/workspace-stage2.spec.tsx` | Compressed tree rendering, archived revival, and decision cards without polling |
 | `tests/workspace-tree.spec.ts` | Canonical paths, path compression, reparenting, archive collapse, and Chief as root |
+| `tests/stage3-memory.spec.ts` | Birth sanitizing, non-destructive genesis files, sleep facts, and stage signals |
 | `tests/step2-tool-migration.spec.ts` | Organization-only tool surface with inherited room/task coordination |
 | `tests/step2-workbench-client.spec.ts` | Workbench room REST/SSE client contracts and sanitizers |
 | `tests/group-chat.spec.tsx` | The dedicated Group Chat workspace: localized composer hint and active send state |

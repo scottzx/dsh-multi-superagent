@@ -27,7 +27,7 @@ export interface A2ALiveState {
 /** A burst of Workbench events collapses into one refresh. There is no interval polling anywhere in this hook. */
 const REFRESH_DEBOUNCE_MS = 200
 /** Every event the Workbench pushes only means "something changed, read it again". */
-const LIVE_EVENTS = ['task_updated', 'process_request', 'process_request_resolved', 'resync_required', 'workspace_decision'] as const
+const LIVE_EVENTS = ['task_updated', 'process_request', 'process_request_resolved', 'resync_required', 'workspace_decision', 'revert-to-stage0', 'downgrade-candidate'] as const
 /** Workspace tree and decision cards listen for this DOM event; SSE is the only trigger, never an interval. */
 export const WORKSPACE_DECISION_EVENT = 'dsh-superagent:workspace-decision'
 
@@ -49,7 +49,7 @@ export function retainWorkspaceDecisionStream(): () => void {
     try {
       const source = new EventSource(eventStreamUrl([], false))
       workspaceStream = source
-      source.addEventListener('workspace_decision', () => notifyWorkspaceChanged())
+      for (const name of ['workspace_decision', 'revert-to-stage0', 'downgrade-candidate']) source.addEventListener(name, () => notifyWorkspaceChanged())
     } catch { workspaceStream = undefined }
   }
   let released = false
@@ -177,7 +177,7 @@ export function useA2ALive(input: { originSessionIds: readonly string[]; enabled
         stream = source
         for (const name of LIVE_EVENTS) source.addEventListener(name, schedule)
         // A workspace decision is also a roster/decision refresh, not only another task read.
-        source.addEventListener('workspace_decision', () => notifyWorkspaceChanged())
+        for (const name of ['workspace_decision', 'revert-to-stage0', 'downgrade-candidate']) source.addEventListener(name, () => notifyWorkspaceChanged())
         source.onopen = () => { if (active) setConnected(true) }
         // A dropped stream reconnects on its own; the panel just stops claiming to be live until it has.
         source.onerror = () => { if (active) setConnected(false) }
