@@ -116,6 +116,7 @@ function newer(incoming: string | null, current: string | undefined): boolean {
   return !Number.isFinite(right) || left > right
 }
 
+/** Projects 1acp workspace activity onto the resident roster and records a person's residency choice. */
 export class WorkspaceRosterService {
   private activity: WorkspaceActivityView | null = null
   constructor(private readonly host: WorkspaceRosterHost) {}

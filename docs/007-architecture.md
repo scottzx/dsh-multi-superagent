@@ -404,6 +404,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/app/workbench-client.ts` | The direct `:36814` Workbench client: task and approval reads, `task_get`-shaped detail with its receipt, gate, artifacts and pending request, the answer relay with `decidedBy: { kind: 'person' }` and the `X-Workbench-Page-Relay` secret, `session_bind`, frozen `session_capability_declare`, the Server-Sent Events stream, and the sanitizers of all of them |
 | `src/app/sse.ts` | `text/event-stream` framing shared by the proxy and the executor: `SseParser` (chunk-safe frames that keep their original text), `originSessionsOf` (the origin Sessions a payload names, at its top level or under `task`/`request`), and `frameBelongsTo` (whether a frame is meant for the Sessions a page asked about) |
 | `src/app/rooms.ts` | Durable Workbench room provisioning, membership sync, person-seat posts, and history; 1ACP owns conversation state |
+| `src/app/workspace-roster.ts` | Active resident roster: activity archive and wake, path-compressed tree projection, and residency decisions |
+| `src/core/workspace-tree.ts` | Path-compressed workspace tree: nearest active ancestor, dynamic reparenting, and archive collapse |
+| `src/infra/workspace-path.ts` | Canonical workspace paths, including live and deleted git worktree folding |
 | `src/app/http.ts` | The `/orchestrator/api` routes: the same-origin check, request limits and one status per kind of failure, the authenticated `/orchestrator/mcp` endpoint routed before that check, the `a2a/*` reads and answer relay that stream from the Workbench, and the `/orchestrator/api/a2a/events` SSE proxy fenced on the page origin |
 | `src/app/acp-mcp.ts` | `AcpMcpServer`: the Streamable HTTP JSON-RPC 2.0 MCP endpoint an external ACP superagent Session calls, fenced by a per-process HMAC token, the loopback interface and a live roster lookup, and gated by the same `superagentToolGuard` its native Session runs; it depends on an `@1agents/acp-service` that provides `oneagentsAcpMcp` (already deployed on this machine's `:3082`) and exposes the plugin's own org and group tools to the ACP specialist (1ACP's Layer A and Layer B tools are registered beside them by `oneagents-acp`; a native DSH Session additionally inherits the profile's two `tdai-memory` search tools); and `registerAcpMcpProvider`, which injects the `dsh-superagent` provider into `oneagentsAcpMcp` when that service exists |
 | `src/app/api.ts` | `Api`, every route with its parameters, query, body and response, and the filters of the lists; it imports only types, so the panel bundles it |
@@ -453,6 +456,9 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/presence.ts` | The status a roster row shows (idle, asking, working, done) and the local memory of which finished rows a person has not opened yet |
 | `src/client/chat.tsx`, `chat.css` | The shared superagent profile editor; room conversation is rendered by `group-chat.tsx` |
 | `src/client/room-live.ts` | Room snapshot and SSE state: bounded history upsert, membership, wake hops, and process requests |
+| `src/client/workspace-decisions.tsx` | Pending residency decisions: promote, stage1-template, and ignore |
+| `src/client/workspace-model.ts` | Workspace roster and decision view normalization for the panel |
+| `src/client/workspace-tree.tsx` | Path-compressed resident tree and archived-workspace revival |
 | `src/client/room-view.ts` | Pure room-message and transcript row mapping for the group chat |
 | `src/client/group-chat.tsx`, `group-chat.css` | The full-height group chat workspace, separate from the settings panel, with its return breadcrumb and inspector dock |
 | `src/client/pending-request-card.tsx` | The inline process-request cards: a structured question (radio, checkbox, custom answer), a permission or plan with a note, the child-job badge, the `http(s)`-only Workbench link, and the `already_decided` dismissal |
@@ -518,6 +524,12 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/room-view.spec.ts` | Pure room message, member, and transcript projections |
 | `tests/step2-room-server.spec.ts` | Room REST routes, person-seat posting, normalized history, and compatibility transcript responses |
 | `tests/step2-rooms.spec.ts` | RoomManager provisioning, membership sync, person-seat identity, and observer-only behavior |
+| `tests/stage2-workbench-activity.spec.ts` | Workbench activity and residency-decision client contracts |
+| `tests/stage2-workspace-api.spec.ts` | Workspace roster and decision HTTP routes |
+| `tests/stage2-workspace-roster.spec.ts` | Activity archive, absolute-path wake, and promote/template/ignore choices |
+| `tests/workspace-roster.spec.ts` | Roster projection against canonical activity and card updates |
+| `tests/workspace-stage2.spec.tsx` | Compressed tree rendering, archived revival, and decision cards without polling |
+| `tests/workspace-tree.spec.ts` | Canonical paths, path compression, reparenting, archive collapse, and Chief as root |
 | `tests/step2-tool-migration.spec.ts` | Organization-only tool surface with inherited room/task coordination |
 | `tests/step2-workbench-client.spec.ts` | Workbench room REST/SSE client contracts and sanitizers |
 | `tests/group-chat.spec.tsx` | The dedicated Group Chat workspace: localized composer hint and active send state |
