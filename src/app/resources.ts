@@ -13,6 +13,7 @@ import { ASSIGNMENTS, INPUTS, assignmentLine, decisionCard, decisionDetails, inp
 import { threadTitle } from './views/records.ts'
 import { transcriptEntry } from './context.ts'
 import { builtInParts, defaultPrompts } from './prompts.ts'
+import { readModelCatalog } from './role-models.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Commands } from '../infra/commands.ts'
 import type { PromptVersion, Prompts } from './prompts.ts'
@@ -128,9 +129,24 @@ function remoteTranscriptNote(ticket: Ticket | undefined, ticketId: string): str
 }
 /** The Ticket's local Session events, which the retired local executor left; no note when it has none. */
 async function transcript(host: ResourceHost, ticketId: string): Promise<{ events: readonly SessionEvent[]; note?: string }> {
+  const id = workerSessionId(ticketId) as SessionId
   try {
-    const events = (await host.context.sessionController.inspect(workerSessionId(ticketId) as SessionId)).events
-    if (events.length) return { events }
+    const agent = host.context.agents.get(id)
+    if (agent) {
+      const events = typeof agent.session.readEvents === 'function' ? await agent.session.readEvents() : agent.session.snapshotEvents()
+      if (events.length) return { events }
+    } else {
+      await host.context.sessionPersistence.flush()
+      await using handle = await host.context.sessionPersistence.open(id, 'read')
+      const events: SessionEvent[] = []
+      for (let offset = 0; ; ) {
+        const { events: batch } = await handle.read(offset, 512)
+        if (!batch.length) break
+        events.push(...batch)
+        offset += batch.length
+      }
+      if (events.length) return { events }
+    }
   } catch {
     // No local Session was ever created for this Ticket, which is the normal case since the A2A cutover.
   }
@@ -236,13 +252,13 @@ const ROUTES: readonly Route[] = [
     return text(read, body)
   }],
   ['models', async read => {
-    const host = main(read), catalog = await host.context.sessionController.modelCatalog(), settings = host.store.settings()
+    const host = main(read), catalog = await readModelCatalog(host.context), settings = host.store.settings()
     const roles = { orchestrator: settings.eval.model, worker: settings.executor.model }
     return { default: catalog.default, roles, failures: catalog.failures,
       providers: catalog.groups.map(group => ({ id: group.id, name: group.name, count: group.models.length, read: `models/${group.id}` })) }
   }],
   ['models/', async read => {
-    const models = (await main(read).context.sessionController.modelCatalog()).groups.find(group => group.id === read.rest)?.models
+    const models = (await readModelCatalog(main(read).context)).groups.find(group => group.id === read.rest)?.models
     if (!models) throw new Error('Unknown model provider')
     return list(read, (offset, count) => models.slice(offset, offset + count))
   }],

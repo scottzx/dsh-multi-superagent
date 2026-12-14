@@ -1,5 +1,5 @@
 /** Type-only management API contract between the web panel and host routes, imported by the panel without bundling host code. */
-import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
+import type { ModelSelection } from '@deepseek-ai/dsh-api-session-controller/types'
 import type { PromptConfig, Prompts } from './prompts.ts'
 import type { PromptsView, StateView, TicketPageView } from './http.ts'
 import type { HistoryView } from './settings-history.ts'
@@ -79,6 +79,41 @@ export interface RoomSnapshotView {
   processRequests?: RoomProcessRequestView[]
   /** Set when one or more approval pages failed. Successful pages are still merged; the panel may ignore this flag. */
   approvalsUnavailable?: boolean
+}
+
+/** One selectable reasoning effort advertised for a catalog model. */
+export interface ModelCatalogEffort {
+  readonly id: string
+  readonly name: string
+  readonly description?: string
+}
+/** One model entry returned by `GET /orchestrator/api/models` and the `models/<provider>` resource. */
+export interface ModelCatalogModel {
+  readonly id: string
+  readonly name: string
+  readonly description?: string
+  readonly reasoning?: {
+    readonly efforts: readonly ModelCatalogEffort[]
+    readonly defaultEffort?: string
+  }
+}
+/** One registered LLM provider and its advertised models. */
+export interface ModelCatalogGroup {
+  readonly id: string
+  readonly name: string
+  readonly models: readonly ModelCatalogModel[]
+}
+/** Provider-level error recorded while assembling the model catalog without blocking other providers. */
+export interface ModelCatalogFailure {
+  readonly provider: string
+  readonly message: string
+}
+/** Available providers, models, reasoning efforts, and current host default model for settings pickers and resources. */
+export interface ModelCatalog {
+  readonly default?: ModelSelection
+  readonly routableProviders: readonly string[]
+  readonly groups: readonly ModelCatalogGroup[]
+  readonly failures: readonly ModelCatalogFailure[]
 }
 
 export interface Api {

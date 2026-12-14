@@ -399,7 +399,13 @@ export async function startRuntime(seed?: (store: Store) => void, options: Runti
   const webServer = { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }
   const jobs = jobRegistry(id => agents.get(id))
   const subagents = subagentRuntime(agents)
-  const services = { agents, llm: { resolveCallConfig: vi.fn(async (value: unknown) => value) }, sessionController: controller,
+  const llm = {
+    resolveCallConfig: vi.fn(async (value: unknown) => value),
+    listProviders: vi.fn(() => []),
+    listModels: vi.fn(async () => []),
+    resolveModelInfo: vi.fn(async (provider: string, model: string) => ({ provider, id: model, name: model })),
+  }
+  const services = { agents, llm, sessionController: controller,
     sessionPersistence: persistence, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, workingDirectory: workingDirectory,
     permissionPresets: { set: () => {} }, subprocess, webServer, jobs: jobs.service, subagents: subagents.service }
   const ctx = new Context()

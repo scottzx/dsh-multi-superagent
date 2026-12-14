@@ -447,3 +447,23 @@ it('waits for startup before serving /orchestrator/mcp, and never hangs when sta
   await failed.call()
   expect(failed.served).toEqual(['mcp'])
 })
+
+it('registers /orchestrator with anonymous webServer auth and fails closed when port is unbound', async () => {
+  let registered: { kind: string; path: string; auth?: unknown; handler: Handler } | undefined
+  const ctx = {
+    webServer: {
+      host: '127.0.0.1',
+      port: undefined as number | undefined,
+      register: (route: { kind: string; path: string; auth?: unknown; handler: Handler }) => { registered = route; return () => {} },
+    },
+  }
+  registerHttp(ctx as never, { ready: Promise.resolve() } as unknown as HttpHost)
+  expect(registered).toMatchObject({ kind: 'prefix', path: '/orchestrator', auth: 'anonymous' })
+  let status = 0, body = ''
+  await registered!.handler(
+    { method: 'GET', url: '/orchestrator/api/state', headers: { host: '127.0.0.1:3082', 'x-orchestrator-request': '1' } },
+    { writeHead: (code: number) => { status = code }, end: (data?: string) => { body = data ?? '' } },
+  )
+  expect(status).toBe(503)
+  expect(JSON.parse(body)).toMatchObject({ error: expect.stringMatching(/port/i) })
+})

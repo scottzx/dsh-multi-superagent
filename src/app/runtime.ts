@@ -35,6 +35,7 @@ import { TextCache } from './cache.ts'
 import { Effects } from './effects.ts'
 import { Prompts } from './prompts.ts'
 import { registerHttp, type HttpHost } from './http.ts'
+import { readModelCatalog } from './role-models.ts'
 import type { LinkTarget } from './views/records.ts'
 import { candidateCard, repliedTo, sourceLink, type LinkHost } from './links.ts'
 import { eventNotice, followupNotice } from './notices.ts'
@@ -271,7 +272,7 @@ export class Runtime extends Service implements SourceHost {
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.acpMcp = new AcpMcpServer({
         superagents: () => this.store.team.superagents.list(),
-        port: () => ctx.webServer.port,
+        port: () => this.webServerPort(),
         toolsFor: superagent => this.specialistTools(superagent),
         // The same guard call the native Session's `tools.guard` runs, so the endpoint cannot become a wider door.
         refusal: (superagent, name) => superagentToolRefusal(this.store, superagent.id, name),
@@ -451,7 +452,7 @@ export class Runtime extends Service implements SourceHost {
     // `oneagents-acp` may load before or after this plugin: the injection waits for the service and releases on unload.
     this.disposers.push(registerAcpMcpProvider(this.ctx, this.acpMcp, {
       superagents: () => this.store.team.superagents.list(),
-      port: () => this.ctx.webServer.port,
+      port: () => this.webServerPort(),
     }))
     const feishuClis = this.store.team.superagents.list().flatMap(superagent => superagent.feishuCli?.trim() ? [superagent.feishuCli.trim()] : [])
     if (!await this.setup.run(this.store.settings(), feishuClis)) {
@@ -536,7 +537,12 @@ export class Runtime extends Service implements SourceHost {
       personSeatSessionId: runtime.personSeatSessionId,
       get lifetime() { return runtime.lifetime },
       acpMcp: (req, res) => runtime.acpMcp.handle(req, res),
-      models: () => this.ctx.sessionController.modelCatalog() }
+      models: () => readModelCatalog(this.ctx) }
+  }
+  private webServerPort(): number {
+    const port = this.ctx.webServer.port
+    if (port === undefined) throw new Error('Web server port is not bound yet')
+    return port
   }
   /** Idempotent stop; concurrent or repeated calls share the same shutdown promise. */
   stop(): Promise<void> { return this.stopping ??= this.shutdown() }

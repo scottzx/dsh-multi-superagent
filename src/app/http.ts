@@ -6,13 +6,12 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isAbsolute } from 'node:path'
 import { Readable } from 'node:stream'
 import { z } from 'zod'
-import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type RoomApi, type RouteParams } from './api.ts'
+import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type ModelCatalog, type RoomApi, type RouteParams } from './api.ts'
 import { WORKBENCH_TASK_FILTERS, WorkbenchHttpError, WorkbenchUnavailableError, workbenchOrigin, type WorkbenchApprovalItem,
   type WorkbenchClient, type WorkbenchPendingRequest, type WorkbenchRequestKind, type WorkbenchTaskDetail, type WorkbenchTaskFilter,
   type WorkbenchTaskSummary } from './workbench-client.ts'
 import { SseParser, frameBelongsTo } from './sse.ts'
 import { sourceSkills } from './context.ts'
-import type { ModelCatalog } from '@deepseek-ai/dsh-api-session-controller/types'
 import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInParts, defaultPrompts, savePrompts, type Prompts }
   from './prompts.ts'
 import { policyVersion } from '../policy.ts'
@@ -1106,7 +1105,9 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   const table = routes(runtime)
   const aborters = new LifetimeAborters()
   const disposers = [
-    ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', handler: async (req, res) => {
+    // Loopback-only (checked above): `/orchestrator/mcp` uses its own Bearer token fence, and `/orchestrator/api/*`
+    // enforces `sameOrigin` / `pageOrigin` (so local CLI / MCP clients without a DSH browser cookie remain reachable).
+    ctx.webServer.register({ kind: 'prefix', path: '/orchestrator', auth: 'anonymous', handler: async (req, res) => {
       const url = new URL(req.url ?? '/', 'http://localhost')
       // An external ACP superagent Session calls its own authenticated MCP endpoint, which is not a panel request: route it
       // before the same-origin check so `x-orchestrator-request` is never required of it. It waits for startup the same way
@@ -1116,11 +1117,13 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         await runtime.acpMcp(req, res)
         return
       }
+      const port = ctx.webServer.port
+      if (port === undefined) { json(res, 503, { error: 'Web server port is not bound yet' }); return }
       // The Server-Sent Events relay is a browser `EventSource` request: fenced on the page origin alone, and streamed
       // before the JSON API handler so it never waits for `readBody`.
       if (url.pathname === '/orchestrator/api/a2a/events') {
         await runtime.ready.catch(() => {})
-        await a2aEvents(runtime, req, res, url, ctx.webServer.port, aborters)
+        await a2aEvents(runtime, req, res, url, port, aborters)
         return
       }
       const roomEvent = /^\/orchestrator\/api\/rooms\/([^/]+)\/events$/.exec(url.pathname)
@@ -1129,11 +1132,11 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         let roomId: string
         try { roomId = decoded(roomEvent[1]!) }
         catch (error) { json(res, ...failure(error)); return }
-        await roomEvents(runtime, req, res, roomId, url, ctx.webServer.port, aborters)
+        await roomEvents(runtime, req, res, roomId, url, port, aborters)
         return
       }
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
-      if (!sameOrigin(req, ctx.webServer.port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
+      if (!sameOrigin(req, port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
       try {
         await runtime.ready
         const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))

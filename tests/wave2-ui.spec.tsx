@@ -3,7 +3,7 @@
 import { act, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
-import { SlotCore } from '@deepseek-ai/dsh-client-ui-slots'
+import type { SlotCore as SlotCoreType } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { zh } from '../src/client/locales.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
 import { Roster } from '../src/client/roster.tsx'
@@ -150,9 +150,19 @@ it('mounts the specialist inspector for a superagent Session and guards the opti
   expect(() => registerSessionSidebar({ slots: {} } as never, translator(zh))).not.toThrow()
 })
 
-it('lets the shipped priority-0 rightbar owner win without throwing', () => {
-  // Real SlotCore: ascending priority, lowest live entry wins, and a duplicate priority throws.
-  const core = new SlotCore()
+it('lets the shipped priority-0 rightbar owner win without throwing', async () => {
+  // Real SlotCore from DSH's browser module bundle: ascending priority, lowest live entry wins, duplicate priority throws.
+  let loaded: { SlotCore?: typeof SlotCoreType } | undefined
+  const host = window as Window & { __ModuleLoader__?: { load(entry: { factory: (req: (id: string) => unknown) => unknown }): void } }
+  const previous = host.__ModuleLoader__
+  host.__ModuleLoader__ = { load: entry => { loaded = entry.factory(() => ({})) as { SlotCore?: typeof SlotCoreType } } }
+  try {
+    await import('@deepseek-ai/dsh-client-ui-slots/client')
+  } finally {
+    if (previous === undefined) delete host.__ModuleLoader__
+    else host.__ModuleLoader__ = previous
+  }
+  const core = new loaded!.SlotCore!()
   core.register({ name: 'root', children: {
     'rightbar.session': { kind: 'single', scope: 'session' },
     'sidebar.right.tab.guide': { kind: 'chain', scope: 'session' },
