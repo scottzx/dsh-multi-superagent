@@ -232,3 +232,12 @@ it('does not signal a process that took the recorded service PID, and keeps a st
   expect(await run('stop', '--stop-timeout', '1')).toMatchObject({ code: 1, stderr: expect.stringContaining('Graceful stop timed out') })
   expect(existsSync(join(control('superagent'), 'manually-stopped'))).toBe(true)
 }, 20_000)
+it('recognizes macOS DeepSeek Harness desktop runtime binary serving the profile', async () => {
+  const url = await answering(READY, true)
+  const pid = sleeper()
+  processes(
+    `${pid} DeepSeek Harness /Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --expose-internals /Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/cli.js --profile superagent --no-open`,
+  )
+  expect(await run('status', '--profile', 'superagent', '--url', url)).toMatchObject({ code: 0 })
+  expect(await status('superagent', url)).toMatchObject({ pids: [pid] })
+}, 20_000)
