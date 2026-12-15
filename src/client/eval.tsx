@@ -7,7 +7,7 @@ import { DECISION_FILTERS, DECISION_KINDS, EVAL_TRACKS, REVIEW_FILTERS, usePoll,
   type ReviewFilter, type Settings, type SourceView, type SuperagentRow } from './api.ts'
 import { Button, DisclosureRow, Icon, InfoTip, Input, Pill, SegmentedControl, Switch } from './controls.tsx'
 import { SaveBar } from './draft.tsx'
-import { useAction, usePanel } from './provider.tsx'
+import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { DecisionLine, ReviewLine } from './rows.tsx'
 import { ConfigHistory, Field, Fields, ModelField, SourceField, numberOf, useBlockDraft, useSettings } from './settings-kit.tsx'
 import { localized, valueLabel, when } from './text.ts'
@@ -170,9 +170,13 @@ function AdmissionTable({ rows, labels, table, explicit, onChange }: {
 
 function PolicyBlock() {
   const { t, call } = usePanel()
+  const { state, error: stateError } = usePanelData()
   const { settings: { blocks, sources, policyVersion }, reload } = useSettings()
-  const { data: superagents } = usePoll(() => call('GET superagents'), [])
-  const leads = (superagents?.superagents ?? []).filter(agent => agent.role !== 'human' && !agent.disabled)
+  const hasStateSuperagents = (state?.superagents?.length ?? 0) > 0
+  const needSuperagents = (state !== undefined || stateError !== undefined) && !hasStateSuperagents
+  const { data: superagents } = usePoll(() => call('GET superagents'), [needSuperagents], needSuperagents ? 5000 : 0)
+  const leads = ((hasStateSuperagents ? state!.superagents : superagents?.superagents) ?? [])
+    .filter(agent => agent.role !== 'human' && !agent.disabled)
   const draft = useBlockDraft('policy', blocks.policy.value, blocks.policy.revision)
   const policy = draft.value
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
@@ -195,7 +199,7 @@ function PolicyBlock() {
     <Fields disabled={draft.busy}>
       <h2 className="dt-block-title">{t('term.policy')}<InfoTip text={t('policyIntro')} /></h2>
       <p className="dt-flow">
-        <LabelValue label={t('policyVersion')} value={<span className="dt-mono">{policyVersion.slice(0, 8)}</span>} /><InfoTip
+        <LabelValue className="dt-lv-inline" label={t('policyVersion')} value={<span className="dt-mono">{policyVersion.slice(0, 8)}</span>} /><InfoTip
           text={t('policyVersionHint')} />
       </p>
       <Section title={t('rules')} hint={t('rulesHint')} action={<Button variant="ghost" size="sm" icon={<Icon name="plus" />}

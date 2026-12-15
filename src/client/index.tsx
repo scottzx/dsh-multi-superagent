@@ -1,5 +1,5 @@
 /** Browser plugin entry point registering the sidebar icon, management panel, dedicated group chat panel, and Plugin Manager config view. */
-import { Component, useCallback, useEffect, useRef, useState, type ReactNode } from 'react'
+import { Component, useCallback, useEffect, useRef, useState, type ErrorInfo, type ReactNode } from 'react'
 import type { Context } from '@deepseek-ai/cordis'
 import type { MainPanelId, PanelInfo } from '@deepseek-ai/dsh-client-ui-layout/client'
 import type { SidebarPanelIconOwnerProps } from '@deepseek-ai/dsh-client-ui-sidebar/client'
@@ -29,19 +29,290 @@ import rosterStyles from './roster.css?raw'
 import { errorText as textOfError, type T } from './text.ts'
 
 type ClientContext = Context & { sessions: ISessions; get?(name: string): unknown }
+export type SidebarRightLike = {
+  isExpanded?: () => boolean
+  toggleExpanded?: () => void
+}
 type LayoutLike = {
-  selectPanel?: (id: MainPanelId) => void
+  selectPanel?(id: MainPanelId | null): void
+  openRightbar?(track?: boolean, fullscreen?: boolean): void
+  closeRightbar?(): void
   panelInfo?: { getSnapshot?(): PanelInfo; subscribe?(listener: () => void): () => void }
+}
+type UseSectionScroller = () => { bindScrollerRef?: (el: HTMLElement | null) => void } | null | undefined
+type SlotDiagnosticsAccess = {
+  onEntryError?: (fn: (key: string, registration: unknown, error: unknown, info?: { abdicated?: boolean }) => void) => () => void
+  entriesOfSlot?: (key: string) => readonly { options?: { priority?: number }; registrant?: string; module?: string }[]
+  snapshot?: (root?: string) => readonly { type?: string; name?: string; occupants?: readonly { registrant?: string; priority?: number; active?: boolean }[] }[]
+}
+interface DiagnosticOccupant {
+  registrant?: string
+  priority?: number
+  active?: boolean
+}
+interface ClientDiagnosticPayload {
+  event: string
+  slot?: string
+  message?: string
+  stack?: string
+  occupants?: DiagnosticOccupant[]
 }
 const NS = 'dshSuperagent'
 const PANEL_ID = 'dsh-superagent' as MainPanelId
 export const GROUP_PANEL_ID = 'dsh-superagent-group' as MainPanelId
+export const DESKTOP_SWITCHER_ID = 'dsh-desktop-session' as MainPanelId
 const ENTRY = 'dsh-superagent'
+const WORKSPACES_SLOT = 'sidebar.workspaces'
+const WORKSPACES_PRIORITY = -1_000_000
+
+export function desktopSessionUrl(loc: Pick<Location, 'protocol' | 'hostname'> = window.location): string {
+  return `${loc.protocol}//${loc.hostname}:3080/`
+}
 
 function HammerIcon({ size }: SidebarPanelIconOwnerProps) {
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
     <path d="M6 3.5h9l3.5 1.75v2.5L15 9.5H6a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1z" /><path d="M10 9.5v10.25a1.75 1.75 0 0 0 3.5 0V9.5" /><path d="M10 15.5h3.5" />
   </svg>
+}
+
+function DesktopSessionIcon({ size }: SidebarPanelIconOwnerProps) {
+  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    <rect x="3" y="4" width="18" height="13" rx="2" /><path d="M8 21h8" /><path d="M12 17v4" />
+  </svg>
+}
+
+function DesktopSessionTrailing({ wide }: { wide: boolean }) {
+  if (!wide) return null
+  return <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden style={{ opacity: 0.6 }}>
+    <path d="M14 5h5v5" /><path d="M10 14 19 5" /><path d="M19 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5" />
+  </svg>
+}
+
+const NARROW_VIEWPORT_MAX = 768
+const RIGHTBAR_GESTURE_WINDOW_MS = 1200
+
+/**
+ * Keeps DSH's session rightbar closed whenever a non-session main panel (such as Superagent or Group Chat) is active,
+ * and intercepts narrow/H5 (< 768px) async rightbar auto-restore so a persisted desktop rightbar never covers the screen
+ * while still permitting explicit user-initiated toggles on mobile.
+ */
+export function installRightbarGuard(
+  layout: LayoutLike | undefined,
+  getSidebarRight?: () => SidebarRightLike | undefined,
+): () => void {
+  if (!layout || typeof layout.closeRightbar !== 'function') return () => {}
+  const originalCloseRightbar = layout.closeRightbar
+  let disposed = false
+  const close = () => {
+    if (disposed) return
+    try { originalCloseRightbar.call(layout) } catch {}
+  }
+  const isNarrow = () => typeof window !== 'undefined' && window.innerWidth < NARROW_VIEWPORT_MAX
+  const activePanelId = (): MainPanelId | null => {
+    try { return layout.panelInfo?.getSnapshot?.()?.activePanelId ?? null }
+    catch { return null }
+  }
+
+  let lastGestureAt = 0
+  const hasRecentGesture = () => lastGestureAt > 0 && Date.now() - lastGestureAt <= RIGHTBAR_GESTURE_WINDOW_MS
+  const onGesture = () => { lastGestureAt = Date.now() }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener('pointerdown', onGesture, true)
+    window.addEventListener('keydown', onGesture, true)
+  }
+
+  let collapseQueued = false
+  let collapsing = false
+  const timers = new Set<ReturnType<typeof setTimeout>>()
+  const collapseSidebarRight = () => {
+    if (disposed || collapsing) return
+    if (!isNarrow() || hasRecentGesture()) return
+    collapsing = true
+    try {
+      const sr = getSidebarRight?.()
+      if (sr?.isExpanded?.()) sr.toggleExpanded?.()
+    } catch {
+      // Host controller absent or threw; ignore.
+    } finally {
+      collapsing = false
+    }
+  }
+  const scheduleCollapseSidebarRight = () => {
+    if (disposed || collapseQueued || collapsing) return
+    collapseQueued = true
+    const run = () => {
+      collapseQueued = false
+      collapseSidebarRight()
+    }
+    if (typeof queueMicrotask === 'function') {
+      queueMicrotask(run)
+    } else {
+      const id = setTimeout(() => { timers.delete(id); run() }, 0)
+      timers.add(id)
+    }
+  }
+
+  let ownOpenDescriptor: PropertyDescriptor | undefined
+  let wrappedOpenRightbar: ((this: unknown, ...args: [track?: boolean, fullscreen?: boolean]) => void) | undefined
+  if (typeof layout.openRightbar === 'function') {
+    const originalOpenRightbar = layout.openRightbar
+    ownOpenDescriptor = Object.getOwnPropertyDescriptor(layout, 'openRightbar')
+    wrappedOpenRightbar = function (this: unknown, ...args: [track?: boolean, fullscreen?: boolean]) {
+      // Non-session main panel (Superagent / Group Chat) owns the full center column.
+      if (activePanelId() !== null) {
+        close()
+        return
+      }
+      // On H5 (< 768px), block async persisted auto-restore unless triggered by a recent user gesture.
+      if (isNarrow() && !hasRecentGesture()) {
+        close()
+        scheduleCollapseSidebarRight()
+        return
+      }
+      return originalOpenRightbar.apply(this === undefined ? layout : this, args)
+    }
+    try {
+      Object.defineProperty(layout, 'openRightbar', {
+        configurable: true,
+        enumerable: ownOpenDescriptor?.enumerable ?? false,
+        writable: true,
+        value: wrappedOpenRightbar,
+      })
+    } catch {
+      wrappedOpenRightbar = undefined
+    }
+  }
+
+  let previousActive: MainPanelId | null = null
+  let pendingDesktopResize = false
+  let panelRafId: number | undefined
+  let panelToken = 0
+  const cancelPanelPending = () => {
+    panelToken += 1
+    pendingDesktopResize = false
+    if (panelRafId !== undefined && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(panelRafId)
+      panelRafId = undefined
+    }
+  }
+  const syncPanel = () => {
+    if (disposed) return
+    const active = activePanelId()
+    const transitionedFromSession = previousActive === null && active !== null
+    previousActive = active
+    if (active === null) {
+      cancelPanelPending()
+      return
+    }
+    if (transitionedFromSession) pendingDesktopResize = true
+    close()
+    const token = ++panelToken
+    if (typeof queueMicrotask === 'function') {
+      queueMicrotask(() => {
+        if (disposed || token !== panelToken || activePanelId() === null) return
+        close()
+      })
+    }
+    if (typeof requestAnimationFrame === 'function') {
+      if (panelRafId !== undefined && typeof cancelAnimationFrame === 'function') cancelAnimationFrame(panelRafId)
+      panelRafId = requestAnimationFrame(() => {
+        panelRafId = undefined
+        if (disposed || activePanelId() === null) return
+        close()
+        if (pendingDesktopResize) {
+          pendingDesktopResize = false
+          if (!isNarrow() && typeof window !== 'undefined') {
+            try { window.dispatchEvent(new Event('resize')) } catch {}
+          }
+        }
+      })
+    } else if (pendingDesktopResize) {
+      pendingDesktopResize = false
+    }
+  }
+  syncPanel()
+  let unsubscribe: (() => void) | undefined
+  try {
+    if (typeof layout.panelInfo?.subscribe === 'function') {
+      const sub = layout.panelInfo.subscribe(syncPanel)
+      if (typeof sub === 'function') unsubscribe = sub
+    }
+  } catch {}
+
+  let mobileRafId: number | undefined
+  if (isNarrow() && !hasRecentGesture()) {
+    close()
+    collapseSidebarRight()
+    if (typeof requestAnimationFrame === 'function') {
+      mobileRafId = requestAnimationFrame(() => {
+        mobileRafId = undefined
+        if (disposed || !isNarrow() || hasRecentGesture()) return
+        close()
+        collapseSidebarRight()
+      })
+    }
+    const mobileTimer = setTimeout(() => {
+      timers.delete(mobileTimer)
+      if (disposed || !isNarrow() || hasRecentGesture()) return
+      close()
+      collapseSidebarRight()
+    }, 120)
+    timers.add(mobileTimer)
+  }
+
+  return () => {
+    disposed = true
+    cancelPanelPending()
+    if (mobileRafId !== undefined && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(mobileRafId)
+      mobileRafId = undefined
+    }
+    for (const id of timers) clearTimeout(id)
+    timers.clear()
+    if (unsubscribe) { try { unsubscribe() } catch {}; unsubscribe = undefined }
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('pointerdown', onGesture, true)
+      window.removeEventListener('keydown', onGesture, true)
+    }
+    if (wrappedOpenRightbar && layout.openRightbar === wrappedOpenRightbar) {
+      if (ownOpenDescriptor) Object.defineProperty(layout, 'openRightbar', ownOpenDescriptor)
+      else delete (layout as { openRightbar?: unknown }).openRightbar
+    }
+  }
+}
+
+/**
+ * Intercepts `layout.selectPanel(DESKTOP_SWITCHER_ID)` synchronously inside the click gesture so switching
+ * to `:3080` reuses the named tab without reloading or disturbing the current panel/route on `:3082`.
+ */
+export function installDesktopSwitcher(layout: LayoutLike | undefined): () => void {
+  if (!layout || typeof layout.selectPanel !== 'function') return () => {}
+  const ownDescriptor = Object.getOwnPropertyDescriptor(layout, 'selectPanel')
+  const original = layout.selectPanel
+  let desktopTab: Window | null = null
+  const wrapped = function (this: unknown, id: MainPanelId | null) {
+    if (id === DESKTOP_SWITCHER_ID) {
+      if (desktopTab && !desktopTab.closed) {
+        desktopTab.focus()
+        return
+      }
+      desktopTab = window.open(desktopSessionUrl(), DESKTOP_SWITCHER_ID)
+      desktopTab?.focus()
+      return
+    }
+    return original.call(this === undefined ? layout : this, id)
+  }
+  Object.defineProperty(layout, 'selectPanel', {
+    configurable: true,
+    enumerable: ownDescriptor?.enumerable ?? false,
+    writable: true,
+    value: wrapped,
+  })
+  return () => {
+    if (layout.selectPanel !== wrapped) return
+    if (ownDescriptor) Object.defineProperty(layout, 'selectPanel', ownDescriptor)
+    else delete (layout as { selectPanel?: unknown }).selectPanel
+  }
 }
 
 function useOpenSession(ctx: ClientContext, t: T) {
@@ -71,11 +342,10 @@ function useTick(source: { subscribe(listener: () => void): () => void } | undef
   useEffect(() => typeof source?.subscribe === 'function' ? source.subscribe(() => bump(value => value + 1)) : undefined, [source])
 }
 function sessionRowOf(sessions: Pick<ISessions, 'list'> | undefined, id: string) {
-  return sessions ? sessions.list.getSnapshot().byId[id as SessionId] as { running?: boolean; retainedBy?: { mainView?: number } } | undefined
-    : undefined
+  return sessions?.list?.getSnapshot?.()?.byId?.[id as SessionId] as { running?: boolean; retainedBy?: { mainView?: number } } | undefined
 }
 function sessionRequested(status: StatusSource | undefined, id: string): boolean {
-  const kind = status?.getSnapshot().get(id)?.pendingInteraction?.kind
+  const kind = status?.getSnapshot?.()?.get?.(id)?.pendingInteraction?.kind
   return kind !== undefined && REQUESTS.has(kind)
 }
 /** Real-time presence of one superagent Session, degrading to `idle` when the host gives no Session source. */
@@ -105,13 +375,25 @@ function useSelectedGroup(): string | undefined {
 }
 
 function useActivePanelId(ctx: ClientContext): MainPanelId | null {
-  const read = () => (ctx.get?.('layout') as LayoutLike | undefined)?.panelInfo?.getSnapshot?.()?.activePanelId ?? null
+  const read = useCallback((): MainPanelId | null => {
+    try {
+      return (ctx.get?.('layout') as LayoutLike | undefined)?.panelInfo?.getSnapshot?.()?.activePanelId ?? null
+    } catch {
+      return null
+    }
+  }, [ctx])
   const [active, setActive] = useState<MainPanelId | null>(read)
   useEffect(() => {
-    const info = (ctx.get?.('layout') as LayoutLike | undefined)?.panelInfo
     setActive(read())
-    return typeof info?.subscribe === 'function' ? info.subscribe(() => setActive(read())) : undefined
-  }, [ctx])
+    try {
+      const info = (ctx.get?.('layout') as LayoutLike | undefined)?.panelInfo
+      if (typeof info?.subscribe !== 'function') return undefined
+      const unsubscribe = info.subscribe(() => setActive(read()))
+      return typeof unsubscribe === 'function' ? () => { try { unsubscribe() } catch {} } : undefined
+    } catch {
+      return undefined
+    }
+  }, [ctx, read])
   return active
 }
 
@@ -146,14 +428,23 @@ function specialistIdFromSession(id: string | undefined): string | undefined {
  * "not read yet", not "no superagents", and a `session-<uuid>` that is already a superagent's would otherwise look promotable.
  */
 function useSuperagents(call: Call, state: StateView | undefined, enabled: boolean): { members: SuperagentRow[]; settled: boolean } {
-  const roster = usePoll(() => enabled ? call('GET superagents') : Promise.resolve(undefined), [call, enabled])
-  return { members: roster.data?.superagents ?? state?.superagents ?? [], settled: roster.settled || state?.superagents !== undefined }
+  const hasStateMembers = (state?.superagents?.length ?? 0) > 0
+  const pollEnabled = enabled && !hasStateMembers && state !== undefined
+  const roster = usePoll(() => call('GET superagents'), [call, pollEnabled], pollEnabled ? 5000 : 0)
+  if (hasStateMembers) return { members: state!.superagents, settled: true }
+  return { members: roster.data?.superagents ?? state?.superagents ?? [], settled: pollEnabled && roster.settled }
 }
-function SessionInspectorBody({ sessionId, sessions, status }: { sessionId?: string
-  sessions?: Pick<ISessions, 'list'>; status?: StatusSource }) {
-  const { t, call, navigate } = usePanel()
+function SessionInspectorBody({ sessionId, sessions, status, docked = true, prefetchedMembers }: {
+  sessionId?: string
+  sessions?: Pick<ISessions, 'list'>
+  status?: StatusSource
+  docked?: boolean
+  prefetchedMembers?: readonly SuperagentRow[]
+}) {
+  const { call, navigate } = usePanel()
   const { state } = usePanelData()
-  const { members } = useSuperagents(call, state, !!sessionId)
+  const polled = useSuperagents(call, state, !!sessionId && prefetchedMembers === undefined)
+  const members = prefetchedMembers ?? polled.members
   const member = superagentOfSession(sessionId, members)
   const presence = useSessionPresence(sessions, status, member ? member.sessionId || defaultSuperagentSessionId(member.id) : undefined)
   // Live A2A facts for this specialist, read straight from the Workbench. The hook stays unconditional; it reads nothing
@@ -162,7 +453,7 @@ function SessionInspectorBody({ sessionId, sessions, status }: { sessionId?: str
   if (!member) return null
   return <div className="dt-session-inspector">
     <style>{sidebarStyles}</style>
-    <ConversationRightSidebar mode={{ kind: 'specialist', member, presence,
+    <ConversationRightSidebar docked={docked} mode={{ kind: 'specialist', member, presence,
       tasks: liveSidebarTasks(member.workers), outcomes: liveSidebarOutcomes(member.workers) }}
       gatewayUrl={state?.a2aWorkbenchUrl} a2aTasks={live.tasks} onA2AReload={live.reload}
       onOpenTicket={ticketId => navigate({ page: 'execution', id: ticketId })} />
@@ -173,16 +464,19 @@ function BoundSessionInspector({ t, sessionId, ctx }: { t: T; sessionId?: string
   const navigate = usePanelNavigate(ctx)
   const openSession = useOpenSession(ctx, t)
   return <PanelProvider t={t} navigate={navigate} openSession={openSession}>
-    <SessionInspectorBody sessionId={sessionId} sessions={ctx.sessions} status={sessionStatus(ctx)} />
+    <SessionInspectorBody sessionId={sessionId} sessions={ctx.sessions} status={sessionStatus(ctx)} docked />
   </PanelProvider>
 }
 /** Optional right-column body for a superagent Session, used when DSH leaves `rightbar.session` unowned. */
 export function SuperagentSessionInspector({ t, sessionId, ctx }: { t: T; sessionId?: string; ctx?: ClientContext }) {
   return ctx ? <BoundSessionInspector t={t} sessionId={sessionId} ctx={ctx} />
-    : <PanelProvider t={t}><SessionInspectorBody sessionId={sessionId} /></PanelProvider>
+    : <PanelProvider t={t}><SessionInspectorBody sessionId={sessionId} docked /></PanelProvider>
 }
 /** Tab actions DSH's right sidebar gives every guide body; guarded so a host without them degrades cleanly. */
-type GuideTabActions = { openTab?: (kind: string, options?: { replaceTab?: boolean; params?: unknown }) => void }
+type GuideTabActions = {
+  openTab?: (kind: string, options?: { replaceTab?: boolean; params?: unknown }) => void
+  close?: () => void
+}
 interface GuideTabInfo { tab?: { actions?: GuideTabActions } }
 type UseGuideTabInfo = () => GuideTabInfo
 /** One guide card from DSH's `sidebarRightTabs.guide()`; `kind` is the tab to open and `title()` its native label. */
@@ -211,11 +505,17 @@ function guideQuickEntries(t: T, getGuideEntries?: GetGuideEntries): readonly (r
   return registered.length ? registered : FALLBACK_GUIDE_KINDS.map(([kind, key]) => [kind, t(key)] as const)
 }
 /** One-click bridges to every native guide card currently registered (Workspace Files, New Terminal, Browser, ...). */
-function GuideQuickButtons({ openTab, t, compact, getGuideEntries }: { openTab?: GuideTabActions['openTab']; t: T; compact?: boolean; getGuideEntries?: GetGuideEntries }) {
+function GuideQuickButtons({ openTab, closeTab, t, compact, getGuideEntries }: {
+  openTab?: GuideTabActions['openTab']
+  closeTab?: GuideTabActions['close']
+  t: T
+  compact?: boolean
+  getGuideEntries?: GetGuideEntries
+}) {
   return <>
     {guideQuickEntries(t, getGuideEntries).map(([kind, label], index) =>
       <button key={`${kind}:${index}`} type="button" className={compact ? 'dt-rsb-action' : 'dt-si-launch-action'} disabled={!openTab}
-        onClick={() => openTab?.(kind, { replaceTab: true })}>{label}</button>)}
+        onClick={() => { openTab?.(kind, { replaceTab: true }); closeTab?.() }}>{label}</button>)}
   </>
 }
 /**
@@ -297,40 +597,56 @@ export function isPromotableSession(sessionId: string | undefined, members: read
 function GuideInspectorBody({ t, sessionId, ctx, tabInfo, getGuideEntries }: Omit<GuideInspectorProps, 'useTabInfo'> & { tabInfo?: GuideTabInfo }) {
   const text = t ?? fallbackT
   const openTab = tabInfo?.tab?.actions?.openTab
-  return <BoundGuideInspector t={text} sessionId={sessionId} ctx={ctx} openTab={openTab} getGuideEntries={getGuideEntries} />
+  const closeTab = tabInfo?.tab?.actions?.close
+  return <BoundGuideInspector t={text} sessionId={sessionId} ctx={ctx} openTab={openTab} closeTab={closeTab} getGuideEntries={getGuideEntries} />
+}
+function BoundGuideProvider({ t: text, ctx, children }: { t: T; ctx: ClientContext; children: ReactNode }) {
+  const navigate = usePanelNavigate(ctx)
+  const openSession = useOpenSession(ctx, text)
+  return <PanelProvider t={text} navigate={navigate} openSession={openSession}>{children}</PanelProvider>
 }
 /** The guide body proper, which needs the panel: the roster that decides whether a Session is already a superagent's. */
-function BoundGuideInspector({ t: text, sessionId, ctx, openTab, getGuideEntries }: { t: T; sessionId?: string
-  ctx?: ClientContext; openTab?: GuideTabActions['openTab']; getGuideEntries?: GetGuideEntries }) {
+function BoundGuideInspector({ t: text, sessionId, ctx, openTab, closeTab, getGuideEntries }: { t: T; sessionId?: string
+  ctx?: ClientContext; openTab?: GuideTabActions['openTab']; closeTab?: GuideTabActions['close']; getGuideEntries?: GetGuideEntries }) {
   // Reuse the panel already around this body when there is one: a nested provider would poll `GET state` a second time, every
   // interval, for a column that only needs the roster this body reads.
   const enclosing = useEnclosingPanel()
-  const panels = <GuideInspectorPanels t={text} sessionId={sessionId} ctx={ctx} openTab={openTab} getGuideEntries={getGuideEntries} />
-  return enclosing ? panels : <PanelProvider t={text}>{panels}</PanelProvider>
+  const panels = <GuideInspectorPanels t={text} sessionId={sessionId} ctx={ctx} openTab={openTab} closeTab={closeTab} getGuideEntries={getGuideEntries} />
+  if (enclosing) return panels
+  return ctx ? <BoundGuideProvider t={text} ctx={ctx}>{panels}</BoundGuideProvider> : <PanelProvider t={text}>{panels}</PanelProvider>
 }
 /** The panel-aware body: our Sessions get the full inspector, ordinary ones the quick launches and the promote offer. */
-function GuideInspectorPanels({ t: text, sessionId, ctx, openTab, getGuideEntries }: { t: T; sessionId?: string
-  ctx?: ClientContext; openTab?: GuideTabActions['openTab']; getGuideEntries?: GetGuideEntries }) {
+function GuideInspectorPanels({ t: text, sessionId, ctx, openTab, closeTab, getGuideEntries }: { t: T; sessionId?: string
+  ctx?: ClientContext; openTab?: GuideTabActions['openTab']; closeTab?: GuideTabActions['close']; getGuideEntries?: GetGuideEntries }) {
   const { call } = usePanel()
   const { state } = usePanelData()
   const { members, settled } = useSuperagents(call, state, !!sessionId)
   // A superagent promoted from an ordinary Session addresses a `session-<uuid>`, which no prefix reveals: the roster does.
   // The prefix still opens the inspector on its own, so a roster that has not arrived yet cannot take the column away.
   const promoted = superagentOfSession(sessionId, members) !== undefined
-  if (promoted || isSuperagentSessionId(sessionId)) return <div className="dt-si-root">
-    <div className="dt-si-body"><SuperagentSessionInspector t={text} sessionId={sessionId} ctx={ctx} /></div>
-    {openTab ? <div className="dt-si-quickbar">
-      <span className="dt-si-quickbar-label">{text('sidebarQuickTitle')}</span>
-      <GuideQuickButtons openTab={openTab} t={text} compact getGuideEntries={getGuideEntries} />
-    </div> : null}
-  </div>
-  return <div className="dt-si-launch">
-    <h2 className="dt-si-launch-title">{text('sidebarQuickTitle')}</h2>
-    <p className="dt-si-launch-hint">{openTab ? text('sidebarQuickHint') : text('sidebarQuickUnavailable')}</p>
-    <div className="dt-si-launch-actions"><GuideQuickButtons openTab={openTab} t={text} getGuideEntries={getGuideEntries} /></div>
-    {/* Never offer the fork before the roster has arrived: on the first frame every Session looks like nobody's. */}
-    {sessionId && settled && isPromotableSession(sessionId, members) && <PromotePanel sessionId={sessionId} members={members} />}
-  </div>
+  if (promoted || isSuperagentSessionId(sessionId)) return <>
+    <style>{sidebarStyles}</style>
+    <div className="dt-si-root">
+      <div className="dt-si-body">
+        <SessionInspectorBody sessionId={sessionId} sessions={ctx?.sessions} status={ctx ? sessionStatus(ctx) : undefined}
+          docked prefetchedMembers={members} />
+      </div>
+      {openTab ? <div className="dt-si-quickbar">
+        <span className="dt-si-quickbar-label">{text('sidebarQuickTitle')}</span>
+        <GuideQuickButtons openTab={openTab} closeTab={closeTab} t={text} compact getGuideEntries={getGuideEntries} />
+      </div> : null}
+    </div>
+  </>
+  return <>
+    <style>{sidebarStyles}</style>
+    <div className="dt-si-launch">
+      <h2 className="dt-si-launch-title">{text('sidebarQuickTitle')}</h2>
+      <p className="dt-si-launch-hint">{openTab ? text('sidebarQuickHint') : text('sidebarQuickUnavailable')}</p>
+      <div className="dt-si-launch-actions"><GuideQuickButtons openTab={openTab} closeTab={closeTab} t={text} getGuideEntries={getGuideEntries} /></div>
+      {/* Never offer the fork before the roster has arrived: on the first frame every Session looks like nobody's. */}
+      {sessionId && settled && isPromotableSession(sessionId, members) && <PromotePanel sessionId={sessionId} members={members} />}
+    </div>
+  </>
 }
 /** Split out so the injected hook is called unconditionally in exactly one component (React Rules of Hooks). */
 function GuideInspectorWithTab({ useTabInfo, ...rest }: GuideInspectorProps & { useTabInfo: UseGuideTabInfo }) {
@@ -391,25 +707,148 @@ function MountedGroupChat({ ctx, t }: { ctx: ClientContext; t: T }) {
   </PanelProvider>
 }
 
-function MountedRoster({ ctx, t, wide }: { ctx: ClientContext; t: T; wide: boolean }) {
+function MountedRoster({ ctx, t, wide, bindScrollerRef }: {
+  ctx: ClientContext; t: T; wide: boolean; bindScrollerRef?: (el: HTMLElement | null) => void
+}) {
   const openSession = useOpenSession(ctx, t)
   const navigate = usePanelNavigate(ctx)
   const activePanel = useActivePanelId(ctx)
   const groupId = useSelectedGroup()
-  return <RosterBoundary>
-    <PanelProvider t={t} openSession={openSession} navigate={navigate}>
-      <style>{rosterStyles}</style>
-      <Roster wide={wide} sessions={ctx.sessions} status={sessionStatus(ctx)}
-        activeGroupId={activePanel === GROUP_PANEL_ID ? groupId : undefined}
-        inConversation={activePanel === null}
-        openGroup={id => { requestGroupChat(id); selectPanel(ctx, GROUP_PANEL_ID) }}
-        openTeam={() => selectPanel(ctx, PANEL_ID)} />
-    </PanelProvider>
-  </RosterBoundary>
+  return <PanelProvider t={t} openSession={openSession} navigate={navigate}>
+    <style>{rosterStyles}</style>
+    <Roster wide={wide} sessions={ctx.sessions} status={sessionStatus(ctx)}
+      bindScrollerRef={bindScrollerRef}
+      activeGroupId={activePanel === GROUP_PANEL_ID ? groupId : undefined}
+      inConversation={activePanel === null}
+      openGroup={id => { requestGroupChat(id); selectPanel(ctx, GROUP_PANEL_ID) }}
+      openTeam={() => selectPanel(ctx, PANEL_ID)} />
+  </PanelProvider>
+}
+
+function MountedRosterWithScroller({ ctx, t, wide, useSectionScroller }: {
+  ctx: ClientContext; t: T; wide: boolean; useSectionScroller: UseSectionScroller
+}) {
+  const scroller = useSectionScroller()
+  const bindScrollerRef = scroller && typeof scroller.bindScrollerRef === 'function' ? scroller.bindScrollerRef : undefined
+  return <MountedRoster ctx={ctx} t={t} wide={wide} bindScrollerRef={bindScrollerRef} />
+}
+
+function SidebarWorkspaces({ ctx, t, wide, useSectionScroller }: {
+  ctx: ClientContext; t: T; wide: boolean; useSectionScroller?: UseSectionScroller
+}) {
+  return typeof useSectionScroller === 'function'
+    ? <MountedRosterWithScroller ctx={ctx} t={t} wide={wide} useSectionScroller={useSectionScroller} />
+    : <MountedRoster ctx={ctx} t={t} wide={wide} />
+}
+
+function readWorkspaceOccupants(slots: SlotDiagnosticsAccess | undefined): {
+  canInspect: boolean
+  active: boolean
+  occupants: DiagnosticOccupant[]
+} {
+  if (!slots) return { canInspect: false, active: true, occupants: [] }
+  const snapshotFn = typeof slots.snapshot === 'function' ? slots.snapshot.bind(slots) : undefined
+  const entriesOfSlotFn = typeof slots.entriesOfSlot === 'function' ? slots.entriesOfSlot.bind(slots) : undefined
+  if (!snapshotFn && !entriesOfSlotFn) return { canInspect: false, active: true, occupants: [] }
+  let occupants: DiagnosticOccupant[] = []
+  let active = false
+  try {
+    if (snapshotFn) {
+      const nodes = snapshotFn(WORKSPACES_SLOT)
+      const node = Array.isArray(nodes) ? nodes.find(item => item?.type === 'slot' && item?.name === WORKSPACES_SLOT) ?? nodes[0] : undefined
+      if (Array.isArray(node?.occupants)) {
+        occupants = (node.occupants as readonly DiagnosticOccupant[]).map(item => ({
+          ...item.registrant !== undefined ? { registrant: item.registrant } : {},
+          ...item.priority !== undefined ? { priority: item.priority } : {},
+          ...item.active !== undefined ? { active: item.active } : {},
+        }))
+        active = occupants.some(item => item.priority === WORKSPACES_PRIORITY && item.active === true)
+      }
+    }
+    if (!active && entriesOfSlotFn) {
+      const winners = entriesOfSlotFn(WORKSPACES_SLOT)
+      if (Array.isArray(winners)) {
+        active = winners.some(entry => entry?.options?.priority === WORKSPACES_PRIORITY)
+        if (!occupants.length) {
+          occupants = winners.map(entry => ({
+            ...entry.registrant !== undefined ? { registrant: entry.registrant } : entry.module !== undefined ? { registrant: entry.module } : {},
+            priority: entry.options?.priority ?? 0,
+            active: true,
+          }))
+        }
+      }
+    }
+  } catch {
+    return { canInspect: false, active: true, occupants: [] }
+  }
+  return { canInspect: true, active, occupants }
+}
+
+function reportClientDiagnostic(ctx: ClientContext, payload: ClientDiagnosticPayload): void {
+  if (typeof window === 'undefined' || typeof fetch !== 'function') return
+  try {
+    const slots = ctx.slots as unknown as SlotDiagnosticsAccess | undefined
+    const occupants = payload.occupants ?? readWorkspaceOccupants(slots).occupants
+    const body = {
+      event: payload.event,
+      slot: payload.slot ?? WORKSPACES_SLOT,
+      ...payload.message !== undefined ? { message: payload.message.slice(0, 1000) } : {},
+      ...payload.stack !== undefined ? { stack: payload.stack.slice(0, 1800) } : {},
+      ...occupants.length ? { occupants: occupants.slice(0, 16) } : {},
+      userAgent: typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string'
+        ? navigator.userAgent.slice(0, 300)
+        : '',
+    }
+    void fetch('/orchestrator/api/client-diagnostics', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'x-orchestrator-request': '1' },
+      body: JSON.stringify(body),
+      keepalive: true,
+    }).catch(() => {})
+  } catch {
+    // Failure-only diagnostics must never throw or disturb rendering.
+  }
+}
+
+function installWorkspaceDiagnostics(ctx: ClientContext): void {
+  try {
+    const slots = ctx.slots as unknown as SlotDiagnosticsAccess | undefined
+    if (typeof slots?.onEntryError === 'function') {
+      ctx.effect(() => slots.onEntryError!((key, _registration, error, info) => {
+        if (key !== WORKSPACES_SLOT) return
+        reportClientDiagnostic(ctx, {
+          event: info?.abdicated ? 'slot-entry-abdicated' : 'slot-entry-error',
+          slot: key,
+          message: error instanceof Error ? error.message : String(error),
+          stack: error instanceof Error ? error.stack : undefined,
+        })
+      }), 'dsh-superagent: slot error diagnostics')
+    }
+    if (typeof window !== 'undefined' && typeof fetch === 'function'
+      && (typeof slots?.entriesOfSlot === 'function' || typeof slots?.snapshot === 'function')) {
+      ctx.effect(() => {
+        const timer = window.setTimeout(() => {
+          const status = readWorkspaceOccupants(slots)
+          if (!status.canInspect || status.active) return
+          reportClientDiagnostic(ctx, {
+            event: 'slot-not-active',
+            slot: WORKSPACES_SLOT,
+            message: status.occupants.length
+              ? 'dsh-superagent sidebar.workspaces entry is not active'
+              : 'sidebar.workspaces has no active occupants',
+            occupants: status.occupants,
+          })
+        }, 2000)
+        return () => { window.clearTimeout(timer) }
+      }, 'dsh-superagent: workspace slot health check')
+    }
+  } catch (error) {
+    console.error('[dsh-superagent] workspace diagnostics setup failed:', error)
+  }
 }
 
 export const inject = ['slots', 'locale', 'sessions', 'uiWorkspace']
-/** Registers the management panel, dedicated group chat panel, sidebar icon, and Plugin Manager config view. */
+/** Registers the management panel, dedicated group chat panel, sidebar icon, desktop switcher, and Plugin Manager config view. */
 export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-superagent: dictionaries')
   const t = ctx.locale.bind(NS)
@@ -417,26 +856,88 @@ export function apply(ctx: ClientContext): void {
     (props: { t: T }) => <Mounted ctx={ctx} t={props.t} />))
   ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: GROUP_PANEL_ID, locale: NS, inject: () => ({}) },
     (props: { t: T }) => <MountedGroupChat ctx={ctx} t={props.t} />))
-  ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: 10, label: () => t('panel'), locale: NS }, HammerIcon))
-  ctx.slots.inject('plugins.row.config', () => ctx.slots.register({ name: 'plugins.row.config', key: `${ENTRY}#${ENTRY}`, locale: NS },
-    (props: PluginConfigViewProps & { t: T }) => <PluginConfig t={props.t} view={props.view} form={props.form} />))
-  ctx.effect(() => registerSessionSidebar(ctx, t), 'dsh-superagent: session inspector')
   // The shipped session browser registers first at the default priority and keeps the seat.
-  // A lower priority sorts first and replaces it. A throw still falls back to that list.
-  ctx.slots.inject('sidebar.workspaces', () => ctx.slots.register({ name: 'sidebar.workspaces', priority: -1_000_000 },
-    (props: { wide?: boolean }) => <MountedRoster ctx={ctx} t={t} wide={props.wide !== false} />))
+  // A lower priority sorts first and replaces it. RosterBoundary stays outermost so failures
+  // never bubble to DSH's SlotErrorBoundary and abdicate back to WorkspaceBrowser.
+  ctx.slots.inject(WORKSPACES_SLOT, () => ctx.slots.register({ name: WORKSPACES_SLOT, priority: WORKSPACES_PRIORITY },
+    (props: { wide?: boolean; useSectionScroller?: UseSectionScroller }) =>
+      <RosterBoundary t={t} onError={(error, info) => reportClientDiagnostic(ctx, {
+        event: 'roster-boundary-error',
+        slot: WORKSPACES_SLOT,
+        message: error instanceof Error ? error.message : String(error),
+        stack: [error instanceof Error ? error.stack : undefined, info.componentStack].filter(Boolean).join('\n'),
+      })}>
+        <SidebarWorkspaces ctx={ctx} t={t} wide={props?.wide !== false} useSectionScroller={props?.useSectionScroller} />
+      </RosterBoundary>))
+  installWorkspaceDiagnostics(ctx)
+  ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: DESKTOP_SWITCHER_ID, order: -10, label: () => t('openDesktopSession'), locale: NS }, DesktopSessionIcon))
+  ctx.slots.inject('sidebar.panellist.trailing', () => ctx.slots.register({ name: 'sidebar.panellist.trailing', id: DESKTOP_SWITCHER_ID, locale: NS }, DesktopSessionTrailing))
+  ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: 10, label: () => t('panel'), locale: NS }, HammerIcon))
+  try {
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['layout'], child => {
+        child.effect(() => {
+          try { return installDesktopSwitcher(child.layout) }
+          catch (error) { console.error('[dsh-superagent] installDesktopSwitcher failed:', error); return () => {} }
+        }, 'dsh-superagent: desktop switcher')
+        child.effect(() => {
+          try { return installRightbarGuard(child.layout, () => ctx.get?.('sidebarRight') as SidebarRightLike | undefined) }
+          catch (error) { console.error('[dsh-superagent] installRightbarGuard failed:', error); return () => {} }
+        }, 'dsh-superagent: rightbar guard')
+      })
+    }
+  } catch (error) {
+    console.error('[dsh-superagent] installDesktopSwitcher registration failed:', error)
+  }
+  try {
+    ctx.slots.inject('plugins.row.config', () => ctx.slots.register({ name: 'plugins.row.config', key: `${ENTRY}#${ENTRY}`, locale: NS },
+      (props: PluginConfigViewProps & { t: T }) => <PluginConfig t={props.t} view={props.view} form={props.form} />))
+  } catch (error) {
+    console.error('[dsh-superagent] plugins.row.config registration failed:', error)
+  }
+  try {
+    ctx.effect(() => {
+      try { return registerSessionSidebar(ctx, t) }
+      catch (error) { console.error('[dsh-superagent] registerSessionSidebar failed:', error); return () => {} }
+    }, 'dsh-superagent: session inspector')
+  } catch (error) {
+    console.error('[dsh-superagent] registerSessionSidebar registration failed:', error)
+  }
 }
 
 function sessionStatus(ctx: ClientContext): StatusSource | undefined {
-  return (ctx.get?.('uiSession') as { sessionStatus?: StatusSource } | undefined)?.sessionStatus
+  try { return (ctx.get?.('uiSession') as { sessionStatus?: StatusSource } | undefined)?.sessionStatus }
+  catch { return undefined }
 }
 function selectPanel(ctx: ClientContext, id: MainPanelId = PANEL_ID): void {
-  (ctx.get?.('layout') as LayoutLike | undefined)?.selectPanel?.(id)
+  try {
+    const layout = ctx.get?.('layout') as LayoutLike | undefined
+    layout?.selectPanel?.(id)
+    if (id === PANEL_ID || id === GROUP_PANEL_ID) layout?.closeRightbar?.()
+  } catch {}
 }
 
 /** Keeps a roster failure in the sidebar instead of handing the seat back to the session list. */
-class RosterBoundary extends Component<{ children: ReactNode }, { error?: string }> {
+class RosterBoundary extends Component<
+  { children: ReactNode; t?: T; onError?: (error: Error, info: ErrorInfo) => void },
+  { error?: string }
+> {
   state: { error?: string } = {}
   static getDerivedStateFromError(error: unknown) { return { error: error instanceof Error ? error.message : String(error) } }
-  render() { return this.state.error ? <p className="dt-roster-empty">{this.state.error}</p> : this.props.children }
+  override componentDidCatch(error: Error, info: ErrorInfo): void {
+    console.error('[dsh-superagent] sidebar.workspaces error:', error, info)
+    try { this.props.onError?.(error, info) } catch {}
+  }
+  render() {
+    if (!this.state.error) return this.props.children
+    let retryText = 'Retry'
+    try { retryText = this.props.t?.('retry') || 'Retry' } catch {}
+    return <div className="dt-roster" role="alert">
+      <style>{rosterStyles}</style>
+      <p className="dt-roster-empty">{this.state.error}</p>
+      <button type="button" className="dt-roster-retry" onClick={() => this.setState({ error: undefined })}>
+        {retryText}
+      </button>
+    </div>
+  }
 }

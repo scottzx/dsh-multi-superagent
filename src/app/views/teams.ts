@@ -117,9 +117,9 @@ function workerStage(ticket: Ticket): string {
   return stage.stage === 'person' ? stage.action : stage.stage
 }
 /** Tickets this specialist delegated. `sessionId` prefers the delegation mirror, then the local worker Session. */
-function workersOf(store: Store, superagentId: string, a2aWorkbenchUrl?: string): RosterWorkerRow[] {
-  const archived = new Set(store.get(KV.ui.archivedWorkers) ?? [])
-  return store.tickets.list().flatMap(ticket => {
+function workersOf(store: Store, superagentId: string, a2aWorkbenchUrl?: string,
+  tickets: readonly Ticket[] = store.tickets.list(), archived: ReadonlySet<string> = new Set(store.get(KV.ui.archivedWorkers) ?? [])): RosterWorkerRow[] {
+  return tickets.flatMap(ticket => {
     if (ticket.mandate.basis.via !== 'team' || ticket.mandate.basis.delegator !== superagentId) return []
     const assignment = latestAssignment(ticket)
     const executor = ticketExecutor(ticket)
@@ -152,9 +152,10 @@ function workersOf(store: Store, superagentId: string, a2aWorkbenchUrl?: string)
       archived: archived.has(ticket.id), updatedAt: ticket.updatedAt }]
   }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 }
-function superagentRow(store: Store, id: string, a2aWorkbenchUrl?: string): SuperagentRow {
+function superagentRow(store: Store, id: string, a2aWorkbenchUrl?: string,
+  tickets?: readonly Ticket[], archived?: ReadonlySet<string>): SuperagentRow {
   const superagent = store.team.superagents.get(id)
-  const workers = workersOf(store, id, a2aWorkbenchUrl)
+  const workers = workersOf(store, id, a2aWorkbenchUrl, tickets, archived)
   return { id, name: name(store, id), role: superagent?.role ?? 'specialist',
     ...superagent?.role === 'human' ? {} : { layer: superagent ? superagentLayerOf(superagent) : 'pm', level: superagent?.level ?? 1 },
     ...superagent?.sessionCapabilities ? { sessionCapabilities: superagent.sessionCapabilities } : {},
@@ -167,13 +168,27 @@ function superagentRow(store: Store, id: string, a2aWorkbenchUrl?: string): Supe
     ...superagent?.companionRoleId ? { companionRoleId: superagent.companionRoleId, companionSessionId: companionSessionId(id) } : {},
     ...workers.length ? { workers } : {} }
 }
+/** Slim member identity for team lists and room rosters: omits heavyweight persona prompts, worker lists, and profile metadata. */
+function teamMemberRow(store: Store, id: string): SuperagentRow {
+  const superagent = store.team.superagents.get(id)
+  return { id, name: name(store, id), role: superagent?.role ?? 'specialist',
+    ...superagent?.role === 'human' ? {} : { layer: superagent ? superagentLayerOf(superagent) : 'pm', level: superagent?.level ?? 1 },
+    sessionId: superagent ? sessionIdOfSuperagent(superagent) : `superagent-${id}`, ...superagent?.builtin ? { builtin: true } : {},
+    ...superagent?.directory ? { directory: superagent.directory } : {},
+    ...superagent?.disabled ? { disabled: superagent.disabled } : {} }
+}
 /** Every superagent identity, oldest first. `a2aWorkbenchUrl` is optional so existing callers compile unchanged. */
 export function superagentList(store: Store, a2aWorkbenchUrl?: string): { superagents: SuperagentRow[] } {
-  return { superagents: store.team.superagents.list().map(superagent => superagentRow(store, superagent.id, a2aWorkbenchUrl)) }
+  const tickets = store.tickets.list()
+  const archived = new Set(store.get(KV.ui.archivedWorkers) ?? [])
+  return { superagents: store.team.superagents.list().map(superagent => superagentRow(store, superagent.id, a2aWorkbenchUrl, tickets, archived)) }
 }
 
-function summary(store: Store, team: Team): TeamSummary {
-  return { id: team.id, name: team.name, kind: team.kind, members: team.memberIds.map(id => superagentRow(store, id)),
+function summary(store: Store, team: Team, detailed = false): TeamSummary {
+  const members = detailed
+    ? team.memberIds.map(id => superagentRow(store, id))
+    : team.memberIds.map(id => teamMemberRow(store, id))
+  return { id: team.id, name: team.name, kind: team.kind, members,
     ...team.leadId ? { leadId: team.leadId } : {}, ...team.closed ? { closed: team.closed } : {},
     ...team.roomId ? { roomId: team.roomId } : {},
     ...team.observerOnly ? { observerOnly: true as const } : {} }
@@ -181,18 +196,18 @@ function summary(store: Store, team: Team): TeamSummary {
 
 /** Builds the list of a deployment's team conversations, oldest first. */
 export function teamList(store: Store): TeamListView {
-  return { teams: store.team.teams.list().map(team => summary(store, team)) }
+  return { teams: store.team.teams.list().map(team => summary(store, team, false)) }
 }
 
 /** Builds one team's organization detail. */
 export function teamDetail(store: Store, id: string): TeamDetailView | undefined {
   const team = store.team.teams.get(id)
-  return team ? { team: summary(store, team) } : undefined
+  return team ? { team: summary(store, team, true) } : undefined
 }
 
 /** The roster metadata RoomManager and normalized room views use to name Session seats. */
 export function teamRoomRoster(store: Store, team: Team): SuperagentRow[] {
-  return team.memberIds.map(id => superagentRow(store, id))
+  return team.memberIds.map(id => teamMemberRow(store, id))
 }
 
 /** Map normalized room history back to the legacy team transcript shape used by older panel clients. */

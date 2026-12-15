@@ -22,6 +22,8 @@ type MessageRow = { id: string; from: string; fromName: string; text: string; at
 
 const AVATAR_COLORS = ['#3b6ea5', '#2f7d6d', '#8a5a2b', '#7a4e8a', '#3f6f4e', '#8a4a4a', '#3e5f8a', '#6e6a32']
 const HUMAN = 'me'
+const isBotMember = (member: SuperagentRow): boolean =>
+  member.role !== 'human' && member.id !== HUMAN && !member.id.startsWith('person-') && !member.sessionId?.startsWith('person-')
 
 /** One management read per subscription. Mutations call `reload` explicitly; there is no timer or visibility refresh. */
 function useOnce<T>(load: () => Promise<T>, deps: readonly unknown[]) {
@@ -189,7 +191,7 @@ function GroupComposer({ team, members, roomId, pendingMention, onConsumeMention
     el.style.height = `${Math.min(Math.max(el.scrollHeight, 40), 180)}px`
   }, [text])
 
-  const candidates = useMemo(() => members.filter(member => member.role !== 'human' && !!member.sessionId
+  const candidates = useMemo(() => members.filter(member => isBotMember(member) && !!member.sessionId
     && !at.includes(member.sessionId) && !member.disabled
     && (!filter || member.name.toLowerCase().includes(filter.toLowerCase()) || member.sessionId.toLowerCase().includes(filter.toLowerCase()))),
   [members, at, filter])
@@ -313,7 +315,7 @@ function InfoDrawer({ team, members, onOpenProfile, onOpenManage }: {
   onOpenManage?: () => void
 }) {
   const { t, openSession, notify } = usePanel()
-  const bots = members.filter(member => member.role !== 'human')
+  const bots = members.filter(isBotMember)
   const openDirect = (member: SuperagentRow) => {
     void openSession(member.sessionId || `superagent-${member.id}`).catch((error: unknown) => {
       notify(error instanceof SessionNavigationError ? t('rosterOpenFailed') : errorText(error))
@@ -367,9 +369,14 @@ function approvalKey(approval: WorkbenchApprovalItem): string {
 /** Dedicated Group Chat page: team metadata is read once; messages, members and requests come from the room live hook. */
 export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpenManage?: () => void }) {
   const { t, call, navigate, openSession, notify } = usePanel()
-  const { state } = usePanelData()
+  const { state, error: stateError } = usePanelData()
   const list = useOnce<TeamListView>(() => call('GET teams'), [])
-  const directory = useOnce(() => call('GET superagents'), [])
+  const hasStateSuperagents = (state?.superagents?.length ?? 0) > 0
+  const needDirectory = (state !== undefined || stateError !== undefined) && !hasStateSuperagents
+  const directory = useOnce(
+    () => needDirectory ? call('GET superagents') : Promise.resolve(undefined),
+    [needDirectory],
+  )
   const fallbackId = useMemo(() => {
     const groups = (list.data?.teams ?? []).filter(item => item.kind === 'group')
     return groups.find(item => item.id === ALL_HANDS_ID)?.id ?? groups.find(item => !item.closed)?.id ?? groups[0]?.id
@@ -381,10 +388,12 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
   const activeSummary = list.data?.teams.find(team => team.id === activeId)
   const roomId = activeDetail?.team.roomId ?? activeSummary?.roomId ?? ''
   const room = useRoomLive({ roomId, enabled: !!roomId })
-  const metadataRoster = useMemo(() => [...(activeDetail?.team.members ?? []), ...(directory.data?.superagents ?? [])],
-    [activeDetail, directory.data])
+  const metadataRoster = useMemo(
+    () => [...(activeDetail?.team.members ?? []), ...(hasStateSuperagents ? state!.superagents : directory.data?.superagents ?? [])],
+    [activeDetail, hasStateSuperagents, state, directory.data],
+  )
   const members = useMemo(() => roomMembersToRoster(room.members, metadataRoster), [room.members, metadataRoster])
-  const liveBots = members.filter(member => member.role !== 'human')
+  const liveBots = members.filter(isBotMember)
   const live = useA2ALive({ originSessionIds: liveBots.map(bot => bot.sessionId), enabled: true })
 
   const [drawerOpen, setDrawerOpen] = useState(false)
@@ -490,7 +499,7 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
   }
 
   const { team } = activeDetail
-  const bots = members.filter(member => member.role !== 'human')
+  const bots = members.filter(isBotMember)
   const ownerName = team.leadId ? (members.find(member => member.id === team.leadId)?.name ?? team.leadId) : undefined
   const activeTasks = live.tasks.filter(task => !['completed', 'failed', 'cancelled', 'ended'].includes(task.executionStatus ?? '')).length
   const title = teamName(t, team)
@@ -532,11 +541,19 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
       </div>
       <div className="dt-gc-header-right">
         <button type="button" className="dt-gc-inspector-toggle" aria-label={t('sidebarToggle')} title={inspectorOpen ? t('sidebarHide') : t('sidebarToggle')}
-          aria-expanded={inspectorOpen} onClick={() => setInspectorOpen(open => !open)}>
+          aria-expanded={inspectorOpen} onClick={() => setInspectorOpen(open => {
+            const next = !open
+            if (next) setDrawerOpen(false)
+            return next
+          })}>
           <Icon name="sidebar" size={15} /><span>{t('sidebarToggle')}</span>
         </button>
         <button type="button" className="dt-gc-drawer-toggle" aria-expanded={drawerOpen} title={t('groupInfoToggle')}
-          onClick={() => setDrawerOpen(open => !open)}>
+          onClick={() => setDrawerOpen(open => {
+            const next = !open
+            if (next) setInspectorOpen(false)
+            return next
+          })}>
           <span className="dt-gc-avatar-stack" aria-hidden>
             {bots.slice(0, 3).map(member => <Avatar key={member.id} id={member.id} name={member.name} className="dt-gc-avatar-mini" />)}
           </span>
@@ -550,33 +567,35 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
 
     <div className="dt-gc-body">
       <div className="dt-gc-main">
-        <div className="dt-gc-scroll" onScroll={event => {
-          const el = event.currentTarget
-          const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60
-          stick.current = nearBottom
-          setScrolledUp(!nearBottom)
-        }}>
-          {messages.length ? <ul className="dt-gc-track">
-            {messages.map(message => <MessageTurn key={message.id} message={message} members={members} ownerId={team.leadId} />)}
-            <div ref={bottom} />
-          </ul> : <div className="dt-gc-empty-wrap">
-            <Avatar id={team.id} name={title} className="dt-gc-empty-avatar" />
-            <h2 className="dt-gc-empty-title">{title}</h2>
-            <p className="dt-gc-empty-hint">{observer ? t('groupObserverNotice') : t('groupQuickMention')}</p>
-            {!observer && !team.closed && bots.length > 0 && <div className="dt-gc-quick-list">
-              {bots.filter(member => !member.disabled).map(member => <button key={member.id} type="button" className="dt-gc-quick-chip"
-                onClick={() => setPendingMention({ sessionId: member.sessionId, nonce: Date.now() })}>
-                <Avatar id={member.id} name={member.name} className="dt-gc-avatar-mini" />
-                <span>@{member.name}</span>
-              </button>)}
+        <div className="dt-gc-viewport">
+          <div className="dt-gc-scroll" onScroll={event => {
+            const el = event.currentTarget
+            const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60
+            stick.current = nearBottom
+            setScrolledUp(!nearBottom)
+          }}>
+            {messages.length ? <ul className="dt-gc-track">
+              {messages.map(message => <MessageTurn key={message.id} message={message} members={members} ownerId={team.leadId} />)}
+              <div ref={bottom} />
+            </ul> : <div className="dt-gc-empty-wrap">
+              <Avatar id={team.id} name={title} className="dt-gc-empty-avatar" />
+              <h2 className="dt-gc-empty-title">{title}</h2>
+              <p className="dt-gc-empty-hint">{observer ? t('groupObserverNotice') : t('groupQuickMention')}</p>
+              {!observer && !team.closed && bots.length > 0 && <div className="dt-gc-quick-list">
+                {bots.filter(member => !member.disabled).map(member => <button key={member.id} type="button" className="dt-gc-quick-chip"
+                  onClick={() => setPendingMention({ sessionId: member.sessionId, nonce: Date.now() })}>
+                  <Avatar id={member.id} name={member.name} className="dt-gc-avatar-mini" />
+                  <span>@{member.name}</span>
+                </button>)}
+              </div>}
+              <div ref={bottom} />
             </div>}
-            <div ref={bottom} />
-          </div>}
-        </div>
+          </div>
 
-        {scrolledUp && <button type="button" className="dt-gc-jump" onClick={jumpToBottom}>
-          <Icon name="arrow-down" size={13} /><span>{t('groupScrollBottom')}</span>
-        </button>}
+          {scrolledUp && <button type="button" className="dt-gc-jump" onClick={jumpToBottom}>
+            <Icon name="arrow-down" size={13} /><span>{t('groupScrollBottom')}</span>
+          </button>}
+        </div>
 
         <PendingRequestList className="dt-gc-requests" approvals={approvals}
           workbenchBase={state?.a2aWorkbenchUrl}
@@ -599,7 +618,7 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
         <ConversationRightSidebar mode={{ kind: 'group', teamId: team.id, teamName: title, ownerId: team.leadId, ownerName,
           members, tasks: sidebarTasks, outcomes: sidebarOutcomes, closed: !!team.closed }}
           gatewayUrl={state?.a2aWorkbenchUrl} a2aTasks={live.tasks} onA2AReload={live.reload}
-          open={inspectorOpen} onToggle={setInspectorOpen} onClose={() => setInspectorOpen(false)} onOpenManage={onOpenManage}
+          open={inspectorOpen} onToggle={next => { setInspectorOpen(next); if (next) setDrawerOpen(false) }} onClose={() => setInspectorOpen(false)} onOpenManage={onOpenManage}
           onOpenTicket={id => navigate({ page: 'execution', id })}
           onOpenDirect={member => { void openSession(member.sessionId || `superagent-${member.id}`).catch(error => notify(errorText(error))) }} />
       </div>}

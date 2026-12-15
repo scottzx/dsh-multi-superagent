@@ -2,6 +2,7 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { expect, vi } from 'vitest'
+import { clearSharedEtagCache } from '../../src/client/api.ts'
 import { App } from '../../src/client/app.tsx'
 import { usePageForm } from '../../src/client/deployment.tsx'
 import { zh } from '../../src/client/locales.ts'
@@ -24,6 +25,7 @@ function unmount() {
   act(() => { root?.unmount() })
   root = undefined
   container?.remove()
+  clearSharedEtagCache()
 }
 export const usePanel = () => usePanelServer(unmount)
 

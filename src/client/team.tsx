@@ -65,7 +65,7 @@ function BobCard({ specialistCount, activeGroupCount }: { specialistCount: numbe
   </section>
 }
 
-function CreateSpecialist({ onCreated }: { onCreated: () => void }) {
+function CreateSpecialist({ onCreated }: { onCreated: () => Promise<void> | void }) {
   const { t, call } = usePanel()
   const [open, setOpen] = useState(false)
   const [draft, setDraft] = useState({ id: '', name: '', persona: '', capabilities: '', directory: '', repository: '', feishuCli: '', acpRoleId: '', companionRoleId: '' })
@@ -78,7 +78,7 @@ function CreateSpecialist({ onCreated }: { onCreated: () => void }) {
       ...draft.capabilities.trim() ? { capabilities: draft.capabilities.split(',').map(item => item.trim()).filter(Boolean) } : {},
       ...draft.acpRoleId.trim() ? { acpRoleId: draft.acpRoleId.trim() } : {},
       ...draft.companionRoleId.trim() ? { companionRoleId: draft.companionRoleId.trim() } : {} } })
-  }, { reload: async () => { onCreated() } })
+  }, { reload: async () => { await onCreated() } })
   const close = () => setOpen(false)
   return <>
     <Button variant="outline" size="sm" icon={<Icon name="plus" size={14} />} onClick={() => setOpen(true)}>{t('superagentCreate')}</Button>
@@ -106,7 +106,7 @@ function CreateSpecialist({ onCreated }: { onCreated: () => void }) {
   </>
 }
 
-function EditSpecialistModal({ member, onClose, onSaved }: { member: SuperagentRow; onClose: () => void; onSaved: () => void }) {
+function EditSpecialistModal({ member, onClose, onSaved }: { member: SuperagentRow; onClose: () => void; onSaved: () => Promise<void> | void }) {
   const { t, call } = usePanel()
   const [draft, setDraft] = useState({
     name: member.name,
@@ -131,7 +131,7 @@ function EditSpecialistModal({ member, onClose, onSaved }: { member: SuperagentR
       acpRoleId: draft.acpRoleId.trim() || null,
       companionRoleId: draft.companionRoleId.trim() || null,
     } })
-  }, { reload: async () => { onSaved() } })
+  }, { reload: async () => { await onSaved() } })
   return <Modal open onClose={onClose} title={t('superagentEditTitle')} description={`@${member.id}`} closeLabel={t('close')}
     footer={<><Button variant="ghost" onClick={onClose}>{t('cancel')}</Button>
       <Button variant="primary" disabled={save.busy} onClick={() => {
@@ -152,13 +152,13 @@ function EditSpecialistModal({ member, onClose, onSaved }: { member: SuperagentR
   </Modal>
 }
 
-function SpecialistsSection({ members, onReload }: { members: SuperagentRow[]; onReload: () => void }) {
+function SpecialistsSection({ members, onReload }: { members: SuperagentRow[]; onReload: () => Promise<void> | void }) {
   const { t, call, openSession, notify } = usePanel()
   const [profile, setProfile] = useState<SuperagentRow | undefined>()
   const [editing, setEditing] = useState<SuperagentRow | undefined>()
   const toggle = useAction(async (member: SuperagentRow) => {
     await call('POST superagents/:id', { id: member.id, body: { disabled: !member.disabled } })
-  }, { reload: async () => { onReload() } })
+  }, { reload: async () => { await onReload() } })
   const openMember = (member: SuperagentRow) => {
     void openSession(member.sessionId || `superagent-${member.id}`).catch((error: unknown) => {
       notify(error instanceof SessionNavigationError ? t('rosterOpenFailed') : errorText(error))
@@ -350,20 +350,24 @@ export function CloseTeam({ teamId, onClosed }: { teamId: string; onClosed: () =
 
 function TeamHome({ openGroup }: { openGroup?: (id: string) => void }) {
   const { t, call, navigate } = usePanel()
+  const { state, error: stateError, reload: reloadState } = usePanelData()
   const teams = usePoll(() => call('GET teams'), [])
-  const superagents = usePoll(() => call('GET superagents'), [])
+  const hasStateSuperagents = (state?.superagents?.length ?? 0) > 0
+  const needSuperagents = (state !== undefined || stateError !== undefined) && !hasStateSuperagents
+  const superagents = usePoll(() => call('GET superagents'), [needSuperagents], needSuperagents ? 5000 : 0)
   if (!teams.data) return <p className="dt-error" role="alert">{teams.error?.message ?? t('loading')}</p>
   const list = (teams.data as TeamListView).teams.slice()
     .sort((a, b) => Number(b.id === ALL_HANDS_ID) - Number(a.id === ALL_HANDS_ID) || Number(!!a.closed) - Number(!!b.closed))
-  const specialists = ((superagents.data as { superagents: SuperagentRow[] } | undefined)?.superagents ?? [])
+  const specialists = ((hasStateSuperagents ? state!.superagents : (superagents.data as { superagents: SuperagentRow[] } | undefined)?.superagents) ?? [])
     .filter(member => member.role !== 'human')
     .sort((a, b) => Number(!!b.builtin) - Number(!!a.builtin) || Number(!!a.disabled) - Number(!!b.disabled))
+  const reloadSuperagents = () => (needSuperagents ? Promise.all([reloadState(), superagents.reload()]).then(() => {}) : reloadState())
   const activeGroups = list.filter(team => !team.closed).length
   const groups = list.filter(team => team.kind === 'group')
   const directs = list.filter(team => team.kind !== 'group')
   return <>
     <BobCard specialistCount={specialists.filter(member => !member.disabled).length} activeGroupCount={activeGroups} />
-    <SpecialistsSection members={specialists} onReload={() => superagents.reload()} />
+    <SpecialistsSection members={specialists} onReload={reloadSuperagents} />
     <Section title={t('rosterGroups')} count={groups.length} action={<CreateTeam specialists={specialists} onCreated={() => teams.reload()} />}>
       {groups.length ? <ul className="dt-list dt-cards">{groups.map(team => <TeamLine key={team.id} team={team}
         onOpen={teamId => navigate({ page: 'team', id: teamId })} onChat={openGroup} />)}</ul>

@@ -1,10 +1,11 @@
 /** Loopback-only management HTTP routes with same-origin enforcement for the web panel. */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isAbsolute } from 'node:path'
 import { Readable } from 'node:stream'
+import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
 import { z } from 'zod'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type ModelCatalog, type RoomApi, type RouteParams } from './api.ts'
 import { WORKBENCH_TASK_FILTERS, WorkbenchHttpError, WorkbenchUnavailableError, workbenchOrigin, type WorkbenchApprovalItem,
@@ -122,8 +123,81 @@ async function readBody(req: IncomingMessage, maxBytes = 128 * 1024): Promise<un
   try { return JSON.parse(Buffer.concat(chunks).toString('utf8')) as unknown }
   catch { throw new RouteError(400, 'The request body is not JSON') }
 }
+const COMPRESS_THRESHOLD = 1024
+
+function computeEtag(body: Buffer): string {
+  return `W/"${createHash('sha256').update(body).digest('hex').slice(0, 16)}"`
+}
+function stripWeak(tag: string): string {
+  return tag.startsWith('W/') || tag.startsWith('w/') ? tag.slice(2) : tag
+}
+function etagMatches(header: string | string[] | undefined, etag: string): boolean {
+  if (!header) return false
+  const raw = Array.isArray(header) ? header.join(',') : header
+  const target = stripWeak(etag)
+  for (const part of raw.split(',')) {
+    const token = part.trim()
+    if (!token) continue
+    if (token === '*' || stripWeak(token) === target) return true
+  }
+  return false
+}
+function pickEncoding(header: string | string[] | undefined): 'br' | 'gzip' | undefined {
+  if (!header) return undefined
+  const raw = Array.isArray(header) ? header.join(',') : header
+  const weights = new Map<string, number>()
+  for (const part of raw.split(',')) {
+    const [token, ...params] = part.trim().toLowerCase().split(';')
+    const name = token?.trim()
+    if (!name) continue
+    let q = 1
+    for (const param of params) {
+      const [paramKey, paramValue] = param.trim().split('=')
+      if (paramKey?.trim() === 'q' && paramValue !== undefined) {
+        const parsed = Number(paramValue.trim())
+        if (Number.isFinite(parsed)) q = parsed
+      }
+    }
+    weights.set(name, q)
+  }
+  const br = weights.get('br')
+  if (br !== undefined && br > 0) return 'br'
+  const gzip = weights.get('gzip')
+  if (gzip !== undefined && gzip > 0) return 'gzip'
+  return undefined
+}
 function json(res: ServerResponse, status: number, value: unknown): void {
   res.writeHead(status, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' }); res.end(JSON.stringify(value))
+}
+function jsonGet(req: IncomingMessage, res: ServerResponse, value: unknown): void {
+  const raw = Buffer.from(JSON.stringify(value), 'utf8')
+  const etag = computeEtag(raw)
+  if (etagMatches(req.headers['if-none-match'], etag)) {
+    res.writeHead(304, {
+      etag,
+      'cache-control': 'no-cache',
+      vary: 'accept-encoding',
+      'x-content-type-options': 'nosniff',
+    })
+    res.end()
+    return
+  }
+  const encoding = raw.length >= COMPRESS_THRESHOLD ? pickEncoding(req.headers['accept-encoding']) : undefined
+  const body = encoding === 'br'
+    ? brotliCompressSync(raw, { params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 } })
+    : encoding === 'gzip'
+      ? gzipSync(raw, { level: 6 })
+      : raw
+  res.writeHead(200, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-cache',
+    etag,
+    vary: 'accept-encoding',
+    'x-content-type-options': 'nosniff',
+    ...encoding ? { 'content-encoding': encoding } : {},
+    'content-length': String(body.length),
+  })
+  res.end(body)
 }
 const TAILNET_HOST = /^[a-z0-9-]+(?:\.[a-z0-9-]+)*\.ts\.net(?::\d+)?$/i
 /**
@@ -340,8 +414,17 @@ function textKeyedAnswers(live: WorkbenchPendingRequest | undefined, request: A2
 function mergeTasks(pages: { tasks: WorkbenchTaskSummary[]; total: number }[]): { tasks: WorkbenchTaskSummary[]; total: number } {
   const seen = new Map<string, WorkbenchTaskSummary>()
   for (const page of pages) for (const task of page.tasks) if (!seen.has(task.jobId)) seen.set(task.jobId, task)
-  const tasks = [...seen.values()].sort((left, right) => (right.updatedAt ?? '').localeCompare(left.updatedAt ?? ''))
+  const tasks = [...seen.values()].sort((left, right) =>
+    (right.updatedAt ?? '').localeCompare(left.updatedAt ?? '') || left.jobId.localeCompare(right.jobId))
   return { tasks, total: tasks.length }
+}
+const TASK_LIST_SUMMARY_MAX = 240
+/** Keep task list rows compact for fast polling/ETags; full resultSummary stays on `GET a2a/tasks/:jobId`. */
+function compactTaskSummary(task: WorkbenchTaskSummary): WorkbenchTaskSummary {
+  if (!task.resultSummary || task.resultSummary.length <= TASK_LIST_SUMMARY_MAX) return task
+  const chars = Array.from(task.resultSummary)
+  if (chars.length <= TASK_LIST_SUMMARY_MAX) return task
+  return { ...task, resultSummary: `${chars.slice(0, TASK_LIST_SUMMARY_MAX - 1).join('')}…` }
 }
 /**
  * Merge approval pages into one list, newest first, without duplicate request ids. Each page already holds only the
@@ -351,7 +434,8 @@ function mergeTasks(pages: { tasks: WorkbenchTaskSummary[]; total: number }[]): 
 function mergeApprovals(pages: { items: WorkbenchApprovalItem[]; total: number }[]): { items: WorkbenchApprovalItem[]; total: number } {
   const seen = new Map<string, WorkbenchApprovalItem>()
   for (const page of pages) for (const item of page.items) if (!seen.has(item.requestId)) seen.set(item.requestId, item)
-  const items = [...seen.values()].sort((left, right) => (right.createdAt ?? '').localeCompare(left.createdAt ?? ''))
+  const items = [...seen.values()].sort((left, right) =>
+    (right.createdAt ?? '').localeCompare(left.createdAt ?? '') || left.requestId.localeCompare(right.requestId))
   return { items, total: items.length }
 }
 
@@ -519,7 +603,7 @@ function routes(runtime: HttpHost): Routes {
           runtime.workbench.listTasks({ ...originSessionId ? { originSessionId } : {}, filter, limit: max, offset: from },
             { signal: runtime.lifetime })))
         const merged = mergeTasks(pages)
-        return { tasks: merged.tasks.slice(0, max), total: merged.total }
+        return { tasks: merged.tasks.slice(0, max).map(compactTaskSummary), total: merged.total }
       } catch (error) {
         const unavailable = workbenchProblem(error)
         if (unavailable === undefined) throw error
@@ -1100,6 +1184,40 @@ async function roomEvents(runtime: HttpHost, req: IncomingMessage, res: ServerRe
     ...typeof req.headers['last-event-id'] === 'string' ? { lastEventId: req.headers['last-event-id'] } : {},
   }, { signal }), 'room')
 }
+const CLIENT_DIAG_MAX_BYTES = 4096
+const ClientDiagnosticOccupant = z.object({
+  registrant: z.string().optional(),
+  priority: z.number().finite().optional(),
+  active: z.boolean().optional(),
+})
+const ClientDiagnosticBody = z.object({
+  event: z.string().trim().min(1),
+  slot: z.string().optional(),
+  message: z.string().optional(),
+  stack: z.string().optional(),
+  occupants: z.array(ClientDiagnosticOccupant).max(32).optional(),
+  userAgent: z.string().optional(),
+})
+async function clientDiagnostics(req: IncomingMessage, res: ServerResponse): Promise<void> {
+  const parsed = ClientDiagnosticBody.parse(await readBody(req, CLIENT_DIAG_MAX_BYTES))
+  const record = {
+    event: parsed.event.slice(0, 120),
+    ...parsed.slot !== undefined ? { slot: parsed.slot.slice(0, 120) } : {},
+    ...parsed.message !== undefined ? { message: parsed.message.slice(0, 1000) } : {},
+    ...parsed.stack !== undefined ? { stack: parsed.stack.slice(0, 1800) } : {},
+    ...parsed.occupants !== undefined ? {
+      occupants: parsed.occupants.slice(0, 16).map(item => ({
+        ...item.registrant !== undefined ? { registrant: item.registrant.slice(0, 120) } : {},
+        ...item.priority !== undefined ? { priority: item.priority } : {},
+        ...item.active !== undefined ? { active: item.active } : {},
+      })),
+    } : {},
+    ...parsed.userAgent !== undefined ? { userAgent: parsed.userAgent.slice(0, 300) } : {},
+  }
+  console.warn('[dsh-superagent:client-diag]', JSON.stringify(record))
+  res.writeHead(204, { 'cache-control': 'no-store', 'x-content-type-options': 'nosniff' })
+  res.end()
+}
 export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
   if (ctx.webServer.host !== '127.0.0.1') throw new Error('Orchestrator management requires a loopback Web server')
   const table = routes(runtime)
@@ -1137,12 +1255,21 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
       }
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }
       if (!sameOrigin(req, port)) { json(res, 403, { error: 'Same-origin management request required' }); return }
+      if (url.pathname === '/orchestrator/api/client-diagnostics') {
+        if ((req.method ?? 'GET') !== 'POST') { json(res, 405, { error: 'Client diagnostics must be a POST' }); return }
+        try { await clientDiagnostics(req, res) }
+        catch (error) { json(res, ...failure(error)) }
+        return
+      }
       try {
         await runtime.ready
-        const route = match(table, req.method ?? 'GET', url.pathname.slice('/orchestrator/api/'.length).split('/'))
+        const method = req.method ?? 'GET'
+        const route = match(table, method, url.pathname.slice('/orchestrator/api/'.length).split('/'))
         if (!route) throw new RouteError(404, 'Unknown operation')
         const query = Object.fromEntries(url.searchParams)
-        json(res, 200, await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) }))
+        const result = await route.run({ params: route.params as never, query, body: maxBytes => readBody(req, maxBytes) })
+        if (method === 'GET') jsonGet(req, res, result)
+        else json(res, 200, result)
       } catch (error) { json(res, ...failure(error)) }
     } })]
   return () => { for (const dispose of disposers) dispose() }

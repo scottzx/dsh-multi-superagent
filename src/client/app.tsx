@@ -127,6 +127,8 @@ export function SearchResults({ result, query, onClose, active, listboxId, optio
   </div>
 }
 
+const SEARCH_DEBOUNCE_MS = 250
+
 /** Search form: focus stays on the input, so it owns the combobox contract and the single keyboard handler. */
 export function SearchBox() {
   const { t, call, notify } = usePanel()
@@ -135,16 +137,33 @@ export function SearchBox() {
   const [active, setActive] = useState(-1)
   // Ignore responses from superseded or cleared search requests.
   const latest = useRef(0)
+  const debounce = useRef<ReturnType<typeof setTimeout>>()
   const form = useRef<HTMLFormElement>(null)
   const targets = useRef<(() => void)[]>([])
   const count = navigableResults(result?.value)
   // Clamp while rendering: a shrinking result set can never leave aria-activedescendant naming a removed option.
   const safeActive = count > 0 ? Math.min(active, count - 1) : -1
+  const cancelDebounce = () => {
+    if (debounce.current !== undefined) {
+      clearTimeout(debounce.current)
+      debounce.current = undefined
+    }
+  }
   const show = (value?: { query: string; value: SearchView }) => {
+    cancelDebounce()
     latest.current++
     setActive(-1)
     setResult(value)
   }
+  const runSearch = (raw: string) => {
+    cancelDebounce()
+    const text = raw.trim()
+    if (!text) { show(); return }
+    const request = ++latest.current
+    call('GET search', { query: { q: text } }).then(value => { if (request === latest.current) setResult({ query: text, value }) },
+      failure => { if (request === latest.current) notify(errorText(failure)) })
+  }
+  useEffect(() => () => { cancelDebounce() }, [])
   useEffect(() => {
     if (!result) return
     const close = (event: PointerEvent) => { if (!form.current?.contains(event.target as Node)) show() }
@@ -153,11 +172,17 @@ export function SearchBox() {
   }, [result])
   const submit = (event: FormEvent) => {
     event.preventDefault()
-    const text = query.trim()
-    if (!text) { show(); return }
-    const request = ++latest.current
-    call('GET search', { query: { q: text } }).then(value => { if (request === latest.current) setResult({ query: text, value }) },
-      failure => { if (request === latest.current) notify(errorText(failure)) })
+    runSearch(query)
+  }
+  const onChange = (next: string) => {
+    setQuery(next)
+    const trimmed = next.trim()
+    if (!trimmed) { show(); return }
+    cancelDebounce()
+    debounce.current = setTimeout(() => {
+      debounce.current = undefined
+      runSearch(trimmed)
+    }, SEARCH_DEBOUNCE_MS)
   }
   const onKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>) => {
     if (event.key === 'Escape') { event.preventDefault(); show(); return }
@@ -171,7 +196,7 @@ export function SearchBox() {
     <Input type="search" icon={<Icon name="search" />} value={query} placeholder={t('searchPlaceholder')} aria-label={t('searchLabel')}
       role="combobox" aria-autocomplete="list" aria-expanded={result !== undefined}
       aria-controls={result && !searchIsEmpty(result.value) ? LISTBOX_ID : undefined} aria-activedescendant={safeActive >= 0 ? searchOptionId(safeActive) : undefined}
-      onChange={event => { setQuery(event.target.value); if (!event.target.value) show() }} onKeyDown={onKeyDown} />
+      onChange={event => onChange(event.target.value)} onKeyDown={onKeyDown} />
     {result && <SearchResults result={result.value} query={result.query} onClose={show} active={safeActive}
       listboxId={LISTBOX_ID} optionId={searchOptionId} targets={targets} />}
   </form>

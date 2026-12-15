@@ -50,6 +50,16 @@ describe('room-view mappings', () => {
     expect(roomMessageToRow(human, roster)).toMatchObject({ from: 'me', fromName: 'You' })
   })
 
+  it('identifies raw person-* sessionIds as human so quick mentions never expose raw UUIDs', () => {
+    const rawPerson = { sessionId: 'person-14cd049b-1234-5678-9abc-def012345678', name: 'person-14cd049b-1234-5678-9abc-def012345678' } as unknown as RoomMemberView
+    const rows = roomMembersToRoster([rawPerson, lead, writer], [])
+    expect(rows[0]).toMatchObject({ id: HUMAN_ID, name: 'You', role: 'human', sessionId: 'person-14cd049b-1234-5678-9abc-def012345678' })
+    expect(rows.filter(row => row.role !== 'human').map(row => row.id)).toEqual(['lead', 'writer'])
+    const rawMessage = { ...message(), sender: undefined, fromSessionId: 'person-14cd049b-1234-5678-9abc-def012345678',
+      fromName: 'person-14cd049b-1234-5678-9abc-def012345678', text: 'hello' } as unknown as RoomMessageView
+    expect(roomMessageToRow(rawMessage, rows)).toMatchObject({ from: HUMAN_ID, fromName: 'You' })
+  })
+
   it('sorts by sequence and merges duplicates by either message id or sequence', () => {
     const first = message({ messageId: 'm1', seq: 1, text: 'old' })
     const second = message({ messageId: 'm2', seq: 2, text: 'two' })

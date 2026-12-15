@@ -347,6 +347,25 @@ it('shows a superagent ACP role and companion role when they are set', () => {
   expect(teamDetail(store, 't-roles')!.team.members.find(member => member.id === 'a')).toMatchObject({ acpRoleId: 'architect', companionRoleId: 'coach' })
   expect(teamDetail(store, 't-roles')!.team.members.find(member => member.id === 'lead')?.acpRoleId).toBeUndefined()
 })
+it('keeps teamList member summaries slim while preserving persona and workers on superagentList and teamDetail', () => {
+  store.team.superagents.save({ id: 'a', name: 'A', role: 'specialist', directory: '/srv/a',
+    persona: 'Long specialist persona prompt '.repeat(50), capabilities: ['planning'], skills: ['s1'],
+    acpRoleId: 'architect', companionRoleId: 'coach', createdAt: at })
+  store.tickets.save({ id: 'w-1', title: 'Delegated worker', decisionId: 'd1', channels: [], undelivered: [], createdAt: at, updatedAt: at,
+    mandate: { strength: 'explicit', policyVersion: 'v', basis: { via: 'team', team: 't-slim', task: 'task-1', lead: { source: 'team', id: 'a' }, delegator: 'a' },
+      actor: { source: 'team', id: 'a' }, scope: '' },
+    origin: { triggerId: '', triggerIds: [] }, assignments: [], inputs: [] })
+  store.team.teams.save({ id: 't-slim', name: 'Slim', kind: 'group', memberIds: ['a'], leadId: 'a', createdAt: at })
+  const listed = teamList(store).teams[0]!.members[0]!
+  expect(listed).toEqual({ id: 'a', name: 'A', role: 'specialist', layer: 'pm', level: 1, sessionId: 'superagent-a', directory: '/srv/a' })
+  expect(listed).not.toHaveProperty('persona')
+  expect(listed).not.toHaveProperty('workers')
+  expect(listed).not.toHaveProperty('capabilities')
+  const full = superagentList(store).superagents[0]!
+  expect(full.persona).toContain('Long specialist persona prompt')
+  expect(full.workers).toHaveLength(1)
+  expect(teamDetail(store, 't-slim')!.team.members[0]!.persona).toContain('Long specialist persona prompt')
+})
 it('reads each ticket a page\'s follow-ups reached once, and nothing for a message no ticket can decide', () => {
   const host = views()
   live('t1')

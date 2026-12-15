@@ -1,16 +1,17 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
-import { expect, it, vi } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { WorkspaceDecisions } from '../src/client/workspace-decisions.tsx'
 import { zh } from '../src/client/locales.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
-import { Roster } from '../src/client/roster.tsx'
+import { ROSTER_COLLAPSE_STORAGE_KEY, Roster } from '../src/client/roster.tsx'
 import { useA2ALive } from '../src/client/a2a-live.ts'
 import { settle, translator, type, usePanel } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
 usePanel()
+afterEach(() => { window.localStorage.removeItem(ROSTER_COLLAPSE_STORAGE_KEY) })
 
 const sessions = { list: { getSnapshot: () => ({ byId: {} }), subscribe: () => () => {} } }
 
@@ -50,33 +51,40 @@ it('renders Alice plus active nodes, and pulls a compressed node up on a -1 line
   ] }
   const opened: string[] = []
   const view = await renderRoster(opened)
-  const direct = [...view.host.querySelectorAll<HTMLElement>('.dt-ws-root > ul > li')].map(item => item.dataset.nodeId)
-  expect(direct).toContain('app')
-  expect(direct).toContain('web')
-  expect(direct).not.toContain('detail')
-  expect(direct).not.toContain('old')
-  const web = view.host.querySelector<HTMLElement>('[data-node-id="web"]')!
-  expect(web.dataset.compressed).toBe('true')
-  expect(web.classList.contains('dt-ws-direct')).toBe(true)
-  expect(web.textContent).toContain('-1')
-  expect(web.textContent).toContain('Web summary')
-  expect(web.textContent).toContain('fix tree')
-  expect(web.textContent).toContain('focused')
-  expect(view.host.querySelector('[data-node-id="app"] [data-node-id="web"]')).toBeNull()
-  expect(view.host.querySelector('[data-node-id="web"] [data-node-id="detail"]')).not.toBeNull()
-  expect(view.host.querySelector('.dt-ws-active')?.textContent).not.toContain('/work/old')
-  expect(view.host.textContent).toContain(zh.workspaceAlice)
-  expect(view.host.textContent).toContain(zh.workspaceAliceRole)
-  expect(view.host.querySelector('[data-node-id="alice"]')).toBeNull()
-  expect(view.host.textContent).toContain(zh.rosterCompanion)
-  await act(async () => { view.host.querySelector<HTMLButtonElement>('.dt-ws-root-row')!.click() })
-  expect(opened).toEqual(['superagent-alice'])
-  await act(async () => { view.host.querySelector<HTMLButtonElement>('.dt-roster-bob')!.click() })
-  expect(opened).toEqual(['superagent-alice', 'master'])
-  const webButton = [...web.querySelectorAll('button')].find(button => button.classList.contains('dt-ws-node-row'))!
-  await act(async () => { webButton.click() })
-  expect(opened).toContain('session-web')
-  view.dispose()
+  try {
+    const direct = [...view.host.querySelectorAll<HTMLElement>('.dt-ws-root > ul > li')].map(item => item.dataset.nodeId)
+    expect(direct).toContain('app')
+    expect(direct).toContain('web')
+    expect(direct).not.toContain('detail')
+    expect(direct).not.toContain('old')
+    const web = view.host.querySelector<HTMLElement>('[data-node-id="web"]')!
+    expect(web.dataset.compressed).toBe('true')
+    expect(web.classList.contains('dt-ws-direct')).toBe(true)
+    expect(web.textContent).toContain('-1')
+    expect(web.textContent).toContain('Web summary')
+    expect(web.textContent).toContain('fix tree')
+    expect(web.textContent).toContain('focused')
+    expect(view.host.querySelector('[data-node-id="app"] [data-node-id="web"]')).toBeNull()
+    expect(view.host.querySelector('[data-node-id="web"] [data-node-id="detail"]')).not.toBeNull()
+    expect(view.host.querySelector('.dt-ws-active')?.textContent).not.toContain('/work/old')
+    expect(view.host.textContent).toContain(zh.workspaceAlice)
+    expect(view.host.textContent).toContain(zh.workspaceAliceRole)
+    expect(view.host.querySelector('[data-node-id="alice"]')).toBeNull()
+    // Specialist worker/companion leaves start collapsed with a count badge and reveal on toggle.
+    expect(view.host.querySelector('[data-node-id="app"] .dt-ws-leaf-count')?.textContent).toBe('1')
+    expect(view.host.textContent).not.toContain(zh.rosterCompanion)
+    await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-node-id="app"] .dt-roster-twist')!.click() })
+    expect(view.host.textContent).toContain(zh.rosterCompanion)
+    await act(async () => { view.host.querySelector<HTMLButtonElement>('.dt-ws-root-row')!.click() })
+    expect(opened).toEqual(['superagent-alice'])
+    await act(async () => { view.host.querySelector<HTMLButtonElement>('.dt-roster-bob')!.click() })
+    expect(opened).toEqual(['superagent-alice', 'master'])
+    const webButton = [...web.querySelectorAll('button')].find(button => button.classList.contains('dt-ws-node-row'))!
+    await act(async () => { webButton.click() })
+    expect(opened).toContain('session-web')
+  } finally {
+    view.dispose()
+  }
 })
 
 it('keeps an archived workspace out of the active roster and revives it by absolute path', async () => {
@@ -86,25 +94,30 @@ it('keeps an archived workspace out of the active roster and revives it by absol
     archived: [node({ id: 'old', name: 'Old workspace', cwd: '/work/old', status: 'archived' })],
   }
   const view = await renderRoster([])
-  expect(view.host.querySelector('.dt-ws-active')?.textContent).not.toContain('/work/old')
-  expect(view.host.querySelector('.dt-roster-mark[title="Old workspace"]')).toBeNull()
-  const reveal = [...view.host.querySelectorAll('button')].find(button => button.textContent?.includes('已归档工作区'))!
-  await act(async () => { reveal.click() })
-  expect(view.host.querySelector('.dt-ws-archived')?.textContent).toContain('/work/old')
-  const input = view.host.querySelector<HTMLInputElement>('[aria-label="用绝对路径激活工作区"]')!
-  await type(input, 'work/old')
-  const activate = [...view.host.querySelectorAll('button')].find(button => button.textContent === zh.workspaceActivate)!
-  await act(async () => { activate.click() })
-  expect(view.host.textContent).toContain(zh.workspaceActivateNeedAbsolute)
-  expect(server.requests.some(request => request.path === 'workspace-roster/activate')).toBe(false)
-  await type(input, '/work/old')
-  await act(async () => { activate.click() })
-  await settle()
-  expect(server.requests.filter(request => request.method === 'POST' && request.path === 'workspace-roster/activate')
-    .map(request => request.body)).toEqual([{ path: '/work/old' }])
-  expect(view.host.querySelector('.dt-ws-active')?.textContent).toContain('/work/old')
-  expect(view.host.querySelector('.dt-ws-active [data-node-id="old"]')).not.toBeNull()
-  view.dispose()
+  try {
+    expect(view.host.querySelector('.dt-ws-active')?.textContent).not.toContain('/work/old')
+    expect(view.host.querySelector('.dt-roster-mark[title="Old workspace"]')).toBeNull()
+    const reveal = [...view.host.querySelectorAll('button')].find(button => button.textContent?.includes('已归档工作区'))!
+    await act(async () => { reveal.click() })
+    expect(view.host.querySelector('.dt-ws-archived')?.textContent).toContain('/work/old')
+    const input = view.host.querySelector<HTMLInputElement>('[aria-label="用绝对路径激活工作区"]')!
+    await type(input, 'work/old')
+    const activate = [...view.host.querySelectorAll('button')].find(button => button.textContent === zh.workspaceActivate)!
+    await act(async () => { activate.click() })
+    expect(view.host.textContent).toContain(zh.workspaceActivateNeedAbsolute)
+    expect(server.requests.some(request => request.path === 'workspace-roster/activate')).toBe(false)
+    await type(input, '/work/old')
+    await act(async () => { activate.click() })
+    await settle()
+    expect(server.requests.filter(request => request.method === 'POST' && request.path === 'workspace-roster/activate')
+      .map(request => request.body)).toEqual([{ path: '/work/old' }])
+    const revived = view.host.querySelector<HTMLElement>('.dt-ws-active [data-node-id="old"]')!
+    expect(revived).not.toBeNull()
+    expect(revived.textContent).toContain('Old workspace')
+    expect(revived.querySelector('.dt-ws-node-row')?.getAttribute('title')).toContain('/work/old')
+  } finally {
+    view.dispose()
+  }
 })
 
 it('never renders Alice inside the archived workspace list even when archived payload contains dirty alice data', async () => {

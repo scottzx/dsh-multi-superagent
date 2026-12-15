@@ -3,7 +3,7 @@ import { act, useState, type ComponentType } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ApiError, caller, usePoll } from '../src/client/api.ts'
-import { GROUP_PANEL_ID, apply } from '../src/client/index.tsx'
+import { DESKTOP_SWITCHER_ID, GROUP_PANEL_ID, apply } from '../src/client/index.tsx'
 import { zh } from '../src/client/locales.ts'
 import { keepMark, presenceOf, presenceStore } from '../src/client/presence.ts'
 import { SettingsSchema } from '../src/policy.ts'
@@ -28,7 +28,9 @@ function fixture(listed: string[]) {
   const layout = { selectPanel: vi.fn(), panelInfo: { getSnapshot: () => ({ activePanelId: null }), subscribe: () => () => {} } }
   apply(ctx as never)
   const entry = (name: string, key?: string) => entries.find(item => item.options.name === name && (key === undefined || item.options.key === key))!
-  return { ctx, layout, entries, dictionaries, main: entry('main', 'dsh-superagent'), groupMain: entry('main', GROUP_PANEL_ID), nav: entry('sidebar.panellist') }
+  const nav = entries.find(item => item.options.name === 'sidebar.panellist' && item.options.id === 'dsh-superagent')!
+  const desktopNav = entries.find(item => item.options.name === 'sidebar.panellist' && item.options.id === DESKTOP_SWITCHER_ID)!
+  return { ctx, layout, entries, dictionaries, main: entry('main', 'dsh-superagent'), groupMain: entry('main', GROUP_PANEL_ID), nav, desktopNav }
 }
 async function render(entry: Entry, props: Record<string, unknown>) {
   const container = document.createElement('div'); document.body.append(container)
@@ -64,16 +66,22 @@ it('keeps done until the conversation is opened, and a request outranks work', (
 })
 
 it('registers the management panel, dedicated group chat panel, sidebar entry and Plugin Manager row page, and no settings section', () => {
-  const { entries, dictionaries, main, groupMain, nav } = fixture([])
-  expect(entries.map(entry => entry.options.name)).toEqual(['main', 'main', 'sidebar.panellist', 'plugins.row.config', 'rightbar.session', 'sidebar.right.tab.guide', 'sidebar.workspaces'])
+  const { entries, dictionaries, main, groupMain, nav, desktopNav } = fixture([])
+  expect(entries.map(entry => entry.options.name)).toEqual([
+    'main', 'main', 'sidebar.workspaces', 'sidebar.panellist', 'sidebar.panellist.trailing', 'sidebar.panellist',
+    'plugins.row.config', 'rightbar.session', 'sidebar.right.tab.guide',
+  ])
   expect(entries.find(entry => entry.options.name === 'rightbar.session')!.options).toMatchObject({ name: 'rightbar.session', priority: 1_000_000 })
   const guide = entries.find(entry => entry.options.name === 'sidebar.right.tab.guide')!
   expect(guide.options.locale).toBe('dshSuperagent')
   expect(typeof (guide.options as { select?: unknown }).select).toBe('function')
-  expect(entries[3]!.options).toMatchObject({ key: 'dsh-superagent#dsh-superagent', locale: 'dshSuperagent' })
+  expect(entries.find(entry => entry.options.name === 'plugins.row.config')!.options).toMatchObject({ key: 'dsh-superagent#dsh-superagent', locale: 'dshSuperagent' })
   expect(Object.keys(dictionaries)).toEqual(['dshSuperagent'])
   expect(main.options).toMatchObject({ key: 'dsh-superagent', locale: 'dshSuperagent' })
   expect(groupMain.options).toMatchObject({ key: GROUP_PANEL_ID, locale: 'dshSuperagent' })
+  expect(entries.some(entry => entry.options.name === 'main' && entry.options.key === DESKTOP_SWITCHER_ID)).toBe(false)
+  expect(desktopNav.options).toMatchObject({ id: DESKTOP_SWITCHER_ID, order: -10, locale: 'dshSuperagent' })
+  expect(desktopNav.options.label?.()).toBe(zh.openDesktopSession)
   expect(nav.options).toMatchObject({ id: 'dsh-superagent', order: 10, locale: 'dshSuperagent' })
   expect(nav.options.label?.()).toBe('Superagent')
 })
@@ -303,4 +311,40 @@ it('opens group chats in a dedicated direct-chat-style panel separate from setti
   for (let i = 0; i < 4; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
   expect(ctx.uiWorkspace.openSession).toHaveBeenCalledWith('superagent-alice')
   chat.dispose()
+})
+
+it('sends If-None-Match on repeat GET requests and reuses cached data on 304 Not Modified', async () => {
+  const messages = { offline: 'offline', notRunning: 'not running', serverError: (status: number) => `server ${status}`,
+    requestFailed: (status: number) => `request ${status}`, setup: () => 'setup', user: ({ code }: { code: string }) => `user ${code}` }
+  const seenHeaders: Array<Record<string, string>> = []
+  let etag = 'W/"aaa111"'
+  let value: { teams: { id: string }[] } = { teams: [{ id: 'team-1' }] }
+  vi.stubGlobal('fetch', vi.fn(async (_url: string, init?: RequestInit) => {
+    const headers = (init?.headers ?? {}) as Record<string, string>
+    seenHeaders.push({ ...headers })
+    if (headers['if-none-match'] === etag) {
+      return new Response(null, { status: 304, headers: { etag } })
+    }
+    return new Response(JSON.stringify(value), { status: 200, headers: { 'content-type': 'application/json', etag } })
+  }))
+  const call = caller(() => messages)
+  const first = await call('GET teams')
+  expect(first).toEqual({ teams: [{ id: 'team-1' }] })
+  expect(seenHeaders[0]!['if-none-match']).toBeUndefined()
+
+  // Repeat GET sends If-None-Match and returns the exact cached object on 304.
+  const second = await call('GET teams')
+  expect(seenHeaders[1]!['if-none-match']).toBe('W/"aaa111"')
+  expect(second).toBe(first)
+
+  // When server data changes, a new 200 + ETag replaces the cached value.
+  etag = 'W/"bbb222"'
+  value = { teams: [{ id: 'team-1' }, { id: 'team-2' }] }
+  const third = await call('GET teams')
+  expect(seenHeaders[2]!['if-none-match']).toBe('W/"aaa111"')
+  expect(third).toEqual({ teams: [{ id: 'team-1' }, { id: 'team-2' }] })
+
+  const fourth = await call('GET teams')
+  expect(seenHeaders[3]!['if-none-match']).toBe('W/"bbb222"')
+  expect(fourth).toBe(third)
 })

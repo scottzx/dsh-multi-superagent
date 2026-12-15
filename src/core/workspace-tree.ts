@@ -24,6 +24,8 @@ export interface WorkspaceResident {
   summary?: string
   currentFocus?: string
   updatedAt?: string
+  sessionId?: string
+  superagentId?: string
 }
 
 /** One node of the logical tree, or one detached archived resident. */
@@ -37,6 +39,8 @@ export interface WorkspaceTreeNode {
   summary?: string
   currentFocus?: string
   updatedAt?: string
+  sessionId?: string
+  superagentId?: string
   /** Logical parent. Absent on Alice and on archived residents. */
   parentId?: string
   /** True when the physical parent directory is not the logical parent's workspace. */
@@ -55,7 +59,7 @@ export interface WorkspaceTree {
   archived: WorkspaceTreeNode[]
 }
 
-interface Placed { id: string; name: string; cwd: string; level: number; status: ResidentStatus; summary?: string; currentFocus?: string; updatedAt?: string }
+interface Placed { id: string; name: string; cwd: string; level: number; status: ResidentStatus; summary?: string; currentFocus?: string; updatedAt?: string; sessionId?: string; superagentId?: string }
 
 function text(value: string | undefined): string | undefined {
   return typeof value === 'string' ? value : undefined
@@ -72,12 +76,16 @@ function placedFrom(resident: WorkspaceResident, cwd: string, status: ResidentSt
   const summary = text(resident.summary)
   const currentFocus = text(resident.currentFocus)
   const updatedAt = text(resident.updatedAt)
+  const sessionId = text(resident.sessionId)?.trim() || undefined
+  const superagentId = text(resident.superagentId)?.trim() || undefined
   const level = typeof resident.level === 'number' && Number.isFinite(resident.level) ? resident.level : 1
   return {
     id: resident.id.trim(), name: text(resident.name)?.trim() ? resident.name : resident.id.trim(), cwd, level, status,
     ...summary !== undefined ? { summary } : {},
     ...currentFocus !== undefined ? { currentFocus } : {},
     ...updatedAt !== undefined ? { updatedAt } : {},
+    ...sessionId !== undefined ? { sessionId } : {},
+    ...superagentId !== undefined ? { superagentId } : {},
   }
 }
 
@@ -131,6 +139,8 @@ function nodeFrom(placed: Placed, status: ResidentStatus): WorkspaceTreeNode {
     ...placed.summary !== undefined ? { summary: placed.summary } : {},
     ...placed.currentFocus !== undefined ? { currentFocus: placed.currentFocus } : {},
     ...placed.updatedAt !== undefined ? { updatedAt: placed.updatedAt } : {},
+    ...placed.sessionId !== undefined ? { sessionId: placed.sessionId } : {},
+    ...placed.superagentId !== undefined ? { superagentId: placed.superagentId } : {},
     compressed: false, depth: 0, children: [],
   }
 }

@@ -29,6 +29,8 @@ export interface WorkspaceRosterRow {
   updatedAt?: string
   summary?: string
   currentFocus?: string
+  sessionId?: string
+  superagentId?: string
 }
 /** Tree plus the active and archived rows and the last activity projection. */
 export interface WorkspaceRosterView {
@@ -158,8 +160,10 @@ export class WorkspaceRosterService {
     const updatedAt = card?.updatedAt ?? stored?.updatedAt ?? superagent.updatedAt
     const summary = card?.summary ?? superagent.summary
     const currentFocus = card?.currentFocus ?? superagent.currentFocus
+    const sessionId = superagent.sessionId?.trim() || `superagent-${superagent.id}`
     return {
       id: superagent.id, name: superagent.name, cwd, directory: superagent.directory, level: superagent.level ?? 1, status,
+      sessionId, superagentId: superagent.id,
       ...summary ? { summary } : {},
       ...currentFocus ? { currentFocus } : {},
       ...updatedAt ? { updatedAt } : {},
@@ -383,5 +387,7 @@ function rowOf(resident: WorkspaceResident, cwd: string): WorkspaceRosterRow {
     ...resident.updatedAt ? { updatedAt: resident.updatedAt } : {},
     ...resident.summary ? { summary: resident.summary } : {},
     ...resident.currentFocus ? { currentFocus: resident.currentFocus } : {},
+    ...resident.sessionId ? { sessionId: resident.sessionId } : {},
+    ...resident.superagentId ? { superagentId: resident.superagentId } : {},
   }
 }

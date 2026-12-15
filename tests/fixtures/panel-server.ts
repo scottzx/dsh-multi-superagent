@@ -659,6 +659,7 @@ export function usePanelServer(cleanup: () => void) {
       const method = init?.method ?? 'GET'
       const body: unknown = init?.body ? JSON.parse(String(init.body)) : undefined
       server.requests.push({ path: decodeURIComponent(`${path}${address.search}`), method, ...body === undefined ? {} : { body } })
+      if (path === 'client-diagnostics' && method === 'POST') return new Response(null, { status: 204 })
       if (path.startsWith('rooms/')) {
         const [, encodedRoomId, operation] = path.split('/')
         const roomId = decodeURIComponent(encodedRoomId ?? '')

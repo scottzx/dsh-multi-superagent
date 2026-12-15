@@ -44,11 +44,15 @@ export function roomMembersToRoster(members: readonly RoomMemberView[], roster: 
   for (const member of members) {
     const seat = memberSeat(member)
     const known = findMember(roster, seat.sessionId, seat.superagentId)
-    const person = seat.kind === 'person' || seat.superagentId === HUMAN_ID
+    const person = seat.kind === 'person' || seat.superagentId === HUMAN_ID || known?.role === 'human'
+      || !!seat.sessionId?.startsWith('person-')
     const id = person ? HUMAN_ID : known?.id ?? seat.superagentId ?? seat.sessionId ?? seat.name
     if (!id || seen.has(id)) continue
     seen.add(id)
-    rows.push({ ...known, id, name: known?.name ?? seat.name ?? id, role: person ? 'human' : known?.role ?? seat.role ?? 'specialist',
+    const name = person
+      ? (known?.name ?? (seat.name && !seat.name.startsWith('person-') ? seat.name : 'You'))
+      : (known?.name ?? seat.name ?? id)
+    rows.push({ ...known, id, name, role: person ? 'human' : known?.role ?? seat.role ?? 'specialist',
       sessionId: person ? seat.sessionId ?? known?.sessionId ?? '' : seat.sessionId ?? known?.sessionId ?? `superagent-${id}` })
   }
   return rows
@@ -81,8 +85,11 @@ export function roomMessageToRow(message: RoomMessageView, roster: readonly Supe
   const seat = seatOf(message)
   const known = findMember(roster, seat.sessionId, seat.superagentId)
   const person = seat.kind === 'person' || seat.superagentId === HUMAN_ID || known?.role === 'human'
+    || !!seat.sessionId?.startsWith('person-')
   const from = person ? HUMAN_ID : known?.id ?? seat.superagentId ?? seat.sessionId ?? seat.name ?? 'unknown'
-  const fromName = known?.name ?? seat.name ?? (person ? 'You' : from)
+  const fromName = person
+    ? (known?.name ?? (seat.name && !seat.name.startsWith('person-') ? seat.name : 'You'))
+    : (known?.name ?? seat.name ?? from)
   const mentions = message.mentions?.map(mention => mentionId(mention, roster))
   return { id: message.messageId, from, fromName, text: displayRoomMentions(message.text, roster), at: message.createdAt,
     kind: 'discussion', ...mentions?.length ? { mentions } : {} }

@@ -137,6 +137,13 @@ it('shows the specialist profile and read-only handbook in the other conversatio
     expect(statusText).toContain(zh.sidebarAcpRole)
     expect(statusText).toContain(zh.sidebarActive)
     expect(statusText).toContain(zh['rosterStatus.working'])
+    // The active/disabled row uses the status label (`状态`), never duplicating `启用中 启用中`.
+    const kvRows = [...view.panel().querySelectorAll('.dt-rsb-kv')].map(row => [
+      row.querySelector('.dt-rsb-kv-label')?.textContent?.trim(),
+      row.querySelector('.dt-rsb-kv-value')?.textContent?.trim(),
+    ])
+    expect(kvRows).toContainEqual([zh.statusTitle, zh.sidebarActive])
+    expect(kvRows).not.toContainEqual([zh.sidebarActive, zh.sidebarActive])
 
     await switchTab(view.host, zh['sidebarTab.memory'])
     expect(view.panel().textContent).toContain(handbook.content)

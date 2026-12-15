@@ -1,14 +1,15 @@
 // @vitest-environment jsdom
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
-import { expect, it, vi } from 'vitest'
+import { afterEach, expect, it, vi } from 'vitest'
 import { zh } from '../src/client/locales.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
-import { Roster } from '../src/client/roster.tsx'
+import { ROSTER_COLLAPSE_STORAGE_KEY, Roster } from '../src/client/roster.tsx'
 import { settle, translator, type, usePanel } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
 usePanel()
+afterEach(() => { window.localStorage.removeItem(ROSTER_COLLAPSE_STORAGE_KEY) })
 
 function pm() {
   server.superagents = { superagents: [
@@ -34,10 +35,17 @@ async function render(wide: boolean, opened: string[]) {
   return { host, dispose: () => { act(() => { root.unmount() }); host.remove() } }
 }
 
-it('expands the companion and the live worker, and opens each session', async () => {
+it('collapses worker leaves by default, expands the companion and live worker on toggle, and opens each session', async () => {
   pm()
   const opened: string[] = []
   const view = await render(true, opened)
+  const twist = () => view.host.querySelector<HTMLButtonElement>('[data-node-id="pm"] .dt-roster-twist')!
+  expect(twist().getAttribute('aria-expanded')).toBe('false')
+  expect(view.host.querySelector('[data-node-id="pm"] .dt-ws-leaf-count')?.textContent).toBe('1')
+  expect(view.host.textContent).not.toContain(zh.rosterCompanion)
+  expect(view.host.textContent).not.toContain('Fix the sidebar')
+  await act(async () => { twist().click() })
+  expect(twist().getAttribute('aria-expanded')).toBe('true')
   expect(view.host.textContent).toContain(zh.rosterCompanion)
   expect(view.host.textContent).toContain('Fix the sidebar')
   expect(view.host.textContent).toContain(zh['stage.working'])
@@ -49,9 +57,8 @@ it('expands the companion and the live worker, and opens each session', async ()
   await act(async () => { companion.click() })
   await act(async () => { worker.click() })
   expect(opened).toEqual(['superagent-companion-pm', 'worker-t-live'])
-  const twist = view.host.querySelector<HTMLButtonElement>('.dt-roster-twist')!
-  expect(twist.getAttribute('aria-expanded')).toBe('true')
-  await act(async () => { twist.click() })
+  await act(async () => { twist().click() })
+  expect(twist().getAttribute('aria-expanded')).toBe('false')
   expect(view.host.textContent).not.toContain(zh.rosterCompanion)
   view.dispose()
 })
@@ -59,6 +66,7 @@ it('expands the companion and the live worker, and opens each session', async ()
 it('archives a worker and restores it from the archived list', async () => {
   pm()
   const view = await render(true, [])
+  await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-node-id="pm"] .dt-roster-twist')!.click() })
   const archive = [...view.host.querySelectorAll('button')].find(button => button.textContent === zh.rosterArchive)!
   await act(async () => { archive.click() })
   await settle()
@@ -248,6 +256,7 @@ it('shows every specialist in the narrow rail even when a stale wide-mode filter
 it('clamps every worker title to two lines and keeps the full text on hover', async () => {
   pm()
   const view = await render(true, [])
+  await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-node-id="pm"] .dt-roster-twist')!.click() })
   const worker = [...view.host.querySelectorAll('.dt-roster-worker')].find(item => item.textContent?.includes('Fix the sidebar'))!
   const title = worker.querySelector<HTMLElement>('.dt-roster-name')!
   expect(title.classList.contains('dt-roster-name-clamp')).toBe(true)
@@ -284,9 +293,43 @@ it('shows a loading skeleton until the roster reads settle, instead of zero coun
     release()
     await settle()
     expect(host.querySelector('.dt-roster-skeleton')).toBeNull()
+    expect(host.textContent).toContain('Mina')
+    await act(async () => { host.querySelector<HTMLButtonElement>('[data-node-id="pm"] .dt-roster-twist')!.click() })
     expect(host.textContent).toContain('Fix the sidebar')
   } finally {
     act(() => { root.unmount() })
     host.remove()
+  }
+})
+
+it('reuses state.superagents without polling GET superagents, and falls back when state omits superagents', async () => {
+  pm()
+  const view = await render(true, [])
+  try {
+    expect(view.host.textContent).toContain('Mina')
+    expect(server.requests.filter(request => request.method === 'GET' && request.path === 'state').length).toBeGreaterThanOrEqual(1)
+    expect(server.requests.filter(request => request.method === 'GET' && request.path === 'superagents')).toHaveLength(0)
+  } finally {
+    view.dispose()
+  }
+
+  // Fallback: when a minimal backend omits `superagents` from `GET state`, Roster fetches `GET superagents`.
+  const original = globalThis.fetch.bind(globalThis)
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const res = await original(input, init)
+    if (String(input).endsWith('/orchestrator/api/state')) {
+      const data = JSON.parse(await res.text()) as Record<string, unknown>
+      delete data.superagents
+      return new Response(JSON.stringify(data), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    return res
+  }))
+  server.requests.length = 0
+  const fallback = await render(true, [])
+  try {
+    expect(fallback.host.textContent).toContain('Mina')
+    expect(server.requests.filter(request => request.method === 'GET' && request.path === 'superagents').length).toBeGreaterThanOrEqual(1)
+  } finally {
+    fallback.dispose()
   }
 })

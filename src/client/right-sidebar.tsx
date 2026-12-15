@@ -68,6 +68,8 @@ export interface ConversationRightSidebarProps {
   a2aTasks?: WorkbenchTaskSummary[]
   /** Refresh the live A2A rows after an approval was answered from the inline job detail. */
   onA2AReload?: () => void
+  /** Mounted inside DSH DockKit's resizable right panel, which owns collapse and width. */
+  docked?: boolean
   className?: string
 }
 
@@ -483,7 +485,7 @@ function SpecialistStatus({ mode, onOpenDirect }: {
       <span className="dt-rsb-kv-value">{presence.text}</span>
     </div>
     <div className="dt-rsb-kv">
-      <span className="dt-rsb-kv-label">{t('sidebarActive')}</span>
+      <span className="dt-rsb-kv-label">{t('statusTitle')}</span>
       <span className="dt-rsb-kv-value" data-disabled={member.disabled ? 'true' : undefined}>
         {member.disabled ? t('superagentDisabled') : t('sidebarActive')}
       </span>
@@ -533,7 +535,7 @@ function MemoryPanel({ mode, onOpenTicket, gatewayUrl }: { mode: ConversationSid
  * and still notify the caller, while a changed prop resynchronizes the rail for callers that own the state.
  */
 export function ConversationRightSidebar({ mode, open, onToggle, onClose, onOpenManage, onOpenTicket, onOpenDirect,
-  onOpenGroupChat, gatewayUrl, a2aTasks, onA2AReload, className }: ConversationRightSidebarProps): JSX.Element {
+  onOpenGroupChat, gatewayUrl, a2aTasks, onA2AReload, docked, className }: ConversationRightSidebarProps): JSX.Element {
   const { t } = usePanel()
   const [shown, setShown] = useState(open ?? true)
   const [tab, setTab] = useState<TabKey>('tasks')
@@ -568,18 +570,24 @@ export function ConversationRightSidebar({ mode, open, onToggle, onClose, onOpen
   }
 
   const tasks = mode.tasks
+  const expanded = docked ? true : shown
+  const asideClass = [
+    'dt-rsb-root',
+    expanded ? '' : 'dt-rsb-root-closed',
+    docked ? 'dt-rsb-docked' : '',
+    className ?? '',
+  ].filter(Boolean).join(' ')
   return <>
     <style>{sidebarStyles}</style>
-    <aside className={shown ? `dt-rsb-root${className ? ` ${className}` : ''}` : `dt-rsb-root dt-rsb-root-closed${className ? ` ${className}` : ''}`}
-      aria-label={t('sidebarTitle')}>
-      {shown ? <>
+    <aside className={asideClass} aria-label={t('sidebarTitle')}>
+      {expanded ? <>
         <header className="dt-rsb-header">
           <h2 className="dt-rsb-title">{t('sidebarTitle')}</h2>
-          <button type="button" className="dt-rsb-collapse" aria-label={t('sidebarHide')} title={t('sidebarHide')}
+          {!docked && <button type="button" className="dt-rsb-collapse" aria-label={t('sidebarHide')} title={t('sidebarHide')}
             onClick={() => changeOpen(false)}>
             <Icon name="chevron-right" size={14} />
             <span className="dt-rsb-sr">{t('sidebarHide')}</span>
-          </button>
+          </button>}
         </header>
         <div role="tablist" aria-label={t('sidebarTitle')} className="dt-rsb-tabs" onKeyDown={onTabKeyDown}>
           {tabs.map(item => <button key={item.key} type="button" role="tab" id={`${uid}-tab-${item.key}`}

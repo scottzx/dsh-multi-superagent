@@ -79,7 +79,8 @@ it('loads metadata once, shows no invented presence, and sends through rooms/pos
   expect(host.querySelector('.dt-gc-composer-hint')?.textContent).toBe(zh.groupComposerHint)
   expect(interval).not.toHaveBeenCalled()
   expect(server.requests.filter(request => request.path === 'teams')).toHaveLength(1)
-  expect(server.requests.filter(request => request.path === 'superagents')).toHaveLength(1)
+  // Superagent directory is reused from GET state instead of firing a redundant GET superagents.
+  expect(server.requests.filter(request => request.path === 'superagents')).toHaveLength(0)
   expect(server.requests.filter(request => request.path === 'teams/team1')).toHaveLength(1)
   expect(server.requests.filter(request => request.path === 'rooms/room-team1')).toHaveLength(1)
   expect(source().url).toBe('/orchestrator/api/rooms/room-team1/events?afterEventId=0')

@@ -43,9 +43,9 @@ export function ExecutionStatus({ filter: current, superagent, executor, state, 
     <div className="dt-row-meta dt-status-line">
       <span className="dt-status-text" data-state={status.tone}>{status.label}</span>
       {!state.setup.problem && <>
-        <LabelValue label={t('executingLabel')} value={running} /><LabelValue label={t('a2aRunningLabel')} value={a2aRunning ?? 0} />
-        <LabelValue label={t('maxWorkersLabel')} value={maxWorkers} />
-        <LabelValue label={t('idleWorkersLabel')} value={idle} /><LabelValue label={t('queuedLabel')} value={queued} />
+        <LabelValue className="dt-lv-inline" label={t('executingLabel')} value={running} /><LabelValue className="dt-lv-inline" label={t('a2aRunningLabel')} value={a2aRunning ?? 0} />
+        <LabelValue className="dt-lv-inline" label={t('maxWorkersLabel')} value={maxWorkers} />
+        <LabelValue className="dt-lv-inline" label={t('idleWorkersLabel')} value={idle} /><LabelValue className="dt-lv-inline" label={t('queuedLabel')} value={queued} />
         <InfoTip text={t('loadMetricsHint')} />
       </>}
       <ConfirmButton variant="outline" icon={paused ? 'play' : 'pause'} label={t(action)} title={t(action)} message={t(paused

@@ -1,7 +1,8 @@
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { expect, it } from 'vitest'
+import { brotliDecompressSync, gunzipSync } from 'node:zlib'
+import { expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import { registerHttp } from '../src/app/http.ts'
 import { Engine, ALL_HANDS_ID, MemoryRepositories, UserError, type Policy, type Superagent } from '../src/core/index.ts'
@@ -466,4 +467,201 @@ it('registers /orchestrator with anonymous webServer auth and fails closed when 
   )
   expect(status).toBe(503)
   expect(JSON.parse(body)).toMatchObject({ error: expect.stringMatching(/port/i) })
+})
+
+it('serves GET JSON with ETag/304 conditional revalidation and br/gzip compression above threshold', async () => {
+  let payload: Record<string, unknown> = { ok: true, count: 1 }
+  let handler: Handler = async () => {}
+  const ctx = { webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
+  registerHttp(ctx as never, {
+    ready: Promise.resolve(),
+    workspaceRoster: { list: () => payload },
+    sessions: { delivery: async () => 'injected' },
+    engine: { unsubscribe: () => true },
+  } as unknown as HttpHost)
+  const rawCall = async (method: string, path: string, headers: Headers = {}) => {
+    let status = 0
+    let resHeaders: Record<string, string> = {}
+    let data: Buffer | string | undefined
+    const sent = Object.fromEntries(Object.entries({ host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers })
+      .filter(([, value]) => value !== undefined))
+    const req = { method, url: `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() {} }
+    await handler(req, {
+      writeHead: (code: number, h: Record<string, string> = {}) => { status = code; resHeaders = h },
+      end: (chunk?: Buffer | string) => { data = chunk },
+    })
+    return { status, headers: resHeaders, data }
+  }
+
+  // Small GET (< 1024 B): emits ETag, cache-control: no-cache, vary: accept-encoding, and stays uncompressed.
+  const first = await rawCall('GET', 'workspace-roster', { 'accept-encoding': 'gzip, deflate, br' })
+  expect(first.status).toBe(200)
+  expect(first.headers['cache-control']).toBe('no-cache')
+  expect(first.headers.vary).toBe('accept-encoding')
+  expect(first.headers['content-encoding']).toBeUndefined()
+  expect(first.headers.etag).toMatch(/^W\/"[0-9a-f]{16}"$/)
+  expect(JSON.parse(String(first.data))).toEqual({ ok: true, count: 1 })
+
+  // Matching If-None-Match (exact, strong-equivalent, and comma-separated list) returns 304 with empty body.
+  const etag = first.headers.etag!
+  for (const inm of [etag, etag.slice(2), `W/"0000000000000000", ${etag}`]) {
+    const notModified = await rawCall('GET', 'workspace-roster', { 'if-none-match': inm, 'accept-encoding': 'gzip, br' })
+    expect(notModified.status).toBe(304)
+    expect(notModified.headers.etag).toBe(etag)
+    expect(notModified.headers['cache-control']).toBe('no-cache')
+    expect(notModified.headers.vary).toBe('accept-encoding')
+    expect(notModified.data).toBeUndefined()
+  }
+
+  // Changed payload invalidates ETag and returns 200 with a new ETag.
+  payload = { ok: true, count: 2, notes: 'x'.repeat(2048) }
+  const updated = await rawCall('GET', 'workspace-roster', { 'if-none-match': etag })
+  expect(updated.status).toBe(200)
+  expect(updated.headers.etag).not.toBe(etag)
+  expect(updated.headers['content-encoding']).toBeUndefined()
+  expect(JSON.parse(String(updated.data))).toEqual(payload)
+
+  // Large payload (>= 1024 B) compresses with br when br is accepted, and gzip when only gzip is accepted (or br;q=0).
+  const brRes = await rawCall('GET', 'workspace-roster', { 'accept-encoding': 'gzip, br' })
+  expect(brRes.status).toBe(200)
+  expect(brRes.headers['content-encoding']).toBe('br')
+  expect(Buffer.isBuffer(brRes.data)).toBe(true)
+  expect((brRes.data as Buffer).length).toBeLessThan(200)
+  expect(JSON.parse(brotliDecompressSync(brRes.data as Buffer).toString('utf8'))).toEqual(payload)
+
+  const gzRes = await rawCall('GET', 'workspace-roster', { 'accept-encoding': 'gzip' })
+  expect(gzRes.status).toBe(200)
+  expect(gzRes.headers['content-encoding']).toBe('gzip')
+  expect(JSON.parse(gunzipSync(gzRes.data as Buffer).toString('utf8'))).toEqual(payload)
+
+  const gzFallback = await rawCall('GET', 'workspace-roster', { 'accept-encoding': 'br;q=0, gzip;q=0.8' })
+  expect(gzFallback.status).toBe(200)
+  expect(gzFallback.headers['content-encoding']).toBe('gzip')
+
+  const rejectedEnc = await rawCall('GET', 'workspace-roster', { 'accept-encoding': 'br;q=0, gzip;q=0' })
+  expect(rejectedEnc.status).toBe(200)
+  expect(rejectedEnc.headers['content-encoding']).toBeUndefined()
+
+  // Non-GET and error responses stay uncached (`no-store`) and without ETag.
+  const postRes = await rawCall('POST', 'threads/github%3A1/unsubscribe', { 'accept-encoding': 'gzip, br' })
+  expect(postRes.status).toBe(200)
+  expect(postRes.headers['cache-control']).toBe('no-store')
+  expect(postRes.headers.etag).toBeUndefined()
+
+  const missRes = await rawCall('GET', 'unknown/route', { 'accept-encoding': 'gzip, br' })
+  expect(missRes.status).toBe(404)
+  expect(missRes.headers['cache-control']).toBe('no-store')
+  expect(missRes.headers.etag).toBeUndefined()
+})
+
+it('serves GET a2a/tasks with ETag/304 conditional revalidation, deterministic order, and compact list summaries', async () => {
+  let handler: Handler = async () => {}
+  const ctx = { webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
+  const longSummary = 'S'.repeat(500)
+  let taskVersion = 1
+  registerHttp(ctx as never, {
+    ready: Promise.resolve(),
+    lifetime: new AbortController().signal,
+    workbench: {
+      listTasks: async ({ originSessionId }: { originSessionId?: string }) => ({
+        tasks: originSessionId === 's1'
+          ? [{ jobId: 'job-b', originSessionId: 's1', updatedAt: '2026-12-15T10:00:00Z', resultSummary: longSummary }]
+          : [{ jobId: 'job-a', originSessionId: 's2', updatedAt: '2026-12-15T10:00:00Z', resultSummary: `v${taskVersion}` }],
+        total: 1,
+      }),
+    },
+  } as unknown as HttpHost)
+  const rawCall = async (path: string, headers: Headers = {}) => {
+    let status = 0
+    let resHeaders: Record<string, string> = {}
+    let data: Buffer | string | undefined
+    const sent = Object.fromEntries(Object.entries({ host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers })
+      .filter(([, value]) => value !== undefined))
+    const req = { method: 'GET', url: `/orchestrator/api/${path}`, headers: sent, async *[Symbol.asyncIterator]() {} }
+    await handler(req, {
+      writeHead: (code: number, h: Record<string, string> = {}) => { status = code; resHeaders = h },
+      end: (chunk?: Buffer | string) => { data = chunk },
+    })
+    return { status, headers: resHeaders, data }
+  }
+
+  const first = await rawCall('a2a/tasks?originSessionIds=s1,s2', { 'accept-encoding': 'gzip, br' })
+  expect(first.status).toBe(200)
+  expect(first.headers.etag).toMatch(/^W\/"[0-9a-f]{16}"$/)
+  expect(first.headers['cache-control']).toBe('no-cache')
+  const body = JSON.parse(String(first.data)) as { tasks: { jobId: string; resultSummary?: string }[]; total: number }
+  expect(body.total).toBe(2)
+  // Equal updatedAt timestamps sort deterministically by jobId, and oversized list summaries are clipped to 240 chars.
+  expect(body.tasks.map(t => t.jobId)).toEqual(['job-a', 'job-b'])
+  expect(body.tasks[1]!.resultSummary!.length).toBe(240)
+  expect(body.tasks[1]!.resultSummary!.endsWith('…')).toBe(true)
+
+  // Matching If-None-Match returns 304 Not Modified with empty body.
+  const cached = await rawCall('a2a/tasks?originSessionIds=s1,s2', { 'if-none-match': first.headers.etag! })
+  expect(cached.status).toBe(304)
+  expect(cached.headers.etag).toBe(first.headers.etag)
+  expect(cached.data).toBeUndefined()
+
+  // Changing a task invalidates the ETag and returns 200 with a fresh ETag.
+  taskVersion = 2
+  const refreshed = await rawCall('a2a/tasks?originSessionIds=s1,s2', { 'if-none-match': first.headers.etag! })
+  expect(refreshed.status).toBe(200)
+  expect(refreshed.headers.etag).not.toBe(first.headers.etag)
+})
+
+it('accepts same-origin POST /orchestrator/api/client-diagnostics with 204 and rejects invalid or oversized payloads', async () => {
+  let handler: Handler = async () => {}
+  const ctx = { webServer: { host: '127.0.0.1', port: 3082, register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
+  registerHttp(ctx as never, { ready: Promise.resolve() } as unknown as HttpHost)
+  const rawPost = async (body: unknown, headers: Headers = {}, method = 'POST') => {
+    let status = 0
+    let data: string | undefined
+    const chunks = body === undefined ? [] : [Buffer.from(typeof body === 'string' ? body : JSON.stringify(body))]
+    const sent = Object.fromEntries(Object.entries({ host: '127.0.0.1:3082', 'x-orchestrator-request': '1', ...headers })
+      .filter(([, value]) => value !== undefined))
+    const req = { method, url: '/orchestrator/api/client-diagnostics', headers: sent, async *[Symbol.asyncIterator]() { yield* chunks } }
+    await handler(req, { writeHead: (code: number) => { status = code }, end: (chunk?: string) => { data = chunk } })
+    return { status, body: data ? JSON.parse(data) as Record<string, unknown> : undefined }
+  }
+
+  const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {})
+  try {
+    const ok = await rawPost({
+      event: 'roster-boundary-error',
+      slot: 'sidebar.workspaces',
+      message: 'boom',
+      stack: 'Error: boom\n  at Roster',
+      occupants: [{ registrant: 'ui-workspace', priority: 0, active: true }],
+      userAgent: 'Mozilla/5.0 iPhone',
+    })
+    expect(ok).toEqual({ status: 204, body: undefined })
+    expect(warnSpy).toHaveBeenCalledTimes(1)
+    expect(warnSpy.mock.calls[0]?.[0]).toBe('[dsh-superagent:client-diag]')
+    expect(JSON.parse(String(warnSpy.mock.calls[0]?.[1]))).toMatchObject({
+      event: 'roster-boundary-error',
+      slot: 'sidebar.workspaces',
+      message: 'boom',
+    })
+
+    // Rejects cross-origin / missing custom header with 403.
+    expect(await rawPost({ event: 'x' }, { 'x-orchestrator-request': undefined })).toMatchObject({ status: 403 })
+    expect(await rawPost({ event: 'x' }, { origin: 'http://evil.example' })).toMatchObject({ status: 403 })
+
+    // Rejects non-POST with 405.
+    expect(await rawPost(undefined, {}, 'GET')).toMatchObject({ status: 405 })
+
+    // Rejects invalid JSON and invalid schema payloads with 400.
+    expect(await rawPost('not-json')).toMatchObject({ status: 400 })
+    expect(await rawPost({})).toMatchObject({ status: 400 })
+    expect(await rawPost({ event: '' })).toMatchObject({ status: 400 })
+    expect(await rawPost({ event: 123 })).toMatchObject({ status: 400 })
+
+    // Rejects oversized payloads (> 4096 bytes) with 400.
+    expect(await rawPost({ event: 'oversized', stack: 'x'.repeat(5000) })).toEqual({
+      status: 400,
+      body: { error: 'Request exceeds 4096 bytes' },
+    })
+  } finally {
+    warnSpy.mockRestore()
+  }
 })

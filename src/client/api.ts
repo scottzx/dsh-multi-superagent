@@ -29,14 +29,51 @@ export interface ApiMessages {
 }
 const isUserError = (code: unknown): code is UserErrorCode => typeof code === 'string' && Object.hasOwn(USER_ERRORS, code)
 
+export interface EtagEntry { etag: string; value: unknown }
+const MAX_ETAG_CACHE = 64
+/** Shared browser-side ETag cache so remounting panels or switching sessions still sends `If-None-Match` and gets `304`. */
+export const sharedEtagCache = new Map<string, EtagEntry>()
+export function clearSharedEtagCache(): void {
+  sharedEtagCache.clear()
+}
+
+function cacheSet(cache: Map<string, EtagEntry>, key: string, entry: EtagEntry): void {
+  if (cache.has(key)) cache.delete(key)
+  cache.set(key, entry)
+  if (cache.size > MAX_ETAG_CACHE) {
+    const oldest = cache.keys().next().value
+    if (oldest !== undefined) cache.delete(oldest)
+  }
+}
+
 /** Calls one management endpoint; the `x-orchestrator-request` header marks the request as originating from this page. */
-async function api<T>(messages: ApiMessages, path: string, method: string, body?: unknown): Promise<T> {
-  let response: Response
-  const json = body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
-  try {
-    response = await fetch(`/orchestrator/api/${path}`, { method, ...json, headers: { 'x-orchestrator-request': '1', ...json.headers } })
-  } catch {
-    throw new ApiError(messages.offline, 0, { unreachable: true })
+async function api<T>(messages: ApiMessages, path: string, method: string, body?: unknown, cache?: Map<string, EtagEntry>): Promise<T> {
+  const url = `/orchestrator/api/${path}`
+  const isGet = method === 'GET'
+  const cached = isGet ? cache?.get(url) : undefined
+  const send = async (ifNoneMatch?: string): Promise<Response> => {
+    const json = body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }
+    try {
+      return await fetch(url, {
+        method,
+        ...json,
+        headers: {
+          'x-orchestrator-request': '1',
+          ...json.headers,
+          ...ifNoneMatch ? { 'if-none-match': ifNoneMatch } : {},
+        },
+      })
+    } catch {
+      throw new ApiError(messages.offline, 0, { unreachable: true })
+    }
+  }
+  let response = await send(cached?.etag)
+  if (isGet && response.status === 304) {
+    if (cached) {
+      if (cache) cacheSet(cache, url, cached)
+      return cached.value as T
+    }
+    response = await send(undefined)
   }
   const text = await response.text()
   let value: unknown
@@ -53,6 +90,11 @@ async function api<T>(messages: ApiMessages, path: string, method: string, body?
       : status >= 500 ? messages.serverError(status) : messages.requestFailed(status)
     throw new ApiError(message, status, { issues, ...failure.setup ? { setup: failure.setup } : {}, ...user ? { user } : {},
       ...text ? {} : { unreachable: true } })
+  }
+  if (isGet && cache) {
+    const etag = typeof response.headers?.get === 'function' ? response.headers.get('etag') : null
+    if (etag) cacheSet(cache, url, { etag, value })
+    else cache.delete(url)
   }
   return value as T
 }
@@ -84,13 +126,13 @@ export function usePoll<T>(load: () => Promise<T>, deps: readonly unknown[], int
         if (active) setState(previous => ({ ...previous, error: failure instanceof Error ? failure : new Error(String(failure)),
           settled: true }))
       } finally {
-        if (active) timer = setTimeout(run, document.hidden ? intervalMs * HIDDEN_FACTOR : intervalMs)
+        if (active && intervalMs > 0) timer = setTimeout(run, document.hidden ? intervalMs * HIDDEN_FACTOR : intervalMs)
       }
     }
     const run = () => (queue = queue.then(once))
-    const shown = () => { if (!document.hidden) void run() }
+    const shown = () => { if (!document.hidden && intervalMs > 0) void run() }
     refresh.current = run
-    void run()
+    if (intervalMs > 0) void run()
     document.addEventListener('visibilitychange', shown)
     return () => { active = false; clearTimeout(timer); document.removeEventListener('visibilitychange', shown) }
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -113,14 +155,14 @@ export type ReviewFilter = typeof REVIEW_FILTERS[number]
 export type Call = <K extends keyof Api>(route: K, ...request: {} extends ApiRequest<K> ? [request?: ApiRequest<K>] : [request: ApiRequest<K>])
   => Promise<ApiResponse<K>>
 /** Build a typed route caller that resolves localized error messages on each request. */
-export function caller(messages: () => ApiMessages): Call {
+export function caller(messages: () => ApiMessages, cache: Map<string, EtagEntry> = new Map<string, EtagEntry>()): Call {
   return (route, ...[request]) => {
     const [method, pattern] = route.split(' ') as [string, string]
     const values = (request ?? {}) as Record<string, unknown> & { query?: Record<string, unknown>; body?: unknown }
     const path = pattern.replace(/:(\w+)/g, (_match, name: string) => encodeURIComponent(String(values[name])))
     const query = Object.entries(values.query ?? {}).filter(([, value]) => value !== undefined && value !== '')
       .map(([name, value]) => `${name}=${encodeURIComponent(String(value))}`).join('&')
-    return api(messages(), query ? `${path}?${query}` : path, method, values.body)
+    return api(messages(), query ? `${path}?${query}` : path, method, values.body, cache)
   }
 }
 

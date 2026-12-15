@@ -248,6 +248,7 @@ const TEXT = {
   executorWaitingSetup: ['执行器等待部署检查', 'Executor waiting for the deployment check'],
   // Header, search, and tabs
   panel: ['Superagent', 'Superagent'],
+  openDesktopSession: ['会话桌面', 'Session Desktop'],
   openMaster: ['与 Bob 对话', 'Chat with Bob'],
   pagesLabel: ['dsh-superagent 页面', 'dsh-superagent pages'],
   searchPlaceholder: ['搜索工单、线程、触发或链接', 'Search Tickets, Threads, Triggers or links'],

@@ -6,7 +6,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import type { SlotCore as SlotCoreType } from '@deepseek-ai/dsh-client-ui-slots/client'
 import { zh } from '../src/client/locales.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
-import { Roster } from '../src/client/roster.tsx'
+import { ROSTER_COLLAPSE_STORAGE_KEY, Roster } from '../src/client/roster.tsx'
 import { GroupChatPage } from '../src/client/group-chat.tsx'
 import { SuperagentSessionInspector, isSuperagentSessionId, registerSessionSidebar } from '../src/client/index.tsx'
 import { at, remount, settle, tab, click, type, field, usePanel } from './fixtures/panel.tsx'
@@ -15,7 +15,10 @@ import { server } from './fixtures/panel-server.ts'
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
 usePanel()
-afterEach(() => { vi.unstubAllGlobals() })
+afterEach(() => {
+  vi.unstubAllGlobals()
+  window.localStorage.removeItem(ROSTER_COLLAPSE_STORAGE_KEY)
+})
 
 async function render(node: ReactNode, more: { openSession?: (id: string) => Promise<void>; navigate?: (route: unknown) => void } = {}) {
   const host = document.createElement('div')
@@ -42,6 +45,7 @@ it('opens an A2A worker ticket through the detail route and Workbench, never the
   const routes: unknown[] = []
   const view = await render(<Roster wide sessions={{ list: { getSnapshot: () => ({ byId: {} }), subscribe: () => () => {} } } as never} />,
     { openSession: async id => { opened.push(id) }, navigate: route => routes.push(route) })
+  await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-node-id="pm"] .dt-roster-twist')!.click() })
   const button = [...view.host.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent?.includes('Remote brief'))!
   await act(async () => { button.click() })
   expect(opened).toEqual([])
