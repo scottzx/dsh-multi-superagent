@@ -1,0 +1,264 @@
+// @vitest-environment jsdom
+/**
+ * Phase 4 frontend UI tests:
+ * - explicit-parent non-flattening in `placeWorkspaceNodes` & `WorkspaceTree`
+ * - `workspace-tree` role badge, explicit-parent marker, `parentWarning` badge, and native root sessionId
+ * - shared resident form (no slug id, unique PM conflict warning, specialist tool boundary presets, Companion 3-rule preset, parent cycle filter)
+ * - ordinary session `PUT sessions/:sessionId/resident` (`bind` default / `fork` optional)
+ * - resident inspector Status tab (summary, edit modal, manual wake `POST sessions/:sessionId/trigger`, demote `DELETE sessions/:sessionId/resident`, root disabled)
+ */
+import { act, type ReactNode } from 'react'
+import { createRoot } from 'react-dom/client'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import type { SuperagentRow } from '../src/app/views/teams.ts'
+import { GuideInspector, superagentOfSession } from '../src/client/index.tsx'
+import { zh } from '../src/client/locales.ts'
+import { PanelProvider } from '../src/client/provider.tsx'
+import { eligibleParentOptions, findWorkspacePmConflict, ResidentCreateModal } from '../src/client/resident-form.tsx'
+import { activeTreeNodes, normalizeRoster, placeWorkspaceNodes, workspaceRootNode, type WorkspaceTreeNode } from '../src/client/workspace-model.ts'
+import { WorkspaceTree } from '../src/client/workspace-tree.tsx'
+import { settle, translator, type, usePanel } from './fixtures/panel.tsx'
+import { server } from './fixtures/panel-server.ts'
+
+declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
+globalThis.IS_REACT_ACT_ENVIRONMENT = true
+
+usePanel()
+afterEach(() => { vi.unstubAllGlobals() })
+
+const t = translator(zh)
+
+async function renderNode(node: ReactNode, opened: string[] = []) {
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  await act(async () => {
+    root.render(<PanelProvider t={t} openSession={async id => { opened.push(id) }}>{node}</PanelProvider>)
+  })
+  await settle()
+  return { host, dispose: () => { act(() => { root.unmount() }); host.remove() } }
+}
+
+describe('workspace-model & workspace-tree explicit hierarchy and warnings', () => {
+  it('never flattens explicit-parent nodes in placeWorkspaceNodes while keeping compressed path nodes attached to root', () => {
+    const nodes: WorkspaceTreeNode[] = [
+      { id: 'session-pm-a', name: 'PM A', cwd: '/srv/a', layer: 'pm', roleKind: 'pm', level: 1, status: 'active', updatedAt: '', parentId: 'session-root', parentSource: 'path', compressed: false, depth: 1 },
+      { id: 'session-explicit-child', name: 'Cross-Dir Dev', cwd: '/srv/other/dev', layer: 'specialist', roleKind: 'developer', level: 1, status: 'active', updatedAt: '', parentId: 'session-pm-a', parentSource: 'explicit', compressed: true, depth: 2 },
+      { id: 'session-path-compressed', name: 'Deep Sub', cwd: '/srv/a/x/y', layer: 'pm', roleKind: 'pm', level: 1, status: 'active', updatedAt: '', parentId: 'session-pm-a', parentSource: 'path', compressed: true, depth: 2 },
+    ]
+    const placed = placeWorkspaceNodes(nodes)
+    expect(placed.map(item => item.node.id)).toEqual(['session-pm-a', 'session-path-compressed'])
+    expect(placed[0]!.children.map(child => child.node.id)).toEqual(['session-explicit-child'])
+  })
+
+  it('normalizes layer/roleKind/parentSource/parentWarning and recognizes native root sessionId without hardcoding alice', () => {
+    const view = normalizeRoster({
+      tree: {
+        root: { id: 'session-root-001', name: 'Alice Root', cwd: '/state', layer: 'pm', level: 0, status: 'active', parentSource: 'root', isRoot: true, compressed: false, depth: 0, sessionId: 'session-root-001' },
+        nodes: [
+          { id: 'session-root-001', name: 'Alice Root', cwd: '/state', layer: 'pm', level: 0, status: 'active', parentSource: 'root', isRoot: true, compressed: false, depth: 0, sessionId: 'session-root-001' },
+          { id: 'session-spec-1', name: 'Dev Bot', cwd: '/srv/app', layer: 'specialist', roleKind: 'developer', level: 1, status: 'active', parentId: 'session-root-001', parentSource: 'fallback', parentWarning: { code: 'parent-inactive', requestedParentSessionId: 'session-old-pm' }, compressed: false, depth: 1, sessionId: 'session-spec-1' },
+        ],
+      },
+      active: [],
+      archived: [{ id: 'session-root-001', name: 'Alice Root', cwd: '/state', level: 0, status: 'archived', isRoot: true }],
+    })
+    expect(workspaceRootNode(view)?.id).toBe('session-root-001')
+    const active = activeTreeNodes(view)
+    expect(active).toHaveLength(1)
+    expect(active[0]).toMatchObject({
+      id: 'session-spec-1',
+      layer: 'specialist',
+      roleKind: 'developer',
+      parentSource: 'fallback',
+      parentWarning: { code: 'parent-inactive', requestedParentSessionId: 'session-old-pm' },
+    })
+  })
+
+  it('renders role badge on specialists, explicit-parent marker, and parentWarning tooltip in WorkspaceTree', async () => {
+    const nodes: WorkspaceTreeNode[] = [
+      { id: 'session-pm', name: 'Alpha PM', cwd: '/srv/alpha', layer: 'pm', roleKind: 'pm', level: 1, status: 'active', updatedAt: '', parentId: 'session-root', parentSource: 'path', compressed: false, depth: 1, sessionId: 'session-pm' },
+      { id: 'session-comp', name: 'Alpha Companion', cwd: '/srv/alpha', layer: 'specialist', roleKind: 'companion', level: 1, status: 'active', updatedAt: '', parentId: 'session-pm', parentSource: 'explicit', compressed: false, depth: 2, sessionId: 'session-comp' },
+      { id: 'session-warn', name: 'Orphan Dev', cwd: '/srv/other', layer: 'specialist', roleKind: 'developer', level: 1, status: 'active', updatedAt: '', parentId: 'session-root', parentSource: 'fallback', parentWarning: { code: 'parent-inactive', requestedParentSessionId: 'session-disabled-pm' }, compressed: false, depth: 1, sessionId: 'session-warn' },
+    ]
+    const view = await renderNode(
+      <WorkspaceTree
+        root={{ id: 'session-root', name: 'Alice' }}
+        nodes={nodes}
+        archived={[]}
+        onOpenNode={() => {}}
+        onActivate={() => {}}
+      />,
+    )
+    try {
+      const pmNode = view.host.querySelector<HTMLElement>('[data-node-id="session-pm"]')!
+      const compNode = view.host.querySelector<HTMLElement>('[data-node-id="session-comp"]')!
+      const warnNode = view.host.querySelector<HTMLElement>('[data-node-id="session-warn"]')!
+
+      // PM stays clean without specialist role pill; companion & dev show role pills.
+      expect(pmNode.querySelector(':scope > .dt-roster-line .dt-ws-role-pill')).toBeNull()
+      expect(compNode.querySelector(':scope > .dt-roster-line .dt-ws-role-pill')?.textContent).toBe(zh['residentRoleKind.companion'])
+      expect(compNode.getAttribute('data-parent-source')).toBe('explicit')
+      expect(compNode.querySelector('.dt-ws-explicit-mark')).not.toBeNull()
+      expect(pmNode.contains(compNode)).toBe(true)
+
+      expect(warnNode.getAttribute('data-parent-warning')).toBe('parent-inactive')
+      const warnBadge = warnNode.querySelector<HTMLElement>('.dt-ws-warn-badge')!
+      expect(warnBadge).not.toBeNull()
+      expect(warnBadge.getAttribute('title')).toContain('session-disabled-pm')
+      expect(warnNode.querySelector('.dt-ws-role-pill')?.textContent).toBe(zh['residentRoleKind.developer'])
+    } finally { view.dispose() }
+  })
+})
+
+describe('resident-form: PM conflict, specialist tool presets, Companion triggers, and cycle-safe parent picker', () => {
+  const members: SuperagentRow[] = [
+    { id: 'session-root', name: 'Alice', role: 'specialist', isRoot: true, level: 0, layer: 'pm', roleKind: 'pm', sessionId: 'session-root' },
+    { id: 'session-pm-a', name: 'Alpha PM', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 'session-pm-a', directory: '/srv/alpha' },
+    { id: 'session-dev-a', name: 'Alpha Dev', role: 'specialist', layer: 'specialist', roleKind: 'developer', parentSessionId: 'session-pm-a', sessionId: 'session-dev-a', directory: '/srv/alpha' },
+    { id: 'session-qa-a', name: 'Alpha QA', role: 'specialist', layer: 'specialist', roleKind: 'tester', parentSessionId: 'session-dev-a', sessionId: 'session-qa-a', directory: '/srv/alpha' },
+    { id: 'session-demoted', name: 'Former', role: 'specialist', resident: false, layer: 'pm', sessionId: 'session-demoted', directory: '/srv/alpha' },
+  ]
+
+  it('detects workspace PM conflict only against active resident PMs and filters self + descendants from parent options', () => {
+    expect(findWorkspacePmConflict('/srv/alpha/', 'pm', members)?.id).toBe('session-pm-a')
+    expect(findWorkspacePmConflict('/srv/alpha', 'specialist', members)).toBeUndefined()
+    expect(findWorkspacePmConflict('/srv/alpha', 'pm', members, 'session-pm-a')).toBeUndefined()
+    expect(findWorkspacePmConflict('/srv/beta', 'pm', members)).toBeUndefined()
+
+    // Editing session-pm-a must exclude itself, its child session-dev-a, its grandchild session-qa-a, and demoted residents.
+    const parentIds = eligibleParentOptions(members, members[1]).map(m => m.id)
+    expect(parentIds).toEqual(['session-root'])
+    // Editing session-dev-a excludes itself and session-qa-a, keeps Alice and Alpha PM.
+    expect(eligibleParentOptions(members, members[2]).map(m => m.id)).toEqual(['session-root', 'session-pm-a'])
+  })
+
+  it('shows instant PM conflict warning & disables save, and lets specialists configure tool presets and Companion 3-rule triggers', async () => {
+    const view = await renderNode(
+      <ResidentCreateModal open onClose={() => {}} members={members} onCreated={() => {}} />,
+    )
+    try {
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+      expect(dialog.textContent).not.toContain(zh.superagentId)
+      expect(dialog.querySelector('[data-pm-tools-locked="true"]')).not.toBeNull()
+
+      const nameInput = dialog.querySelector<HTMLInputElement>(`input[aria-label="${zh.superagentName}"]`)!
+      const dirInput = dialog.querySelector<HTMLInputElement>(`input[aria-label="${zh.superagentProject}"]`)!
+      await type(nameInput, 'Second PM')
+      await type(dirInput, '/srv/alpha')
+
+      // Conflict alert appears and Save button is disabled.
+      expect(dialog.querySelector('.dt-rf-conflict')?.textContent).toContain('Alpha PM')
+      const saveBtn = [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === zh.superagentSave)!
+      expect(saveBtn.disabled).toBe(true)
+
+      // Switch to specialist -> conflict clears, tool controls unlock, preset fills on roleKind switch.
+      await act(async () => { dialog.querySelector<HTMLButtonElement>('[data-resident-layer="specialist"]')!.click() })
+      expect(dialog.querySelector('.dt-rf-conflict')).toBeNull()
+      expect(saveBtn.disabled).toBe(false)
+
+      const roleSelect = dialog.querySelector<HTMLSelectElement>(`select[aria-label="${zh.residentRoleKindLabel}"]`)!
+      await type(roleSelect, 'companion')
+      const fsSelect = dialog.querySelector<HTMLSelectElement>(`select[aria-label="${zh.residentFsLabel}"]`)!
+      expect(fsSelect.value).toBe('read')
+      const specificInput = dialog.querySelector<HTMLInputElement>(`input[aria-label="${zh.residentSpecificTools}"]`)!
+      expect(specificInput.value).toContain('exemplar_capture')
+
+      // Fill 3 Companion trigger presets and select explicit parent.
+      await act(async () => { dialog.querySelector<HTMLButtonElement>('[data-fill-companion-triggers="true"]')!.click() })
+      expect(dialog.querySelectorAll('[data-trigger-index]')).toHaveLength(3)
+
+      const parentSelect = dialog.querySelector<HTMLSelectElement>(`select[aria-label="${zh.residentParentLabel}"]`)!
+      await type(parentSelect, 'session-pm-a')
+
+      await act(async () => { saveBtn.click() })
+      await settle()
+
+      const req = server.requests.find(r => r.method === 'POST' && r.path === 'superagents')
+      expect(req?.body).toMatchObject({
+        name: 'Second PM',
+        layer: 'specialist',
+        roleKind: 'companion',
+        directory: '/srv/alpha',
+        parentSessionId: 'session-pm-a',
+        joinAllHands: false,
+        toolPolicy: { filesystem: 'read', shell: false, web: true, dispatch: false, writeFenceToWorkspace: true },
+      })
+      expect((req?.body as { triggers?: unknown[] }).triggers).toHaveLength(3)
+    } finally { view.dispose() }
+  })
+})
+
+describe('native session resident flag lifecycle: bind / fork / wake / demote / root protection', () => {
+  it('supports fork mode on PUT sessions/:sessionId/resident and opens the forked session', async () => {
+    server.superagents = { superagents: [
+      { id: 'session-root', name: 'Alice', role: 'specialist', isRoot: true, level: 0, layer: 'pm', sessionId: 'session-root' },
+    ] }
+    const opened: string[] = []
+    const view = await renderNode(<GuideInspector t={t} sessionId="session-native-1" />, opened)
+    try {
+      const nameInput = view.host.querySelector<HTMLInputElement>(`input[aria-label="${zh.superagentName}"]`)!
+      await type(nameInput, 'Forked Dev')
+      await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-bind-mode="fork"]')!.click() })
+      await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-resident-layer="specialist"]')!.click() })
+      const submit = [...view.host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === zh.residentBindSubmit)!
+      await act(async () => { submit.click() })
+      await settle()
+      const putReq = server.requests.find(r => r.method === 'PUT' && r.path === 'sessions/session-native-1/resident')
+      expect(putReq?.body).toMatchObject({ mode: 'fork', name: 'Forked Dev', layer: 'specialist', roleKind: 'developer' })
+      expect(opened).toHaveLength(1)
+      expect(opened[0]).toMatch(/^session-fork-/)
+    } finally { view.dispose() }
+  })
+
+  it('exposes status summary, edit modal, manual wake, and demote (disabled for root) on resident Status tab', async () => {
+    server.superagents = { superagents: [
+      { id: 'session-root', name: 'Alice', role: 'specialist', isRoot: true, level: 0, layer: 'pm', roleKind: 'pm', sessionId: 'session-root' },
+      {
+        id: 'session-comp-1', name: 'Coach Bot', role: 'specialist', layer: 'specialist', roleKind: 'companion',
+        parentSessionId: 'session-root', sessionId: 'session-comp-1', directory: '/srv/app',
+        toolPolicy: { filesystem: 'read', shell: false, web: true, dispatch: false, writeFenceToWorkspace: true },
+        triggers: [{ id: 't1', enabled: true, event: 'task.completed', action: 'distill_skill', scope: 'parent', cooldownMs: 60_000 }],
+      },
+    ] }
+    expect(superagentOfSession('session-comp-1', server.superagents.superagents)?.id).toBe('session-comp-1')
+
+    // 1) Root session: demote button is disabled.
+    const rootView = await renderNode(<GuideInspector t={t} sessionId="session-root" />)
+    try {
+      const tabs = [...rootView.host.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+      await act(async () => { tabs[1]!.click() })
+      const demoteBtn = rootView.host.querySelector<HTMLButtonElement>('[data-resident-action="demote"]')!
+      expect(demoteBtn.disabled).toBe(true)
+      expect(demoteBtn.getAttribute('title')).toBe(zh.residentRootProtected)
+    } finally { rootView.dispose() }
+
+    // 2) Specialist companion session: shows summary, wake triggers POST .../trigger, demote calls DELETE .../resident.
+    const compView = await renderNode(<GuideInspector t={t} sessionId="session-comp-1" />)
+    try {
+      const tabs = [...compView.host.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+      await act(async () => { tabs[1]!.click() })
+      expect(compView.host.textContent).toContain(zh['residentRoleKind.companion'])
+      expect(compView.host.textContent).toContain('Alice')
+      expect(compView.host.textContent).toContain('1/1')
+
+      // Manual wake
+      const wakeBtn = compView.host.querySelector<HTMLButtonElement>('[data-resident-action="trigger"]')!
+      await act(async () => { wakeBtn.click() })
+      await settle()
+      expect(server.requests.find(r => r.method === 'POST' && r.path === 'sessions/session-comp-1/trigger')?.body)
+        .toEqual({ action: 'distill_skill' })
+
+      // Demote with confirmation
+      const demoteBtn = compView.host.querySelector<HTMLButtonElement>('[data-resident-action="demote"]')!
+      expect(demoteBtn.disabled).toBe(false)
+      await act(async () => { demoteBtn.click() })
+      const confirmBtn = [...document.querySelectorAll<HTMLButtonElement>('[role="dialog"] button')].find(b => b.textContent === zh.confirm)!
+      await act(async () => { confirmBtn.click() })
+      await settle()
+      expect(server.requests.some(r => r.method === 'DELETE' && r.path === 'sessions/session-comp-1/resident')).toBe(true)
+      // Once demoted, superagentOfSession no longer treats it as a resident, so the panel transitions back to ResidentBindPanel.
+      expect(compView.host.querySelector('.dt-si-promote')).not.toBeNull()
+    } finally { compView.dispose() }
+  })
+})

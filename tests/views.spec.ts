@@ -75,9 +75,9 @@ it("carries each member's bound project directory into the team list and detail 
   store.team.teams.save({ id: 't1', name: 't1', kind: 'group', memberIds: ['lead', 'a', 'b'], leadId: 'lead', createdAt: '' })
   // A bound directory is shown; an unset one is left off the row. Every row carries the Session it addresses.
   expect(teamList(store).teams[0]!.members).toEqual([
-    { id: 'lead', name: 'Lead', role: 'specialist', layer: 'pm', level: 1, sessionId: 'superagent-lead' },
-    { id: 'a', name: 'A', role: 'specialist', layer: 'pm', level: 1, sessionId: 'superagent-a', directory: '/srv/copy' },
-    { id: 'b', name: 'B', role: 'specialist', layer: 'pm', level: 1, sessionId: 'superagent-b' },
+    { id: 'lead', name: 'Lead', role: 'specialist', resident: true, layer: 'pm', level: 1, sessionId: 'superagent-lead' },
+    { id: 'a', name: 'A', role: 'specialist', resident: true, layer: 'pm', level: 1, sessionId: 'superagent-a', directory: '/srv/copy' },
+    { id: 'b', name: 'B', role: 'specialist', resident: true, layer: 'pm', level: 1, sessionId: 'superagent-b' },
   ])
   expect(teamDetail(store, 't1')!.team.members.find(member => member.id === 'a')?.directory).toBe('/srv/copy')
   expect(teamDetail(store, 't1')!.team.members.find(member => member.id === 'b')?.directory).toBeUndefined()
@@ -357,7 +357,7 @@ it('keeps teamList member summaries slim while preserving persona and workers on
     origin: { triggerId: '', triggerIds: [] }, assignments: [], inputs: [] })
   store.team.teams.save({ id: 't-slim', name: 'Slim', kind: 'group', memberIds: ['a'], leadId: 'a', createdAt: at })
   const listed = teamList(store).teams[0]!.members[0]!
-  expect(listed).toEqual({ id: 'a', name: 'A', role: 'specialist', layer: 'pm', level: 1, sessionId: 'superagent-a', directory: '/srv/a' })
+  expect(listed).toEqual({ id: 'a', name: 'A', role: 'specialist', resident: true, layer: 'pm', level: 1, sessionId: 'superagent-a', directory: '/srv/a' })
   expect(listed).not.toHaveProperty('persona')
   expect(listed).not.toHaveProperty('workers')
   expect(listed).not.toHaveProperty('capabilities')

@@ -12,7 +12,7 @@ import type { Context } from '@deepseek-ai/cordis'
 import { createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { z } from 'zod'
-import { superagentActive, type Superagent } from '../core/index.ts'
+import { superagentActive, superagentResident, type Superagent } from '../core/index.ts'
 import { findSuperagentBySession } from '../executor/superagent.ts'
 import type { Tool } from './tools/tool.ts'
 
@@ -83,7 +83,7 @@ export interface AcpMcpHost extends AcpMcpProviderHost {
    * Why `tool` is refused for `superagent`, or undefined when it may run: the very `superagentToolGuard` its native
    * Session has, so this endpoint cannot become a bypass around that fence.
    */
-  refusal?(superagent: Superagent, tool: string): string | undefined
+  refusal?(superagent: Superagent, tool: string, args?: unknown): string | undefined
   /**
    * Aborted when the plugin stops. A tool call in flight is cancelled with it, so a shutdown does not wait out an
    * external agent's long-running call.
@@ -144,9 +144,9 @@ export class AcpMcpServer {
     const sessionId = header(req, 'x-superagent-session')
     const bearer = bearerToken(req)
     if (!sessionId || !bearer || !this.authentic(sessionId, bearer)) { refuse(res, 401, 'A valid session token is required'); return }
-    // The roster is read per request: a superagent that was removed, disabled or moved to another Session loses access now.
+    // The roster is read per request: a superagent that was removed, disabled, demoted or moved loses access now.
     const superagent = findSuperagentBySession(sessionId, this.host.superagents())
-    if (!superagent || !superagentActive(superagent)) { refuse(res, 403, 'No active superagent owns this Session'); return }
+    if (!superagent || !superagentActive(superagent) || !superagentResident(superagent)) { refuse(res, 403, 'No active superagent owns this Session'); return }
     const body = await readBody(req)
     if (body.kind === 'too-large') { refuse(res, 413, `The request exceeds ${ACP_MCP_MAX_BODY_BYTES} bytes`); return }
     if (body.kind === 'invalid') { json(res, 200, failure(null, -32700, 'Parse error')); return }
@@ -222,8 +222,8 @@ export class AcpMcpServer {
     const tool = this.host.toolsFor(superagent).find(item => item.name === name)
     if (!tool) return failure(id, -32602, `Unknown tool: ${name}`)
     // The same guard the native Session runs, checked before anything executes: a disabled superagent, or a tool its
-    // Session would refuse, is refused here too, so this endpoint is never a wider door than the Session it speaks for.
-    const refusal = this.host.refusal?.(superagent, tool.name)
+    // Session would refuse (including write-fence arguments), is refused here too, so this endpoint is never a wider door.
+    const refusal = this.host.refusal?.(superagent, tool.name, args)
     if (refusal) return toolFailure(id, refusal)
     if (args !== undefined && (typeof args !== 'object' || args === null || Array.isArray(args))) {
       return toolFailure(id, 'Tool arguments must be a JSON object')
@@ -276,7 +276,7 @@ export function registerAcpMcpProvider(ctx: Context, server: AcpMcpServer, host:
 export function resolveAcpMcpServer(context: AcpMcpSessionContext, server: AcpMcpServer, host: AcpMcpProviderHost):
 AcpMcpHttpServer | null {
   const superagent = findSuperagentBySession(context.sessionId, host.superagents())
-  if (!superagent || !superagentActive(superagent)) return null
+  if (!superagent || !superagentActive(superagent) || !superagentResident(superagent)) return null
   const capabilities = context.mcpCapabilities
   const agent = context.agent?.trim().toLowerCase() ?? ''
   // An agent that advertised MCP but not HTTP must not be handed an HTTP entry: it would fail the handshake. An agent

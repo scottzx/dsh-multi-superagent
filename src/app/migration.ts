@@ -6,7 +6,7 @@
  */
 import { basename } from 'node:path'
 import { z } from 'zod'
-import { isoTime, said, type AcceptMode, type AdmissionCell, type ChannelRef, type Decision, type Execution, type Follow, type MandateBasis,
+import { ALICE_ID, isoTime, said, type AcceptMode, type AdmissionCell, type ChannelRef, type Decision, type Execution, type Follow, type MandateBasis,
   type Reason, type Thread, type Ticket, type TicketInput, type TriggerDisposition } from '../core/index.ts'
 import { feishuChatLink } from '../sources/feishu-channel.ts'
 import { POLL_HORIZON_MS } from '../sources/poll.ts'
@@ -19,7 +19,7 @@ import type { SettingsVersion, Store } from './store.ts'
 import { Versions } from './versions.ts'
 import { KV, type Key } from '../kv.ts'
 
-export const SCHEMA_VERSION = 14
+export const SCHEMA_VERSION = 15
 /** The oldest database schema version this build can open and migrate directly. */
 export const OLDEST_SCHEMA = 10
 /** Returns an error message explaining why `version` cannot be opened: older schemas need a new state directory. */
@@ -54,6 +54,196 @@ export function migrateTo14(store: Store): void {
     team.memberIds = memberIds
     store.db.prepare('UPDATE team SET value = ? WHERE id = ?').run(JSON.stringify(team), row.id)
   }
+}
+
+/**
+ * Schema 15: unify every non-human superagent primary key to its native DSH `sessionId` (`session-<uuid>` or existing
+ * `superagent-<slug>`), record `resident` and `legacyId` (plus `isRoot: true, level: 0` on Alice), and atomically rewrite
+ * all foreign-key references across `superagent`, `team`, `team_task`, `ticket`, and workspace KV records. Strictly idempotent.
+ */
+export function migrateTo15(store: Store): void {
+  store.atomic(() => {
+    const rawRows = store.db.prepare('SELECT id, value FROM superagent ORDER BY rowid').all() as { id: string; value: string }[]
+    const idMap = new Map<string, string>()
+    const legacyMap = new Map<string, string>()
+    const prepared: Array<{ oldId: string; newId: string; record: Stored }> = []
+
+    for (const row of rawRows) {
+      const record = JSON.parse(row.value) as Stored
+      const oldId = row.id
+      if (record.role === 'human') {
+        idMap.set(oldId, oldId)
+        prepared.push({ oldId, newId: oldId, record })
+        continue
+      }
+      const explicitSessionId = typeof record.sessionId === 'string' ? record.sessionId.trim() : ''
+      const newId = explicitSessionId
+        || (oldId.startsWith('session-') || oldId.startsWith('superagent-') ? oldId : `superagent-${oldId}`)
+      const existingLegacy = typeof record.legacyId === 'string' && record.legacyId.trim() ? record.legacyId.trim() : undefined
+      const legacyId = oldId !== newId ? oldId : existingLegacy
+      const root = oldId === ALICE_ID || record.isRoot === true || existingLegacy === ALICE_ID || record.level === 0
+      const nextRecord: Stored = {
+        ...record,
+        id: newId,
+        sessionId: newId,
+        resident: typeof record.resident === 'boolean' ? record.resident : true,
+        ...legacyId ? { legacyId } : {},
+        ...root ? { isRoot: true, level: 0 } : {},
+      }
+      idMap.set(oldId, newId)
+      if (legacyId && !legacyMap.has(legacyId)) legacyMap.set(legacyId, newId)
+      prepared.push({ oldId, newId, record: nextRecord })
+    }
+
+    const remap = (id: string): string => idMap.get(id) ?? legacyMap.get(id) ?? id
+
+    // Second pass: rewrite intra-table references (`spawnedBy.superagentId`, `parentSessionId`) and resolve PK collisions safely.
+    const deduped = new Map<string, { oldId: string; record: Stored }>()
+    for (const entry of prepared) {
+      const { oldId, newId, record } = entry
+      if (record.role !== 'human') {
+        if (isObject(record.spawnedBy) && typeof record.spawnedBy.superagentId === 'string') {
+          record.spawnedBy = { ...record.spawnedBy, superagentId: remap(record.spawnedBy.superagentId) }
+        }
+        if (typeof record.parentSessionId === 'string' && record.parentSessionId.trim()) {
+          record.parentSessionId = remap(record.parentSessionId.trim())
+        }
+      }
+      const existing = deduped.get(newId)
+      if (!existing || oldId === newId) deduped.set(newId, { oldId, record })
+    }
+
+    if (rawRows.length > 0) {
+      store.db.prepare('DELETE FROM superagent').run()
+      const insert = store.db.prepare('INSERT INTO superagent (id, value) VALUES (?, ?)')
+      for (const [id, { record }] of deduped) {
+        insert.run(id, JSON.stringify(record))
+      }
+    }
+
+    // Rewrite `team` foreign keys (`memberIds[]` deduplicated, `leadId`).
+    for (const row of store.db.prepare('SELECT id, value FROM team ORDER BY rowid').all() as { id: string; value: string }[]) {
+      const team = JSON.parse(row.value) as Stored
+      let changed = false
+      if (Array.isArray(team.memberIds)) {
+        const nextMembers = [...new Set(team.memberIds.map(member => typeof member === 'string' ? remap(member) : member))]
+        if (JSON.stringify(nextMembers) !== JSON.stringify(team.memberIds)) {
+          team.memberIds = nextMembers
+          changed = true
+        }
+      }
+      if (typeof team.leadId === 'string') {
+        const nextLead = remap(team.leadId)
+        if (nextLead !== team.leadId) {
+          team.leadId = nextLead
+          changed = true
+        }
+      }
+      if (changed) store.db.prepare('UPDATE team SET value = ? WHERE id = ?').run(JSON.stringify(team), row.id)
+    }
+
+    // Rewrite `team_task` foreign keys (`assigneeId`, `after[]`).
+    for (const row of store.db.prepare('SELECT id, value FROM team_task ORDER BY rowid').all() as { id: string; value: string }[]) {
+      const task = JSON.parse(row.value) as Stored
+      let changed = false
+      if (typeof task.assigneeId === 'string') {
+        const nextAssignee = remap(task.assigneeId)
+        if (nextAssignee !== task.assigneeId) {
+          task.assigneeId = nextAssignee
+          changed = true
+        }
+      }
+      if (Array.isArray(task.after)) {
+        const nextAfter = [...new Set(task.after.map(item => typeof item === 'string' ? remap(item) : item))]
+        if (JSON.stringify(nextAfter) !== JSON.stringify(task.after)) {
+          task.after = nextAfter
+          changed = true
+        }
+      }
+      if (changed) store.db.prepare('UPDATE team_task SET value = ? WHERE id = ?').run(JSON.stringify(task), row.id)
+    }
+
+    // Rewrite `ticket` foreign keys (`mandate.basis.delegator`, `mandate.basis.lead.id`, `mandate.basis.task` direct:<id>, `reviews[].reviewer`).
+    for (const row of store.db.prepare('SELECT id, value FROM ticket ORDER BY rowid').all() as { id: string; value: string }[]) {
+      const ticket = JSON.parse(row.value) as Stored
+      let changed = false
+      if (isObject(ticket.mandate) && isObject(ticket.mandate.basis)) {
+        const basis = ticket.mandate.basis
+        if (typeof basis.delegator === 'string') {
+          const nextDelegator = remap(basis.delegator)
+          if (nextDelegator !== basis.delegator) {
+            basis.delegator = nextDelegator
+            changed = true
+          }
+        }
+        if (isObject(basis.lead) && typeof basis.lead.id === 'string') {
+          const nextLeadId = remap(basis.lead.id)
+          if (nextLeadId !== basis.lead.id) {
+            basis.lead = { ...basis.lead, id: nextLeadId }
+            changed = true
+          }
+        }
+        if (typeof basis.task === 'string' && basis.task.startsWith('direct:')) {
+          const suffix = basis.task.slice('direct:'.length)
+          const nextTask = `direct:${remap(suffix)}`
+          if (nextTask !== basis.task) {
+            basis.task = nextTask
+            changed = true
+          }
+        }
+      }
+      if (Array.isArray(ticket.reviews)) {
+        for (const review of ticket.reviews) {
+          if (isObject(review) && typeof review.reviewer === 'string') {
+            const nextReviewer = remap(review.reviewer)
+            if (nextReviewer !== review.reviewer) {
+              review.reviewer = nextReviewer
+              changed = true
+            }
+          }
+        }
+      }
+      if (changed) store.db.prepare('UPDATE ticket SET value = ? WHERE id = ?').run(JSON.stringify(ticket), row.id)
+    }
+
+    // Rewrite workspace KV maps (`workspace:residency`, `workspace:cards`) and list (`workspace:template-proposals`).
+    const residency = store.get(KV.workspace.residency)
+    if (isObject(residency)) {
+      const next: Record<string, { status: 'active' | 'archived'; updatedAt: string }> = {}
+      for (const [oldKey, entry] of Object.entries(residency)) {
+        const newKey = remap(oldKey)
+        const prev = next[newKey]
+        if (!prev || (oldKey === newKey && (!prev.updatedAt || entry.updatedAt >= prev.updatedAt))
+          || (entry.updatedAt && (!prev.updatedAt || entry.updatedAt > prev.updatedAt))) {
+          next[newKey] = entry
+        }
+      }
+      if (JSON.stringify(next) !== JSON.stringify(residency)) store.set(KV.workspace.residency, next)
+    }
+
+    const cards = store.get(KV.workspace.cards)
+    if (isObject(cards)) {
+      const next: Record<string, { summary: string; currentFocus: string; updatedAt: string }> = {}
+      for (const [oldKey, entry] of Object.entries(cards)) {
+        const newKey = remap(oldKey)
+        const prev = next[newKey]
+        if (!prev || (oldKey === newKey && (!prev.updatedAt || entry.updatedAt >= prev.updatedAt))
+          || (entry.updatedAt && (!prev.updatedAt || entry.updatedAt > prev.updatedAt))) {
+          next[newKey] = entry
+        }
+      }
+      if (JSON.stringify(next) !== JSON.stringify(cards)) store.set(KV.workspace.cards, next)
+    }
+
+    const proposals = store.get(KV.workspace.proposals)
+    if (Array.isArray(proposals)) {
+      const next = proposals.map(item =>
+        isObject(item) && typeof item.superagentId === 'string'
+          ? { ...item, superagentId: remap(item.superagentId) }
+          : item)
+      if (JSON.stringify(next) !== JSON.stringify(proposals)) store.set(KV.workspace.proposals, next)
+    }
+  })
 }
 
 /** Runs one migration step, prefixing any thrown error with the name of the record that failed. */

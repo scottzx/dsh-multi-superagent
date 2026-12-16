@@ -147,3 +147,98 @@ it('carries the specialist\'s own skills over when the role directory has none',
   expect(profile.skills.map(skill => skill.name)).toContain('house-style')
   expect(profile.skills.find(skill => skill.name === 'house-style')?.source).toBe('directory')
 })
+
+it('reuses an existing legacyId role directory and falls back to sessionId when absent', () => {
+  const project = join(stateDir, 'project')
+  const legacyDir = role('pm-dsh-superagent', project)
+  mkdirSync(join(legacyDir, '.agents', 'skills', 'ops'), { recursive: true })
+  writeFileSync(join(legacyDir, 'AGENTS.md'), '# Existing PM brief\n')
+  writeFileSync(join(legacyDir, 'durable.md'), 'durable note')
+  writeFileSync(join(legacyDir, '.agents', 'skills', 'ops', 'SKILL.md'), '---\nname: ops\ndescription: Ops skill\n---\n\nBody')
+
+  const profiles = new Profiles(stateDir)
+  const migrated = member({
+    id: 'superagent-pm-dsh-superagent',
+    sessionId: 'superagent-pm-dsh-superagent',
+    legacyId: 'pm-dsh-superagent',
+    name: 'PM',
+    directory: project,
+  })
+  const existing = profiles.read(migrated)
+  expect(existing.directory).toBe(legacyDir)
+  expect(existing.agentsMd?.content).toBe('# Existing PM brief\n')
+  expect(existing.skills.map(skill => skill.name)).toContain('ops')
+  expect(existsSync(join(legacyDir, 'durable.md'))).toBe(true)
+
+  // When no legacyId directory exists on disk, a new role directory under `<project>/.1agents/roles/<sessionId>` is created.
+  const freshNative = member({
+    id: 'session-93c2c05b-acd8-4a18-bf53-bff94be41c1a',
+    sessionId: 'session-93c2c05b-acd8-4a18-bf53-bff94be41c1a',
+    legacyId: 'pm-1acp',
+    name: 'PM 1ACP',
+    directory: project,
+  })
+  const created = profiles.read(freshNative)
+  expect(created.directory).toBe(role('session-93c2c05b-acd8-4a18-bf53-bff94be41c1a', project))
+  expect(existsSync(created.directory)).toBe(true)
+})
+
+it('carries over legacyId AGENTS.md and skills from pre-role directories when migrating to sessionId', () => {
+  const legacyRole = join(stateDir, '.agents', 'role', 'pm-legacy')
+  mkdirSync(join(legacyRole, '.agents', 'skills', 'review'), { recursive: true })
+  writeFileSync(join(legacyRole, 'AGENTS.md'), '# Legacy PM\n\nCarried over via legacyId.\n')
+  writeFileSync(join(legacyRole, '.agents', 'skills', 'review', 'SKILL.md'), '---\nname: review\ndescription: Review\n---\n\nSteps')
+
+  const profiles = new Profiles(stateDir)
+  const migrated = member({
+    id: 'session-migrated-uuid-1',
+    sessionId: 'session-migrated-uuid-1',
+    legacyId: 'pm-legacy',
+    name: 'Legacy PM',
+  })
+  const profile = profiles.read(migrated)
+  expect(profile.directory).toBe(role('session-migrated-uuid-1'))
+  expect(profile.agentsMd?.content).toBe('# Legacy PM\n\nCarried over via legacyId.\n')
+  expect(profile.skills.map(skill => skill.name)).toContain('review')
+})
+
+it('seeds specialist AGENTS.md with roleKind, workspace, and tool boundary once without overwriting manual edits', () => {
+  const project = join(stateDir, 'app-repo')
+  mkdirSync(project, { recursive: true })
+  const profiles = new Profiles(stateDir)
+  const dev = member({
+    id: 'session-dev-1',
+    sessionId: 'session-dev-1',
+    name: 'Backend Dev',
+    layer: 'specialist',
+    roleKind: 'developer',
+    directory: project,
+    persona: 'Own backend APIs and tests.',
+    toolPolicy: {
+      filesystem: 'read-write',
+      shell: true,
+      web: false,
+      dispatch: false,
+      specificTools: ['lsp'],
+      deniedTools: ['pty_panel'],
+      writeFenceToWorkspace: true,
+    },
+  })
+  const seeded = profiles.read(dev)
+  expect(seeded.agentsMd?.content).toContain('# Backend Dev')
+  expect(seeded.agentsMd?.content).toContain('Own backend APIs and tests.')
+  expect(seeded.agentsMd?.content).toContain('Role kind: developer')
+  expect(seeded.agentsMd?.content).toContain(`Project workspace: ${project}`)
+  expect(seeded.agentsMd?.content).toContain('filesystem=read-write')
+  expect(seeded.agentsMd?.content).toContain('shell=enabled')
+  expect(seeded.agentsMd?.content).toContain('web=disabled')
+  expect(seeded.agentsMd?.content).toContain('dispatch=disabled')
+  expect(seeded.agentsMd?.content).toContain('Specific tools: lsp')
+  expect(seeded.agentsMd?.content).toContain('Denied tools: pty_panel')
+  expect(seeded.agentsMd?.content).toContain('Write fence: enforced')
+
+  // Manual edits to AGENTS.md are never overwritten on subsequent reads.
+  profiles.writeAgentsMd(dev, { content: '# Backend Dev\n\nCustom manual handbook.\n', baseMtime: seeded.agentsMd!.mtime })
+  const afterManual = profiles.read({ ...dev, roleKind: 'architect' })
+  expect(afterManual.agentsMd?.content).toBe('# Backend Dev\n\nCustom manual handbook.\n')
+})

@@ -7,7 +7,7 @@ import { usePoll } from './api.ts'
 import { ProfileForm } from './chat.tsx'
 import { Button, Icon, Input, Modal, Tag } from './controls.tsx'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
-import { Field } from './settings-kit.tsx'
+import { isRootRow, ResidentCreateModal, ResidentEditModal, residentSessionId, roleKindLabel, shortSessionId } from './resident-form.tsx'
 import { errorText, teamName } from './text.ts'
 import { ConfirmButton, PageHead, Section, StageMark, When } from './widgets.tsx'
 import { WorkspaceAdminModal } from './workspace-tree.tsx'
@@ -66,91 +66,13 @@ function BobCard({ specialistCount, activeGroupCount, totalGroupCount }: { speci
   </section>
 }
 
-function CreateSpecialist({ onCreated }: { onCreated: () => Promise<void> | void }) {
-  const { t, call } = usePanel()
+function CreateSpecialist({ members, onCreated }: { members: readonly SuperagentRow[]; onCreated: () => Promise<void> | void }) {
+  const { t } = usePanel()
   const [open, setOpen] = useState(false)
-  const [draft, setDraft] = useState({ id: '', name: '', persona: '', capabilities: '', directory: '', repository: '', feishuCli: '', acpRoleId: '', companionRoleId: '' })
-  const create = useAction(async () => {
-    await call('POST superagents', { body: { id: draft.id.trim(), name: draft.name.trim(),
-      ...draft.persona.trim() ? { persona: draft.persona.trim() } : {},
-      ...draft.directory.trim() ? { directory: draft.directory.trim() } : {},
-      ...draft.repository.trim() ? { repository: draft.repository.trim() } : {},
-      ...draft.feishuCli.trim() ? { feishuCli: draft.feishuCli.trim() } : {},
-      ...draft.capabilities.trim() ? { capabilities: draft.capabilities.split(',').map(item => item.trim()).filter(Boolean) } : {},
-      ...draft.acpRoleId.trim() ? { acpRoleId: draft.acpRoleId.trim() } : {},
-      ...draft.companionRoleId.trim() ? { companionRoleId: draft.companionRoleId.trim() } : {} } })
-  }, { reload: async () => { await onCreated() } })
-  const close = () => setOpen(false)
   return <>
     <Button variant="outline" size="sm" icon={<Icon name="plus" size={14} />} onClick={() => setOpen(true)}>{t('superagentCreate')}</Button>
-    <Modal open={open} onClose={close} title={t('superagentCreate')} closeLabel={t('close')}
-      footer={<><Button variant="ghost" onClick={close}>{t('cancel')}</Button>
-        <Button variant="primary" disabled={create.busy} onClick={() => {
-          void create.run().then(done => {
-            if (done) { setOpen(false); setDraft({ id: '', name: '', persona: '', capabilities: '', directory: '', repository: '', feishuCli: '', acpRoleId: '', companionRoleId: '' }) }
-          })
-        }}>{t('superagentSave')}</Button></>}>
-      <div className="dt-modal-form">
-        <label className="dt-field">{t('superagentId')}<Input value={draft.id} onChange={event => setDraft({ ...draft, id: event.target.value })} /></label>
-        <label className="dt-field">{t('superagentName')}<Input value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} /></label>
-        <label className="dt-field">{t('superagentCapabilities')}<Input value={draft.capabilities} onChange={event => setDraft({ ...draft, capabilities: event.target.value })} /></label>
-        <Field label={t('superagentProject')} hint={t('superagentProjectHint')}>
-          <Input value={draft.directory} onChange={event => setDraft({ ...draft, directory: event.target.value })} />
-        </Field>
-        <label className="dt-field">{t('superagentRepository')}<Input value={draft.repository} placeholder="owner/name" onChange={event => setDraft({ ...draft, repository: event.target.value })} /></label>
-        <label className="dt-field">{t('superagentFeishu')}<Input value={draft.feishuCli} placeholder={t('superagentFeishuHint')} onChange={event => setDraft({ ...draft, feishuCli: event.target.value })} /></label>
-        <label className="dt-field">{t('superagentAcpRole')}<Input value={draft.acpRoleId} onChange={event => setDraft({ ...draft, acpRoleId: event.target.value })} /></label>
-        <label className="dt-field">{t('superagentCompanionRole')}<Input value={draft.companionRoleId} onChange={event => setDraft({ ...draft, companionRoleId: event.target.value })} /></label>
-        <label className="dt-field">{t('superagentPersona')}<textarea className="dt-textarea" rows={4} value={draft.persona} onChange={event => setDraft({ ...draft, persona: event.target.value })} /></label>
-      </div>
-    </Modal>
+    <ResidentCreateModal open={open} onClose={() => setOpen(false)} members={members} onCreated={onCreated} />
   </>
-}
-
-function EditSpecialistModal({ member, onClose, onSaved }: { member: SuperagentRow; onClose: () => void; onSaved: () => Promise<void> | void }) {
-  const { t, call } = usePanel()
-  const [draft, setDraft] = useState({
-    name: member.name,
-    capabilities: member.capabilities?.join(', ') ?? '',
-    directory: member.directory ?? '',
-    repository: member.repository ?? '',
-    feishuCli: member.feishuCli ?? '',
-    acpRoleId: member.acpRoleId ?? '',
-    companionRoleId: member.companionRoleId ?? '',
-    persona: member.persona ?? '',
-  })
-  const save = useAction(async () => {
-    const caps = draft.capabilities.split(',').map(item => item.trim()).filter(Boolean)
-    await call('POST superagents/:id', { id: member.id, body: {
-      name: draft.name.trim() || member.name,
-      capabilities: caps.length ? caps : null,
-      directory: draft.directory.trim() || null,
-      repository: draft.repository.trim() || null,
-      feishuCli: draft.feishuCli.trim() || null,
-      persona: draft.persona.trim() || null,
-      // An empty field clears the binding. The route treats null as delete.
-      acpRoleId: draft.acpRoleId.trim() || null,
-      companionRoleId: draft.companionRoleId.trim() || null,
-    } })
-  }, { reload: async () => { await onSaved() } })
-  return <Modal open onClose={onClose} title={t('superagentEditTitle')} description={`@${member.id}`} closeLabel={t('close')}
-    footer={<><Button variant="ghost" onClick={onClose}>{t('cancel')}</Button>
-      <Button variant="primary" disabled={save.busy} onClick={() => {
-        void save.run().then(done => { if (done) onClose() })
-      }}>{t('superagentSave')}</Button></>}>
-    <div className="dt-modal-form">
-      <label className="dt-field">{t('superagentName')}<Input value={draft.name} onChange={event => setDraft({ ...draft, name: event.target.value })} /></label>
-      <label className="dt-field">{t('superagentCapabilities')}<Input value={draft.capabilities} onChange={event => setDraft({ ...draft, capabilities: event.target.value })} /></label>
-      <Field label={t('superagentProject')} hint={t('superagentProjectHint')}>
-        <Input value={draft.directory} onChange={event => setDraft({ ...draft, directory: event.target.value })} />
-      </Field>
-      <label className="dt-field">{t('superagentRepository')}<Input value={draft.repository} placeholder="owner/name" onChange={event => setDraft({ ...draft, repository: event.target.value })} /></label>
-      <label className="dt-field">{t('superagentFeishu')}<Input value={draft.feishuCli} placeholder={t('superagentFeishuHint')} onChange={event => setDraft({ ...draft, feishuCli: event.target.value })} /></label>
-      <label className="dt-field">{t('superagentAcpRole')}<Input value={draft.acpRoleId} onChange={event => setDraft({ ...draft, acpRoleId: event.target.value })} /></label>
-      <label className="dt-field">{t('superagentCompanionRole')}<Input value={draft.companionRoleId} onChange={event => setDraft({ ...draft, companionRoleId: event.target.value })} /></label>
-      <label className="dt-field">{t('superagentPersona')}<textarea className="dt-textarea" rows={4} value={draft.persona} onChange={event => setDraft({ ...draft, persona: event.target.value })} /></label>
-    </div>
-  </Modal>
 }
 
 function ManageWorkspacesButton({ onChanged }: { onChanged: () => Promise<void> | void }) {
@@ -170,26 +92,45 @@ function SpecialistsSection({ members, onReload }: { members: SuperagentRow[]; o
   const toggle = useAction(async (member: SuperagentRow) => {
     await call('POST superagents/:id', { id: member.id, body: { disabled: !member.disabled } })
   }, { reload: async () => { await onReload() } })
+  const wake = useAction(async (member: SuperagentRow) => {
+    const action = member.triggers?.find(rule => rule.enabled)?.action
+      ?? (member.roleKind === 'companion' ? 'assist_dispatch' : 'custom')
+    const res = await call('POST sessions/:sessionId/trigger', {
+      sessionId: residentSessionId(member),
+      body: { action },
+    })
+    notify(t('residentWakeSucceeded', { name: member.name, triggerId: res.triggerId }))
+  })
   const openMember = (member: SuperagentRow) => {
-    void openSession(member.sessionId || `superagent-${member.id}`).catch((error: unknown) => {
+    void openSession(residentSessionId(member)).catch((error: unknown) => {
       notify(error instanceof SessionNavigationError ? t('rosterOpenFailed') : errorText(error))
     })
   }
+  const parentNameOf = (parentSessionId: string): string => {
+    const parent = members.find(item => residentSessionId(item) === parentSessionId || item.id === parentSessionId)
+    return parent?.name ?? shortSessionId(parentSessionId)
+  }
   return <Section title={t('superagentsTitle')} count={members.length}
     countTitle={t('teamSpecialistsCountTitle', { total: members.length, enabled: enabledCount })}
-    action={<span className="dt-actions"><ManageWorkspacesButton onChanged={onReload} /><CreateSpecialist onCreated={onReload} /></span>}>
-    {members.length ? <ul className="dt-member-grid">{members.map(member =>
-      <li key={member.id} className="dt-member-card" data-disabled={member.disabled ? 'true' : undefined}>
+    action={<span className="dt-actions"><ManageWorkspacesButton onChanged={onReload} /><CreateSpecialist members={members} onCreated={onReload} /></span>}>
+    {members.length ? <ul className="dt-member-grid">{members.map(member => {
+      const root = isRootRow(member)
+      const sid = residentSessionId(member)
+      const canWake = !member.disabled && ((member.triggers?.length ?? 0) > 0 || member.roleKind === 'companion')
+      const badge = roleKindLabel(t, member.roleKind, member.layer)
+      return <li key={member.id} className="dt-member-card" data-disabled={member.disabled ? 'true' : undefined}>
         <div className="dt-member-head">
           <span className="dt-org-avatar" style={{ background: color(member.id) }} aria-hidden>{letter(member.name)}</span>
           <div className="dt-member-title">
             <strong>{member.name}</strong>
-            <span className="dt-mono dt-member-id">@{member.id}</span>
-            {member.builtin && <Tag tone="info">{t('rosterBuiltin')}</Tag>}
+            <span className="dt-mono dt-member-id" title={sid}>{shortSessionId(sid)}</span>
+            {root && <Tag tone="info">{t('rosterBuiltin')}</Tag>}
+            {!root && <Tag tone={member.layer === 'specialist' ? 'neutral' : 'info'}>{badge}</Tag>}
             {member.disabled && <Tag tone="quiet">{t('superagentDisabled')}</Tag>}
+            {member.parentSessionId && <Tag tone="quiet">{t('superagentParentTag', { name: parentNameOf(member.parentSessionId) })}</Tag>}
+            {member.triggers?.length ? <Tag tone="quiet">{t('superagentTriggersTag', { count: member.triggers.length })}</Tag> : null}
             {member.feishuCli && <Tag tone="quiet">{t('superagentFeishuTag')}</Tag>}
             {member.acpRoleId && <Tag tone="quiet">{t('superagentAcpTag', { role: member.acpRoleId })}</Tag>}
-            {member.companionRoleId && <Tag tone="quiet">{t('superagentCompanionTag', { role: member.companionRoleId })}</Tag>}
           </div>
         </div>
         {member.persona && <p className="dt-member-persona" title={member.persona}>{member.persona}</p>}
@@ -203,9 +144,11 @@ function SpecialistsSection({ members, onReload }: { members: SuperagentRow[]; o
         <div className="dt-member-actions">
           <Button variant="outline" size="sm" icon={<Icon name="session" size={14} />} disabled={!!member.disabled}
             onClick={() => openMember(member)}>{t('superagentOpenChat')}</Button>
+          {canWake && <Button variant="outline" size="sm" data-resident-wake={member.id} disabled={wake.busy}
+            onClick={() => { void wake.run(member) }}>{t('residentWakeNow')}</Button>}
           <Button variant="ghost" size="sm" className="dt-member-ghost" onClick={() => setProfile(member)}>{t('superagentProfile')}</Button>
           <Button variant="ghost" size="sm" className="dt-member-ghost" onClick={() => setEditing(member)}>{t('superagentEdit')}</Button>
-          {!member.builtin && (member.disabled
+          {!root && (member.disabled
             ? <Button variant="ghost" size="sm" className="dt-member-ghost" disabled={toggle.busy} onClick={() => { void toggle.run(member) }}>
                 {t('superagentEnable')}
               </Button>
@@ -213,9 +156,10 @@ function SpecialistsSection({ members, onReload }: { members: SuperagentRow[]; o
                 title={t('superagentDisableTitle', { name: member.name })} message={t('superagentDisableConfirm')}
                 onConfirm={() => toggle.run(member)} /></span>)}
         </div>
-      </li>)}</ul> : <p className="dt-hint">{t('superagentsNone')}</p>}
+      </li>
+    })}</ul> : <p className="dt-hint">{t('superagentsNone')}</p>}
     {profile && <ProfileForm member={profile} onClose={() => setProfile(undefined)} />}
-    {editing && <EditSpecialistModal member={editing} onClose={() => setEditing(undefined)} onSaved={onReload} />}
+    {editing && <ResidentEditModal member={editing} members={members} onClose={() => setEditing(undefined)} onSaved={onReload} />}
   </Section>
 }
 
@@ -372,8 +316,8 @@ function TeamHome({ openGroup }: { openGroup?: (id: string) => void }) {
   const list = (teams.data as TeamListView).teams.slice()
     .sort((a, b) => Number(b.id === ALL_HANDS_ID) - Number(a.id === ALL_HANDS_ID) || Number(!!a.closed) - Number(!!b.closed))
   const specialists = ((hasStateSuperagents ? state!.superagents : (superagents.data as { superagents: SuperagentRow[] } | undefined)?.superagents) ?? [])
-    .filter(member => member.role !== 'human')
-    .sort((a, b) => Number(!!b.builtin) - Number(!!a.builtin) || Number(!!a.disabled) - Number(!!b.disabled))
+    .filter(member => member.role !== 'human' && member.resident !== false)
+    .sort((a, b) => Number(isRootRow(b)) - Number(isRootRow(a)) || Number(!!a.disabled) - Number(!!b.disabled))
   const reloadSuperagents = () => (needSuperagents ? Promise.all([reloadState(), superagents.reload()]).then(() => {}) : reloadState())
   const groups = list.filter(team => team.kind === 'group')
   const openGroups = groups.filter(team => !team.closed).length

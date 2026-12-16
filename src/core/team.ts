@@ -1,9 +1,11 @@
 /** Teams: room-backed organization metadata for superagents. */
 import { isAbsolute } from 'node:path'
+import { canonicalWorkspacePath } from '../infra/workspace-path.ts'
 import { UserError } from './errors.ts'
-import { ALICE_ID, ALL_HANDS_ID, TEAM_BOT_LIMIT, checkedSuperagentId, openTeam, sessionIdOfSuperagent,
-  superagentActive } from './model.ts'
-import type { SessionCapabilities, Superagent, SuperagentLayer, Team, TeamTask } from './model.ts'
+import { ALICE_ID, ALL_HANDS_ID, TEAM_BOT_LIMIT, checkedSuperagentId, isRootSuperagent, openTeam, sessionIdOfSuperagent,
+  superagentActive, superagentLayerOf, superagentResident } from './model.ts'
+import type { ResidentRoleKind, ResidentToolPolicy, ResidentTriggerRule, SessionCapabilities, Superagent, SuperagentLayer,
+  Team, TeamTask } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 
 /** The fixed id of the person in a team chat; there is one, and it runs no Session. */
@@ -31,59 +33,97 @@ export class Teams extends EnginePart {
     const id = checkedSuperagentId(superagent.id)
     if (clashesWithCompanion(id)) throw new UserError('companionIdReserved', { id })
     if (this.repo.team.superagents.get(id)) throw new UserError('superagentExists')
+    const existingList = this.repo.team.superagents.list()
     const sessionId = superagent.sessionId === undefined ? undefined
-      : checkedSessionId(superagent.sessionId, { role: superagent.role, superagents: this.repo.team.superagents.list() })
+      : checkedSessionId(superagent.sessionId, { role: superagent.role, superagents: existingList })
     const value: Superagent = { ...superagent, id, ...sessionId ? { sessionId } : {}, createdAt: superagent.createdAt || at }
     if (value.role === 'human') {
       // The person is a chat identity, not a PM or specialist; organization fields never belong to this roster row.
       delete value.layer
       delete value.level
       delete value.sessionCapabilities
+      delete value.resident
+      delete value.isRoot
+      delete value.roleKind
+      delete value.toolPolicy
+      delete value.parentSessionId
+      delete value.joinAllHands
+      delete value.triggers
     } else {
-      const layer = value.layer ?? 'pm'
-      const level = checkedSuperagentLevel(value.level ?? 1, value.id === ALICE_ID)
+      const root = value.isRoot === true || value.id === ALICE_ID || value.legacyId === ALICE_ID
+      const layer = root ? 'pm' : (value.layer ?? 'pm')
+      const level = checkedSuperagentLevel(value.level ?? (root ? 0 : 1), root)
       const sessionCapabilities = value.sessionCapabilities === undefined ? undefined
         : checkedSessionCapabilities(value.sessionCapabilities, layer)
       checkedCapabilityProjectRoot(value.directory, sessionCapabilities)
       value.layer = layer
       value.level = level
       if (sessionCapabilities) value.sessionCapabilities = sessionCapabilities
+      if (value.roleKind === 'companion' && value.joinAllHands === undefined) value.joinAllHands = false
+      if (value.parentSessionId !== undefined) {
+        value.parentSessionId = checkedParentSessionId(value.parentSessionId, value.id, existingList, value)
+      }
+      assertUniqueWorkspacePm(value, existingList)
     }
     if (sessionId === undefined) delete value.sessionId
     this.repo.team.superagents.save(value)
     this.emit('superagent.added', { superagentId: value.id })
-    // A new business member joins the standing all-hands group. Bob is not a superagent, so he never joins it.
+    // A new business member joins the standing all-hands group unless opted out (e.g. companion default).
     if (value.role !== 'human') this.ensureAllHands()
     return value
   }
   /**
    * Alice is the level-0 business root. Every startup repairs historical level-1 rows and capability stamps to the
    * deployment state directory while preserving her name, persona and system-created role files. She has no project
-   * binding: her Session lives in `<stateDir>/.1agents/roles/alice`, never in Bob's top-level state directory.
+   * binding: her Session lives in `<stateDir>/.1agents/roles/<id>`, never in Bob's top-level state directory.
    */
-  ensureAlice(stateDir: string): Superagent {
+  ensureAlice(stateDir: string, defaultRootSessionId?: string): Superagent {
     const capabilities: SessionCapabilities = { pm: true, resident: true, homeCwd: stateDir }
-    const existing = this.repo.team.superagents.get(ALICE_ID)
+    const existing = this.repo.team.superagents.list().find(member => isRootSuperagent(member))
     if (existing) {
-      const next: Superagent = { ...existing, role: 'specialist', layer: 'pm', level: 0, builtin: true, sessionCapabilities: capabilities }
+      const next: Superagent = {
+        ...existing,
+        role: 'specialist',
+        layer: 'pm',
+        level: 0,
+        builtin: true,
+        isRoot: true,
+        resident: true,
+        sessionCapabilities: capabilities,
+      }
       delete next.directory
+      delete next.parentSessionId
       this.repo.team.superagents.save(next)
       this.ensureAllHands()
       return next
     }
-    return this.addSuperagent({ id: ALICE_ID, name: 'Alice', role: 'specialist', layer: 'pm', level: 0,
-      builtin: true, sessionCapabilities: capabilities, persona: ALICE_PERSONA, createdAt: '' })
+    const rootSessionId = defaultRootSessionId?.trim()
+    return this.addSuperagent({
+      id: rootSessionId || ALICE_ID,
+      ...rootSessionId ? { sessionId: rootSessionId } : {},
+      name: 'Alice',
+      role: 'specialist',
+      layer: 'pm',
+      level: 0,
+      builtin: true,
+      isRoot: true,
+      resident: true,
+      sessionCapabilities: capabilities,
+      persona: ALICE_PERSONA,
+      createdAt: '',
+    })
   }
   /**
-   * The standing all-hands group: every business superagent belongs to it, and the person does too. Bob does not. Its owner
-   * stays whoever it already has, when that member is still in it; otherwise Alice, or the first business member. Hiring
-   * joins the group. It is not a group its owner edits, and it is not dissolved.
+   * The standing all-hands group: every opted-in resident business superagent belongs to it, and the person does too. Bob
+   * does not. Its owner stays whoever it already has, when that member is still in it; otherwise Alice, or the first
+   * business member. Hiring joins the group. It is not a group its owner edits, and it is not dissolved.
    */
   ensureAllHands(): Team | undefined {
-    const bots = this.superagents().filter(superagent => superagent.role === 'specialist')
+    const bots = this.superagents().filter(superagent =>
+      superagent.role === 'specialist' && superagentResident(superagent) && superagent.joinAllHands !== false)
     if (!bots.length) return undefined
     const memberIds = [...bots.map(superagent => superagent.id), ...this.humanIds()]
-    const preferred = bots.find(superagent => superagent.id === ALICE_ID)?.id ?? bots[0]!.id
+    const preferred = bots.find(superagent => isRootSuperagent(superagent))?.id ?? bots[0]!.id
     const current = this.repo.team.teams.get(ALL_HANDS_ID)
     if (!current) {
       const value: Team = { id: ALL_HANDS_ID, name: ALL_HANDS_NAME, kind: 'group', memberIds, leadId: preferred, createdAt: this.now() }
@@ -101,21 +141,24 @@ export class Teams extends EnginePart {
     return next
   }
   /**
-   * Change a superagent's persona, skills, directory, disabled state or the Session it addresses. A field left out is kept;
-   * `null` clears it, and clearing `sessionId` returns the superagent to `superagent-<id>`.
-   * @throws UserError when the superagent is unknown, or the Session id is invalid or already addressed by another one.
+   * Change a superagent's persona, skills, directory, disabled state, hierarchy or the Session it addresses. A field left
+   * out is kept; `null` clears it, and clearing `sessionId` returns the superagent to `superagent-<id>`.
+   * @throws UserError when the superagent is unknown, or any updated field violates roster invariants.
    */
   updateSuperagent(id: string, change: SuperagentChange): Superagent {
     const current = this.repo.team.superagents.get(id)
     if (!current) throw new UserError('unknownSuperagent', { superagent: id })
+    const existingList = this.repo.team.superagents.list()
     const next: Superagent = { ...current }
-    const aliceRoot = current.id === ALICE_ID && current.role !== 'human'
+    const aliceRoot = isRootSuperagent(current)
     if (aliceRoot) {
       // Alice's root identity is not a normal editable role declaration: configuration tools cannot demote or rebind her.
       next.role = 'specialist'
       next.layer = 'pm'
       next.level = 0
       next.builtin = true
+      next.isRoot = true
+      next.resident = true
       const homeCwd = this.options.stateDir ?? current.sessionCapabilities?.homeCwd
       if (homeCwd) next.sessionCapabilities = { pm: true, resident: true, homeCwd }
       delete next.directory
@@ -124,6 +167,13 @@ export class Teams extends EnginePart {
       delete next.layer
       delete next.level
       delete next.sessionCapabilities
+      delete next.resident
+      delete next.isRoot
+      delete next.roleKind
+      delete next.toolPolicy
+      delete next.parentSessionId
+      delete next.joinAllHands
+      delete next.triggers
     } else {
       next.layer = current.layer ?? 'pm'
       next.level = checkedSuperagentLevel(current.level ?? 1)
@@ -140,11 +190,10 @@ export class Teams extends EnginePart {
         // A same-value update is a no-op: keep the original object rather than re-signing the frozen declaration.
         if (current.sessionCapabilities === undefined) next.sessionCapabilities = checked
       }
-      if (next.sessionCapabilities !== undefined) checkedSessionCapabilities(next.sessionCapabilities, next.layer ?? 'pm')
     }
     if (change.sessionId === null) delete next.sessionId
     else if (change.sessionId !== undefined) {
-      next.sessionId = checkedSessionId(change.sessionId, { role: current.role, selfId: id, superagents: this.repo.team.superagents.list() })
+      next.sessionId = checkedSessionId(change.sessionId, { role: current.role, selfId: id, superagents: existingList })
     }
     if (change.name !== undefined) next.name = change.name
     if (change.capabilities === null) delete next.capabilities
@@ -159,15 +208,52 @@ export class Teams extends EnginePart {
     else if (change.repository !== undefined) next.repository = change.repository
     if (change.feishuCli === null) delete next.feishuCli
     else if (change.feishuCli !== undefined) next.feishuCli = change.feishuCli
-    if (change.disabled && next.builtin) throw new UserError('builtinProtected')
+    if (change.disabled && (next.builtin || aliceRoot)) throw new UserError('builtinProtected')
     if (change.disabled === null) delete next.disabled
     else if (change.disabled) next.disabled = change.disabled
+    if (change.resident === false && (next.builtin || aliceRoot)) throw new UserError('builtinProtected')
+    if (change.resident !== undefined && next.role !== 'human') next.resident = change.resident
+    if (change.roleKind === null) delete next.roleKind
+    else if (change.roleKind !== undefined && next.role !== 'human') next.roleKind = change.roleKind
+    if (change.toolPolicy === null) delete next.toolPolicy
+    else if (change.toolPolicy !== undefined && next.role !== 'human') {
+      next.toolPolicy = {
+        ...change.toolPolicy,
+        ...change.toolPolicy.specificTools ? { specificTools: [...change.toolPolicy.specificTools] } : {},
+        ...change.toolPolicy.deniedTools ? { deniedTools: [...change.toolPolicy.deniedTools] } : {},
+      }
+    }
+    if (change.triggers === null) delete next.triggers
+    else if (change.triggers !== undefined && next.role !== 'human') {
+      next.triggers = change.triggers.map(rule => ({ ...rule }))
+    }
+    if (change.joinAllHands !== undefined && next.role !== 'human') next.joinAllHands = change.joinAllHands
+    if (change.parentSessionId === null) delete next.parentSessionId
+    else if (change.parentSessionId !== undefined && next.role !== 'human') {
+      next.parentSessionId = checkedParentSessionId(change.parentSessionId, id, existingList, next)
+    }
     if (change.acpRoleId === null) delete next.acpRoleId
     else if (change.acpRoleId !== undefined) next.acpRoleId = change.acpRoleId
     if (change.companionRoleId === null) delete next.companionRoleId
     else if (change.companionRoleId !== undefined) next.companionRoleId = change.companionRoleId
+    if (next.role !== 'human' && !aliceRoot) {
+      if (change.sessionCapabilities === undefined && current.sessionCapabilities !== undefined
+        && (change.layer !== undefined || change.directory !== undefined || change.resident !== undefined)) {
+        const trimmedDir = next.directory?.trim()
+        next.sessionCapabilities = {
+          pm: (next.layer ?? 'pm') === 'pm',
+          resident: superagentResident(next),
+          homeCwd: trimmedDir && isAbsolute(trimmedDir) ? trimmedDir : current.sessionCapabilities.homeCwd,
+        }
+      }
+      if (next.sessionCapabilities !== undefined) checkedSessionCapabilities(next.sessionCapabilities, next.layer ?? 'pm')
+    }
     checkedCapabilityProjectRoot(next.directory, next.sessionCapabilities)
+    assertUniqueWorkspacePm(next, existingList)
     this.repo.team.superagents.save(next)
+    if (next.role !== 'human' && (change.joinAllHands !== undefined || change.resident !== undefined)) {
+      this.ensureAllHands()
+    }
     this.emit('superagent.updated', { superagentId: id })
     return next
   }
@@ -239,9 +325,9 @@ export class Teams extends EnginePart {
    */
   spawnSubagent(teamId: string, by: string, spec: SubagentSpawnSpec): { superagent: Superagent; team: Team } {
     // Defense in depth: Alice is the level-0 business root and never spawns or hires roles (Bob handles organization building).
-    if (by === ALICE_ID) throw new UserError('subagentCannotSpawn')
-    const team = this.ownedGroup(teamId, by)
     const caller = this.superagent(by)
+    if (by === ALICE_ID || (caller && isRootSuperagent(caller))) throw new UserError('subagentCannotSpawn')
+    const team = this.ownedGroup(teamId, by)
     if (!caller) throw new UserError('unknownSuperagent', { superagent: by })
     if (!superagentActive(caller)) throw new UserError('superagentDisabled', { superagent: by })
     if (caller.spawnedBy) throw new UserError('subagentCannotSpawn')
@@ -250,10 +336,17 @@ export class Teams extends EnginePart {
     if (bots.length >= TEAM_BOT_LIMIT) throw new UserError('teamTooLarge', { limit: String(TEAM_BOT_LIMIT) })
     const superagent = this.addSuperagent({
       id: spec.id,
+      ...(spec.sessionId !== undefined ? { sessionId: spec.sessionId } : {}),
+      ...(spec.resident !== undefined ? { resident: spec.resident } : {}),
       name: spec.name,
       role: 'specialist',
       ...(spec.layer !== undefined ? { layer: spec.layer } : {}),
       ...(spec.level !== undefined ? { level: spec.level } : {}),
+      ...(spec.roleKind !== undefined ? { roleKind: spec.roleKind } : {}),
+      ...(spec.toolPolicy !== undefined ? { toolPolicy: spec.toolPolicy } : {}),
+      ...(spec.parentSessionId !== undefined ? { parentSessionId: spec.parentSessionId } : {}),
+      ...(spec.triggers !== undefined ? { triggers: spec.triggers } : {}),
+      ...(spec.joinAllHands !== undefined ? { joinAllHands: spec.joinAllHands } : {}),
       ...(spec.sessionCapabilities !== undefined ? { sessionCapabilities: spec.sessionCapabilities } : {}),
       ...(spec.persona ? { persona: spec.persona } : {}),
       ...(spec.capabilities?.length ? { capabilities: [...spec.capabilities] } : {}),
@@ -405,19 +498,105 @@ function checkedCapabilityProjectRoot(directory: string | undefined, capabilitie
 function sameSessionCapabilities(left: SessionCapabilities, right: SessionCapabilities): boolean {
   return left.pm === right.pm && left.resident === right.resident && left.homeCwd === right.homeCwd
 }
+/** Normalize an absolute directory path to its canonical workspace root, or undefined if absent or relative. */
+function canonicalAbsoluteDirectory(directory: string | undefined): string | undefined {
+  const raw = directory?.trim()
+  if (!raw || !isAbsolute(raw)) return undefined
+  const canonical = canonicalWorkspacePath(raw)
+  return isAbsolute(canonical) ? canonical : undefined
+}
+/** Whether a roster row counts as an active, non-archived, non-root resident PM occupying its workspace directory. */
+function isOccupyingWorkspacePm(member: Superagent): boolean {
+  return member.role !== 'human'
+    && superagentResident(member)
+    && superagentActive(member)
+    && member.status !== 'archived'
+    && superagentLayerOf(member) === 'pm'
+    && !isRootSuperagent(member)
+}
+/**
+ * Enforce at most one active, non-archived, non-root resident PM per canonical workspace directory.
+ * Resident specialists (`layer === 'specialist'`) are unrestricted and may coexist arbitrarily in the same workspace.
+ * @throws UserError `workspacePmExists` when another active PM already occupies the same canonical workspace.
+ */
+export function assertUniqueWorkspacePm(candidate: Superagent, existingList: readonly Superagent[]): void {
+  if (!isOccupyingWorkspacePm(candidate)) return
+  const cwd = canonicalAbsoluteDirectory(candidate.directory)
+  if (!cwd) return
+  const existing = existingList.find(other =>
+    other.id !== candidate.id
+    && isOccupyingWorkspacePm(other)
+    && canonicalAbsoluteDirectory(other.directory) === cwd)
+  if (existing) {
+    throw new UserError('workspacePmExists', { cwd, existingSessionId: sessionIdOfSuperagent(existing) })
+  }
+}
+/**
+ * Validate an explicit `parentSessionId` at write time: the root cannot have a parent, a member cannot reference itself,
+ * the target must exist as an active non-archived resident superagent (never `human`), and the resulting parent chain
+ * must be acyclic.
+ * @throws UserError `rootCannotHaveParent`, `invalidParentSelf`, `invalidParentNotResident`, or `parentCycleDetected`.
+ */
+export function checkedParentSessionId(
+  parentSessionId: string,
+  selfId: string,
+  superagents: readonly Superagent[],
+  self?: Pick<Superagent, 'id' | 'role' | 'isRoot' | 'level' | 'legacyId' | 'sessionId'>,
+): string {
+  const selfMember = self ?? superagents.find(member => member.id === selfId)
+  if ((selfMember && isRootSuperagent(selfMember)) || selfId === ALICE_ID) {
+    throw new UserError('rootCannotHaveParent')
+  }
+  const targetId = parentSessionId.trim()
+  if (!targetId) throw new UserError('invalidParentNotResident', { parentSessionId: targetId })
+  const selfIds = new Set<string>([selfId])
+  if (selfMember && selfMember.role !== 'human') selfIds.add(sessionIdOfSuperagent(selfMember))
+  if (selfIds.has(targetId)) throw new UserError('invalidParentSelf')
+  const findByRef = (ref: string): Superagent | undefined =>
+    superagents.find(member => member.id === ref || (member.role !== 'human' && sessionIdOfSuperagent(member) === ref))
+  const target = findByRef(targetId)
+  if (!target || target.role === 'human' || !superagentResident(target) || !superagentActive(target) || target.status === 'archived') {
+    throw new UserError('invalidParentNotResident', { parentSessionId: targetId })
+  }
+  const visited = new Set<string>()
+  let cursor: Superagent | undefined = target
+  while (cursor) {
+    if (selfIds.has(cursor.id) || (cursor.role !== 'human' && selfIds.has(sessionIdOfSuperagent(cursor)))) {
+      throw new UserError('parentCycleDetected', { parentSessionId: targetId })
+    }
+    if (visited.has(cursor.id)) break
+    visited.add(cursor.id)
+    const nextRef = cursor.parentSessionId?.trim()
+    if (!nextRef) break
+    if (selfIds.has(nextRef)) {
+      throw new UserError('parentCycleDetected', { parentSessionId: targetId })
+    }
+    cursor = findByRef(nextRef)
+  }
+  return targetId
+}
 /** A change to a superagent: a field left out is kept, and `null` clears an optional one. */
 export interface SuperagentChange { name?: string; capabilities?: string[] | null; persona?: string | null;
   skills?: string[] | null; directory?: string | null; repository?: string | null; feishuCli?: string | null;
   disabled?: { at: string; by: string } | null; acpRoleId?: string | null; companionRoleId?: string | null;
   layer?: SuperagentLayer; level?: number; sessionCapabilities?: SessionCapabilities | null;
   /** The Session this superagent addresses; `null` goes back to `superagent-<id>`. */
-  sessionId?: string | null }
+  sessionId?: string | null;
+  resident?: boolean; roleKind?: ResidentRoleKind | null; toolPolicy?: ResidentToolPolicy | null;
+  parentSessionId?: string | null; triggers?: ResidentTriggerRule[] | null; joinAllHands?: boolean }
 /** Specification for dynamically spawning a specialist subagent inside an owned project group. */
 export interface SubagentSpawnSpec {
   id: string
+  sessionId?: string
+  resident?: boolean
   name: string
   layer?: SuperagentLayer
   level?: number
+  roleKind?: ResidentRoleKind
+  toolPolicy?: ResidentToolPolicy
+  parentSessionId?: string
+  triggers?: ResidentTriggerRule[]
+  joinAllHands?: boolean
   sessionCapabilities?: SessionCapabilities
   persona?: string
   capabilities?: string[]

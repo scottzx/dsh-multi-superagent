@@ -14,7 +14,7 @@ afterEach(() => { window.localStorage.removeItem(ROSTER_COLLAPSE_STORAGE_KEY) })
 function pm() {
   server.superagents = { superagents: [
     { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
-    { id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'superagent-pm', companionRoleId: 'norms', companionSessionId: 'superagent-companion-pm',
+    { id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'superagent-pm',
       workers: [
         { ticketId: 't-live', title: 'Fix the sidebar', summary: 'Fix the sidebar', sessionId: 'worker-t-live', stage: 'working', executor: 'dsh', archived: false, updatedAt: '2026-09-23T00:00:00.000Z' },
         { ticketId: 't-old', title: 'Old draft', summary: 'Old draft', sessionId: 'worker-t-old', stage: 'ended', executor: 'a2a', archived: true, updatedAt: '2026-09-22T00:00:00.000Z' },
@@ -35,31 +35,27 @@ async function render(wide: boolean, opened: string[]) {
   return { host, dispose: () => { act(() => { root.unmount() }); host.remove() } }
 }
 
-it('collapses worker leaves by default, expands the companion and live worker on toggle, and opens each session', async () => {
+it('collapses worker leaves by default, expands the live worker on toggle, and opens its session', async () => {
   pm()
   const opened: string[] = []
   const view = await render(true, opened)
   const twist = () => view.host.querySelector<HTMLButtonElement>('[data-node-id="pm"] .dt-roster-twist')!
   expect(twist().getAttribute('aria-expanded')).toBe('false')
   expect(view.host.querySelector('[data-node-id="pm"] .dt-ws-leaf-count')?.textContent).toBe('1')
-  expect(view.host.textContent).not.toContain(zh.rosterCompanion)
   expect(view.host.textContent).not.toContain('Fix the sidebar')
   await act(async () => { twist().click() })
   expect(twist().getAttribute('aria-expanded')).toBe('true')
-  expect(view.host.textContent).toContain(zh.rosterCompanion)
   expect(view.host.textContent).toContain('Fix the sidebar')
   expect(view.host.textContent).toContain(zh['stage.working'])
   expect(view.host.textContent).not.toContain('working · dsh')
   expect(view.host.textContent).not.toContain('Old draft')
   expect(view.host.textContent).toContain('已归档 1 条')
-  const companion = [...view.host.querySelectorAll('button')].find(button => button.textContent?.includes(zh.rosterCompanion))!
   const worker = [...view.host.querySelectorAll('button')].find(button => button.textContent?.includes('Fix the sidebar'))!
-  await act(async () => { companion.click() })
   await act(async () => { worker.click() })
-  expect(opened).toEqual(['superagent-companion-pm', 'worker-t-live'])
+  expect(opened).toEqual(['worker-t-live'])
   await act(async () => { twist().click() })
   expect(twist().getAttribute('aria-expanded')).toBe('false')
-  expect(view.host.textContent).not.toContain(zh.rosterCompanion)
+  expect(view.host.textContent).not.toContain('Fix the sidebar')
   view.dispose()
 })
 
@@ -88,38 +84,39 @@ it('archives a worker and restores it from the archived list', async () => {
   view.dispose()
 })
 
-it('sends ACP and companion roles when creating a specialist, and omits them when blank', async () => {
+it('creates a resident without slug id, sends ACP role when provided, and omits it when blank', async () => {
   pm()
   const view = await render(true, [])
   const openCreate = () => [...view.host.querySelectorAll('button')].find(button => button.textContent === zh.superagentCreate)!
   await act(async () => { openCreate().click() })
   const dialog = () => document.querySelector('[role="dialog"]')!
   expect(dialog().textContent).toContain(zh.superagentAcpRole)
-  expect(dialog().textContent).toContain(zh.superagentCompanionRole)
+  expect(dialog().textContent).not.toContain(zh.superagentCompanionRole)
+  expect(dialog().textContent).not.toContain(zh.superagentId)
   const field = (label: string) => {
     const labelled = [...dialog().querySelectorAll('label')].find(item => item.textContent === label)
     const input = labelled?.querySelector('input')
     if (!input) throw new Error(`No input ${label}`)
     return input
   }
-  await type(field(zh.superagentId), 'nova')
   await type(field(zh.superagentName), 'Nova')
   await type(field(zh.superagentAcpRole), '  builder  ')
-  await type(field(zh.superagentCompanionRole), 'norms')
   const save = [...dialog().querySelectorAll('button')].find(button => button.textContent === zh.superagentSave)!
   await act(async () => { save.click() })
   await settle()
   const posted = server.requests.filter(request => request.method === 'POST' && request.path === 'superagents')
-  expect(posted.at(-1)?.body).toEqual({ id: 'nova', name: 'Nova', acpRoleId: 'builder', companionRoleId: 'norms' })
+  expect(posted.at(-1)?.body).toMatchObject({ name: 'Nova', layer: 'pm', roleKind: 'pm', acpRoleId: 'builder' })
+  expect(posted.at(-1)?.body).not.toHaveProperty('id')
+  expect(posted.at(-1)?.body).not.toHaveProperty('companionRoleId')
   await act(async () => { openCreate().click() })
-  await type(field(zh.superagentId), 'plain')
   await type(field(zh.superagentName), 'Plain')
   await type(field(zh.superagentAcpRole), '   ')
   const saveBlank = [...dialog().querySelectorAll('button')].find(button => button.textContent === zh.superagentSave)!
   await act(async () => { saveBlank.click() })
   await settle()
   const blank = server.requests.filter(request => request.method === 'POST' && request.path === 'superagents').at(-1)
-  expect(blank?.body).toEqual({ id: 'plain', name: 'Plain' })
+  expect(blank?.body).toMatchObject({ name: 'Plain', layer: 'pm', roleKind: 'pm' })
+  expect(blank?.body).not.toHaveProperty('id')
   expect(blank?.body).not.toHaveProperty('acpRoleId')
   expect(blank?.body).not.toHaveProperty('companionRoleId')
   view.dispose()

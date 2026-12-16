@@ -77,4 +77,74 @@ describe('workspace roster', () => {
     expect(view.archived).toEqual([])
     expect(roster.activateByAbsolutePath('/alice')).toBeUndefined()
   })
+
+  it('includes unbound residents, passes native rootId and hierarchy metadata to buildWorkspaceTree, and promotes a unique PM using createNativeSession even when specialists already occupy that cwd', async () => {
+    const values = new Map<string, unknown>()
+    const residents = new Map<string, Superagent>()
+    residents.set('session-root-alice', {
+      id: 'session-root-alice', sessionId: 'session-root-alice', name: 'Alice Root', role: 'specialist',
+      isRoot: true, resident: true, layer: 'pm', level: 0, builtin: true,
+      sessionCapabilities: { pm: true, resident: true, homeCwd: '/alice' }, createdAt: '2026-01-01T00:00:00.000Z',
+    })
+    residents.set('session-dev-1', {
+      id: 'session-dev-1', sessionId: 'session-dev-1', name: 'Dev', role: 'specialist',
+      resident: true, layer: 'specialist', roleKind: 'developer', level: 1,
+      directory: '/workspace/app', createdAt: '2026-01-02T00:00:00.000Z',
+    })
+    residents.set('session-unbound-comp', {
+      id: 'session-unbound-comp', sessionId: 'session-unbound-comp', name: 'Global Companion', role: 'specialist',
+      resident: true, layer: 'specialist', roleKind: 'companion', level: 1,
+      parentSessionId: 'session-missing-parent', createdAt: '2026-01-03T00:00:00.000Z',
+    })
+    residents.set('session-demoted', {
+      id: 'session-demoted', sessionId: 'session-demoted', name: 'Demoted', role: 'specialist',
+      resident: false, layer: 'specialist', directory: '/workspace/app', createdAt: '2026-01-04T00:00:00.000Z',
+    })
+    let minted = 0
+    const roster = new WorkspaceRosterService({
+      engine: {
+        superagents: () => [...residents.values()],
+        addSuperagent: superagent => { residents.set(superagent.id, superagent); return superagent },
+      },
+      kv: { get: key => values.get(key) as never, set: (key, value) => { values.set(key, value) } },
+      workbench: {
+        decideWorkspace: async () => ({
+          decisionId: 'wsd-app', deviceId: 'local', cwd: '/workspace/app',
+          key: 'k', status: 'decided', choice: 'promote', createdAt: '2026-12-12T00:00:00.000Z', triggerJobIds: ['j1'],
+        } satisfies WorkspaceDecision),
+      } as unknown as Pick<WorkbenchClient, 'activity' | 'decisions' | 'decideWorkspace'>,
+      rootHome: '/alice',
+      buildTree: buildWorkspaceTree,
+      createNativeSession: async () => `session-native-pm-${++minted}`,
+      now: () => '2026-12-12T00:00:00.000Z',
+    })
+
+    // Promote /workspace/app even though session-dev-1 (specialist) already occupies it -> creates unique PM with native sessionId!
+    const promoted = await roster.decide('wsd-app', 'promote')
+    expect(promoted.superagent).toMatchObject({
+      id: 'session-native-pm-1',
+      sessionId: 'session-native-pm-1',
+      resident: true,
+      layer: 'pm',
+      directory: '/workspace/app',
+    })
+
+    // Calling promote again for /workspace/app reuses the existing PM instead of minting a second one.
+    const second = await roster.decide('wsd-app', 'promote')
+    expect(second.superagent?.id).toBe('session-native-pm-1')
+    expect(minted).toBe(1)
+
+    const view = roster.list()
+    expect(view.tree.root).toMatchObject({ id: 'session-root-alice', name: 'Alice Root', parentSource: 'root' })
+    expect(view.active.map(row => row.id)).not.toContain('session-demoted')
+    // Specialist in same cwd attaches to the newly promoted PM.
+    expect(view.active.find(row => row.id === 'session-dev-1')).toMatchObject({
+      layer: 'specialist', roleKind: 'developer', parentId: 'session-native-pm-1', parentSource: 'path',
+    })
+    // Unbound companion stays in the tree/active list and surfaces parentWarning after fallback to Alice root.
+    expect(view.active.find(row => row.id === 'session-unbound-comp')).toMatchObject({
+      cwd: '', layer: 'specialist', roleKind: 'companion', parentId: 'session-root-alice', parentSource: 'fallback',
+      parentWarning: { code: 'parent-missing', requestedParentSessionId: 'session-missing-parent' },
+    })
+  })
 })

@@ -3,10 +3,12 @@ import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { RosterWorkerRow, SuperagentRow } from '../app/views/teams.ts'
 import type { WorkbenchTaskDetail, WorkbenchTaskSummary } from '../app/workbench-client.ts'
 import { usePoll } from './api.ts'
-import { Dot, Icon, Tag } from './controls.tsx'
+import { notifyWorkspaceChanged } from './a2a-live.ts'
+import { Button, Dot, Icon, Modal, Tag } from './controls.tsx'
 import { PendingRequestCard } from './pending-request-card.tsx'
 import type { Presence } from './presence.ts'
-import { usePanel } from './provider.tsx'
+import { useAction, usePanel } from './provider.tsx'
+import { isRootRow, ResidentEditModal, residentSessionId, roleKindLabel, shortSessionId, summarizeToolPolicy } from './resident-form.tsx'
 import sidebarCss from './right-sidebar.css?raw'
 
 /** One delegated ticket summarized for either conversation surface. */
@@ -79,6 +81,10 @@ export interface ConversationRightSidebarProps {
   focusBucket?: SidebarFocusBucket
   /** Mounted inside DSH DockKit's resizable right panel, which owns collapse and width. */
   docked?: boolean
+  /** Full superagent roster for explicit parent pickers and PM conflict checks in the resident edit modal. */
+  members?: readonly SuperagentRow[]
+  /** Callback invoked after editing or demoting a resident from the Status tab. */
+  onReloadMembers?: () => Promise<void> | void
   className?: string
 }
 
@@ -590,21 +596,71 @@ function GroupStatus({ mode, onOpenDirect, onOpenManage, onOpenGroupChat }: {
   </div>
 }
 
-function SpecialistStatus({ mode, onOpenDirect }: {
-  mode: Extract<ConversationSidebarMode, { kind: 'specialist' }>; onOpenDirect?: (member: SuperagentRow) => void
+function SpecialistStatus({ mode, members = [], onOpenDirect, onReloadMembers }: {
+  mode: Extract<ConversationSidebarMode, { kind: 'specialist' }>
+  members?: readonly SuperagentRow[]
+  onOpenDirect?: (member: SuperagentRow) => void
+  onReloadMembers?: () => Promise<void> | void
 }) {
-  const { t } = usePanel()
+  const { t, call, notify } = usePanel()
   const { member } = mode
+  const [editing, setEditing] = useState(false)
+  const [confirmDemote, setConfirmDemote] = useState(false)
   const presence = presenceStatus(t, mode.presence)
+  const root = isRootRow(member)
+  const sid = residentSessionId(member)
+  const roleLabel = roleKindLabel(t, member.roleKind, member.layer)
+  const parentName = member.parentSessionId
+    ? (members.find(item => residentSessionId(item) === member.parentSessionId || item.id === member.parentSessionId)?.name
+      ?? shortSessionId(member.parentSessionId))
+    : t('residentParentAuto')
+  const toolSummary = summarizeToolPolicy(t, member)
+  const triggers = member.triggers ?? []
+  const enabledTriggers = triggers.filter(rule => rule.enabled).length
+  const canWake = !member.disabled && (triggers.length > 0 || member.roleKind === 'companion')
+
+  const wake = useAction(async () => {
+    const action = triggers.find(rule => rule.enabled)?.action
+      ?? (member.roleKind === 'companion' ? 'assist_dispatch' : 'custom')
+    const res = await call('POST sessions/:sessionId/trigger', { sessionId: sid, body: { action } })
+    notify(t('residentWakeSucceeded', { name: member.name, triggerId: res.triggerId }))
+  })
+
+  const demote = useAction(async () => {
+    await call('DELETE sessions/:sessionId/resident', { sessionId: sid })
+    notify(t('residentDemoteSucceeded', { name: member.name }))
+    notifyWorkspaceChanged()
+  }, { reload: async () => { await onReloadMembers?.() } })
+
   return <div className="dt-rsb-status-block">
     <div className="dt-rsb-profile-head">
       <strong className="dt-rsb-profile-name" title={member.name}>{member.name}</strong>
       <span className="dt-rsb-profile-state" data-state={presence.lamp}>{presence.text}</span>
     </div>
     <div className="dt-rsb-kv">
+      <span className="dt-rsb-kv-label">{t('residentSidebarLayer')}</span>
+      <span className="dt-rsb-kv-value">{root ? `${roleLabel} · ${t('rosterBuiltin')}` : roleLabel}</span>
+    </div>
+    <div className="dt-rsb-kv">
+      <span className="dt-rsb-kv-label">{t('residentSidebarSession')}</span>
+      <span className="dt-rsb-kv-value dt-rsb-mono" title={sid}>{shortSessionId(sid)}</span>
+    </div>
+    <div className="dt-rsb-kv">
       <span className="dt-rsb-kv-label">{t('sidebarDirectory')}</span>
       <span className="dt-rsb-kv-value dt-rsb-mono">{member.directory ?? t('none')}</span>
     </div>
+    {!root ? <div className="dt-rsb-kv">
+      <span className="dt-rsb-kv-label">{t('residentSidebarParent')}</span>
+      <span className="dt-rsb-kv-value" title={member.parentSessionId ?? undefined}>{parentName}</span>
+    </div> : null}
+    <div className="dt-rsb-kv">
+      <span className="dt-rsb-kv-label">{t('residentSidebarTools')}</span>
+      <span className="dt-rsb-kv-value">{toolSummary}</span>
+    </div>
+    {triggers.length > 0 ? <div className="dt-rsb-kv">
+      <span className="dt-rsb-kv-label">{t('residentSidebarTriggers')}</span>
+      <span className="dt-rsb-kv-value">{t('residentSidebarTriggersCount', { enabled: enabledTriggers, total: triggers.length })}</span>
+    </div> : null}
     {member.acpRoleId ? <div className="dt-rsb-kv">
       <span className="dt-rsb-kv-label">{t('sidebarAcpRole')}</span>
       <span className="dt-rsb-kv-value dt-rsb-mono">{member.acpRoleId}</span>
@@ -625,9 +681,31 @@ function SpecialistStatus({ mode, onOpenDirect }: {
         {member.capabilities.map(cap => <li key={cap} className="dt-rsb-cap">{cap}</li>)}
       </ul> : <p className="dt-rsb-empty">{t('none')}</p>}
     </section>
-    {onOpenDirect ? <div className="dt-rsb-actions">
-      <button type="button" className="dt-rsb-action" onClick={() => onOpenDirect(member)}>{t('groupDirectChat')}</button>
-    </div> : null}
+    <div className="dt-rsb-actions">
+      {onOpenDirect ? <button type="button" className="dt-rsb-action" onClick={() => onOpenDirect(member)}>{t('groupDirectChat')}</button> : null}
+      <button type="button" className="dt-rsb-action" data-resident-action="edit" onClick={() => setEditing(true)}>
+        {t('residentEditConfig')}
+      </button>
+      {canWake ? <button type="button" className="dt-rsb-action" data-resident-action="trigger" disabled={wake.busy}
+        onClick={() => { void wake.run() }}>{t('residentWakeNow')}</button> : null}
+      <button type="button" className="dt-rsb-action dt-rsb-action-danger" data-resident-action="demote"
+        disabled={root || demote.busy} title={root ? t('residentRootProtected') : undefined}
+        onClick={() => setConfirmDemote(true)}>{t('residentDemote')}</button>
+    </div>
+    {editing && <ResidentEditModal member={member} members={members.length ? members : [member]}
+      onClose={() => setEditing(false)} onSaved={async () => { await onReloadMembers?.() }} />}
+    <Modal open={confirmDemote} onClose={() => setConfirmDemote(false)}
+      title={t('residentDemoteTitle', { name: member.name })}
+      description={t('residentDemoteConfirm')}
+      closeLabel={t('close')}
+      footer={<>
+        <Button variant="ghost" onClick={() => setConfirmDemote(false)}>{t('cancel')}</Button>
+        <Button variant="primary" disabled={demote.busy} onClick={() => {
+          void demote.run().then(done => { if (done) setConfirmDemote(false) })
+        }}>{t('confirm')}</Button>
+      </>}>
+      <p className="dt-hint">{t('residentDemoteConfirm')}</p>
+    </Modal>
   </div>
 }
 
@@ -664,7 +742,7 @@ function MemoryPanel({ mode, onOpenTicket, gatewayUrl }: { mode: ConversationSid
  * and still notify the caller, while a changed prop resynchronizes the rail for callers that own the state.
  */
 export function ConversationRightSidebar({ mode, open, onToggle, onClose, onOpenManage, onOpenTicket, onOpenDirect,
-  onOpenGroupChat, gatewayUrl, a2aTasks, onA2AReload, focusBucket, docked, className }: ConversationRightSidebarProps): JSX.Element {
+  onOpenGroupChat, gatewayUrl, a2aTasks, onA2AReload, focusBucket, docked, members, onReloadMembers, className }: ConversationRightSidebarProps): JSX.Element {
   const { t } = usePanel()
   const [shown, setShown] = useState(open ?? true)
   const [tab, setTab] = useState<TabKey>('tasks')
@@ -743,7 +821,7 @@ export function ConversationRightSidebar({ mode, open, onToggle, onClose, onOpen
             a2aTasks={a2aTasks} onA2AReload={onA2AReload} focusBucket={focusBucket} />
             : tab === 'status' ? mode.kind === 'group'
               ? <GroupStatus mode={mode} onOpenDirect={onOpenDirect} onOpenManage={onOpenManage} onOpenGroupChat={onOpenGroupChat} />
-              : <SpecialistStatus mode={mode} onOpenDirect={onOpenDirect} />
+              : <SpecialistStatus mode={mode} members={members} onOpenDirect={onOpenDirect} onReloadMembers={onReloadMembers} />
             : <MemoryPanel mode={mode} onOpenTicket={onOpenTicket} gatewayUrl={gatewayUrl} />}
         </div>
       </> : <div className="dt-rsb-rail">

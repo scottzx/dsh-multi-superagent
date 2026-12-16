@@ -5,7 +5,8 @@
  */
 import { copyFileSync, cpSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { legacySuperagentDirectories, sessionWorkingDirectory, type Superagent } from '../core/index.ts'
+import { checkedSuperagentId, legacySuperagentDirectories, sessionWorkingDirectory, type Superagent } from '../core/index.ts'
+import { specialistBoundarySummary } from './sessions.ts'
 
 /** The most `AGENTS.md` may hold; a brief longer than this is a document, not a briefing. */
 export const AGENTS_MD_LIMIT = 64 * 1024
@@ -57,7 +58,7 @@ export class Profiles {
 
   /** The directory a superagent runs in, created when missing so its `AGENTS.md` can be written. */
   workspace(superagent: Superagent): string {
-    const directory = sessionWorkingDirectory(superagent, this.stateDir)
+    const directory = sessionWorkingDirectory(superagent, this.stateDir, existsSync)
     if (!existsSync(directory)) mkdirSync(directory, { recursive: true })
     return directory
   }
@@ -66,9 +67,18 @@ export class Profiles {
     const directory = this.workspace(superagent)
     this.carryOver(superagent, directory)
     const path = join(directory, AGENTS_MD)
-    // A persona registered before AGENTS.md existed is the brief: seed the file once, so the panel edits the same text DSH
-    // injects, and a later edit of the file is never overwritten by the old persona.
-    if (!existsSync(path) && superagent.persona?.trim()) writeFileSync(path, `# ${superagent.name}\n\n${superagent.persona.trim()}\n`)
+    // A persona registered before AGENTS.md existed (and for specialists, their initial role/tool boundary summary)
+    // seeds the file once, so the panel edits the same text DSH injects, and a later manual edit is never overwritten.
+    if (!existsSync(path)) {
+      const persona = superagent.persona?.trim()
+      const boundary = specialistBoundarySummary(superagent)
+      if (persona || boundary) {
+        const parts = [`# ${superagent.name}`]
+        if (persona) parts.push(persona)
+        if (boundary) parts.push(`## Role & Tool Boundary\n\n${boundary}`)
+        writeFileSync(path, `${parts.join('\n\n')}\n`)
+      }
+    }
     const agentsMd = existsSync(path)
       ? { path, content: readFileSync(path, 'utf8'), mtime: Math.round(statSync(path).mtimeMs) }
       : null
@@ -81,9 +91,14 @@ export class Profiles {
    */
   private carryOver(superagent: Superagent, directory: string): void {
     // `.agents/role/<id>` was the previous role directory; the older state-local `superagents/` and `specialists/`
-    // directories remain fallbacks for deployments that predate it.
-    const legacy = [join(this.stateDir, '.agents', 'role', superagent.id),
-      ...legacySuperagentDirectories(superagent.id, this.stateDir)]
+    // directories remain fallbacks for deployments that predate it. Also fall back to `legacyId` for v15-migrated roles.
+    const ids = [superagent.id]
+    const legacyId = superagent.legacyId?.trim()
+    if (legacyId && legacyId !== superagent.id) ids.push(checkedSuperagentId(legacyId))
+    const legacy = ids.flatMap(id => [
+      join(this.stateDir, '.agents', 'role', id),
+      ...legacySuperagentDirectories(id, this.stateDir),
+    ])
     const path = join(directory, AGENTS_MD)
     if (!existsSync(path)) {
       for (const old of legacy) {

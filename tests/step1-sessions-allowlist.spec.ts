@@ -225,23 +225,23 @@ describe('Bob, Alice, PM, and non-PM Session surfaces', () => {
     sessions.dispose()
   })
 
-  it('gives a non-PM memory and both coordinator layers, no own team tools, and explicit local-tool refusals', async () => {
+  it('gives a default custom specialist memory and Layer A only, no own team tools, and explicit toolPolicy refusals', async () => {
     const root = mkdtempSync(join(tmpdir(), 'sessions-worker-'))
     cleanup.push(root)
     const member = worker(root)
     const { sessions, allows, guards, registered, bindSession } = harness({ roster: [member] })
     await sessions.ensure('superagent-worker', sessionWorkingDirectory(member, root), 'Worker', 'superagent')
-    expect(allows.get('superagent-worker')).toEqual([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS])
+    expect(allows.get('superagent-worker')).toEqual([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS])
     expect(registered.get('superagent-worker')).toBeUndefined()
     const guard = guards.get('superagent-worker')!
-    for (const name of [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
+    for (const name of [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS]) {
       expect(guard({ name }), name).toBeUndefined()
     }
-    for (const name of LOCAL_TOOLS) {
-      expect(guard({ name }), name).toMatch(/no local execution tools/)
+    for (const name of [...LOCAL_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
+      expect(guard({ name }), name).toMatch(/toolPolicy/)
       expect(allows.get('superagent-worker'), name).not.toContain(name)
     }
-    for (const name of GROUP_TOOLS.filter(name => !NON_PM_GROUP_TOOLS.includes(name))) expect(guard({ name }), name).toMatch(/no local execution tools/)
+    for (const name of GROUP_TOOLS.filter(name => !NON_PM_GROUP_TOOLS.includes(name))) expect(guard({ name }), name).toMatch(/toolPolicy/)
     expect(bindSession).toHaveBeenCalledWith('superagent-worker', member.sessionCapabilities)
     sessions.dispose()
   })
@@ -256,10 +256,10 @@ describe('Bob, Alice, PM, and non-PM Session surfaces', () => {
     }
     expect(superagentToolRefusal(store, 'alice', 'superagent_team_spawn_subagent')).toMatch(/Bob handles hiring/)
     expect(superagentToolRefusal(store, 'alice', 'bash')).toContain('task_dispatch')
-    for (const name of [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
+    for (const name of [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS]) {
       expect(superagentToolRefusal(store, 'worker', name), name).toBeUndefined()
     }
-    for (const name of LOCAL_TOOLS) expect(superagentToolRefusal(store, 'worker', name), name).toMatch(/no local execution tools/)
+    for (const name of [...LOCAL_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) expect(superagentToolRefusal(store, 'worker', name), name).toMatch(/toolPolicy/)
     expect(superagentToolRefusal(store, 'nobody', 'read')).toMatch(/disabled/)
   })
 })
@@ -302,7 +302,7 @@ describe('the plugin-owned group tool builder', () => {
 })
 
 describe('automatic Workbench binding and role directories', () => {
-  it('binds Bob as a non-PM and binds PM/non-PM roster roles, never a companion', async () => {
+  it('binds Bob as a non-PM and binds PM/non-PM roster roles, never a legacy companion log', async () => {
     const root = mkdtempSync(join(tmpdir(), 'sessions-worker-'))
     cleanup.push(root)
     const member = worker(root)
@@ -310,7 +310,7 @@ describe('automatic Workbench binding and role directories', () => {
     await sessions.ensure(host.masterId, stateDir, 'Bob', 'orchestrator')
     await sessions.ensure('superagent-alice', sessionWorkingDirectory(alice, stateDir), 'Alice', 'superagent')
     await sessions.ensure('superagent-worker', sessionWorkingDirectory(member, stateDir), 'Worker', 'superagent')
-    await sessions.ensure('superagent-companion-alice', sessionWorkingDirectory(alice, stateDir), 'Alice companion', 'companion')
+    await sessions.ensure('superagent-companion-alice', sessionWorkingDirectory(alice, stateDir), 'Legacy companion', 'superagent')
     expect(bindSession.mock.calls).toEqual([
       [host.masterId, { pm: false, resident: true, homeCwd: stateDir }],
       ['superagent-alice', superagentSessionCapabilities(alice, stateDir)],

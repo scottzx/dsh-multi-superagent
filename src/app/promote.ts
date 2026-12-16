@@ -5,8 +5,9 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type { SessionId } from '@deepseek-ai/dsh-session'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
-import { ALICE_ID, checkedSessionId, sessionIdOfSuperagent, superagentActive, superagentSessionCapabilities, UserError,
-  type EngineForTeamPanel, type SessionCapabilities, type Superagent, type SuperagentLayer } from '../core/index.ts'
+import { checkedSessionId, isRootSuperagent, sessionIdOfSuperagent, superagentActive, superagentResident,
+  superagentSessionCapabilities, UserError, type EngineForTeamPanel, type ResidentRoleKind, type ResidentToolPolicy,
+  type ResidentTriggerRule, type SessionCapabilities, type Superagent, type SuperagentLayer } from '../core/index.ts'
 import type { Store } from './store.ts'
 
 /** How a promoted Session becomes the superagent's: a new fork of it, or the Session itself. */
@@ -15,12 +16,18 @@ export type PromoteMode = 'fork' | 'bind'
 export class PromoteError extends Error {
   constructor(readonly status: 400 | 404 | 409 | 500 | 501, message: string) { super(message) }
 }
-/** The new-superagent fields a promotion may carry besides its id and name. */
+/** The new-superagent fields a promotion may carry. When `id` is omitted, the bound or forked native `sessionId` becomes the id. */
 export interface PromoteNewSuperagent {
-  id: string
+  id?: string
   name: string
   layer?: SuperagentLayer
   level?: number
+  roleKind?: ResidentRoleKind
+  toolPolicy?: ResidentToolPolicy
+  parentSessionId?: string
+  triggers?: ResidentTriggerRule[]
+  joinAllHands?: boolean
+  skills?: string[]
   sessionCapabilities?: SessionCapabilities
   capabilities?: string[]
   persona?: string
@@ -130,6 +137,7 @@ export function resolveTarget(host: Pick<PromoteHost, 'store'>, request: Promote
   const superagents = host.store.team.superagents.list()
   if (targetId) {
     const existing = host.store.team.superagents.get(targetId)
+      ?? superagents.find(member => member.legacyId === targetId)
     if (!existing) throw new PromoteError(404, `Unknown superagent ${targetId}`)
     if (existing.role === 'human') throw new PromoteError(400, `The person in the team chat (${targetId}) runs no Session and cannot be promoted into`)
     // A disabled superagent runs no Session at all, so a fork into it would never be decorated: refuse before anything is
@@ -142,26 +150,36 @@ export function resolveTarget(host: Pick<PromoteHost, 'store'>, request: Promote
     return existing
   }
   const created = request.newSuperagent!
-  const id = created.id.trim(), name = created.name.trim()
-  if (!id) throw new PromoteError(400, 'A new superagent needs an id')
+  const id = created.id === undefined ? '' : created.id.trim()
+  if (created.id !== undefined && !id) throw new PromoteError(400, 'A new superagent needs an id')
+  const name = created.name.trim()
   if (!name) throw new PromoteError(400, 'A new superagent needs a name')
-  if (host.store.team.superagents.get(id)) throw new PromoteError(409, `A superagent with the id ${id} already exists`)
-  // `addSuperagent` refuses a companion-reserved id; refuse it here so the refusal happens before the fork.
-  if (id.startsWith('companion-')) throw new PromoteError(400, `A superagent id cannot start with companion-: ${id}`)
+  if (id) {
+    if (host.store.team.superagents.get(id)) throw new PromoteError(409, `A superagent with the id ${id} already exists`)
+    // `addSuperagent` refuses a companion-reserved id; refuse it here so the refusal happens before the fork.
+    if (id.startsWith('companion-')) throw new PromoteError(400, `A superagent id cannot start with companion-: ${id}`)
+  }
   if (sessionId) checkedSessionId(sessionId, { role: 'specialist', superagents })
-  return { ...created, id, name }
+  return { ...created, ...id ? { id } : {}, name }
 }
 
 /** Records the promotion in the roster: the existing superagent takes the Session, or the new one is registered with it. */
-export function commitPromotion(host: Pick<PromoteHost, 'engine'>, request: PromoteRequest,
+export function commitPromotion(host: Pick<PromoteHost, 'engine'>, _request: PromoteRequest,
   target: Superagent | PromoteNewSuperagent, sessionId: string, directory: string | undefined): Superagent {
   if ('createdAt' in target) {
-    return host.engine.updateSuperagent(target.id, { sessionId, ...(directory ? { directory } : {}) })
+    return host.engine.updateSuperagent(target.id, { sessionId, resident: true, ...(directory ? { directory } : {}) })
   }
   const created = target as PromoteNewSuperagent
-  return host.engine.addSuperagent({ id: created.id, name: created.name, role: 'specialist', createdAt: '', sessionId,
+  const resolvedId = created.id?.trim() || sessionId
+  return host.engine.addSuperagent({ id: resolvedId, name: created.name, role: 'specialist', resident: true, createdAt: '', sessionId,
     ...(created.layer !== undefined ? { layer: created.layer } : {}),
     ...(created.level !== undefined ? { level: created.level } : {}),
+    ...(created.roleKind !== undefined ? { roleKind: created.roleKind } : {}),
+    ...(created.toolPolicy !== undefined ? { toolPolicy: created.toolPolicy } : {}),
+    ...(created.parentSessionId !== undefined ? { parentSessionId: created.parentSessionId } : {}),
+    ...(created.triggers !== undefined ? { triggers: created.triggers } : {}),
+    ...(created.joinAllHands !== undefined ? { joinAllHands: created.joinAllHands } : {}),
+    ...(created.skills?.length ? { skills: created.skills } : {}),
     ...(created.sessionCapabilities !== undefined ? { sessionCapabilities: created.sessionCapabilities } : {}),
     ...(directory ? { directory } : {}),
     ...created.capabilities?.length ? { capabilities: created.capabilities } : {},
@@ -262,13 +280,14 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
     // The target may already address this very Session: that is a no-op rebind, not a conflict with another superagent.
     const targetId = request.targetSuperagentId?.trim()
     const owner = host.store.team.superagents.list()
-      .find(superagent => superagent.role !== 'human' && superagent.id !== targetId
+      .find(superagent => superagentResident(superagent)
+        && superagent.id !== targetId && superagent.legacyId !== targetId
         && sessionIdOfSuperagent(superagent) === sourceSessionId)
     if (owner) throw new PromoteError(409, `Session ${sourceSessionId} already belongs to superagent ${owner.id}`)
   }
   const target = resolveTarget(host, request, mode === 'bind' ? sourceSessionId : undefined)
   const existing = 'createdAt' in target ? target : undefined
-  const isAlice = existing?.id === ALICE_ID
+  const isAlice = existing ? isRootSuperagent(existing) : false
   // Alice is the level-0 business root (homeCwd: stateDir) and is never bound to a project directory.
   if (isAlice && request.directory?.trim()) {
     throw new PromoteError(400, 'Alice is the level-0 business root and cannot be bound to a project directory')

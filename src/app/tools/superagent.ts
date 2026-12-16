@@ -1,8 +1,8 @@
 /** Organization tools: Bob manages the roster and rooms; a group's owner manages only its membership. */
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
-import { ALICE_ID, ALL_HANDS_ID, UserError, key, sessionIdOfSuperagent, superagentActive, superagentLayerOf, type EngineForLead,
-  type EngineForSpecialist, type Superagent } from '../../core/index.ts'
+import { ALICE_ID, ALL_HANDS_ID, UserError, isRootSuperagent, key, sessionIdOfSuperagent, superagentActive,
+  superagentLayerOf, superagentResident, type EngineForLead, type EngineForSpecialist, type Superagent } from '../../core/index.ts'
 import type { RoomManager } from '../rooms.ts'
 import type { Store } from '../store.ts'
 import { tool, type Tool } from './tool.ts'
@@ -14,16 +14,26 @@ export interface LeadTeamToolsHost {
   readonly rooms: Pick<RoomManager, 'ensure' | 'postPerson'>
   /** The superagent identity of the main Session, which is the team's lead. */
   readonly leadId: string
+  /** Mint a native DSH `session-<uuid>` when hiring a new resident superagent. */
+  createNativeSession?(cwd: string | undefined, title: string): Promise<string | undefined>
   /** Provision a specialist's workspace brief and DSH Session so it is immediately ready to open and receive messages. */
   ensureSuperagentSession?(superagent: Superagent): Promise<void>
+  /** Release a live Session when a role is demoted or rolled back. */
+  releaseSession?(sessionId: string, options?: { keepInbox?: boolean }): void
+  /** Refresh a live Session's inherited tool mask immediately after policy/layer changes. */
+  refreshRestrictionsFor?(sessionId: string): void
 }
 /** A specialist's own tools manage organization metadata only; conversation and task traffic stays inherited from 1ACP. */
 export interface SuperagentToolsHost {
   readonly engine: EngineForSpecialist
   readonly rooms: Pick<RoomManager, 'sync' | 'removeMember'>
   readonly superagent: Superagent
+  /** Mint a native DSH `session-<uuid>` when dynamically spawning a subagent. */
+  createNativeSession?(cwd: string | undefined, title: string): Promise<string | undefined>
   /** Provision a dynamically spawned subagent's workspace brief and DSH Session so it is immediately ready. */
   ensureSuperagentSession?(superagent: Superagent): Promise<void>
+  /** Release a newly minted Session if spawning fails before persistence. */
+  releaseSession?(sessionId: string, options?: { keepInbox?: boolean }): void
   /** Whether specialists may create groups themselves (`superagent_team_create_group`). Disabled by default. */
   readonly allowGroupCreation?: boolean
 }
@@ -43,6 +53,28 @@ const PersonaSchema = z.string().trim().min(1).max(4000)
 const SkillSchema = z.string().trim().min(1).max(80)
 const LayerSchema = z.enum(['pm', 'specialist'])
 const LevelSchema = z.number().int().positive()
+const RoleKindSchema = z.enum(['pm', 'architect', 'product', 'uiux', 'developer', 'deployer', 'tester', 'companion', 'custom'])
+const ToolPolicySchema = z.object({
+  filesystem: z.enum(['none', 'read', 'read-write']),
+  shell: z.boolean(),
+  web: z.boolean(),
+  dispatch: z.boolean(),
+  specificTools: z.array(z.string().trim().min(1).max(120)).max(32).optional(),
+  deniedTools: z.array(z.string().trim().min(1).max(120)).max(32).optional(),
+  writeFenceToWorkspace: z.boolean().optional(),
+}).strict()
+const TriggerRuleSchema = z.object({
+  id: z.string().trim().min(1).max(120),
+  enabled: z.boolean(),
+  event: z.enum(['task.dispatch_requested', 'task.completed', 'task.failed', 'approval.decided', 'review.completed', 'schedule.cron', 'manual']),
+  action: z.enum(['assist_dispatch', 'distill_skill', 'distill_rule', 'custom']),
+  scope: z.enum(['parent', 'workspace', 'all']).optional(),
+  cooldownMs: z.number().int().nonnegative().max(86_400_000).optional(),
+  cron: z.string().trim().min(1).max(120).optional(),
+  prompt: z.string().trim().min(1).max(2000).optional(),
+}).strict()
+const ToolPolicyInputSchema = z.record(z.string(), z.unknown())
+const TriggersInputSchema = z.array(z.record(z.string(), z.unknown())).max(32)
 const SessionCapabilitiesSchema = z.object({
   pm: z.boolean(),
   resident: z.boolean(),
@@ -58,24 +90,48 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
   return [
     tool({
       name: 'lead_team_create_superagent',
-      description: 'Hire a business superagent. It joins the all-hands group. Alice already exists; do not hire her again. Its directory names the project it is responsible for; its Session works in `<project-root>/.1agents/roles/<id>`, or `<stateDir>/.1agents/roles/<id>` when no project is bound.',
-      schema: z.object({ id: MemberSchema, name: z.string().trim().min(1).max(160),
-        layer: LayerSchema.optional(), level: LevelSchema.optional(), session_capabilities: SessionCapabilitiesSchema.optional(),
+      description: 'Hire a business superagent. It joins the all-hands group unless join_all_hands=false. Alice already exists; do not hire her again. Its directory names the project it is responsible for; its Session works in `<project-root>/.1agents/roles/<id>`, or `<stateDir>/.1agents/roles/<id>` when no project is bound.',
+      schema: z.object({ id: MemberSchema.optional(), name: z.string().trim().min(1).max(160),
+        layer: LayerSchema.optional(), level: LevelSchema.optional(), role_kind: RoleKindSchema.optional(),
+        tool_policy: ToolPolicyInputSchema.optional(), parent_session_id: MemberSchema.optional(),
+        triggers: TriggersInputSchema.optional(), join_all_hands: z.boolean().optional(),
+        session_capabilities: SessionCapabilitiesSchema.optional(),
         capabilities: z.array(CapabilitySchema).max(16).optional(), persona: PersonaSchema.optional(),
         skills: z.array(SkillSchema).max(16).optional(), directory: DirectorySchema,
         repository: RepoSchema.optional(), feishu_cli: z.string().trim().max(1000).optional(),
         acp_role_id: MemberSchema.optional(), companion_role_id: MemberSchema.optional() }).strict(),
       execute: async args => {
         if (args.id === ALICE_ID) throw new UserError('builtinProtected')
-        const superagent = engine.addSuperagent({ id: args.id, name: args.name, role: 'specialist',
-          ...args.layer !== undefined ? { layer: args.layer } : {}, ...args.level !== undefined ? { level: args.level } : {},
-          ...args.session_capabilities ? { sessionCapabilities: args.session_capabilities } : {},
-          ...args.capabilities ? { capabilities: args.capabilities } : {},
-          ...args.persona ? { persona: args.persona } : {}, ...args.skills ? { skills: args.skills } : {},
-          ...args.directory ? { directory: args.directory } : {}, ...args.repository ? { repository: args.repository } : {},
-          ...args.feishu_cli ? { feishuCli: args.feishu_cli } : {},
-          ...args.acp_role_id ? { acpRoleId: args.acp_role_id } : {}, ...args.companion_role_id ? { companionRoleId: args.companion_role_id } : {},
-          createdAt: '' })
+        const toolPolicy = args.tool_policy !== undefined ? ToolPolicySchema.parse(args.tool_policy) : undefined
+        const triggers = args.triggers !== undefined ? z.array(TriggerRuleSchema).max(32).parse(args.triggers) : undefined
+        const nativeSessionId = host.createNativeSession
+          ? await host.createNativeSession(args.directory, args.name)
+          : undefined
+        const resolvedId = nativeSessionId ?? args.id?.trim() ?? ''
+        if (!resolvedId) throw new UserError('invalidSuperagentId')
+        let superagent: Superagent
+        try {
+          superagent = engine.addSuperagent({ id: resolvedId,
+            ...nativeSessionId ? { sessionId: nativeSessionId } : {},
+            resident: true,
+            name: args.name, role: 'specialist',
+            ...args.layer !== undefined ? { layer: args.layer } : {}, ...args.level !== undefined ? { level: args.level } : {},
+            ...args.role_kind !== undefined ? { roleKind: args.role_kind } : {},
+            ...toolPolicy !== undefined ? { toolPolicy } : {},
+            ...args.parent_session_id !== undefined ? { parentSessionId: args.parent_session_id } : {},
+            ...triggers !== undefined ? { triggers } : {},
+            ...args.join_all_hands !== undefined ? { joinAllHands: args.join_all_hands } : {},
+            ...args.session_capabilities ? { sessionCapabilities: args.session_capabilities } : {},
+            ...args.capabilities ? { capabilities: args.capabilities } : {},
+            ...args.persona ? { persona: args.persona } : {}, ...args.skills ? { skills: args.skills } : {},
+            ...args.directory ? { directory: args.directory } : {}, ...args.repository ? { repository: args.repository } : {},
+            ...args.feishu_cli ? { feishuCli: args.feishu_cli } : {},
+            ...args.acp_role_id ? { acpRoleId: args.acp_role_id } : {}, ...args.companion_role_id ? { companionRoleId: args.companion_role_id } : {},
+            createdAt: '' })
+        } catch (error) {
+          if (nativeSessionId) host.releaseSession?.(nativeSessionId, { keepInbox: false })
+          throw error
+        }
         await host.ensureSuperagentSession?.(superagent)
         const allHands = engine.team(ALL_HANDS_ID)
         return { superagent, ...allHands ? { all_hands: { id: allHands.id, name: allHands.name, lead_id: allHands.leadId } } : {} }
@@ -91,7 +147,10 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
       name: 'lead_team_update_superagent',
       description: 'Change a superagent. A field left out is kept; null clears an optional one. Its directory names the project it is responsible for; its Session works in `<project-root>/.1agents/roles/<id>`, or `<stateDir>/.1agents/roles/<id>` when no project is bound.',
       schema: z.object({ id: MemberSchema, name: z.string().trim().min(1).max(160).optional(),
-        layer: LayerSchema.optional(), level: LevelSchema.optional(),
+        resident: z.boolean().optional(),
+        layer: LayerSchema.optional(), level: LevelSchema.optional(), role_kind: RoleKindSchema.nullable().optional(),
+        tool_policy: ToolPolicyInputSchema.nullable().optional(), parent_session_id: MemberSchema.nullable().optional(),
+        triggers: TriggersInputSchema.nullable().optional(), join_all_hands: z.boolean().optional(),
         session_capabilities: SessionCapabilitiesSchema.nullable().optional(),
         capabilities: z.array(CapabilitySchema).max(16).nullable().optional(), persona: PersonaSchema.nullable().optional(),
         skills: z.array(SkillSchema).max(16).nullable().optional(), directory: z.string().trim().min(1).max(1000).nullable().optional(),
@@ -99,8 +158,21 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
         acp_role_id: MemberSchema.nullable().optional(), companion_role_id: MemberSchema.nullable().optional(),
         disabled: z.boolean().optional() }).strict(),
       execute: async args => {
-        const superagent = engine.updateSuperagent(args.id, { ...args.name !== undefined ? { name: args.name } : {},
+        const target = host.store.team.superagents.get(args.id)
+          ?? host.store.team.superagents.list().find(member => member.legacyId === args.id)
+        const targetId = target?.id ?? args.id
+        const toolPolicy = args.tool_policy === undefined ? undefined
+          : args.tool_policy === null ? null : ToolPolicySchema.parse(args.tool_policy)
+        const triggers = args.triggers === undefined ? undefined
+          : args.triggers === null ? null : z.array(TriggerRuleSchema).max(32).parse(args.triggers)
+        const superagent = engine.updateSuperagent(targetId, { ...args.name !== undefined ? { name: args.name } : {},
+          ...args.resident !== undefined ? { resident: args.resident } : {},
           ...args.layer !== undefined ? { layer: args.layer } : {}, ...args.level !== undefined ? { level: args.level } : {},
+          ...args.role_kind !== undefined ? { roleKind: args.role_kind } : {},
+          ...toolPolicy !== undefined ? { toolPolicy } : {},
+          ...args.parent_session_id !== undefined ? { parentSessionId: args.parent_session_id } : {},
+          ...triggers !== undefined ? { triggers } : {},
+          ...args.join_all_hands !== undefined ? { joinAllHands: args.join_all_hands } : {},
           ...args.session_capabilities !== undefined ? { sessionCapabilities: args.session_capabilities } : {},
           ...args.capabilities !== undefined ? { capabilities: args.capabilities } : {},
           ...args.persona !== undefined ? { persona: args.persona } : {},
@@ -111,7 +183,13 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
           ...args.acp_role_id !== undefined ? { acpRoleId: args.acp_role_id } : {},
           ...args.companion_role_id !== undefined ? { companionRoleId: args.companion_role_id } : {},
           ...args.disabled === undefined ? {} : { disabled: args.disabled ? { at: new Date().toISOString(), by: leadId } : null } })
-        if (superagentActive(superagent)) await host.ensureSuperagentSession?.(superagent)
+        const sid = superagent.role === 'human' ? undefined : sessionIdOfSuperagent(superagent)
+        if (args.resident === false && sid) {
+          host.releaseSession?.(sid)
+        } else if (superagentActive(superagent) && superagentResident(superagent)) {
+          if (sid) host.refreshRestrictionsFor?.(sid)
+          await host.ensureSuperagentSession?.(superagent)
+        }
         return { superagent }
       },
     }),
@@ -182,10 +260,15 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
       description: 'As this group\'s owner, spawn a new specialist subagent and add it directly to this group. Dynamically spawned subagents cannot spawn further subagents. Its directory names the project it is responsible for; its Session works in `<project-root>/.1agents/roles/<id>`, or `<stateDir>/.1agents/roles/<id>` when no project is bound.',
       schema: z.object({
         team_id: MemberSchema,
-        id: MemberSchema,
+        id: MemberSchema.optional(),
         name: z.string().trim().min(1).max(160),
         layer: LayerSchema.optional(),
         level: LevelSchema.optional(),
+        role_kind: RoleKindSchema.optional(),
+        tool_policy: ToolPolicyInputSchema.optional(),
+        parent_session_id: MemberSchema.optional(),
+        triggers: TriggersInputSchema.optional(),
+        join_all_hands: z.boolean().optional(),
         session_capabilities: SessionCapabilitiesSchema.optional(),
         persona: PersonaSchema.optional(),
         capabilities: z.array(CapabilitySchema).max(16).optional(),
@@ -195,19 +278,40 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
         feishu_cli: z.string().trim().min(1).max(1000).optional(),
       }).strict(),
       execute: async args => {
-        const { superagent: created, team: updated } = engine.spawnTeamSubagent(args.team_id, superagent.id, {
-          id: args.id,
-          name: args.name,
-          ...args.layer !== undefined ? { layer: args.layer } : {},
-          ...args.level !== undefined ? { level: args.level } : {},
-          ...args.session_capabilities ? { sessionCapabilities: args.session_capabilities } : {},
-          ...args.persona ? { persona: args.persona } : {},
-          ...args.capabilities ? { capabilities: args.capabilities } : {},
-          ...args.skills ? { skills: args.skills } : {},
-          ...args.directory ? { directory: args.directory } : {},
-          ...args.repository ? { repository: args.repository } : {},
-          ...args.feishu_cli ? { feishuCli: args.feishu_cli } : {},
-        })
+        const toolPolicy = args.tool_policy !== undefined ? ToolPolicySchema.parse(args.tool_policy) : undefined
+        const triggers = args.triggers !== undefined ? z.array(TriggerRuleSchema).max(32).parse(args.triggers) : undefined
+        const nativeSessionId = host.createNativeSession
+          ? await host.createNativeSession(args.directory, args.name)
+          : undefined
+        const resolvedId = nativeSessionId ?? args.id?.trim() ?? ''
+        if (!resolvedId) throw new UserError('invalidSuperagentId')
+        let result: { superagent: Superagent; team: ReturnType<EngineForSpecialist['addTeamMember']> }
+        try {
+          result = engine.spawnTeamSubagent(args.team_id, superagent.id, {
+            id: resolvedId,
+            ...nativeSessionId ? { sessionId: nativeSessionId } : {},
+            resident: true,
+            name: args.name,
+            ...args.layer !== undefined ? { layer: args.layer } : {},
+            ...args.level !== undefined ? { level: args.level } : {},
+            ...args.role_kind !== undefined ? { roleKind: args.role_kind } : {},
+            ...toolPolicy !== undefined ? { toolPolicy } : {},
+            ...args.parent_session_id !== undefined ? { parentSessionId: args.parent_session_id } : {},
+            ...triggers !== undefined ? { triggers } : {},
+            ...args.join_all_hands !== undefined ? { joinAllHands: args.join_all_hands } : {},
+            ...args.session_capabilities ? { sessionCapabilities: args.session_capabilities } : {},
+            ...args.persona ? { persona: args.persona } : {},
+            ...args.capabilities ? { capabilities: args.capabilities } : {},
+            ...args.skills ? { skills: args.skills } : {},
+            ...args.directory ? { directory: args.directory } : {},
+            ...args.repository ? { repository: args.repository } : {},
+            ...args.feishu_cli ? { feishuCli: args.feishu_cli } : {},
+          })
+        } catch (error) {
+          if (nativeSessionId) host.releaseSession?.(nativeSessionId, { keepInbox: false })
+          throw error
+        }
+        const { superagent: created, team: updated } = result
         await host.ensureSuperagentSession?.(created)
         const team = await host.rooms.sync(updated)
         return { team_id: team.id, superagent: created, member_ids: team.memberIds, room_id: team.roomId }
@@ -249,5 +353,5 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
       },
     })] : [],
   // Alice is the business root. Hiring and role creation belong to Bob, so she never receives the spawn tool.
-  ].filter(item => superagent.id !== ALICE_ID || item.name !== 'superagent_team_spawn_subagent')
+  ].filter(item => !isRootSuperagent(superagent) || item.name !== 'superagent_team_spawn_subagent')
 }

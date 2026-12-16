@@ -28,7 +28,7 @@ export interface MainToolsHost {
   /** The superagent identity of the main Session, which is the team's lead. */
   readonly leadId: string
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
-  readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry' | 'prompt'>
+  readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry' | 'prompt'> & Partial<Pick<Sessions, 'refreshRestrictionsFor'>>
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
   readonly assessor: Pick<MasterAssessor, 'context' | 'read' | 'decide'>
   readonly resources: ResourceHost
@@ -37,8 +37,12 @@ export interface MainToolsHost {
   /** Schedules a pass to carry out work queued by an Engine command (such as an Eval or ticket resume). */
   requestPass(): void
   sendReplies(): Promise<void>
+  /** Mint a native DSH `session-<uuid>` when hiring a new resident superagent. */
+  createNativeSession?(cwd: string | undefined, title: string): Promise<string | undefined>
   /** Provision a specialist's workspace brief and DSH Session so it is immediately ready to open and receive messages. */
   ensureSuperagentSession?(superagent: Superagent): Promise<void>
+  /** Release a live Session when a role is demoted or rolled back. */
+  releaseSession?(sessionId: string, options?: { keepInbox?: boolean }): void
   /** Runs an Engine command initiated by the main Session without emitting self-notifications. */
   quietly<T>(run: () => T): T
 }
@@ -420,7 +424,10 @@ export function bobOrganizationTools(host: MainToolsHost, agent: Agent): Tool[] 
       },
     }),
     ...leadTeamTools({ engine: host.engine, store: host.store, rooms: host.rooms, leadId: host.leadId,
-      ...host.ensureSuperagentSession ? { ensureSuperagentSession: host.ensureSuperagentSession } : {} }),
+      ...host.createNativeSession ? { createNativeSession: host.createNativeSession } : {},
+      ...host.ensureSuperagentSession ? { ensureSuperagentSession: host.ensureSuperagentSession } : {},
+      ...host.releaseSession ? { releaseSession: host.releaseSession } : {},
+      ...host.sessions.refreshRestrictionsFor ? { refreshRestrictionsFor: id => { host.sessions.refreshRestrictionsFor?.(id) } } : {} }),
   ]
 }
 

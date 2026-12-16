@@ -77,7 +77,7 @@ export function deriveGroupPulse({
   }
 
   for (const bot of botList) {
-    const sid = bot.sessionId || `superagent-${bot.id}`
+    const sid = bot.sessionId || bot.id
     const row = rosterById.get(bot.id)
     const workers = (row ? row.workers : bot.workers) ?? []
     let hasWorkingWorker = false
@@ -451,7 +451,7 @@ function InfoDrawer({ team, members, workingMemberIds, onOpenProfile, onOpenMana
   const { t, openSession, notify } = usePanel()
   const bots = members.filter(isBotMember)
   const openDirect = (member: SuperagentRow) => {
-    void openSession(member.sessionId || `superagent-${member.id}`).catch((error: unknown) => {
+    void openSession(member.sessionId || member.id).catch((error: unknown) => {
       notify(error instanceof SessionNavigationError ? t('rosterOpenFailed') : errorText(error))
     })
   }
@@ -809,7 +809,7 @@ export function GroupChatPage({ teamId, sessions, onOpenManage }: {
           gatewayUrl={state?.a2aWorkbenchUrl} a2aTasks={live.tasks} onA2AReload={live.reload} focusBucket={focusBucket}
           open={inspectorOpen} onToggle={next => { setInspectorOpen(next); if (next) setDrawerOpen(false) }} onClose={() => setInspectorOpen(false)} onOpenManage={onOpenManage}
           onOpenTicket={id => navigate({ page: 'execution', id })}
-          onOpenDirect={member => { void openSession(member.sessionId || `superagent-${member.id}`).catch(error => notify(errorText(error))) }} />
+          onOpenDirect={member => { void openSession(member.sessionId || member.id).catch(error => notify(errorText(error))) }} />
       </div>}
     </div>
 

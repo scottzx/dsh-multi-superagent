@@ -38,54 +38,58 @@ async function renderPanel(node: ReactNode) {
 
 usePanel()
 
+const typeInput = async (input: HTMLInputElement, value: string) => {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  })
+}
+
 describe('the right column of an ordinary Session', () => {
-  it('offers a fork into an existing superagent and opens the promoted Session', async () => {
+  it('binds an ordinary Session in place as a new resident via PUT sessions/:sessionId/resident without slug id', async () => {
     server.superagents = { superagents: [
       { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
       { id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'superagent-pm' },
     ] }
     const view = await renderPanel(<GuideInspector t={t} sessionId="session-plain" tabInfo={{ tab: { actions: { openTab: vi.fn() } } }} />)
     try {
-      // An ordinary Session keeps the quick-launch panel, and gains the promote offer.
       expect(view.host.querySelector('.dt-rsb-root')).toBeNull()
       expect(view.host.querySelector('.dt-si-promote')).not.toBeNull()
-      expect(view.host.textContent).toContain(zh.promoteTitle)
-      expect(view.host.textContent).toContain(zh.promoteHint)
-      const submit = [...view.host.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === zh.promoteSubmit)!
+      expect(view.host.textContent).toContain(zh.residentBindTitle)
+      expect(view.host.textContent).toContain(zh.residentBindHint)
+      expect(view.host.textContent).not.toContain(zh.promoteNewId)
+      const nameInput = view.host.querySelector<HTMLInputElement>(`input[aria-label="${zh.superagentName}"]`)!
+      await typeInput(nameInput, 'Writer')
+      const submit = [...view.host.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === zh.residentBindSubmit)!
+      await act(async () => { submit.click() })
+      await settle()
+      const putReq = server.requests.find(request => request.method === 'PUT' && request.path === 'sessions/session-plain/resident')
+      expect(putReq?.body).toMatchObject({ mode: 'bind', name: 'Writer', layer: 'pm', roleKind: 'pm' })
+      expect(document.body.textContent).toContain(zh.residentBindSucceeded.replace('{name}', 'Writer'))
+      // After in-place bind, the rightbar transitions immediately to the resident inspector.
+      expect(view.host.querySelector('.dt-rsb-root')).not.toBeNull()
+    } finally { view.dispose() }
+  })
+
+  it('supports fork mode when creating a new resident or binding to an existing superagent', async () => {
+    server.superagents = { superagents: [
+      { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+      { id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'superagent-pm' },
+    ] }
+    const view = await renderPanel(<GuideInspector t={t} sessionId="session-plain" />)
+    try {
+      await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-bind-target="existing"]')!.click() })
+      await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-bind-mode="fork"]')!.click() })
+      const submit = [...view.host.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === zh.residentBindSubmit)!
       await act(async () => { submit.click() })
       await settle()
       expect(server.promoted).toMatchObject([{ sourceSessionId: 'session-plain', mode: 'fork', targetSuperagentId: 'pm' }])
-      // The new Session is opened at once, so the person lands in the conversation they just promoted.
       expect(server.opened).toEqual([server.promoted[0]!.sessionId])
       expect(document.body.textContent).toContain(zh.promoteSucceeded.replace('{name}', 'Mina'))
     } finally { view.dispose() }
   })
 
-  it('creates a new superagent for the fork instead', async () => {
-    server.superagents = { superagents: [{ id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' }] }
-    const view = await renderPanel(<GuideInspector t={t} sessionId="session-plain" />)
-    try {
-      const create = [...view.host.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === zh.promoteTargetNew)!
-      await act(async () => { create.click() })
-      const inputs = [...view.host.querySelectorAll<HTMLInputElement>('.dt-si-promote input')]
-      expect(inputs).toHaveLength(2)
-      const type = async (input: HTMLInputElement, value: string) => {
-        await act(async () => {
-          Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
-          input.dispatchEvent(new Event('input', { bubbles: true }))
-        })
-      }
-      await type(inputs[0]!, 'writer')
-      await type(inputs[1]!, 'Writer')
-      const submit = [...view.host.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === zh.promoteSubmit)!
-      await act(async () => { submit.click() })
-      await settle()
-      expect(server.promoted).toMatchObject([{ sourceSessionId: 'session-plain', mode: 'fork', id: 'writer', name: 'Writer' }])
-      expect(server.opened).toEqual([server.promoted[0]!.sessionId])
-    } finally { view.dispose() }
-  })
-
-  it('keeps the success when the promoted Session cannot be opened, with a gentle note instead of a red error', async () => {
+  it('keeps the success when a forked Session cannot be opened, with a gentle note instead of a red error', async () => {
     server.superagents = { superagents: [{ id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'superagent-pm' }] }
     const host = document.createElement('div')
     document.body.append(host)
@@ -97,11 +101,11 @@ describe('the right column of an ordinary Session', () => {
     </PanelProvider>) })
     await settle()
     try {
-      const submit = [...host.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === zh.promoteSubmit)!
+      await act(async () => { host.querySelector<HTMLButtonElement>('[data-bind-target="existing"]')!.click() })
+      await act(async () => { host.querySelector<HTMLButtonElement>('[data-bind-mode="fork"]')!.click() })
+      const submit = [...host.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === zh.residentBindSubmit)!
       await act(async () => { submit.click() })
       await settle()
-      // The promotion is reported as done; the failed navigation is a separate, gentler note rather than a red error, and the
-      // last note still says the upgrade itself succeeded.
       expect(server.promoted).toHaveLength(1)
       expect(host.querySelector('.dt-si-promote-error')).toBeNull()
       const note = zh.promoteOpenFailed.replace('{name}', 'Mina')
@@ -110,13 +114,15 @@ describe('the right column of an ordinary Session', () => {
     } finally { act(() => { root.unmount() }); host.remove() }
   })
 
-  it('shows a readable failure and opens nothing when the host refuses the fork', async () => {
+  it('shows a readable failure and opens nothing when the host refuses the bind', async () => {
     server.superagents = { superagents: [{ id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
       { id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'superagent-pm' }] }
     const view = await renderPanel(<GuideInspector t={t} sessionId="session-plain" />)
     try {
+      const nameInput = view.host.querySelector<HTMLInputElement>(`input[aria-label="${zh.superagentName}"]`)!
+      await typeInput(nameInput, 'Writer')
       server.down = true
-      const submit = [...view.host.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === zh.promoteSubmit)!
+      const submit = [...view.host.querySelectorAll<HTMLButtonElement>('button')].find(button => button.textContent === zh.residentBindSubmit)!
       await act(async () => { submit.click() })
       await settle()
       expect(server.opened).toEqual([])
@@ -182,12 +188,15 @@ describe('the roster arriving after the first frame', () => {
     } finally { view.dispose() }
   })
 
-  it('offers the fork for an ordinary Session once the roster has settled', async () => {
+  it('offers the resident bind panel for an ordinary Session once the roster has settled', async () => {
     server.superagents = { superagents: [{ id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'session-promoted' }] }
     const view = await renderPanel(<GuideInspector t={t} sessionId="session-plain" />)
     try {
       expect(view.host.querySelector('.dt-si-promote')).not.toBeNull()
-      // The offer lists the same roster the promotability check used.
+      // The parent picker lists auto + the same settled roster; switching to existing lists the resident target.
+      expect([...view.host.querySelectorAll<HTMLOptionElement>(`.dt-si-promote select[aria-label="${zh.residentParentLabel}"] option`)]
+        .map(option => option.value)).toEqual(['', 'session-promoted'])
+      await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-bind-target="existing"]')!.click() })
       expect([...view.host.querySelectorAll<HTMLOptionElement>('.dt-si-promote option')].map(option => option.value)).toEqual(['pm'])
     } finally { view.dispose() }
   })

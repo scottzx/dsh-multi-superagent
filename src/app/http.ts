@@ -18,10 +18,11 @@ import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, b
 import { policyVersion } from '../policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
-import { ALL_HANDS_ID, UserError, key, openTeam, sessionIdOfSuperagent, superagentActive, type EngineForPeople,
-  type EngineForTeamPanel, type Superagent, type Team, type Ticket } from '../core/index.ts'
+import { ALL_HANDS_ID, UserError, isRootSuperagent, key, openTeam, sessionIdOfSuperagent, superagentActive,
+  superagentResident, type EngineForPeople, type EngineForTeamPanel, type Superagent, type Team, type Ticket } from '../core/index.ts'
 import { KV } from '../kv.ts'
 import { clashesWithCompanion } from './companion.ts'
+import type { ResidentTriggerDispatcher } from './resident-triggers.ts'
 import type { Deployment, Machine } from '../deployment.ts'
 import type { A2AExecutor } from '../executor/a2a.ts'
 import type { Health } from '../sources/host.ts'
@@ -45,7 +46,7 @@ import type { Profiles } from './profiles.ts'
 import { AgentsMdConflict } from './profiles.ts'
 import { roomTeamMessages, superagentList, teamDetail, teamList, teamRoomRoster } from './views/teams.ts'
 import { TeamMessageDelivery, type TeamDeliveryRequest } from './delivery.ts'
-import { PromoteError, type PromoteRequest, type PromoteResult, type ReleaseSession } from './promote.ts'
+import { PromoteError, checkSourceSession, type PromoteRequest, type PromoteResult, type ReleaseSession } from './promote.ts'
 import { WorkspaceRosterError, type WorkspaceRosterService } from './workspace-roster.ts'
 
 export interface HttpHost {
@@ -54,7 +55,7 @@ export interface HttpHost {
   readonly sourceLinks: Pick<TextCache, 'entries'>
   readonly sources: SourceRegistry
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'history' | 'preview' | 'save' | 'defaultChanged'>
-  readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery'> & Partial<Pick<Sessions, 'holds' | 'prompt' | 'promptedId' | 'readMessages'>>
+  readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery'> & Partial<Pick<Sessions, 'holds' | 'prompt' | 'promptedId' | 'readMessages' | 'refreshRestrictionsFor'>>
   readonly settings: Pick<Settings, 'view' | 'save' | 'pause' | 'sync' | 'refreshLabels'>
   readonly engine: EngineForPeople & EngineForTeamPanel
   /** A superagent's own files: its directory, its AGENTS.md and the skills it can read. */
@@ -91,10 +92,12 @@ export interface HttpHost {
   /** Restart so a specialist's new Feishu CLI is resolved. GitHub repositories are read on the next poll and need no restart. */
   restart(): void
   requestPass(): void
+  /** Mint a native DSH `session-<uuid>` when creating a new resident superagent. */
+  createNativeSession?(cwd: string | undefined, title: string): Promise<string | undefined>
   /** Provision a specialist's workspace brief and DSH Session so it can open and receive messages immediately. */
   ensureSuperagentSession?(superagent: Superagent): Promise<void>
-  /** Open the specialist's companion Session when `companionRoleId` is set. */
-  ensureCompanionSession?(superagent: Superagent): Promise<void>
+  /** Generic event-driven and manual trigger dispatcher for resident superagents. */
+  readonly residentTriggers?: Pick<ResidentTriggerDispatcher, 'triggerManual' | 'recentLogs'>
   /** Unified direct-first team message delivery facade shared across HTTP and MCP callers. */
   readonly delivery?: TeamMessageDelivery
   /** Promote an ordinary Session into a business superagent, forking it or binding it. */
@@ -303,11 +306,46 @@ const RoomPostBody = z.object({ text: z.string().trim().min(1).max(4000),
 const count = z.coerce.number().int().nonnegative()
 const SuperagentLayerSchema = z.enum(['pm', 'specialist'])
 const SuperagentLevelSchema = z.number().int().positive()
+const ResidentRoleKindSchema = z.enum(['pm', 'architect', 'product', 'uiux', 'developer', 'deployer', 'tester', 'companion', 'custom'])
+const ResidentToolPolicySchema = z.object({
+  filesystem: z.enum(['none', 'read', 'read-write']),
+  shell: z.boolean(),
+  web: z.boolean(),
+  dispatch: z.boolean(),
+  specificTools: z.array(z.string().trim().min(1).max(120)).max(32).optional(),
+  deniedTools: z.array(z.string().trim().min(1).max(120)).max(32).optional(),
+  writeFenceToWorkspace: z.boolean().optional(),
+}).strict()
+const ResidentTriggerRuleSchema = z.object({
+  id: z.string().trim().min(1).max(120),
+  enabled: z.boolean(),
+  event: z.enum(['task.dispatch_requested', 'task.completed', 'task.failed', 'approval.decided', 'review.completed', 'schedule.cron', 'manual']),
+  action: z.enum(['assist_dispatch', 'distill_skill', 'distill_rule', 'custom']),
+  scope: z.enum(['parent', 'workspace', 'all']).optional(),
+  cooldownMs: z.number().int().nonnegative().max(86_400_000).optional(),
+  cron: z.string().trim().min(1).max(120).optional(),
+  prompt: z.string().trim().min(1).max(2000).optional(),
+}).strict()
 const SessionCapabilitiesSchema = z.object({
   pm: z.boolean(),
   resident: z.boolean(),
   homeCwd: z.string().trim().min(1).max(1000).refine(isAbsolute, 'homeCwd must be an absolute path'),
 }).strict()
+
+/** Look up a superagent by primary `id` first, falling back to `legacyId` for migrated bookmark/prompt compatibility. */
+function resolveSuperagent(store: Pick<Store, 'team'>, ref: string): Superagent | undefined {
+  return store.team.superagents.get(ref)
+    ?? (typeof store.team.superagents.list === 'function'
+      ? store.team.superagents.list().find(member => member.legacyId === ref)
+      : undefined)
+}
+/** Look up a non-human superagent by `sessionId`, primary `id`, or `legacyId`. */
+function resolveSuperagentBySession(store: Pick<Store, 'team'>, ref: string): Superagent | undefined {
+  const list = typeof store.team.superagents.list === 'function' ? store.team.superagents.list() : []
+  return list.find(member => member.role !== 'human' && sessionIdOfSuperagent(member) === ref)
+    ?? store.team.superagents.get(ref)
+    ?? list.find(member => member.legacyId === ref)
+}
 const PromptsQuery = z.object({ revision: count.optional(), offset: count.default(0) })
 const SourceBlock = z.templateLiteral(['source:', z.string().regex(/^[a-z][a-z0-9-]*$/)])
 const SettingsBlockSchema = z.union([z.enum(['policy', 'eval', 'executor']), SourceBlock])
@@ -873,7 +911,7 @@ function routes(runtime: HttpHost): Routes {
     },
     'GET superagents': () => superagentList(store, workbenchOrigin()),
     'GET superagents/:id/messages': async ({ params, query }) => {
-      const superagent = store.team.superagents.get(params.id)
+      const superagent = resolveSuperagent(store, params.id)
       if (!superagent) throw new RouteError(404, 'Superagent not found')
       if (superagent.role === 'human') throw new RouteError(400, 'Human has no direct agent session')
       const after = query?.after || undefined
@@ -886,12 +924,12 @@ function routes(runtime: HttpHost): Routes {
       return { superagentId: superagent.id, sessionId, status: read.status, messages: read.messages }
     },
     'GET superagents/:id/profile': ({ params }) => {
-      const superagent = store.team.superagents.get(params.id)
+      const superagent = resolveSuperagent(store, params.id)
       if (!superagent) throw new RouteError(404, 'Superagent not found')
       return runtime.profiles.read(superagent)
     },
     'PUT superagents/:id/agents-md': async ({ params, body }) => {
-      const superagent = store.team.superagents.get(params.id)
+      const superagent = resolveSuperagent(store, params.id)
       if (!superagent) throw new RouteError(404, 'Superagent not found')
       const write = z.object({ content: z.string().max(AGENTS_MD_LIMIT), baseMtime: z.number() }).parse(await body())
       try { return runtime.profiles.writeAgentsMd(superagent, write) }
@@ -901,31 +939,55 @@ function routes(runtime: HttpHost): Routes {
       }
     },
     'GET superagents/:id/skills/:name': ({ params }) => {
-      const superagent = store.team.superagents.get(params.id)
+      const superagent = resolveSuperagent(store, params.id)
       if (!superagent) throw new RouteError(404, 'Superagent not found')
       const skill = runtime.profiles.skill(superagent, params.name)
       if (!skill) throw new RouteError(404, 'Skill not found')
       return skill
     },
     'POST superagents': async ({ body }) => {
-      const args = z.object({ id: z.string().trim().min(1).max(200), name: z.string().trim().min(1).max(160),
+      const args = z.object({ id: z.string().trim().min(1).max(200).optional(), name: z.string().trim().min(1).max(160),
         layer: SuperagentLayerSchema.optional(), level: SuperagentLevelSchema.optional(),
+        roleKind: ResidentRoleKindSchema.optional(), toolPolicy: ResidentToolPolicySchema.optional(),
+        parentSessionId: z.string().trim().min(1).max(400).optional(),
+        triggers: z.array(ResidentTriggerRuleSchema).max(32).optional(),
+        joinAllHands: z.boolean().optional(),
         sessionCapabilities: SessionCapabilitiesSchema.optional(),
         capabilities: z.array(z.string().trim().min(1).max(200)).max(16).optional(), persona: z.string().trim().min(1).max(4000).optional(),
+        skills: z.array(z.string().trim().min(1).max(80)).max(16).optional(),
         directory: z.string().trim().min(1).max(1000).optional(), repository: z.string().trim().max(200).optional(),
         feishuCli: z.string().trim().max(1000).optional(),
         acpRoleId: z.string().trim().min(1).max(200).optional(), companionRoleId: z.string().trim().min(1).max(200).optional() }).parse(await body())
-      if (clashesWithCompanion(args.id)) throw new UserError('companionIdReserved', { id: args.id })
-      const superagent = runtime.engine.addSuperagent({ id: args.id, name: args.name, role: 'specialist', createdAt: '',
-        ...args.layer !== undefined ? { layer: args.layer } : {}, ...args.level !== undefined ? { level: args.level } : {},
-        ...args.sessionCapabilities ? { sessionCapabilities: args.sessionCapabilities } : {},
-        ...args.capabilities ? { capabilities: args.capabilities } : {}, ...args.persona ? { persona: args.persona } : {},
-        ...args.directory ? { directory: args.directory } : {}, ...args.repository ? { repository: args.repository } : {},
-        ...args.feishuCli ? { feishuCli: args.feishuCli } : {},
-        ...args.acpRoleId ? { acpRoleId: args.acpRoleId } : {}, ...args.companionRoleId ? { companionRoleId: args.companionRoleId } : {} })
+      if (args.id && clashesWithCompanion(args.id)) throw new UserError('companionIdReserved', { id: args.id })
+      const nativeSessionId = runtime.createNativeSession
+        ? await runtime.createNativeSession(args.directory, args.name)
+        : undefined
+      const resolvedId = nativeSessionId ?? args.id
+      if (!resolvedId) throw new UserError('invalidSuperagentId')
+      let superagent: Superagent
+      try {
+        superagent = runtime.engine.addSuperagent({ id: resolvedId,
+          ...nativeSessionId ? { sessionId: nativeSessionId } : {},
+          resident: true,
+          name: args.name, role: 'specialist', createdAt: '',
+          ...args.layer !== undefined ? { layer: args.layer } : {}, ...args.level !== undefined ? { level: args.level } : {},
+          ...args.roleKind !== undefined ? { roleKind: args.roleKind } : {},
+          ...args.toolPolicy !== undefined ? { toolPolicy: args.toolPolicy } : {},
+          ...args.parentSessionId !== undefined ? { parentSessionId: args.parentSessionId } : {},
+          ...args.triggers !== undefined ? { triggers: args.triggers } : {},
+          ...args.joinAllHands !== undefined ? { joinAllHands: args.joinAllHands } : {},
+          ...args.sessionCapabilities ? { sessionCapabilities: args.sessionCapabilities } : {},
+          ...args.capabilities ? { capabilities: args.capabilities } : {}, ...args.persona ? { persona: args.persona } : {},
+          ...args.skills ? { skills: args.skills } : {},
+          ...args.directory ? { directory: args.directory } : {}, ...args.repository ? { repository: args.repository } : {},
+          ...args.feishuCli ? { feishuCli: args.feishuCli } : {},
+          ...args.acpRoleId ? { acpRoleId: args.acpRoleId } : {}, ...args.companionRoleId ? { companionRoleId: args.companionRoleId } : {} })
+      } catch (error) {
+        if (nativeSessionId) runtime.releaseSession?.(nativeSessionId, { keepInbox: false })
+        throw error
+      }
       await runtime.ensureSuperagentSession?.(superagent)
-      if (superagent.companionRoleId) await runtime.ensureCompanionSession?.(superagent)
-      return { id: superagent.id }
+      return { id: superagent.id, sessionId: sessionIdOfSuperagent(superagent) }
     },
     'POST superagents/promote': async ({ body }) => {
       const args = z.object({
@@ -936,6 +998,12 @@ function routes(runtime: HttpHost): Routes {
         name: z.string().trim().min(1).max(160).optional(),
         layer: SuperagentLayerSchema.optional(),
         level: SuperagentLevelSchema.optional(),
+        roleKind: ResidentRoleKindSchema.optional(),
+        toolPolicy: ResidentToolPolicySchema.optional(),
+        parentSessionId: z.string().trim().min(1).max(400).optional(),
+        triggers: z.array(ResidentTriggerRuleSchema).max(32).optional(),
+        joinAllHands: z.boolean().optional(),
+        skills: z.array(z.string().trim().min(1).max(80)).max(16).optional(),
         sessionCapabilities: SessionCapabilitiesSchema.optional(),
         capabilities: z.array(z.string().trim().min(1).max(200)).max(16).optional(),
         persona: z.string().trim().min(1).max(4000).optional(),
@@ -954,8 +1022,14 @@ function routes(runtime: HttpHost): Routes {
       try {
         return await runtime.promote({ sourceSessionId: args.sourceSessionId, ...args.mode ? { mode: args.mode } : {},
           ...args.targetSuperagentId ? { targetSuperagentId: args.targetSuperagentId } : {},
-          ...args.targetSuperagentId ? {} : { newSuperagent: { id: args.id ?? '', name: args.name ?? '',
+          ...args.targetSuperagentId ? {} : { newSuperagent: { ...args.id ? { id: args.id } : {}, name: args.name ?? '',
             ...args.layer !== undefined ? { layer: args.layer } : {}, ...args.level !== undefined ? { level: args.level } : {},
+            ...args.roleKind !== undefined ? { roleKind: args.roleKind } : {},
+            ...args.toolPolicy !== undefined ? { toolPolicy: args.toolPolicy } : {},
+            ...args.parentSessionId !== undefined ? { parentSessionId: args.parentSessionId } : {},
+            ...args.triggers !== undefined ? { triggers: args.triggers } : {},
+            ...args.joinAllHands !== undefined ? { joinAllHands: args.joinAllHands } : {},
+            ...args.skills ? { skills: args.skills } : {},
             ...args.sessionCapabilities ? { sessionCapabilities: args.sessionCapabilities } : {},
             ...args.capabilities ? { capabilities: args.capabilities } : {}, ...args.persona ? { persona: args.persona } : {},
             ...args.repository ? { repository: args.repository } : {}, ...args.feishuCli ? { feishuCli: args.feishuCli } : {},
@@ -969,22 +1043,38 @@ function routes(runtime: HttpHost): Routes {
     },
     'POST superagents/:id': async ({ params, body }) => {
       const args = z.object({ name: z.string().trim().min(1).max(160).optional(),
+        resident: z.boolean().optional(),
         layer: SuperagentLayerSchema.optional(), level: SuperagentLevelSchema.optional(),
+        roleKind: ResidentRoleKindSchema.nullable().optional(),
+        toolPolicy: ResidentToolPolicySchema.nullable().optional(),
+        parentSessionId: z.string().trim().min(1).max(400).nullable().optional(),
+        triggers: z.array(ResidentTriggerRuleSchema).max(32).nullable().optional(),
+        joinAllHands: z.boolean().optional(),
         sessionCapabilities: SessionCapabilitiesSchema.nullable().optional(),
         capabilities: z.array(z.string().trim().min(1).max(200)).max(16).nullable().optional(),
-        persona: z.string().trim().min(1).max(4000).nullable().optional(), directory: z.string().trim().min(1).max(1000).nullable().optional(),
+        persona: z.string().trim().min(1).max(4000).nullable().optional(),
+        skills: z.array(z.string().trim().min(1).max(80)).max(16).nullable().optional(),
+        directory: z.string().trim().min(1).max(1000).nullable().optional(),
         repository: z.string().trim().max(200).nullable().optional(), feishuCli: z.string().trim().max(1000).nullable().optional(),
         acpRoleId: z.string().trim().min(1).max(200).nullable().optional(), companionRoleId: z.string().trim().min(1).max(200).nullable().optional(),
         sessionId: z.string().trim().min(1).max(400).nullable().optional(), disabled: z.boolean().optional() }).parse(await body())
-      const previous = store.team.superagents.get(params.id)
+      const previous = resolveSuperagent(store, params.id)
+      const targetId = previous?.id ?? params.id
       const before = previous?.feishuCli
       // The Session this superagent addressed before the change, when it already had one.
       const previousSessionId = previous && previous.role !== 'human' ? sessionIdOfSuperagent(previous) : undefined
-      const superagent = runtime.engine.updateSuperagent(params.id, { ...args.name !== undefined ? { name: args.name } : {},
+      const superagent = runtime.engine.updateSuperagent(targetId, { ...args.name !== undefined ? { name: args.name } : {},
+        ...args.resident !== undefined ? { resident: args.resident } : {},
         ...args.layer !== undefined ? { layer: args.layer } : {}, ...args.level !== undefined ? { level: args.level } : {},
+        ...args.roleKind !== undefined ? { roleKind: args.roleKind } : {},
+        ...args.toolPolicy !== undefined ? { toolPolicy: args.toolPolicy } : {},
+        ...args.parentSessionId !== undefined ? { parentSessionId: args.parentSessionId } : {},
+        ...args.triggers !== undefined ? { triggers: args.triggers } : {},
+        ...args.joinAllHands !== undefined ? { joinAllHands: args.joinAllHands } : {},
         ...args.sessionCapabilities !== undefined ? { sessionCapabilities: args.sessionCapabilities } : {},
         ...args.capabilities !== undefined ? { capabilities: args.capabilities } : {},
         ...args.persona !== undefined ? { persona: args.persona } : {},
+        ...args.skills !== undefined ? { skills: args.skills } : {},
         ...args.directory !== undefined ? { directory: args.directory ?? null } : {},
         ...args.repository !== undefined ? { repository: args.repository || null } : {},
         ...args.feishuCli !== undefined ? { feishuCli: args.feishuCli || null } : {},
@@ -998,13 +1088,122 @@ function routes(runtime: HttpHost): Routes {
       if (args.sessionId !== undefined && previousSessionId && previousSessionId !== nextSessionId) {
         runtime.releaseSession?.(previousSessionId)
       }
-      if (superagentActive(superagent)) await runtime.ensureSuperagentSession?.(superagent)
-      if (superagent.companionRoleId) await runtime.ensureCompanionSession?.(superagent)
+      if (args.resident === false) {
+        if (nextSessionId) runtime.releaseSession?.(nextSessionId)
+      } else if (superagentActive(superagent) && superagentResident(superagent)) {
+        if (nextSessionId) runtime.sessions?.refreshRestrictionsFor?.(nextSessionId)
+        await runtime.ensureSuperagentSession?.(superagent)
+      }
       // `ensureSuperagentSession` syncs rooms once the Session is ready. Say so again here when the caller changed
       // `sessionId`, including a retry of the same body, so a stubbed or early ensure cannot leave the rooms behind.
       if (args.sessionId !== undefined && superagent.role !== 'human') await syncMemberRooms(runtime, superagent.id)
       if (args.feishuCli !== undefined && (args.feishuCli || undefined) !== before) runtime.restart()
       return { id: superagent.id }
+    },
+    'PUT sessions/:sessionId/resident': async ({ params, body }) => {
+      const args = z.object({
+        mode: z.enum(['bind', 'fork']).optional(),
+        atSeq: z.number().int().nonnegative().optional(),
+        name: z.string().trim().min(1).max(160).optional(),
+        layer: SuperagentLayerSchema.optional(),
+        level: SuperagentLevelSchema.optional(),
+        roleKind: ResidentRoleKindSchema.optional(),
+        directory: z.string().trim().min(1).max(1000).nullable().optional(),
+        parentSessionId: z.string().trim().min(1).max(400).nullable().optional(),
+        toolPolicy: ResidentToolPolicySchema.nullable().optional(),
+        triggers: z.array(ResidentTriggerRuleSchema).max(32).nullable().optional(),
+        joinAllHands: z.boolean().optional(),
+        persona: z.string().trim().min(1).max(4000).nullable().optional(),
+        capabilities: z.array(z.string().trim().min(1).max(200)).max(16).nullable().optional(),
+        skills: z.array(z.string().trim().min(1).max(80)).max(16).nullable().optional(),
+        repository: z.string().trim().max(200).nullable().optional(),
+        feishuCli: z.string().trim().max(1000).nullable().optional(),
+        acpRoleId: z.string().trim().min(1).max(200).nullable().optional(),
+        sessionCapabilities: SessionCapabilitiesSchema.optional(),
+      }).strict().parse(await body())
+      const mode = args.mode ?? 'bind'
+      const sourceSessionId = checkSourceSession(params.sessionId, runtime.masterId)
+      const existing = mode === 'bind' ? resolveSuperagentBySession(store, sourceSessionId) : undefined
+      if (existing) {
+        if (existing.role === 'human') throw new RouteError(400, 'Human seat cannot be bound as a resident session')
+        const updated = runtime.engine.updateSuperagent(existing.id, {
+          resident: true,
+          ...args.name !== undefined ? { name: args.name } : {},
+          ...args.layer !== undefined ? { layer: args.layer } : {},
+          ...args.level !== undefined ? { level: args.level } : {},
+          ...args.roleKind !== undefined ? { roleKind: args.roleKind } : {},
+          ...args.directory !== undefined ? { directory: args.directory } : {},
+          ...args.parentSessionId !== undefined ? { parentSessionId: args.parentSessionId } : {},
+          ...args.toolPolicy !== undefined ? { toolPolicy: args.toolPolicy } : {},
+          ...args.triggers !== undefined ? { triggers: args.triggers } : {},
+          ...args.joinAllHands !== undefined ? { joinAllHands: args.joinAllHands } : {},
+          ...args.persona !== undefined ? { persona: args.persona } : {},
+          ...args.capabilities !== undefined ? { capabilities: args.capabilities } : {},
+          ...args.skills !== undefined ? { skills: args.skills } : {},
+          ...args.repository !== undefined ? { repository: args.repository || null } : {},
+          ...args.feishuCli !== undefined ? { feishuCli: args.feishuCli || null } : {},
+          ...args.acpRoleId !== undefined ? { acpRoleId: args.acpRoleId } : {},
+          ...args.sessionCapabilities !== undefined ? { sessionCapabilities: args.sessionCapabilities } : {},
+        })
+        const sid = sessionIdOfSuperagent(updated)
+        runtime.sessions?.refreshRestrictionsFor?.(sid)
+        if (superagentActive(updated)) await runtime.ensureSuperagentSession?.(updated)
+        return { id: updated.id, sessionId: sid, sourceSessionId, mode: 'bind' as const, resident: true as const,
+          ...updated.directory ? { directory: updated.directory } : {} }
+      }
+      if (!runtime.promote) throw new RouteError(501, 'This deployment cannot designate a Session as resident')
+      try {
+        const result = await runtime.promote({
+          sourceSessionId,
+          mode,
+          ...args.atSeq !== undefined ? { atSeq: args.atSeq } : {},
+          ...typeof args.directory === 'string' && args.directory ? { directory: args.directory } : {},
+          newSuperagent: {
+            name: args.name ?? sourceSessionId,
+            ...args.layer !== undefined ? { layer: args.layer } : {},
+            ...args.level !== undefined ? { level: args.level } : {},
+            ...args.roleKind !== undefined ? { roleKind: args.roleKind } : {},
+            ...args.toolPolicy ? { toolPolicy: args.toolPolicy } : {},
+            ...typeof args.parentSessionId === 'string' ? { parentSessionId: args.parentSessionId } : {},
+            ...args.triggers ? { triggers: args.triggers } : {},
+            ...args.joinAllHands !== undefined ? { joinAllHands: args.joinAllHands } : {},
+            ...args.skills ? { skills: args.skills } : {},
+            ...args.sessionCapabilities ? { sessionCapabilities: args.sessionCapabilities } : {},
+            ...args.capabilities ? { capabilities: args.capabilities } : {},
+            ...typeof args.persona === 'string' ? { persona: args.persona } : {},
+            ...typeof args.repository === 'string' && args.repository ? { repository: args.repository } : {},
+            ...typeof args.feishuCli === 'string' && args.feishuCli ? { feishuCli: args.feishuCli } : {},
+            ...typeof args.acpRoleId === 'string' && args.acpRoleId ? { acpRoleId: args.acpRoleId } : {},
+          },
+        })
+        return { ...result, resident: true as const }
+      } catch (error) {
+        if (error instanceof PromoteError) throw new RouteError(error.status, error.message)
+        throw error
+      }
+    },
+    'DELETE sessions/:sessionId/resident': ({ params }) => {
+      const existing = resolveSuperagentBySession(store, params.sessionId)
+      if (!existing) throw new RouteError(404, 'Superagent not found')
+      if (existing.role === 'human') throw new RouteError(400, 'Human seat is not a resident session')
+      if (isRootSuperagent(existing)) throw new UserError('builtinProtected')
+      const updated = runtime.engine.updateSuperagent(existing.id, { resident: false })
+      const sid = sessionIdOfSuperagent(updated)
+      runtime.releaseSession?.(sid)
+      return { id: updated.id, sessionId: sid, resident: false as const }
+    },
+    'POST sessions/:sessionId/trigger': async ({ params, body }) => {
+      const args = z.object({
+        action: z.enum(['assist_dispatch', 'distill_skill', 'distill_rule', 'custom']).optional(),
+        context: z.record(z.string(), z.unknown()).optional(),
+        prompt: z.string().trim().min(1).max(4000).optional(),
+      }).strict().parse(await body())
+      if (!runtime.residentTriggers) throw new RouteError(501, 'Resident trigger dispatcher is unavailable')
+      return await runtime.residentTriggers.triggerManual(params.sessionId, {
+        action: args.action ?? 'custom',
+        ...args.context ? { context: args.context } : {},
+        ...args.prompt ? { prompt: args.prompt } : {},
+      })
     },
     'POST executor/pause': async ({ body }) => runtime.settings.pause(z.object({ paused: z.boolean() }).parse(await body()).paused, 'panel'),
     'PUT settings/:block': async ({ params, body }) => {

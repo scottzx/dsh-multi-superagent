@@ -122,13 +122,15 @@ function preorder(item: WorkspaceTreeNode): WorkspaceTreeNode[] {
 }
 
 function assertNoOrphans(tree: WorkspaceTree): void {
+  const rootId = tree.root.id
   const activeIds = new Set(tree.nodes.map(item => item.id))
   const archivedIds = new Set(tree.archived.map(item => item.id))
-  expect(activeIds.has(WORKSPACE_ROOT_ID)).toBe(true)
+  expect(activeIds.has(rootId)).toBe(true)
   expect([...activeIds].some(id => archivedIds.has(id))).toBe(false)
   for (const item of tree.nodes) {
-    if (item.id === WORKSPACE_ROOT_ID) {
+    if (item.id === rootId) {
       expect(item.parentId).toBeUndefined()
+      expect(item.parentSource).toBe('root')
       expect(item.depth).toBe(0)
       expect(item.level).toBe(0)
       expect(item.compressed).toBe(false)
@@ -182,7 +184,7 @@ describe('path-compressed workspace tree', () => {
     expect(node(tree, 'app').parentId).toBe('alice')
   })
 
-  it('compresses empty directories and hangs each active resident on its nearest ancestor', () => {
+  it('compresses empty directories, keeps unbound/relative residents under root, and hangs each active resident on its nearest ancestor', () => {
     const tree = buildWorkspaceTree([
       resident('company', org, { name: 'Company', level: 1, summary: 'org', currentFocus: 'platform', updatedAt: '2026-01-02T00:00:00.000Z' }),
       resident('app', app, { name: 'App', level: 2, status: 'active' }),
@@ -190,15 +192,17 @@ describe('path-compressed workspace tree', () => {
       resident('blank', '   '),
     ], home)
     assertNoOrphans(tree)
-    expect(tree.root).toMatchObject({ id: 'alice', name: 'Alice', cwd: home, level: 0, depth: 0, compressed: false })
-    expect(tree.nodes.map(item => item.id)).toEqual(['alice', 'company', 'app'])
+    expect(tree.root).toMatchObject({ id: 'alice', name: 'Alice', cwd: home, level: 0, depth: 0, compressed: false, parentSource: 'root' })
+    expect(tree.nodes.map(item => item.id)).toEqual(['alice', 'blank', 'rel', 'company', 'app'])
+    expect(node(tree, 'rel')).toMatchObject({ cwd: '', parentId: 'alice', parentSource: 'path', compressed: false, depth: 1 })
+    expect(node(tree, 'blank')).toMatchObject({ cwd: '', parentId: 'alice', parentSource: 'path', compressed: false, depth: 1 })
     expect(tree.nodes.map(item => item.cwd)).not.toContain(team)
     expect(node(tree, 'company')).toMatchObject({
-      parentId: 'alice', depth: 1, level: 1, compressed: false, status: 'active', summary: 'org',
+      parentId: 'alice', parentSource: 'path', depth: 1, level: 1, compressed: false, status: 'active', summary: 'org',
       currentFocus: 'platform', updatedAt: '2026-01-02T00:00:00.000Z',
     })
-    expect(node(tree, 'app')).toMatchObject({ parentId: 'company', depth: 2, level: 2, compressed: true, status: 'active' })
-    expect(tree.root.children.map(item => item.id)).toEqual(['company'])
+    expect(node(tree, 'app')).toMatchObject({ parentId: 'company', parentSource: 'path', depth: 2, level: 2, compressed: true, status: 'active' })
+    expect(tree.root.children.map(item => item.id)).toEqual(['blank', 'rel', 'company'])
     expect(node(tree, 'company').children.map(item => item.id)).toEqual(['app'])
     expect(nearestActiveAncestor(app, tree.nodes, home).id).toBe('company')
     expect(nearestActiveAncestor(join(app, 'src'), [
@@ -304,5 +308,136 @@ describe('path-compressed workspace tree', () => {
     expect(node(tree, 'pm').cwd).toBe(resolved(main))
     expect(node(tree, 'wt').cwd).toBe(resolved(main))
     expect(node(tree, 'wt').parentId).toBe('alice')
+  })
+
+  it('honors explicit parentSessionId over path derivation with compressed=false', () => {
+    const tree = buildWorkspaceTree([
+      resident('session-pm-a', org, { name: 'PM A', layer: 'pm', roleKind: 'pm', sessionId: 'session-pm-a' }),
+      resident('session-pm-b', outside, { name: 'PM B', layer: 'pm', roleKind: 'pm', sessionId: 'session-pm-b' }),
+      resident('session-dev', app, {
+        name: 'Cross-cwd Dev',
+        layer: 'specialist',
+        roleKind: 'developer',
+        parentSessionId: 'session-pm-b',
+      }),
+      {
+        id: 'session-comp',
+        name: 'Unbound Companion',
+        layer: 'specialist',
+        roleKind: 'companion',
+        parentSessionId: 'session-pm-a',
+      },
+      {
+        id: 'session-free',
+        name: 'Unbound Free Agent',
+        layer: 'specialist',
+        roleKind: 'custom',
+      },
+    ], home)
+    assertNoOrphans(tree)
+    expect(node(tree, 'session-dev')).toMatchObject({
+      parentId: 'session-pm-b',
+      parentSource: 'explicit',
+      compressed: false,
+      layer: 'specialist',
+      roleKind: 'developer',
+      depth: 2,
+    })
+    expect(node(tree, 'session-comp')).toMatchObject({
+      cwd: '',
+      parentId: 'session-pm-a',
+      parentSource: 'explicit',
+      compressed: false,
+      roleKind: 'companion',
+      depth: 2,
+    })
+    expect(node(tree, 'session-free')).toMatchObject({
+      cwd: '',
+      parentId: 'alice',
+      parentSource: 'path',
+      compressed: false,
+      depth: 1,
+    })
+  })
+
+  it('hangs same-cwd specialists under the workspace PM by default and prefers PM on prefix ties', () => {
+    const tree = buildWorkspaceTree([
+      resident('session-pm', org, { name: 'Org PM', layer: 'pm', roleKind: 'pm' }),
+      resident('session-dev', org, { name: 'Org Dev', layer: 'specialist', roleKind: 'developer' }),
+      resident('session-comp', org, { name: 'Org Companion', layer: 'specialist', roleKind: 'companion' }),
+      resident('session-child', app, { name: 'App Specialist', layer: 'specialist', roleKind: 'tester' }),
+    ], home)
+    assertNoOrphans(tree)
+    expect(node(tree, 'session-dev')).toMatchObject({ parentId: 'session-pm', parentSource: 'path', compressed: false, depth: 2 })
+    expect(node(tree, 'session-comp')).toMatchObject({ parentId: 'session-pm', parentSource: 'path', compressed: false, depth: 2 })
+    // Even though 'session-comp' sorts before 'session-pm', PM wins the strict prefix tie for descendants.
+    expect(node(tree, 'session-child')).toMatchObject({ parentId: 'session-pm', parentSource: 'path', compressed: true, depth: 2 })
+  })
+
+  it('falls back to path or root with parentWarning when explicit parent is missing, inactive, or cyclic', () => {
+    const tree = buildWorkspaceTree([
+      resident('session-pm', org, { layer: 'pm' }),
+      resident('session-archived', team, { layer: 'pm', status: 'archived' }),
+      resident('session-disabled', outside, { layer: 'pm', disabled: { at: '2026-01-01T00:00:00.000Z', by: 'me' } }),
+      resident('session-missing-parent', app, { layer: 'specialist', parentSessionId: 'session-ghost' }),
+      resident('session-archived-parent', app, { layer: 'specialist', parentSessionId: 'session-archived' }),
+      {
+        id: 'session-disabled-parent',
+        name: 'Disabled Parent Child',
+        layer: 'specialist',
+        parentSessionId: 'session-disabled',
+      },
+      resident('session-self-cycle', outside, { layer: 'specialist', parentSessionId: 'session-self-cycle' }),
+      resident('session-cyc-a', '/other/a', { layer: 'pm', parentSessionId: 'session-cyc-b' }),
+      resident('session-cyc-b', '/other/b', { layer: 'pm', parentSessionId: 'session-cyc-a' }),
+      // Mixed explicit + path inversion: parent-dir explicitly under child-dir stays acyclic without orphans.
+      resident('session-upper', '/mix/p', { layer: 'pm', parentSessionId: 'session-lower' }),
+      resident('session-lower', '/mix/p/c', { layer: 'specialist' }),
+    ], home)
+    assertNoOrphans(tree)
+    expect(node(tree, 'session-missing-parent')).toMatchObject({
+      parentId: 'session-pm',
+      parentSource: 'path',
+      parentWarning: { code: 'parent-missing', requestedParentSessionId: 'session-ghost' },
+    })
+    expect(node(tree, 'session-archived-parent')).toMatchObject({
+      parentId: 'session-pm',
+      parentSource: 'path',
+      parentWarning: { code: 'parent-inactive', requestedParentSessionId: 'session-archived' },
+    })
+    expect(node(tree, 'session-disabled-parent')).toMatchObject({
+      parentId: 'alice',
+      parentSource: 'fallback',
+      parentWarning: { code: 'parent-inactive', requestedParentSessionId: 'session-disabled' },
+    })
+    expect(node(tree, 'session-self-cycle')).toMatchObject({
+      parentId: 'alice',
+      parentSource: 'fallback',
+      parentWarning: { code: 'parent-cycle', requestedParentSessionId: 'session-self-cycle' },
+    })
+    expect(node(tree, 'session-cyc-a')).toMatchObject({
+      parentId: 'alice',
+      parentSource: 'fallback',
+      parentWarning: { code: 'parent-cycle', requestedParentSessionId: 'session-cyc-b' },
+    })
+    expect(node(tree, 'session-cyc-b')).toMatchObject({
+      parentId: 'alice',
+      parentSource: 'fallback',
+      parentWarning: { code: 'parent-cycle', requestedParentSessionId: 'session-cyc-a' },
+    })
+    expect(node(tree, 'session-upper')).toMatchObject({ parentId: 'session-lower', parentSource: 'explicit', compressed: false })
+    expect(node(tree, 'session-lower')).toMatchObject({ parentId: 'alice', parentSource: 'path' })
+  })
+
+  it('supports a custom native rootId without duplicating root entries', () => {
+    const customRootId = 'session-root-alice-uuid'
+    const tree = buildWorkspaceTree([
+      { id: customRootId, name: 'Alice Native', cwd: home, isRoot: true, level: 0, layer: 'pm' },
+      resident('session-pm', org, { layer: 'pm', parentSessionId: customRootId }),
+    ], home, 'Alice Native', customRootId)
+    assertNoOrphans(tree)
+    expect(tree.root).toMatchObject({ id: customRootId, name: 'Alice Native', parentSource: 'root', level: 0 })
+    expect(tree.nodes.map(item => item.id)).toEqual([customRootId, 'session-pm'])
+    expect(node(tree, 'session-pm')).toMatchObject({ parentId: customRootId, parentSource: 'explicit', compressed: false })
   })
 })

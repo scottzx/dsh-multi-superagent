@@ -53,7 +53,7 @@ export function roomMembersToRoster(members: readonly RoomMemberView[], roster: 
       ? (known?.name ?? (seat.name && !seat.name.startsWith('person-') ? seat.name : 'You'))
       : (known?.name ?? seat.name ?? id)
     rows.push({ ...known, id, name, role: person ? 'human' : known?.role ?? seat.role ?? 'specialist',
-      sessionId: person ? seat.sessionId ?? known?.sessionId ?? '' : seat.sessionId ?? known?.sessionId ?? `superagent-${id}` })
+      sessionId: person ? seat.sessionId ?? known?.sessionId ?? '' : seat.sessionId ?? known?.sessionId ?? id })
   }
   return rows
 }

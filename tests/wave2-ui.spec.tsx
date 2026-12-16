@@ -8,7 +8,7 @@ import { zh } from '../src/client/locales.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
 import { ROSTER_COLLAPSE_STORAGE_KEY, Roster } from '../src/client/roster.tsx'
 import { GroupChatPage } from '../src/client/group-chat.tsx'
-import { SuperagentSessionInspector, isSuperagentSessionId, registerSessionSidebar } from '../src/client/index.tsx'
+import { SuperagentSessionInspector, superagentOfSession, registerSessionSidebar } from '../src/client/index.tsx'
 import { at, remount, settle, tab, click, type, field, usePanel } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
@@ -130,9 +130,10 @@ it('mounts the three-tab inspector in group chat behind a breadcrumb that return
 
 it('mounts the specialist inspector for a superagent Session and guards the optional rightbar registration', async () => {
   stubConversationApi()
-  expect(isSuperagentSessionId('superagent-alice')).toBe(true)
-  expect(isSuperagentSessionId('orchestrator-alice')).toBe(true)
-  expect(isSuperagentSessionId('some-other-session')).toBe(false)
+  expect(superagentOfSession('superagent-alice', TEAM.members)?.id).toBe('alice')
+  expect(superagentOfSession('superagent-unknown', TEAM.members)).toBeUndefined()
+  expect(superagentOfSession('some-other-session', TEAM.members)).toBeUndefined()
+  expect(superagentOfSession('superagent-alice', [{ ...TEAM.members[1]!, resident: false }])).toBeUndefined()
   const view = await render(<SuperagentSessionInspector t={translator(zh)} sessionId="superagent-alice" />)
   const sidebar = view.host.querySelector('.dt-rsb-root')
   expect(sidebar).not.toBeNull()

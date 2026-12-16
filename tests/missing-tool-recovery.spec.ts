@@ -12,6 +12,12 @@ const COMPANION = 'Your previous turn stopped because you attempted to call a to
 const EXPECTED: Record<RecoveryRole, string> = { superagent: SUPERAGENT, master: MASTER, companion: COMPANION }
 
 const pm = { id: 'pm', name: 'PM', role: 'specialist' as const, skills: ['review'], createdAt: '' }
+const comp = {
+  id: 'session-companion-pm', sessionId: 'session-companion-pm', name: 'PM Companion',
+  role: 'specialist' as const, layer: 'specialist' as const, roleKind: 'companion' as const,
+  parentSessionId: 'pm', createdAt: '',
+}
+const roster = [pm, comp]
 const ticket = { id: 't1', mandate: { basis: { via: 'team' } } }
 
 function harness() {
@@ -61,7 +67,7 @@ function harness() {
     stateDir: '/state',
     store: { tickets: { get: (id: string) => id === 't1' ? ticket : undefined, list: () => [ticket] },
       settings: () => ({ eval: { model: null }, executor: { model: null } }),
-      team: { superagents: { get: (id: string) => id === 'pm' ? pm : undefined, list: () => [pm] },
+      team: { superagents: { get: (id: string) => roster.find(item => item.id === id), list: () => roster },
           teams: { list: () => [] }, tasks: { list: () => [] } },
       get: () => undefined, set: () => {}, keys: () => [] },
     prompts: { current: () => ({ revision: 1, config: { skills: {} } }), version: () => { throw new Error('unused') },
@@ -99,7 +105,7 @@ async function open() {
   const h = harness()
   await h.sessions.ensure('master', '/state', 'Bob', 'orchestrator')
   await h.sessions.ensure('superagent-pm', '/srv/pm', 'PM', 'superagent')
-  await h.sessions.ensure('superagent-companion-pm', '/srv/pm', 'PM companion', 'companion')
+  await h.sessions.ensure('session-companion-pm', '/srv/pm', 'PM companion', 'superagent')
   h.prompt.mockClear()
   h.warn.mockClear()
   return h
@@ -127,7 +133,7 @@ describe('missing-tool recovery', () => {
   it.each([
     ['superagent', 'superagent-pm'],
     ['master', 'master'],
-    ['companion', 'superagent-companion-pm'],
+    ['companion', 'session-companion-pm'],
   ] as const)('queues one %s correction for the gateway placeholder', async (role, id) => {
     const hit = h.stop(id, 1, `  ${MISSING_TOOL_PLACEHOLDER.toUpperCase()}  `)
     const ended = h.end(id, 1, { kind: 'completed' })
@@ -174,18 +180,18 @@ describe('missing-tool recovery', () => {
     h.recover('superagent-pm', 6)
     expect(h.prompt).toHaveBeenCalledTimes(7)
 
-    h.recover('superagent-companion-pm', 1)
-    h.recover('superagent-companion-pm', 2)
-    h.emit('superagent-companion-pm', 'user/message', { id: 'person-1', role: 'user', content: [{ type: 'text', text: 'a new question' }], source: { kind: 'user' } })
-    h.recover('superagent-companion-pm', 3)
+    h.recover('session-companion-pm', 1)
+    h.recover('session-companion-pm', 2)
+    h.emit('session-companion-pm', 'user/message', { id: 'person-1', role: 'user', content: [{ type: 'text', text: 'a new question' }], source: { kind: 'user' } })
+    h.recover('session-companion-pm', 3)
     expect(h.prompt).toHaveBeenCalledTimes(10)
     const requestId = h.prompt.mock.calls.at(-1)![1]
-    h.emit('superagent-companion-pm', 'user/message', { id: String(h.sessions.promptedId(requestId)), role: 'user', content: [{ type: 'text', text: COMPANION }], source: { kind: 'dsh-superagent', form: 'relay' } })
-    h.recover('superagent-companion-pm', 4)
+    h.emit('session-companion-pm', 'user/message', { id: String(h.sessions.promptedId(requestId)), role: 'user', content: [{ type: 'text', text: COMPANION }], source: { kind: 'dsh-superagent', form: 'relay' } })
+    h.recover('session-companion-pm', 4)
     expect(h.prompt).toHaveBeenCalledTimes(11)
-    h.recover('superagent-companion-pm', 5)
+    h.recover('session-companion-pm', 5)
     expect(h.prompt).toHaveBeenCalledTimes(11)
-    expect(h.warn).toHaveBeenCalledWith('dsh-superagent: missing-tool recovery stopped for %s at seq %s', 'superagent-companion-pm', expect.any(Number))
+    expect(h.warn).toHaveBeenCalledWith('dsh-superagent: missing-tool recovery stopped for %s at seq %s', 'session-companion-pm', expect.any(Number))
   })
 
   it('ignores discussion, a non-completed end, workers, and a closing host', () => {
@@ -205,13 +211,13 @@ describe('missing-tool recovery', () => {
     }
     h.end('master', 10, { kind: 'completed' })
     h.setClosing(true)
-    h.recover('superagent-companion-pm', 1)
+    h.recover('session-companion-pm', 1)
     h.setClosing(false)
-    h.stop('superagent-companion-pm', 2)
-    h.end('superagent-companion-pm', 2)
+    h.stop('session-companion-pm', 2)
+    h.end('session-companion-pm', 2)
     expect(h.prompt).toHaveBeenCalledTimes(2)
     expect(h.prompt).toHaveBeenCalledWith('superagent-pm', expect.stringMatching(/^missing-tool-recovery:superagent-pm:\d+$/), SUPERAGENT, 'queue')
-    expect(h.prompt).toHaveBeenCalledWith('superagent-companion-pm', expect.stringMatching(/^missing-tool-recovery:superagent-companion-pm:\d+$/), COMPANION, 'queue')
+    expect(h.prompt).toHaveBeenCalledWith('session-companion-pm', expect.stringMatching(/^missing-tool-recovery:session-companion-pm:\d+$/), COMPANION, 'queue')
   })
 
   it('keeps the cap when a recovery is followed by time-context and a notice', () => {

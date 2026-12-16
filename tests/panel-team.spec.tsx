@@ -64,34 +64,49 @@ it('shows Bob as the HR-orchestrator outside groups and opens his Session', asyn
   expect(server.opened).toContain('master')
 })
 
-it('creates a specialist with ACP and companion roles, shows them, and clears them on edit', async () => {
+it('creates a specialist resident with roleKind, ACP role, and triggers without slug id, shows wake action, and clears ACP role on edit', async () => {
   server.superagents = { superagents: [
     { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
-    { id: 'writer', name: 'Writer', role: 'specialist', sessionId: 'superagent-writer', acpRoleId: 'builder', companionRoleId: 'norms' },
+    { id: 'writer', name: 'Writer', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 'superagent-writer', acpRoleId: 'builder' },
   ] }
   await mount()
   await click(tab(zh['tab.team']))
   const writer = all('.dt-member-card').find(card => card.textContent?.includes('Writer'))!
   expect(writer.textContent).toContain('执行角色 builder')
-  expect(writer.textContent).toContain('只读参谋 norms')
   await click(zh.superagentCreate)
   const dialog = document.querySelector('[role="dialog"]')!
-  const field = (label: string) => {
+  expect(dialog.textContent).not.toContain(zh.superagentId)
+  expect(dialog.textContent).not.toContain(zh.superagentCompanionRole)
+  const fieldInput = (label: string) => {
     const labelled = [...dialog.querySelectorAll('label')].find(item => item.textContent === label)
     const input = labelled?.querySelector('input')
     if (!input) throw new Error(`No input ${label}`)
     return input
   }
-  await type(field(zh.superagentId), 'nova')
-  await type(field(zh.superagentName), 'Nova')
-  await type(field(zh.superagentAcpRole), 'reviewer')
-  await type(field(zh.superagentCompanionRole), 'coach')
+  await type(fieldInput(zh.superagentName), 'Nova')
+  await click(dialog.querySelector<HTMLButtonElement>('[data-resident-layer="specialist"]')!)
+  const roleSelect = dialog.querySelector<HTMLSelectElement>(`select[aria-label="${zh.residentRoleKindLabel}"]`)!
+  await type(roleSelect, 'companion')
+  await click(dialog.querySelector<HTMLButtonElement>('[data-fill-companion-triggers="true"]')!)
+  await type(fieldInput(zh.superagentAcpRole), 'reviewer')
   await click(zh.superagentSave)
   const created = server.requests.find(request => request.method === 'POST' && request.path === 'superagents')
-  expect(created?.body).toEqual({ id: 'nova', name: 'Nova', acpRoleId: 'reviewer', companionRoleId: 'coach' })
+  expect(created?.body).toMatchObject({
+    name: 'Nova',
+    layer: 'specialist',
+    roleKind: 'companion',
+    joinAllHands: false,
+    acpRoleId: 'reviewer',
+  })
+  expect(created?.body).not.toHaveProperty('id')
+  expect((created?.body as { triggers?: unknown[] }).triggers).toHaveLength(3)
   expect(text()).toContain('执行角色 reviewer')
-  expect(text()).toContain('只读参谋 coach')
+  expect(text()).toContain(zh['residentRoleKind.companion'])
   const nova = all('.dt-member-card').find(card => card.textContent?.includes('Nova'))!
+  const wakeBtn = nova.querySelector<HTMLButtonElement>('[data-resident-wake]')!
+  expect(wakeBtn).not.toBeNull()
+  await click(wakeBtn)
+  expect(server.requests.some(request => request.method === 'POST' && request.path.endsWith('/trigger'))).toBe(true)
   const edit = [...nova.querySelectorAll('button')].find(button => button.textContent?.trim() === zh.superagentEdit)!
   await click(edit)
   const editor = document.querySelector('[role="dialog"]')!
@@ -102,13 +117,10 @@ it('creates a specialist with ACP and companion roles, shows them, and clears th
     return input
   }
   expect(editField(zh.superagentAcpRole).value).toBe('reviewer')
-  expect(editField(zh.superagentCompanionRole).value).toBe('coach')
   await type(editField(zh.superagentAcpRole), '')
-  await type(editField(zh.superagentCompanionRole), 'notes')
   await click(zh.superagentSave)
-  const saved = server.requests.find(request => request.method === 'POST' && request.path === 'superagents/nova')
-  expect(saved?.body).toMatchObject({ acpRoleId: null, companionRoleId: 'notes' })
-  expect(text()).toContain('只读参谋 notes')
+  const saved = server.requests.find(request => request.method === 'POST' && request.path.startsWith('superagents/session-new-'))
+  expect(saved?.body).toMatchObject({ acpRoleId: null })
   expect(all('.dt-member-card').find(card => card.textContent?.includes('Nova'))!.textContent).not.toContain('执行角色 reviewer')
 })
 

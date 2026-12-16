@@ -20,8 +20,8 @@ function serve(runtime: Partial<Record<keyof HttpHost, unknown>>) {
 }
 
 const tree: WorkspaceTree = {
-  root: { id: WORKSPACE_ROOT_ID, name: 'Alice', cwd: '/alice', level: 0, status: 'active', compressed: false, depth: 0, children: [] },
-  nodes: [{ id: WORKSPACE_ROOT_ID, name: 'Alice', cwd: '/alice', level: 0, status: 'active', compressed: false, depth: 0, children: [] }],
+  root: { id: WORKSPACE_ROOT_ID, name: 'Alice', cwd: '/alice', layer: 'pm', level: 0, status: 'active', parentSource: 'root', compressed: false, depth: 0, children: [] },
+  nodes: [{ id: WORKSPACE_ROOT_ID, name: 'Alice', cwd: '/alice', layer: 'pm', level: 0, status: 'active', parentSource: 'root', compressed: false, depth: 0, children: [] }],
   archived: [],
 }
 const view: WorkspaceRosterView = {

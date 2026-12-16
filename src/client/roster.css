@@ -105,3 +105,6 @@
 .dt-roster-folded-groups-toggle { display: inline-flex; align-items: center; gap: 4px; font-size: var(--dt-text-xs, 11px); line-height: 16px; color: var(--dt-ink-muted, var(--dsw-alias-label-tertiary)); }
 .dt-roster-folded-groups-toggle:hover { color: var(--dt-ink-secondary, var(--dsw-alias-label-secondary)); }
 .dt-roster-folded-groups-list { opacity: 0.85; }
+.dt-ws-role-pill { font-size: 10px; line-height: 15px; color: var(--dt-ink-secondary, #5F6368); }
+.dt-ws-explicit-mark { flex: none; font-size: 11px; line-height: 14px; font-weight: 600; color: var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)); }
+.dt-ws-warn-badge { flex: none; display: inline-grid; place-items: center; width: 15px; height: 15px; border-radius: 999px; background: rgba(196, 123, 18, 0.16); color: #b45309; font-size: 10px; line-height: 1; font-weight: 700; }

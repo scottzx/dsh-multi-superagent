@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 /** Domain model of a proactive agent: the concepts and their invariants, independent of any source, policy, or executor. */
 import type { ActorRef as GovernanceActorRef, DelegationMirror, LifecycleMode } from '@1agents/dreammate-network'
@@ -516,6 +517,70 @@ export interface Execution { name: string; directory: string; assignment: string
 export type SuperagentRole = 'specialist' | 'human'
 /** The explicit capability layer of a business superagent. Historical entries default to `pm`. */
 export type SuperagentLayer = 'pm' | 'specialist'
+/** Access mode for local filesystem tools on a resident specialist. */
+export type ToolAccessMode = 'none' | 'read' | 'read-write'
+/** Role archetype of a resident superagent, used to seed default tool policies and UI badges. */
+export type ResidentRoleKind =
+  | 'pm'
+  | 'architect'
+  | 'product'
+  | 'uiux'
+  | 'developer'
+  | 'deployer'
+  | 'tester'
+  | 'companion'
+  | 'custom'
+/** Structured capability boundary for a resident specialist. PMs always ignore local execution permissions. */
+export interface ResidentToolPolicy {
+  filesystem: ToolAccessMode
+  shell: boolean
+  web: boolean
+  dispatch: boolean
+  specificTools?: string[]
+  deniedTools?: string[]
+  writeFenceToWorkspace?: boolean
+}
+/** Domain or runtime event kind that can wake a resident via a declarative trigger rule. */
+export type ResidentTriggerEvent =
+  | 'task.dispatch_requested'
+  | 'task.completed'
+  | 'task.failed'
+  | 'approval.decided'
+  | 'review.completed'
+  | 'schedule.cron'
+  | 'manual'
+/** Action intent delivered when a resident trigger fires. */
+export type ResidentTriggerAction = 'assist_dispatch' | 'distill_skill' | 'distill_rule' | 'custom'
+/** Declarative trigger rule configured on a resident (typically a companion or governance specialist). */
+export interface ResidentTriggerRule {
+  id: string
+  enabled: boolean
+  event: ResidentTriggerEvent
+  action: ResidentTriggerAction
+  scope?: 'parent' | 'workspace' | 'all'
+  cooldownMs?: number
+  cron?: string
+  prompt?: string
+}
+/** Default tool policy preset per resident role kind. */
+export const ROLE_TOOL_PRESETS: Readonly<Record<ResidentRoleKind, ResidentToolPolicy>> = {
+  pm: { filesystem: 'none', shell: false, web: false, dispatch: true, writeFenceToWorkspace: true },
+  architect: { filesystem: 'read', shell: false, web: true, dispatch: false, writeFenceToWorkspace: true },
+  product: { filesystem: 'read', shell: false, web: true, dispatch: false, writeFenceToWorkspace: true },
+  uiux: { filesystem: 'read-write', shell: false, web: true, dispatch: false, writeFenceToWorkspace: true },
+  developer: { filesystem: 'read-write', shell: true, web: true, dispatch: false, writeFenceToWorkspace: true },
+  deployer: { filesystem: 'read', shell: true, web: true, dispatch: false, writeFenceToWorkspace: true },
+  tester: { filesystem: 'read-write', shell: true, web: false, dispatch: false, writeFenceToWorkspace: true },
+  companion: {
+    filesystem: 'read',
+    shell: false,
+    web: true,
+    dispatch: false,
+    specificTools: ['skill', 'telemetry_read', 'task_get', 'task_list', 'exemplar_capture'],
+    writeFenceToWorkspace: true,
+  },
+  custom: { filesystem: 'none', shell: false, web: false, dispatch: false, writeFenceToWorkspace: true },
+}
 /** The Session capabilities declared by a superagent; once stored, this value is frozen. */
 export interface SessionCapabilities { pm: boolean; resident: boolean; homeCwd: string }
 /** The id of Alice, the business superagent every deployment starts with. Her name can change; she cannot be removed. */
@@ -544,6 +609,22 @@ export interface Superagent {
   layer?: SuperagentLayer
   /** Explicit capability level. Absent on historical entries defaults to 1; Alice is the level-0 business root. */
   level?: number
+  /** Whether this roster entry is an active resident superagent. Absent defaults to `true`; `false` means demoted. */
+  resident?: boolean
+  /** Marks the L0 business root (Alice), replacing hardcoded `id === ALICE_ID` checks after native sessionId migration. */
+  isRoot?: boolean
+  /** Historical slug id carried over by schema v15 migration for role-directory, memory, and bookmark compatibility. */
+  legacyId?: string
+  /** Optional resident role archetype (`pm`, `developer`, `companion`, etc.). */
+  roleKind?: ResidentRoleKind
+  /** Structured local tool boundary for specialist residents; ignored for `layer === 'pm'`. */
+  toolPolicy?: ResidentToolPolicy
+  /** Explicit parent resident session id in the organization tree. */
+  parentSessionId?: string
+  /** Whether this business member automatically joins the standing all-hands group (`companion` defaults to `false`). */
+  joinAllHands?: boolean
+  /** Declarative event trigger rules that wake this resident asynchronously via queue delivery. */
+  triggers?: ResidentTriggerRule[]
   /** Explicit Session capabilities. Absent means the compatibility defaults in `superagentSessionCapabilities`. */
   sessionCapabilities?: SessionCapabilities
   /**
@@ -601,12 +682,24 @@ export interface Superagent {
   status?: ResidentStatus
   createdAt: string
 }
+/** Whether this roster entry is the L0 business root (Alice). */
+export const isRootSuperagent = (
+  member: Pick<Superagent, 'id' | 'role' | 'isRoot' | 'level' | 'legacyId'>,
+): boolean => member.role !== 'human'
+  && (member.isRoot === true || member.level === 0 || member.id === ALICE_ID || member.legacyId === ALICE_ID)
+/** Whether this roster entry is a resident superagent (human seats are never residents; absent `resident` defaults to true). */
+export const superagentResident = (member: Pick<Superagent, 'role' | 'resident'>): boolean =>
+  member.role !== 'human' && member.resident !== false
 /**
- * The Session a superagent addresses: its own `sessionId` when one was set, and `superagent-<id>` otherwise. Every lookup
- * by Session goes through this, so a superagent that was promoted from an ordinary Session is addressed like any other.
+ * The Session a superagent addresses: its own `sessionId` when set; otherwise `id` directly when it is already a native
+ * `session-…` or `superagent-…` identifier, and `superagent-<id>` as the legacy fallback.
  */
-export const sessionIdOfSuperagent = (superagent: Pick<Superagent, 'id' | 'sessionId'>): string =>
-  superagent.sessionId?.trim() || `superagent-${superagent.id}`
+export const sessionIdOfSuperagent = (superagent: Pick<Superagent, 'id' | 'sessionId'>): string => {
+  const explicit = superagent.sessionId?.trim()
+  if (explicit) return explicit
+  if (superagent.id.startsWith('session-') || superagent.id.startsWith('superagent-')) return superagent.id
+  return `superagent-${superagent.id}`
+}
 /** Whether a superagent may take a turn or a message: it has not been disabled. */
 export const superagentActive = (superagent: Pick<Superagent, 'disabled'>): boolean => !superagent.disabled
 /** The explicit capability layer, with historical roster entries read as PMs. */
@@ -620,14 +713,25 @@ export const superagentRoleDirectory = (superagent: Superagent | undefined, stat
   superagent === undefined ? stateDir : join(stateDir, '.agents', 'role', checkedSuperagentId(superagent.id))
 /**
  * The Session working directory shared by PMs and specialists: a project-bound role keeps its files under the project at
- * `.1agents/roles/<id>`; a role with no project uses the state directory as its default root. Alice's frozen home is the
- * state directory, but her Session still uses her own role directory rather than Bob's top-level `AGENTS.md`.
+ * `.1agents/roles/<id>`; a role with no project uses the state directory as its default root. When `legacyId` is set and
+ * `<project-root>/.1agents/roles/<legacyId>` already exists on disk, that directory is reused so migrated roles keep their
+ * `AGENTS.md`, skills and durable memory without moving files.
  */
-export const sessionWorkingDirectory = (superagent: Superagent, stateDir: string): string => {
+export const sessionWorkingDirectory = (
+  superagent: Superagent,
+  stateDir: string,
+  existsFn: (path: string) => boolean = existsSync,
+): string => {
+  const id = checkedSuperagentId(superagent.id)
   const stampedRoot = superagent.sessionCapabilities?.homeCwd
   const projectRoot = stampedRoot && isAbsolute(stampedRoot) ? stampedRoot
     : superagent.directory && isAbsolute(superagent.directory) ? superagent.directory : stateDir
-  return join(projectRoot, '.1agents', 'roles', checkedSuperagentId(superagent.id))
+  const legacyId = superagent.legacyId?.trim()
+  if (legacyId) {
+    const legacyDir = join(projectRoot, '.1agents', 'roles', checkedSuperagentId(legacyId))
+    if (existsFn(legacyDir)) return legacyDir
+  }
+  return join(projectRoot, '.1agents', 'roles', id)
 }
 /**
  * Explicit Session capabilities, or the compatibility declaration for an entry stored before the fields existed. The

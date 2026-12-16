@@ -6,6 +6,8 @@
  * calls them through the same route caller and normalizes the payload locally.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
+import type { ResidentRoleKind, SuperagentLayer } from '../core/model.ts'
+import type { WorkspaceParentSource, WorkspaceParentWarning, WorkspaceParentWarningCode } from '../core/workspace-tree.ts'
 import type { Call } from './api.ts'
 import { retainWorkspaceDecisionStream, WORKSPACE_DECISION_EVENT } from './a2a-live.ts'
 import { usePanel } from './provider.tsx'
@@ -14,14 +16,19 @@ export interface WorkspaceTreeNode {
   id: string
   name: string
   cwd: string
+  layer?: SuperagentLayer
+  roleKind?: ResidentRoleKind
   level: number
   status: string
   summary?: string
   currentFocus?: string
   updatedAt: string
   parentId?: string | null
+  parentSource?: WorkspaceParentSource
+  parentWarning?: WorkspaceParentWarning
   compressed: boolean
   depth: number
+  isRoot?: boolean
   sessionId?: string
   superagentId?: string
 }
@@ -36,6 +43,8 @@ export interface WorkspaceRosterRow {
   name: string
   cwd: string
   status: string
+  layer?: SuperagentLayer
+  roleKind?: ResidentRoleKind
   level?: number
   summary?: string
   currentFocus?: string
@@ -43,8 +52,11 @@ export interface WorkspaceRosterRow {
   sessionId?: string
   superagentId?: string
   parentId?: string | null
+  parentSource?: WorkspaceParentSource
+  parentWarning?: WorkspaceParentWarning
   compressed?: boolean
   depth?: number
+  isRoot?: boolean
 }
 
 export interface WorkspaceRosterView {
@@ -86,19 +98,49 @@ function optionalText(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
+const VALID_LAYERS = new Set<SuperagentLayer>(['pm', 'specialist'])
+const VALID_ROLE_KINDS = new Set<ResidentRoleKind>(['pm', 'architect', 'product', 'uiux', 'developer', 'deployer', 'tester', 'companion', 'custom'])
+const VALID_PARENT_SOURCES = new Set<WorkspaceParentSource>(['root', 'explicit', 'path', 'fallback'])
+const VALID_WARNING_CODES = new Set<WorkspaceParentWarningCode>(['parent-missing', 'parent-inactive', 'parent-cycle'])
+
+function parseLayer(value: unknown): SuperagentLayer | undefined {
+  return typeof value === 'string' && VALID_LAYERS.has(value as SuperagentLayer) ? value as SuperagentLayer : undefined
+}
+function parseRoleKind(value: unknown): ResidentRoleKind | undefined {
+  return typeof value === 'string' && VALID_ROLE_KINDS.has(value as ResidentRoleKind) ? value as ResidentRoleKind : undefined
+}
+function parseParentSource(value: unknown): WorkspaceParentSource | undefined {
+  return typeof value === 'string' && VALID_PARENT_SOURCES.has(value as WorkspaceParentSource) ? value as WorkspaceParentSource : undefined
+}
+function parseParentWarning(value: unknown): WorkspaceParentWarning | undefined {
+  const row = record(value)
+  if (!row || typeof row.code !== 'string' || !VALID_WARNING_CODES.has(row.code as WorkspaceParentWarningCode)) return undefined
+  const requested = optionalText(row.requestedParentSessionId)
+  return requested ? { code: row.code as WorkspaceParentWarningCode, requestedParentSessionId: requested } : undefined
+}
+
 export function workspaceNode(value: unknown): WorkspaceTreeNode | undefined {
   const row = record(value)
   if (!row || typeof row.id !== 'string' || !row.id) return undefined
+  const layer = parseLayer(row.layer)
+  const roleKind = parseRoleKind(row.roleKind)
+  const parentSource = parseParentSource(row.parentSource)
+  const parentWarning = parseParentWarning(row.parentWarning)
   return {
     id: row.id,
     name: text(row.name, row.id),
     cwd: text(row.cwd),
+    ...layer ? { layer } : {},
+    ...roleKind ? { roleKind } : {},
     level: typeof row.level === 'number' ? row.level : 1,
     status: text(row.status, 'active'),
     updatedAt: text(row.updatedAt),
     parentId: typeof row.parentId === 'string' ? row.parentId : null,
+    ...parentSource ? { parentSource } : {},
+    ...parentWarning ? { parentWarning } : {},
     compressed: row.compressed === true,
     depth: typeof row.depth === 'number' ? row.depth : 1,
+    ...row.isRoot === true ? { isRoot: true } : {},
     ...optionalText(row.summary) ? { summary: optionalText(row.summary) } : {},
     ...optionalText(row.currentFocus) ? { currentFocus: optionalText(row.currentFocus) } : {},
     ...optionalText(row.sessionId) ? { sessionId: optionalText(row.sessionId) } : {},
@@ -111,7 +153,12 @@ export function workspaceRow(value: unknown): WorkspaceRosterRow | undefined {
   if (!node) return undefined
   return {
     id: node.id, name: node.name, cwd: node.cwd, status: node.status, level: node.level,
+    ...node.layer ? { layer: node.layer } : {},
+    ...node.roleKind ? { roleKind: node.roleKind } : {},
     updatedAt: node.updatedAt, parentId: node.parentId, compressed: node.compressed, depth: node.depth,
+    ...node.parentSource ? { parentSource: node.parentSource } : {},
+    ...node.parentWarning ? { parentWarning: node.parentWarning } : {},
+    ...node.isRoot ? { isRoot: true } : {},
     ...node.summary ? { summary: node.summary } : {},
     ...node.currentFocus ? { currentFocus: node.currentFocus } : {},
     ...node.sessionId ? { sessionId: node.sessionId } : {},
@@ -122,7 +169,12 @@ export function workspaceRow(value: unknown): WorkspaceRosterRow | undefined {
 function rowToNode(row: WorkspaceRosterRow): WorkspaceTreeNode {
   return {
     id: row.id, name: row.name, cwd: row.cwd, level: row.level ?? 1, status: row.status,
+    ...row.layer ? { layer: row.layer } : {},
+    ...row.roleKind ? { roleKind: row.roleKind } : {},
     updatedAt: row.updatedAt ?? '', parentId: row.parentId ?? null, compressed: row.compressed === true,
+    ...row.parentSource ? { parentSource: row.parentSource } : {},
+    ...row.parentWarning ? { parentWarning: row.parentWarning } : {},
+    ...row.isRoot ? { isRoot: true } : {},
     depth: row.depth ?? 1,
     ...row.summary ? { summary: row.summary } : {},
     ...row.currentFocus ? { currentFocus: row.currentFocus } : {},
@@ -180,37 +232,49 @@ export function normalizeDecisions(value: unknown): WorkspaceDecisionListView {
   return { decisions }
 }
 
-/** The stable Alice root id; it is rendered by the UI rather than duplicated as a child node. */
+/** Legacy fallback root id when the backend does not supply `tree.root.id` or `isRoot`. */
 export const WORKSPACE_ROOT_ID = 'alice'
+
+/** Whether a workspace tree node or roster row represents the L0 business root (Alice). */
+export function isWorkspaceRoot(
+  node: Pick<WorkspaceTreeNode, 'id' | 'level' | 'isRoot' | 'parentSource' | 'sessionId'> | Pick<WorkspaceRosterRow, 'id' | 'level' | 'isRoot' | 'parentSource' | 'sessionId'>,
+  rootId?: string,
+): boolean {
+  if (node.isRoot === true || node.level === 0 || node.parentSource === 'root') return true
+  if (rootId && (node.id === rootId || node.sessionId === rootId)) return true
+  return node.id === WORKSPACE_ROOT_ID
+}
 
 /** Alice's workspace root node from the roster tree or active list, when present. */
 export function workspaceRootNode(view: WorkspaceRosterView | undefined): WorkspaceTreeNode | undefined {
   if (!view) return undefined
-  const root = view.tree.root ?? view.tree.nodes.find(node => node.id === WORKSPACE_ROOT_ID)
+  const root = view.tree.root ?? view.tree.nodes.find(node => isWorkspaceRoot(node))
   if (root) return root
-  const active = view.active.find(row => row.id === WORKSPACE_ROOT_ID)
+  const active = view.active.find(row => isWorkspaceRoot(row))
   return active ? rowToNode(active) : undefined
 }
 
 /** Active dispatch nodes. Archived rows never stay in the tree, even if the server also listed them there. */
 export function activeTreeNodes(view: WorkspaceRosterView): WorkspaceTreeNode[] {
+  const rootId = view.tree.root?.id
   const archived = new Set(view.archived.map(row => row.id))
-  const active = (node: WorkspaceTreeNode) => node.id !== WORKSPACE_ROOT_ID && node.level !== 0 && !archived.has(node.id) && node.status !== 'archived'
+  const active = (node: WorkspaceTreeNode) => !isWorkspaceRoot(node, rootId) && !archived.has(node.id) && node.status !== 'archived'
   const nodes = view.tree.nodes.filter(active)
   if (nodes.length > 0) return nodes
-  return view.active.filter(row => row.id !== WORKSPACE_ROOT_ID && row.level !== 0 && row.status !== 'archived' && !archived.has(row.id)).map(rowToNode)
+  return view.active.filter(row => !isWorkspaceRoot(row, rootId) && row.status !== 'archived' && !archived.has(row.id)).map(rowToNode)
 }
 
 /**
- * Compressed nodes attach directly to Alice (the `-1` line). Everyone else nests under `parentId`
- * when that parent is in the active set.
+ * Compressed path-derived nodes attach directly to Alice (the `-1` line). Explicit-parent nodes and
+ * uncompressed nodes always nest under `parentId` when that parent is in the active set.
  */
 export function placeWorkspaceNodes(nodes: readonly WorkspaceTreeNode[]): PlacedWorkspaceNode[] {
   const byId = new Map(nodes.map(node => [node.id, node]))
   const children = new Map<string, WorkspaceTreeNode[]>()
   const roots: WorkspaceTreeNode[] = []
   for (const node of nodes) {
-    const parent = !node.compressed && typeof node.parentId === 'string' && byId.has(node.parentId) ? node.parentId : undefined
+    const attach = node.parentSource === 'explicit' || !node.compressed
+    const parent = attach && typeof node.parentId === 'string' && byId.has(node.parentId) ? node.parentId : undefined
     if (!parent) roots.push(node)
     else {
       const list = children.get(parent) ?? []

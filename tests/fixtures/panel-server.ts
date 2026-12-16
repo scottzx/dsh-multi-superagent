@@ -497,14 +497,23 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   } },
   'GET superagents/:id/skills/:name': { answer: ({ params }) => ({ name: params.name, content: `# ${params.name}` }) },
   'POST superagents': { body: true, answer: ({ body }) => {
-    server.superagents = { superagents: [...server.superagents.superagents, { id: body.id, name: body.name, role: 'specialist',
-      sessionId: `superagent-${body.id}`,
+    const id = body.id ?? `session-new-${server.superagents.superagents.length + 1}`
+    const sessionId = id.startsWith('session-') ? id : `superagent-${id}`
+    server.superagents = { superagents: [...server.superagents.superagents, { id, name: body.name, role: 'specialist',
+      resident: true,
+      sessionId,
+      ...body.layer ? { layer: body.layer } : {},
+      ...body.roleKind ? { roleKind: body.roleKind } : {},
+      ...body.parentSessionId ? { parentSessionId: body.parentSessionId } : {},
+      ...body.toolPolicy ? { toolPolicy: body.toolPolicy } : {},
+      ...body.triggers ? { triggers: body.triggers } : {},
+      ...body.joinAllHands !== undefined ? { joinAllHands: body.joinAllHands } : {},
       ...body.capabilities ? { capabilities: body.capabilities } : {}, ...body.persona ? { persona: body.persona } : {},
       ...body.directory ? { directory: body.directory } : {}, ...body.repository ? { repository: body.repository } : {},
       ...body.feishuCli ? { feishuCli: body.feishuCli } : {},
       ...body.acpRoleId ? { acpRoleId: body.acpRoleId } : {},
-      ...body.companionRoleId ? { companionRoleId: body.companionRoleId, companionSessionId: `superagent-companion-${body.id}` } : {} }] }
-    return { id: body.id }
+      ...body.companionRoleId ? { companionRoleId: body.companionRoleId } : {} }] }
+    return { id, sessionId }
   } },
   'POST superagents/promote': { body: true, answer: ({ body }) => {
     // A fork is a new Session; a bind keeps the source. Either way the roster records it and the panel opens it.
@@ -525,19 +534,58 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     server.superagents = { superagents: server.superagents.superagents.map(member => {
       if (member.id !== params.id) return member
       const next = { ...member, ...body.name !== undefined ? { name: body.name } : {},
+        ...body.resident !== undefined ? { resident: body.resident } : {},
+        ...body.layer !== undefined ? { layer: body.layer } : {},
+        ...body.roleKind !== undefined ? { roleKind: body.roleKind ?? undefined } : {},
+        ...body.parentSessionId !== undefined ? { parentSessionId: body.parentSessionId ?? undefined } : {},
+        ...body.toolPolicy !== undefined ? { toolPolicy: body.toolPolicy ?? undefined } : {},
+        ...body.triggers !== undefined ? { triggers: body.triggers ?? undefined } : {},
+        ...body.joinAllHands !== undefined ? { joinAllHands: body.joinAllHands } : {},
         ...body.capabilities !== undefined ? { capabilities: body.capabilities ?? undefined } : {},
         ...body.persona !== undefined ? { persona: body.persona ?? undefined } : {},
         ...body.directory !== undefined ? { directory: body.directory ?? undefined } : {},
         ...body.repository !== undefined ? { repository: body.repository ?? undefined } : {},
         ...body.feishuCli !== undefined ? { feishuCli: body.feishuCli ?? undefined } : {},
         ...body.acpRoleId !== undefined ? { acpRoleId: body.acpRoleId ?? undefined } : {},
-        ...body.companionRoleId !== undefined ? { companionRoleId: body.companionRoleId ?? undefined,
-          companionSessionId: body.companionRoleId ? `superagent-companion-${params.id}` : undefined } : {},
+        ...body.companionRoleId !== undefined ? { companionRoleId: body.companionRoleId ?? undefined } : {},
         ...body.disabled === undefined ? {} : { disabled: body.disabled ? { at: '2026-09-23T00:00:00Z', by: 'panel' } : undefined } }
       return next
     }) }
     return { id: params.id }
   } },
+  'PUT sessions/:sessionId/resident': { body: true, answer: ({ params, body }) => {
+    const mode = body.mode ?? 'bind'
+    const sessionId = mode === 'fork' ? `session-fork-${server.superagents.superagents.length + 1}` : params.sessionId
+    const existing = server.superagents.superagents.find(row => row.id === sessionId || row.sessionId === sessionId)
+    if (existing) {
+      server.superagents = { superagents: server.superagents.superagents.map(row => row.id === existing.id
+        ? { ...row, resident: true, ...body.name ? { name: body.name } : {}, ...body.layer ? { layer: body.layer } : {},
+          ...body.roleKind ? { roleKind: body.roleKind } : {} } : row) }
+      return { id: existing.id, sessionId, sourceSessionId: params.sessionId, mode, resident: true as const }
+    }
+    server.superagents = { superagents: [...server.superagents.superagents, {
+      id: sessionId, name: body.name ?? sessionId, role: 'specialist', resident: true, sessionId,
+      ...body.layer ? { layer: body.layer } : {}, ...body.roleKind ? { roleKind: body.roleKind } : {},
+      ...typeof body.directory === 'string' ? { directory: body.directory } : {},
+    }] }
+    return { id: sessionId, sessionId, sourceSessionId: params.sessionId, mode, resident: true as const,
+      ...typeof body.directory === 'string' ? { directory: body.directory } : {} }
+  } },
+  'DELETE sessions/:sessionId/resident': { answer: ({ params }) => {
+    const target = server.superagents.superagents.find(row => row.id === params.sessionId || row.sessionId === params.sessionId)
+    if (!target) return refuse(404, 'Superagent not found')
+    server.superagents = { superagents: server.superagents.superagents.map(row => row.id === target.id ? { ...row, resident: false } : row) }
+    return { id: target.id, sessionId: target.sessionId, resident: false as const }
+  } },
+  'POST sessions/:sessionId/trigger': { body: true, answer: ({ params, body }) => ({
+    ok: true as const,
+    triggerId: `trig-fake-${params.sessionId}`,
+    targetSuperagentId: params.sessionId,
+    targetSessionId: params.sessionId,
+    action: body.action ?? 'custom',
+    mode: 'queue' as const,
+    at: '2026-09-23T00:00:00Z',
+  }) },
   'POST executor/pause': { body: true, answer: ({ body }) => {
     server.settings = { ...server.settings, paused: body.paused }
     server.revisions.pause = (server.revisions.pause ?? 0) + 1
@@ -591,7 +639,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET workspace-roster': { answer: () => {
     const stored = server.workspaceRoster as ApiResponse<'GET workspace-roster'> | undefined
     if (stored) return stored
-    const root = { id: 'alice', name: 'Alice', cwd: '/state', level: 0, status: 'active' as const, compressed: false, depth: 0, children: [] } as ApiResponse<'GET workspace-roster'>['tree']['root']
+    const root = { id: 'alice', name: 'Alice', cwd: '/state', layer: 'pm' as const, level: 0, status: 'active' as const, parentSource: 'root' as const, compressed: false, depth: 0, children: [] } as ApiResponse<'GET workspace-roster'>['tree']['root']
     return { tree: { root, nodes: [root], archived: [] }, active: [], archived: [], activity: null }
   } },
   'POST workspace-roster/activate': { body: true, answer: ({ body }) => ({ id: 'workspace', name: body.path, status: 'active' as const, cwd: body.path }) },

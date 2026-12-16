@@ -401,7 +401,6 @@ it('archives a ticket in the sidebar list without ending it, and stores companio
       },
     },
     ensureSuperagentSession: async () => {},
-    ensureCompanionSession: async (superagent: Superagent) => { companions.push(`${superagent.id}:${superagent.companionRoleId}`) },
   })
   expect(await call('POST', 'tickets/missing/archive', { archived: true })).toEqual({ status: 404, body: { error: 'Ticket not found' } })
   expect(await call('POST', 'tickets/t1/archive', { archived: true })).toEqual({ status: 200, body: { ticketId: 't1', archived: true } })
@@ -413,11 +412,10 @@ it('archives a ticket in the sidebar list without ending it, and stores companio
   expect(store.team.superagents.get('companion-pm')).toBeUndefined()
   expect(await call('POST', 'superagents', { id: 'pm', name: 'PM', acpRoleId: 'builder', companionRoleId: 'norms' })).toMatchObject({ status: 200, body: { id: 'pm' } })
   expect(store.team.superagents.get('pm')).toMatchObject({ acpRoleId: 'builder', companionRoleId: 'norms' })
-  expect(companions).toEqual(['pm:norms'])
+  expect(companions).toEqual([])
   expect(await call('POST', 'superagents/pm', { companionRoleId: null })).toMatchObject({ status: 200 })
   expect(store.team.superagents.get('pm')?.companionRoleId).toBeUndefined()
   expect(store.team.superagents.get('pm')?.acpRoleId).toBe('builder')
-  expect(companions).toEqual(['pm:norms'])
   store.close()
   rmSync(directory, { recursive: true, force: true })
 })

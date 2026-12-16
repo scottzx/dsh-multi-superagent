@@ -190,8 +190,8 @@ beforeEach(async () => {
   restricts = new Map()
   deliveries = vi.fn()
   controller = {
-    create: vi.fn(async ({ sessionId, agentPreset, workspaceId }: { sessionId: string; agentPreset: string; workspaceId: string }) => {
-      if (agents.has(sessionId)) return
+    create: vi.fn(async ({ sessionId, agentPreset, workspaceId }: { sessionId?: string; agentPreset: string; workspaceId: string }) => {
+      if (!sessionId || agents.has(sessionId)) return
       // A Session starts in the workspace it was created for, as DSH does.
       workingDirectory.current.set(sessionId, workspaceId)
       const agentCtx = new Context()
@@ -1591,7 +1591,7 @@ it('eagerly provisions specialist Sessions on startup and on creation, and falls
     return { status, body: JSON.parse(text) }
   }
   const created = await post('superagents', { id: 'design', name: 'Design', persona: 'Design specialist' })
-  expect(created).toEqual({ status: 200, body: { id: 'design' } })
+  expect(created).toEqual({ status: 200, body: { id: 'design', sessionId: 'superagent-design' } })
   expect(agents.has('superagent-design')).toBe(true)
 
   // Creating a specialist via Bob's tool immediately provisions its Session, even if the configured executor model is retired.

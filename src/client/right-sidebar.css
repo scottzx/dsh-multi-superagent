@@ -130,3 +130,5 @@ body:not([data-ds-dark-theme]) .dt-rsb-root { --dsw-alias-label-secondary: #5F63
 .dt-rsb-task[data-attention]::before, .dt-rsb-a2a-row[data-attention]::before { content: ''; position: absolute; left: 5px; top: 8px; bottom: 8px; width: 3px; border-radius: 999px; }
 .dt-rsb-task[data-attention='danger']::before, .dt-rsb-a2a-row[data-attention='danger']::before { background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #c4382e) 82%, transparent); }
 .dt-rsb-task[data-attention='warning']::before, .dt-rsb-a2a-row[data-attention='warning']::before { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #c47b12) 82%, transparent); }
+.dt-rsb-action-danger { color: var(--dt-danger, var(--dsw-alias-state-error-primary, #c4382e)); border-color: color-mix(in srgb, var(--dt-danger, #c4382e) 35%, transparent); }
+.dt-rsb-action-danger:disabled { opacity: 0.45; cursor: not-allowed; }

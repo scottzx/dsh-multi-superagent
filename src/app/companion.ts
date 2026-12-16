@@ -1,43 +1,61 @@
 /**
- * Standing companion Session for a specialist that set `companionRoleId`.
- * The Session is a real DSH Session the person opens from the sidebar. It is not a Superagent and it is not in all-hands.
+ * Companion templates and legacy log-id guard.
+ *
+ * Companions are now ordinary native `session-<uuid>` residents with `layer: 'specialist'` and `roleKind: 'companion'`.
+ * The legacy `superagent-companion-<pmId>` sidecar mechanism is retired; only the built-in prompt template, the three
+ * default declarative trigger presets, and a thin prefix guard for historical read-only logs remain here.
  */
-import { clashesWithCompanion, sessionWorkingDirectory, superagentActive, type Superagent } from '../core/index.ts'
+import { clashesWithCompanion, type ResidentTriggerRule, type Superagent } from '../core/index.ts'
 
 export { clashesWithCompanion }
 
-const PREFIX = 'superagent-companion-'
+/** Historical Session prefix reserved so opening archived companion logs never triggers resident decoration. */
+export const LEGACY_COMPANION_PREFIX = 'superagent-companion-'
 
-/** Deterministic Session id for the companion of `pmId`. */
-export const companionSessionId = (pmId: string): string => `${PREFIX}${pmId}`
-
-/** The specialist id of a companion Session, or undefined when `sessionId` is not one. */
-export function pmOfCompanionSession(sessionId: string): string | undefined {
-  if (!sessionId.startsWith(PREFIX)) return undefined
-  const id = sessionId.slice(PREFIX.length)
-  return id.length > 0 ? id : undefined
-}
-
-/** What `ensureCompanionSession` asks the host to open. `companion` uses the superagent preset and stays out of the team table. */
-export interface CompanionSessions {
-  ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'superagent' | 'companion'): Promise<unknown>
+/** Whether `sessionId` names a retired `superagent-companion-*` log that must stay undecorated and read-only. */
+export function isLegacyCompanionSession(sessionId: string): boolean {
+  return sessionId.startsWith(LEGACY_COMPANION_PREFIX) && sessionId.length > LEGACY_COMPANION_PREFIX.length
 }
 
 /**
- * Create or resolve `superagent-companion-<pmId>` in the specialist's own directory.
- * No-op unless `companionRoleId` is set. Does not register a Superagent and does not join all-hands.
- * @returns the Session id, or undefined when this specialist has no companion.
+ * Three toggleable default trigger presets for a `roleKind: 'companion'` resident specialist:
+ * 1. `assist_dispatch`: prepare decomposition/template/risk hints when parent PM dispatches a task;
+ * 2. `distill_skill`: capture reusable workflows and exemplars when a task completes;
+ * 3. `distill_rule`: analyze failures and draft norm refinements when a task fails.
  */
-export async function ensureCompanionSession(pm: Superagent, sessions: CompanionSessions, stateDir: string): Promise<string | undefined> {
-  if (pm.role === 'human' || !superagentActive(pm) || !pm.companionRoleId?.trim()) return undefined
-  const id = companionSessionId(pm.id)
-  await sessions.ensure(id, sessionWorkingDirectory(pm, stateDir), `${pm.name} companion`, 'companion')
-  return id
-}
+export const COMPANION_DEFAULT_TRIGGERS: readonly ResidentTriggerRule[] = [
+  {
+    id: 'companion-assist-dispatch',
+    enabled: true,
+    event: 'task.dispatch_requested',
+    action: 'assist_dispatch',
+    scope: 'parent',
+    cooldownMs: 60_000,
+    prompt: 'Review the incoming task dispatch context for your parent PM and prepare concise decomposition, template, or risk notes.',
+  },
+  {
+    id: 'companion-distill-skill',
+    enabled: true,
+    event: 'task.completed',
+    action: 'distill_skill',
+    scope: 'parent',
+    cooldownMs: 60_000,
+    prompt: 'Inspect the completed task outcome and capture reusable workflows, exemplars, or skill improvements without interrupting the PM.',
+  },
+  {
+    id: 'companion-distill-rule',
+    enabled: true,
+    event: 'task.failed',
+    action: 'distill_rule',
+    scope: 'parent',
+    cooldownMs: 60_000,
+    prompt: 'Analyze the task failure root cause and draft candidate norm or guardrail refinements for human review.',
+  },
+]
 
 /**
- * The built-in text of the companion Session's prompt. `runtime/companion` overrides it, and `{who}` is filled with the
- * specialist's name and id when the prompt section is read at each model request.
+ * The built-in text of the companion prompt. `runtime/companion` overrides it, and `{who}` is filled with the
+ * parent PM's name and id when the prompt section is read at each model request.
  */
 export const COMPANION_PROMPT = [
   'You are the companion of {who}.',
@@ -47,7 +65,7 @@ export const COMPANION_PROMPT = [
   'Do not approve, stop, or send a ticket back from here.',
 ].join('\n')
 
-/** System prompt for the companion Session: low noise, read-only, and off the specialist's working turn. */
+/** System prompt for a companion resident: low noise, grounded in workspace reads, and off the parent PM's working turn. */
 export function companionPrompt(pm: Superagent | undefined, template = COMPANION_PROMPT): string {
   const who = pm ? `${pm.name} (${pm.id})` : 'this specialist'
   return template.replace(/\{who\}/g, () => who)

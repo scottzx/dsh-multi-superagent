@@ -1,7 +1,7 @@
 /** Team views: room-backed organization metadata and legacy room transcript projection. */
-import { HUMAN_ID, latestAssignment, liveTicket, outcomeMatchesDelegation, sessionIdOfSuperagent, superagentLayerOf, ticketStage,
-  type SessionCapabilities, type SuperagentLayer, type Team, type Ticket } from '../../core/index.ts'
-import { companionSessionId } from '../companion.ts'
+import { HUMAN_ID, isRootSuperagent, latestAssignment, liveTicket, outcomeMatchesDelegation, sessionIdOfSuperagent,
+  superagentLayerOf, superagentResident, ticketStage, type ResidentRoleKind, type ResidentToolPolicy,
+  type ResidentTriggerRule, type SessionCapabilities, type SuperagentLayer, type Team, type Ticket } from '../../core/index.ts'
 import { KV } from '../../kv.ts'
 import type { Store } from '../store.ts'
 import type { RoomMessageView, RoomTranscriptView } from '../api.ts'
@@ -46,18 +46,36 @@ export interface RosterWorkerRow {
 }
 /** A superagent identity as the panel shows it. */
 export interface SuperagentRow { id: string; name: string; role: string;
+  /** Whether this roster entry is an active resident superagent. Absent on human seats. */
+  resident?: boolean
+  /** Marks the L0 business root (Alice). */
+  isRoot?: boolean
+  /** Historical slug id preserved after schema v15 migration. */
+  legacyId?: string
   /** Explicit capability layer; historical entries read as PMs. */
   layer?: SuperagentLayer
   /** Explicit capability level; historical entries default to level 1. */
   level?: number
+  /** Resident role archetype (`pm`, `architect`, `developer`, `companion`, etc.). */
+  roleKind?: ResidentRoleKind
+  /** Explicit parent resident session id in the organization tree. */
+  parentSessionId?: string
+  /** Structured local tool boundary for specialist residents. */
+  toolPolicy?: ResidentToolPolicy
+  /** Declarative event trigger rules configured on this resident. */
+  triggers?: ResidentTriggerRule[]
+  /** Whether this resident automatically joins the standing all-hands group. */
+  joinAllHands?: boolean
   /** Explicit Session capabilities, when the roster entry declared them. */
   sessionCapabilities?: SessionCapabilities
   /** The DSH Session this superagent addresses: its own `sessionId` when one was set, `superagent-<id>` otherwise. */
   sessionId: string
   builtin?: boolean; /** The project path it is responsible for, when one was set. */ directory?: string;
   capabilities?: string[]; persona?: string; skills?: string[]; repository?: string; feishuCli?: string; disabled?: { at: string; by: string };
-  /** ACP role bound to this superagent, when one was set. */ acpRoleId?: string; /** Companion role bound to this superagent, when one was set. */ companionRoleId?: string
-  /** Standing companion Session, when this specialist has a companion role. */
+  /** ACP role bound to this superagent, when one was set. */ acpRoleId?: string;
+  /** @deprecated Legacy optional field retained read-only for historical rows; no longer creates sidecar sessions. */
+  companionRoleId?: string
+  /** @deprecated Legacy optional field; no longer synthesized by the host (kept optional for Phase 4 client transition). */
   companionSessionId?: string
   /** Team Tickets this specialist delegated, including ones the person archived in the sidebar. */
   workers?: RosterWorkerRow[]
@@ -156,8 +174,20 @@ function superagentRow(store: Store, id: string, a2aWorkbenchUrl?: string,
   tickets?: readonly Ticket[], archived?: ReadonlySet<string>): SuperagentRow {
   const superagent = store.team.superagents.get(id)
   const workers = workersOf(store, id, a2aWorkbenchUrl, tickets, archived)
+  const isHuman = superagent?.role === 'human'
   return { id, name: name(store, id), role: superagent?.role ?? 'specialist',
-    ...superagent?.role === 'human' ? {} : { layer: superagent ? superagentLayerOf(superagent) : 'pm', level: superagent?.level ?? 1 },
+    ...isHuman ? {} : {
+      resident: superagent ? superagentResident(superagent) : true,
+      layer: superagent ? superagentLayerOf(superagent) : 'pm',
+      level: superagent?.level ?? 1,
+    },
+    ...superagent && isRootSuperagent(superagent) ? { isRoot: true } : {},
+    ...superagent?.legacyId ? { legacyId: superagent.legacyId } : {},
+    ...superagent?.roleKind !== undefined ? { roleKind: superagent.roleKind } : {},
+    ...superagent?.parentSessionId ? { parentSessionId: superagent.parentSessionId } : {},
+    ...superagent?.toolPolicy ? { toolPolicy: superagent.toolPolicy } : {},
+    ...superagent?.triggers?.length ? { triggers: superagent.triggers } : {},
+    ...superagent?.joinAllHands !== undefined ? { joinAllHands: superagent.joinAllHands } : {},
     ...superagent?.sessionCapabilities ? { sessionCapabilities: superagent.sessionCapabilities } : {},
     sessionId: superagent ? sessionIdOfSuperagent(superagent) : `superagent-${id}`, ...superagent?.builtin ? { builtin: true } : {},
     ...superagent?.directory ? { directory: superagent.directory } : {},
@@ -165,14 +195,24 @@ function superagentRow(store: Store, id: string, a2aWorkbenchUrl?: string,
     ...superagent?.skills?.length ? { skills: superagent.skills } : {}, ...superagent?.repository ? { repository: superagent.repository } : {},
     ...superagent?.feishuCli ? { feishuCli: superagent.feishuCli } : {}, ...superagent?.disabled ? { disabled: superagent.disabled } : {},
     ...superagent?.acpRoleId ? { acpRoleId: superagent.acpRoleId } : {},
-    ...superagent?.companionRoleId ? { companionRoleId: superagent.companionRoleId, companionSessionId: companionSessionId(id) } : {},
+    ...superagent?.companionRoleId ? { companionRoleId: superagent.companionRoleId } : {},
     ...workers.length ? { workers } : {} }
 }
 /** Slim member identity for team lists and room rosters: omits heavyweight persona prompts, worker lists, and profile metadata. */
 function teamMemberRow(store: Store, id: string): SuperagentRow {
   const superagent = store.team.superagents.get(id)
+  const isHuman = superagent?.role === 'human'
   return { id, name: name(store, id), role: superagent?.role ?? 'specialist',
-    ...superagent?.role === 'human' ? {} : { layer: superagent ? superagentLayerOf(superagent) : 'pm', level: superagent?.level ?? 1 },
+    ...isHuman ? {} : {
+      resident: superagent ? superagentResident(superagent) : true,
+      layer: superagent ? superagentLayerOf(superagent) : 'pm',
+      level: superagent?.level ?? 1,
+    },
+    ...superagent && isRootSuperagent(superagent) ? { isRoot: true } : {},
+    ...superagent?.legacyId ? { legacyId: superagent.legacyId } : {},
+    ...superagent?.roleKind !== undefined ? { roleKind: superagent.roleKind } : {},
+    ...superagent?.parentSessionId ? { parentSessionId: superagent.parentSessionId } : {},
+    ...superagent?.joinAllHands !== undefined ? { joinAllHands: superagent.joinAllHands } : {},
     sessionId: superagent ? sessionIdOfSuperagent(superagent) : `superagent-${id}`, ...superagent?.builtin ? { builtin: true } : {},
     ...superagent?.directory ? { directory: superagent.directory } : {},
     ...superagent?.disabled ? { disabled: superagent.disabled } : {} }

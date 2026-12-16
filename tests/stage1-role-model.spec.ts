@@ -155,7 +155,7 @@ describe('stage 1 explicit role model', () => {
       directory: ' /srv/project ', sessionCapabilities: capabilities, createdAt: '' }).sessionCapabilities).toEqual(capabilities)
   })
 
-  it('updates layer/level and freezes an existing capability declaration, allowing only a same-value no-op', () => {
+  it('updates layer/level and freezes explicit capability edits while auto-syncing derived capabilities on layer/directory changes', () => {
     const { engine } = harness()
     engine.addSuperagent({ id: 'dev', name: 'Dev', role: 'specialist', createdAt: '' })
     const capabilities: SessionCapabilities = { pm: false, resident: true, homeCwd: '/srv/project' }
@@ -165,9 +165,19 @@ describe('stage 1 explicit role model', () => {
     expect(errorCode(() => engine.updateSuperagent('dev', { sessionCapabilities: { ...capabilities, resident: false } })))
       .toBe('sessionCapabilitiesFrozen')
     expect(errorCode(() => engine.updateSuperagent('dev', { sessionCapabilities: null }))).toBe('sessionCapabilitiesFrozen')
-    expect(errorCode(() => engine.updateSuperagent('dev', { layer: 'pm' }))).toBe('invalidSessionCapabilities')
-    expect(errorCode(() => engine.updateSuperagent('dev', { directory: '/srv/other' }))).toBe('invalidSessionCapabilities')
-    expect(engine.updateSuperagent('dev', { directory: ' /srv/project ' }).directory).toBe(' /srv/project ')
+    expect(engine.updateSuperagent('dev', { layer: 'pm' })).toMatchObject({
+      layer: 'pm',
+      sessionCapabilities: { pm: true, resident: true, homeCwd: '/srv/project' },
+    })
+    expect(engine.updateSuperagent('dev', { directory: '/srv/other' })).toMatchObject({
+      directory: '/srv/other',
+      sessionCapabilities: { pm: true, resident: true, homeCwd: '/srv/other' },
+    })
+    expect(errorCode(() => engine.updateSuperagent('dev', { directory: 'relative/other' }))).toBe('invalidSessionCapabilities')
+    expect(engine.updateSuperagent('dev', { directory: ' /srv/project ' })).toMatchObject({
+      directory: ' /srv/project ',
+      sessionCapabilities: { pm: true, resident: true, homeCwd: '/srv/project' },
+    })
   })
 
   it('passes role fields through dynamic spawn specifications', () => {

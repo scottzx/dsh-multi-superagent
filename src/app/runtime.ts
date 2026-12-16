@@ -11,13 +11,13 @@ import type {} from '@deepseek-ai/dsh-tools'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-subprocess'
 import type {} from '@deepseek-ai/dsh-working-directory'
-import { mkdirSync } from 'node:fs'
+import { existsSync, mkdirSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
-import { ALICE_ID, Engine, buildWorkspaceTree, key, legacySuperagentDirectories, reasonText,
-  sessionIdOfSuperagent, sessionWorkingDirectory, superagentActive, superagentLayerOf, superagentSessionCapabilities,
-  type EngineForSettings, type ReceiveResult, type SessionCapabilities, type Superagent, type Ticket,
-  type Trigger } from '../core/index.ts'
+import { ALICE_ID, Engine, buildWorkspaceTree, isRootSuperagent, key, legacySuperagentDirectories, reasonText,
+  sessionIdOfSuperagent, sessionWorkingDirectory, superagentActive, superagentLayerOf, superagentResident,
+  superagentSessionCapabilities, type EngineForSettings, type ReceiveResult, type SessionCapabilities, type Superagent,
+  type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -54,7 +54,7 @@ import type { ResourceHost } from './resources.ts'
 import { aliceBusinessTools, bobOrganizationTools, type MainToolsHost } from './tools/main.ts'
 import { Profiles } from './profiles.ts'
 import { superagentTools } from './tools/superagent.ts'
-import { companionSessionId, ensureCompanionSession } from './companion.ts'
+import { ResidentTriggerDispatcher } from './resident-triggers.ts'
 import { WorkbenchClient } from './workbench-client.ts'
 import { WorkspaceRosterService } from './workspace-roster.ts'
 import { RoomManager } from './rooms.ts'
@@ -62,8 +62,58 @@ import { promoteSuperagent, type PromoteRequest, type PromoteResult } from './pr
 import { AcpMcpServer, registerAcpMcpProvider } from './acp-mcp.ts'
 import type { Tool } from './tools/tool.ts'
 
-// Source plugins interact with dsh-superagent exclusively through the `SourceHost` service interface.
-declare module '@deepseek-ai/cordis' { interface Context { orchestrator: SourceHost } }
+/**
+ * Read-only Cordis service exposed to sibling plugins (such as `dsh-tdai-memory`) so per-agent memory isolation follows
+ * live resident roster state rather than guessing identity from `superagent-` session-id prefixes.
+ */
+export interface SuperagentMemoryService {
+  resolveMemoryNamespace(sessionId: string, options?: { dataDir?: string }): string | undefined
+}
+
+/**
+ * Pure namespace resolver backing the `superagentMemory` Cordis service:
+ * 1. Match an active resident superagent by `sessionIdOfSuperagent(m) === sessionId` and `superagentResident(m)`
+ *    (including degraded `roleKind: 'companion'` specialists):
+ *    - If `m.legacyId` is set, `dataDir` is provided, and `<dataDir>/agents/<slug(legacyId)>/vectors.db` already exists,
+ *      return `agent:${m.legacyId}` so migrated roles seamlessly retain existing memories and `persona.md`.
+ *    - Otherwise return `agent:${m.id}` (e.g. `agent:session-<uuid>` or `agent:superagent-...`), giving native UUID
+ *      residents such as `pm-1acp` their own isolated memory store.
+ * 2. Return `undefined` for non-resident sessions (ordinary sessions, workers, Bob, `human`, or `resident: false`),
+ *    signaling `tdai-memory` to fall back to `_shared`.
+ */
+export function resolveSuperagentMemoryNamespace(
+  store: Pick<Store, 'team'>,
+  sessionId: string,
+  dataDir?: string,
+  existsFn: (path: string) => boolean = existsSync,
+): string | undefined {
+  if (typeof sessionId !== 'string') return undefined
+  const normalized = sessionId.trim()
+  if (!normalized) return undefined
+  const member = store.team.superagents.list().find(
+    m => superagentResident(m) && sessionIdOfSuperagent(m) === normalized,
+  )
+  if (!member) return undefined
+  const legacyId = member.legacyId?.trim()
+  const dir = dataDir?.trim()
+  if (legacyId && dir) {
+    const rawSlug = encodeURIComponent(legacyId)
+    const legacySlug = rawSlug === '.' || rawSlug === '..' ? rawSlug.replace(/\./g, '%2E') : rawSlug
+    if (legacySlug && existsFn(join(dir, 'agents', legacySlug, 'vectors.db'))) {
+      return `agent:${legacyId}`
+    }
+  }
+  const targetId = member.id.trim()
+  return targetId ? `agent:${targetId}` : undefined
+}
+
+// Source plugins interact with dsh-superagent exclusively through `SourceHost`; memory plugins query `superagentMemory`.
+declare module '@deepseek-ai/cordis' {
+  interface Context {
+    orchestrator: SourceHost
+    superagentMemory: SuperagentMemoryService
+  }
+}
 const now = (): string => new Date().toISOString()
 
 /**
@@ -126,6 +176,8 @@ export class Runtime extends Service implements SourceHost {
   readonly workbench: WorkbenchClient
   /** Resident workspaces projected from 1ACP activity, including archive and wake. */
   readonly workspaceRoster: WorkspaceRosterService
+  /** Event-driven and manual trigger dispatcher for resident superagents (companions & specialists). */
+  readonly residentTriggers: ResidentTriggerDispatcher
   /** The host name every automatic `session_bind` records. */
   private readonly workbenchSessionHost: string
   /** The A2A client the executor launches, reads and cancels jobs with. */
@@ -148,9 +200,17 @@ export class Runtime extends Service implements SourceHost {
     const release = lockSync(machine.stateDir, { stale: 30_000, onCompromised: compromised })
     this.releaseLock = async () => { release() }
     let opened: Store | undefined
+    let disposeMemoryService: (() => void) | undefined
     try {
       const report = (error: unknown) => { ctx.logger.warn('dsh-superagent: %s', String(error)) }
       const store = opened = this.store = new Store(join(machine.stateDir, 'orchestrator.sqlite'), report)
+      // Expose read-only memory namespace resolution on Cordis so `tdai-memory` can dynamically resolve resident
+      // namespaces in any plugin load order and release cleanly when this plugin stops or restarts.
+      const memoryService: SuperagentMemoryService = {
+        resolveMemoryNamespace: (sessionId, opts) => resolveSuperagentMemoryNamespace(store, sessionId, opts?.dataDir),
+      }
+      disposeMemoryService = ctx.provide('superagentMemory', memoryService)
+      this.disposers.push(disposeMemoryService)
       const setup = this.setup = new Setup({ context: ctx, machine, lifetime: this.lifetime, restart })
       const deployed = () => setup.configured()
         ? environmentOf({ deployment: setup.deployment, sources: this.sources, settings: store.settings() }) : undefined
@@ -189,7 +249,7 @@ export class Runtime extends Service implements SourceHost {
         closing: () => this.closing(),
         bindSession: (sessionId, capabilities) => this.bindSession(sessionId, capabilities),
         tools: (agent, target) => target.superagent
-          ? [...this.specialistTools(target.superagent), ...(target.superagent.id === ALICE_ID ? aliceBusinessTools(this.toolHost, agent) : [])]
+          ? [...this.specialistTools(target.superagent), ...(isRootSuperagent(target.superagent) ? aliceBusinessTools(this.toolHost, agent) : [])]
           : bobOrganizationTools(this.toolHost, agent) })
       const policyChanged: EngineForSettings['policyChanged'] = (from, to, effects) => { this.engine.policyChanged(from, to, effects) }
       this.settings = new Settings({ store, sources, engine: { policyChanged }, health: board, context: ctx, lifetime: this.lifetime, sessions,
@@ -208,7 +268,10 @@ export class Runtime extends Service implements SourceHost {
         relay: (ticketId, text) => sessions.relay(ticketId, text),
         formatInput: (ticket, inputId) => runtime.formatInput(ticket, inputId),
         activateWorkspace: cwd => { runtime.activateWorkspace(cwd) },
-        onWorkspaceEvent: (name, data) => { runtime.workspaceRoster.noteWorkspaceEvent(name, data) },
+        onWorkspaceEvent: (name, data) => {
+          runtime.workspaceRoster.noteWorkspaceEvent(name, data)
+          void runtime.residentTriggers.handleWorkbenchEvent(name, data)
+        },
         warn: message => { runtime.ctx.logger.warn('%s', message) },
         ...defaultTargetId ? { defaultTargetId } : {} })
       // A superagent's own files live in the directory its Session runs in, which is where DSH reads AGENTS.md from.
@@ -240,6 +303,16 @@ export class Runtime extends Service implements SourceHost {
             const request = store.triggers.get(ended.origin.triggerId)?.text ?? ''
             for (const message of pullEndNotices(ended, request, setup.deployment.repository)) outbox.send(message)
           }
+          if (event.type === 'superagent.updated') {
+            const updated = store.team.superagents.get(event.data.superagentId)
+            if (updated && superagentResident(updated)) {
+              sessions.refreshRestrictionsFor(sessionIdOfSuperagent(updated))
+            }
+            this.residentTriggers.syncWatch()
+          } else if (event.type === 'superagent.added') {
+            this.residentTriggers.syncWatch()
+          }
+          void this.residentTriggers.handleDomainEvent(event)
         } })
       this.rooms = new RoomManager({ workbench, engine, sessionHost, personSeatSessionId })
       this.delivery = new TeamMessageDelivery({
@@ -257,39 +330,72 @@ export class Runtime extends Service implements SourceHost {
         get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem }, receive: trigger => passes.receive(trigger) }
       // One builder for a specialist's tools, shared by its native DSH Session and the ACP MCP endpoint, so both surfaces
       // always offer exactly the same org and group tools.
+      this.residentTriggers = new ResidentTriggerDispatcher({
+        superagents: () => this.store.team.superagents.list(),
+        tickets: this.store.tickets,
+        sessions: {
+          prompt: (sessionId, requestId, text, mode) => this.sessions.prompt(sessionId, requestId, text, mode),
+        },
+        workbench,
+        rootHome: machine.stateDir,
+        paused: () => this.paused(),
+        closing: () => this.closing(),
+        warn: message => { this.ctx.logger.warn('%s', message) },
+      })
       this.workspaceRoster = new WorkspaceRosterService({
         engine, kv: store, workbench, rootHome: machine.stateDir,
         buildTree: buildWorkspaceTree, now,
+        createNativeSession: (cwd, title) => this.createNativeResidentSession(cwd, title),
         ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
         birth: cwd => workbench.workspaceBirth(cwd),
-        roleDirectory: superagent => sessionWorkingDirectory(superagent, this.machine.stateDir),
+        roleDirectory: superagent => sessionWorkingDirectory(superagent, this.machine.stateDir, existsSync),
         warn: message => { this.ctx.logger.warn('dsh-superagent: %s', message) },
       })
       this.toolHost = { context: ctx, engine, store, rooms: this.rooms, prompts, sessions, settings: this.settings, assessor, resources,
         leadId: masterId, workspaceRoster: this.workspaceRoster,
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
+        createNativeSession: (cwd, title) => this.createNativeResidentSession(cwd, title),
         ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
+        releaseSession: (sessionId, options) => this.releaseSession(sessionId, options),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.acpMcp = new AcpMcpServer({
         superagents: () => this.store.team.superagents.list(),
         port: () => this.webServerPort(),
         toolsFor: superagent => this.specialistTools(superagent),
-        // The same guard call the native Session's `tools.guard` runs, so the endpoint cannot become a wider door.
-        refusal: (superagent, name) => superagentToolRefusal(this.store, superagent.id, name),
+        // The same guard call the native Session's `tools.guard` runs, including write-fence arguments.
+        refusal: (superagent, name, args) => superagentToolRefusal(this.store, superagent.id, name, {
+          args,
+          baseCwd: superagent.directory?.trim() || sessionWorkingDirectory(superagent, this.machine.stateDir, existsSync),
+          stateDir: this.machine.stateDir,
+        }),
         lifetime: this.lifetime,
       })
       this.ready = this.initialize()
     } catch (error) {
-      // Release the database and state lock if initialization fails so an in-process restart can reacquire them.
+      // Release the Cordis service, database, and state lock if initialization fails so an in-process restart can reacquire them.
+      try { disposeMemoryService?.() } catch { /* ignore */ }
       try { opened?.close() } finally { release() }
       throw error
     }
   }
   get health(): Readonly<Record<string, Health>> { return this.board.all }
-  /** Alice's live Session id. Business relays and origin fallback follow a promoted/rebound Alice. */
+  /** Alice's live Session id. Business relays and origin fallback follow a native, migrated, or promoted Alice. */
   businessSessionId(): string {
-    const alice = this.store.team.superagents.get(ALICE_ID)
+    const alice = this.store.team.superagents.list().find(member => isRootSuperagent(member))
     return alice ? sessionIdOfSuperagent(alice) : `superagent-${ALICE_ID}`
+  }
+  /** Mint a native DSH `session-<uuid>` for a newly created resident superagent, or undefined on hosts without native minting. */
+  private async createNativeResidentSession(cwd: string | undefined, title: string): Promise<string | undefined> {
+    const initialCwd = cwd?.trim() && isAbsolute(cwd.trim()) ? cwd.trim() : this.machine.stateDir
+    try {
+      const { sessionId } = await this.sessions.createNative(initialCwd, title, 'superagent')
+      return sessionId
+    } catch (error) {
+      if (error instanceof Error && error.message === 'sessionController.create did not return a native sessionId') {
+        return undefined
+      }
+      throw error
+    }
   }
   /** Aborted when dsh-superagent stops or loses its state directory lock, cancelling running reads and subprocesses. */
   get lifetime(): AbortSignal { return this.stopped.signal }
@@ -336,7 +442,7 @@ export class Runtime extends Service implements SourceHost {
   sendReplies(): Promise<void> { return this.outbox.sent() }
   /** Provision a specialist's workspace brief and DSH Session so it can open and receive messages immediately. */
   async ensureSuperagentSession(superagent: Superagent): Promise<void> {
-    if (superagent.role === 'human' || !superagentActive(superagent)) return
+    if (superagent.role === 'human' || !superagentResident(superagent) || !superagentActive(superagent)) return
     // New API/tool-created roles do not pass through startup migration. Freeze their derived declaration before the first
     // Session bind, and keep an already explicit stamp untouched.
     if (superagent.sessionCapabilities === undefined) {
@@ -348,7 +454,7 @@ export class Runtime extends Service implements SourceHost {
     }
     this.profiles.read(superagent)
     if (!this.configured() || this.closing()) return
-    const workspace = sessionWorkingDirectory(superagent, this.machine.stateDir)
+    const workspace = sessionWorkingDirectory(superagent, this.machine.stateDir, existsSync)
     const sid = sessionIdOfSuperagent(superagent)
     // `Sessions.ensure` binds the Session in the Workbench `session_bindings` table as part of provisioning it, so every
     // resident Session on `:3082` is discoverable from `:36814` without waiting for a manual `session_bind`.
@@ -401,11 +507,6 @@ export class Runtime extends Service implements SourceHost {
     }
     this.sessions.releaseById(sessionId)
   }
-  /** Open the specialist's companion Session when one was configured. It is not added to the team. */
-  async ensureCompanionSession(superagent: Superagent): Promise<void> {
-    if (!this.configured() || this.closing()) return
-    await ensureCompanionSession(superagent, this.sessions, this.machine.stateDir)
-  }
   /**
    * Clear a directory that names one of the specialist's own old Session directories rather than a project it owns. A
    * directory names the project a specialist is responsible for, so a leftover own-directory would be read as a project.
@@ -414,8 +515,11 @@ export class Runtime extends Service implements SourceHost {
     if (superagent.role === 'human') return
     const directory = superagent.directory?.trim()
     if (!directory) return
-    if (!legacySuperagentDirectories(superagent.id, this.machine.stateDir).includes(directory)
-      && directory !== join(this.machine.stateDir, '.agents', 'role', superagent.id)) return
+    const ids = [superagent.id, ...(superagent.legacyId?.trim() && superagent.legacyId.trim() !== superagent.id ? [superagent.legacyId.trim()] : [])]
+    const isOwnLegacy = ids.some(id =>
+      legacySuperagentDirectories(id, this.machine.stateDir).includes(directory)
+      || directory === join(this.machine.stateDir, '.agents', 'role', id))
+    if (!isOwnLegacy) return
     this.engine.updateSuperagent(superagent.id, { directory: null })
   }
   private closing(): boolean { return this.closingFlag }
@@ -429,7 +533,7 @@ export class Runtime extends Service implements SourceHost {
   /** Backfill only missing Stage 1 role fields on historical roster entries; complete rows emit nothing. */
   private backfillRosterCapabilities(): void {
     for (const superagent of this.store.team.superagents.list()) {
-      if (superagent.role === 'human' || superagent.id === ALICE_ID) continue
+      if (superagent.role === 'human' || isRootSuperagent(superagent)) continue
       const layer = superagent.layer === undefined ? superagentLayerOf(superagent) : undefined
       const level = superagent.level === undefined ? 1 : undefined
       const directory = superagent.directory?.trim()
@@ -463,8 +567,18 @@ export class Runtime extends Service implements SourceHost {
     this.executor.install()
     // The person is a member of every team it joins, so it must exist before a team is created or a message is sent.
     this.engine.ensureHuman()
-    // Alice is the level-0 business root. Bob, the main Session, only builds the organization and joins no group.
-    this.engine.ensureAlice(this.machine.stateDir)
+    // Alice is the level-0 business root. Fresh deployments prefer a DSH-minted native `session-<uuid>`; migrated
+    // deployments keep their existing root row (`superagent-alice`, etc.).
+    const existingRoot = this.store.team.superagents.list().find(member => isRootSuperagent(member))
+    let defaultRootSessionId: string | undefined
+    if (!existingRoot) {
+      try {
+        defaultRootSessionId = await this.createNativeResidentSession(this.machine.stateDir, 'Alice')
+      } catch {
+        // Fallback for hosts whose sessionController.create requires an explicit sessionId.
+      }
+    }
+    this.engine.ensureAlice(this.machine.stateDir, defaultRootSessionId)
     // A directory that names one of a specialist's own old Session directories is not a project it owns.
     for (const superagent of this.store.team.superagents.list()) this.clearLegacyDirectory(superagent)
     // Derive stamps only after legacy own-directory values were cleared, so they can never become a frozen project root.
@@ -475,13 +589,9 @@ export class Runtime extends Service implements SourceHost {
     await this.sessions.ensure(this.masterId, this.machine.stateDir, 'Bob', 'orchestrator')
     await this.sessions.ensurePersonSeat(this.personSeatSessionId, this.machine.stateDir)
     for (const superagent of this.store.team.superagents.list()) {
-      if (superagent.role === 'human' || !superagentActive(superagent)) continue
+      if (superagent.role === 'human' || !superagentResident(superagent) || !superagentActive(superagent)) continue
       try { await this.ensureSuperagentSession(superagent) } catch (error) {
         this.ctx.logger.warn('dsh-superagent could not initialize superagent %s session: %s', superagent.id, String(error))
-      }
-      if (!superagent.companionRoleId) continue
-      try { await this.ensureCompanionSession(superagent) } catch (error) {
-        this.ctx.logger.warn('dsh-superagent could not initialize companion of %s: %s', superagent.id, String(error))
       }
     }
     for (const id of this.settings.syncable()) await this.settings.sync(id).catch(() => { /* sync() records its failure in health. */ })
@@ -494,6 +604,7 @@ export class Runtime extends Service implements SourceHost {
     }
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return
+    this.residentTriggers.start()
     this.executor.resume()
     this.passes.start()
     this.effects.start()
@@ -510,7 +621,9 @@ export class Runtime extends Service implements SourceHost {
       engine: this.toolHost.engine as unknown as Parameters<typeof superagentTools>[0]['engine'],
       rooms: this.rooms,
       superagent,
+      createNativeSession: (cwd, title) => this.createNativeResidentSession(cwd, title),
       ensureSuperagentSession: target => this.ensureSuperagentSession(target),
+      releaseSession: (sessionId, options) => this.releaseSession(sessionId, options),
     })
   }
   private httpHost(): HttpHost {
@@ -526,8 +639,9 @@ export class Runtime extends Service implements SourceHost {
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
       checkSetup: () => { setup.check() }, restart: () => { setup.restart() }, requestPass: () => { passes.request() },
+      createNativeSession: (cwd, title) => runtime.createNativeResidentSession(cwd, title),
       ensureSuperagentSession: superagent => runtime.ensureSuperagentSession(superagent),
-      ensureCompanionSession: superagent => runtime.ensureCompanionSession(superagent),
+      residentTriggers: runtime.residentTriggers,
       releaseSession: (sessionId, options) => runtime.releaseSession(sessionId, options),
       promote: request => runtime.promote(request),
       delivery: runtime.delivery,
@@ -549,11 +663,11 @@ export class Runtime extends Service implements SourceHost {
   private async shutdown(): Promise<void> {
     this.closingFlag = true; const passes = this.passes.stop(); this.stopped.abort()
     try {
+      this.residentTriggers.dispose()
       this.assessor.stop()
       const superagentIds = this.store.team.superagents.list().filter(superagent => superagent.role !== 'human')
         .map(superagent => sessionIdOfSuperagent(superagent))
-      const companionIds = this.store.team.superagents.list().flatMap(superagent => superagent.companionRoleId ? [companionSessionId(superagent.id)] : [])
-      const ids = [this.masterId, this.personSeatSessionId, ...superagentIds, ...companionIds]
+      const ids = [this.masterId, this.personSeatSessionId, ...superagentIds]
       const agents = ids.map(id => this.ctx.agents.get(id as SessionId)).filter((agent): agent is Agent => agent !== undefined)
       for (const agent of agents) agent.cancel({ kind: 'user' }, { keepInbox: true })
       await Promise.allSettled([passes, this.effects.drain(), ...agents.map(agent => agent.whenIdle())])

@@ -13,7 +13,8 @@ import type { TicketListView } from './views/tickets.ts'
 import type { ReviewListView, ReviewVerdict } from './views/reviews.ts'
 import type { WorkbenchAnswerOutcomeInput, WorkbenchAnswerResult, WorkbenchApprovalItem, WorkbenchTaskDetail,
   WorkbenchTaskFilter, WorkbenchTaskSummary } from './workbench-client.ts'
-import type { SessionCapabilities, SuperagentLayer } from '../core/model.ts'
+import type { ResidentRoleKind, ResidentToolPolicy, ResidentTriggerAction, ResidentTriggerRule, SessionCapabilities,
+  SuperagentLayer } from '../core/model.ts'
 import type { WorkspaceDecisionResult, WorkspaceRosterView } from './workspace-roster.ts'
 import type { WorkspaceDecisionsView } from './workbench-client.ts'
 
@@ -209,10 +210,12 @@ export interface Api {
   'PUT superagents/:id/agents-md': { body: AgentsMdWrite; response: ProfileView }
   'GET superagents/:id/skills/:name': { response: { name: string; content: string } }
   'POST superagents': {
-    body: { id: string; name: string; layer?: SuperagentLayer; level?: number; sessionCapabilities?: SessionCapabilities;
-      capabilities?: string[]; persona?: string; directory?: string; repository?: string; feishuCli?: string;
+    body: { id?: string; name: string; layer?: SuperagentLayer; level?: number; roleKind?: ResidentRoleKind;
+      toolPolicy?: ResidentToolPolicy; parentSessionId?: string; triggers?: ResidentTriggerRule[]; joinAllHands?: boolean;
+      sessionCapabilities?: SessionCapabilities;
+      capabilities?: string[]; persona?: string; skills?: string[]; directory?: string; repository?: string; feishuCli?: string;
       acpRoleId?: string; companionRoleId?: string }
-    response: { id: string }
+    response: { id: string; sessionId?: string }
   }
   'POST superagents/promote': {
     body: {
@@ -223,6 +226,12 @@ export interface Api {
       name?: string
       layer?: SuperagentLayer
       level?: number
+      roleKind?: ResidentRoleKind
+      toolPolicy?: ResidentToolPolicy
+      parentSessionId?: string
+      triggers?: ResidentTriggerRule[]
+      joinAllHands?: boolean
+      skills?: string[]
       sessionCapabilities?: SessionCapabilities
       capabilities?: string[]
       persona?: string
@@ -236,10 +245,46 @@ export interface Api {
     response: { id: string; sessionId: string; sourceSessionId: string; mode: 'fork' | 'bind'; directory?: string }
   }
   'POST superagents/:id': {
-    body: { name?: string; layer?: SuperagentLayer; level?: number; sessionCapabilities?: SessionCapabilities | null;
-      capabilities?: string[] | null; persona?: string | null; directory?: string | null; repository?: string | null;
+    body: { name?: string; resident?: boolean; layer?: SuperagentLayer; level?: number; roleKind?: ResidentRoleKind | null;
+      toolPolicy?: ResidentToolPolicy | null; parentSessionId?: string | null; triggers?: ResidentTriggerRule[] | null;
+      joinAllHands?: boolean; sessionCapabilities?: SessionCapabilities | null;
+      capabilities?: string[] | null; persona?: string | null; skills?: string[] | null; directory?: string | null; repository?: string | null;
       feishuCli?: string | null; acpRoleId?: string | null; companionRoleId?: string | null; sessionId?: string | null; disabled?: boolean }
     response: { id: string }
+  }
+  'PUT sessions/:sessionId/resident': {
+    body: {
+      mode?: 'bind' | 'fork'
+      atSeq?: number
+      name?: string
+      layer?: SuperagentLayer
+      level?: number
+      roleKind?: ResidentRoleKind
+      directory?: string | null
+      parentSessionId?: string | null
+      toolPolicy?: ResidentToolPolicy | null
+      triggers?: ResidentTriggerRule[] | null
+      joinAllHands?: boolean
+      persona?: string | null
+      capabilities?: string[] | null
+      skills?: string[] | null
+      repository?: string | null
+      feishuCli?: string | null
+      acpRoleId?: string | null
+      sessionCapabilities?: SessionCapabilities
+    }
+    response: { id: string; sessionId: string; sourceSessionId: string; mode: 'bind' | 'fork'; resident: true; directory?: string }
+  }
+  'DELETE sessions/:sessionId/resident': {
+    response: { id: string; sessionId: string; resident: false }
+  }
+  'POST sessions/:sessionId/trigger': {
+    body: {
+      action?: ResidentTriggerAction
+      context?: Record<string, unknown>
+      prompt?: string
+    }
+    response: { ok: true; triggerId: string; targetSuperagentId: string; targetSessionId: string; action: ResidentTriggerAction; mode: 'queue'; at: string }
   }
   'POST executor/pause': { body: { paused: boolean }; response: { paused: boolean } }
   'PUT settings/:block': { body: { value: unknown; revision: number }; response: { revision: number; restarting: boolean } }

@@ -1,7 +1,8 @@
 /** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
-import { UserError, key, latestAssignment, latestReport, reached, runningAssignment, sessionIdOfSuperagent, superagentLayerOf,
-  threadKey, type Ticket, type Trigger } from '../core/index.ts'
+import { ALICE_ID, UserError, buildWorkspaceTree, isRootSuperagent, key, latestAssignment, latestReport, reached,
+  runningAssignment, sessionIdOfSuperagent, superagentLayerOf, superagentResident, threadKey, type Ticket,
+  type Trigger } from '../core/index.ts'
 import { batchOf, inputMessage, triggerMessage, workerSessionId } from '../executor/messages.ts'
 import { readGithub } from '../sources/github-read.ts'
 import { feishuReferences, feishuRead } from '../sources/feishu-read.ts'
@@ -31,7 +32,7 @@ export const RESOURCES: readonly { name: string; holds: string; executor?: true 
   { name: 'thread/<key>', holds: 'one thread: its label and link, its tickets and latest decisions, and its triggers, newest first', executor: true },
   { name: 'decisions', holds: 'decisions, newest first' },
   { name: 'decision/<id>', holds: 'one decision with its audit' },
-  { name: 'superagents', holds: 'every superagent: its id, name, role, layer, level, directory and the Session it answers on' },
+  { name: 'superagents', holds: 'every superagent: its id, name, role, resident flag, isRoot, layer, roleKind, level, parent hierarchy, toolPolicy, triggers, directory and the Session it answers on' },
   { name: 'teams', holds: 'every team: its id, name, kind, the room it talks in, its owner and its members' },
   { name: 'ticket/<id>', holds: 'a ticket\'s card, the trigger, decision and threads it is tied to, its latest assignments with the start of each '
     + 'report, and its inputs, newest first', executor: true },
@@ -191,19 +192,62 @@ const ROUTES: readonly Route[] = [
     if (!decision) throw new Error('Unknown decision')
     return decisionDetails(decision)
   }],
-  // The roster and the conversations, so a reader can address a PM's real Session and a group's real room.
+  // The roster and the conversations, so a reader can address a resident's real Session, hierarchy, policy, and triggers.
   ['superagents', read => {
     const { store } = main(read)
-    const rows = store.team.superagents.list().map(member => ({
-      id: member.id, name: member.name, role: member.role,
-      // A person is a routing identity, not a Session: it has no address to write to.
-      ...member.role === 'human' ? {} : {
+    const all = store.team.superagents.list()
+    const root = all.find(member => isRootSuperagent(member))
+    const rootId = root?.id ?? ALICE_ID
+    const rootHome = root?.sessionCapabilities?.homeCwd ?? '.'
+    const byId = new Map(all.map(member => [member.id, member]))
+    const tree = buildWorkspaceTree(
+      all.filter(member => superagentResident(member) && !isRootSuperagent(member)).map(member => ({
+        id: member.id,
+        name: member.name,
+        directory: member.directory,
+        layer: superagentLayerOf(member),
+        roleKind: member.roleKind,
+        parentSessionId: member.parentSessionId,
+        disabled: member.disabled,
+        resident: superagentResident(member),
+        level: member.level ?? 1,
+        status: member.status,
+        sessionId: sessionIdOfSuperagent(member),
+      })),
+      rootHome,
+      root?.name ?? 'Alice',
+      rootId,
+    )
+    const nodeById = new Map(tree.nodes.map(node => [node.id, node]))
+    const rows = all.map(member => {
+      if (member.role === 'human') {
+        return { id: member.id, name: member.name, role: member.role }
+      }
+      const rootMember = isRootSuperagent(member)
+      const node = nodeById.get(member.id)
+      const parentMember = node?.parentId ? byId.get(node.parentId) : undefined
+      const effectiveParentSessionId = rootMember
+        ? undefined
+        : parentMember ? sessionIdOfSuperagent(parentMember) : node?.parentId
+      const parentSource = rootMember ? 'root' as const : node?.parentSource
+      return {
+        id: member.id, name: member.name, role: member.role,
+        resident: superagentResident(member),
+        ...rootMember ? { isRoot: true } : {},
+        ...member.legacyId ? { legacyId: member.legacyId } : {},
         layer: superagentLayerOf(member), level: member.level ?? 1, sessionId: sessionIdOfSuperagent(member),
-      },
-      ...member.directory ? { directory: member.directory } : {},
-      ...member.disabled ? { disabled: member.disabled } : {},
-      ...member.capabilities?.length ? { capabilities: member.capabilities } : {},
-    }))
+        ...member.roleKind !== undefined ? { roleKind: member.roleKind } : {},
+        ...member.parentSessionId ? { parentSessionId: member.parentSessionId } : {},
+        ...effectiveParentSessionId ? { effectiveParentSessionId } : {},
+        ...parentSource ? { parentSource } : {},
+        ...node?.parentWarning ? { parentWarning: node.parentWarning } : {},
+        ...member.toolPolicy ? { toolPolicy: member.toolPolicy } : {},
+        ...member.triggers?.length ? { triggers: member.triggers } : {},
+        ...member.directory ? { directory: member.directory } : {},
+        ...member.disabled ? { disabled: member.disabled } : {},
+        ...member.capabilities?.length ? { capabilities: member.capabilities } : {},
+      }
+    })
     return list(read, (offset, count) => rows.slice(offset, offset + count))
   }],
   ['teams', read => {

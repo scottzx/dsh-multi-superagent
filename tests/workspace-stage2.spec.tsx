@@ -46,7 +46,7 @@ it('renders Alice plus active nodes, and pulls a compressed node up on a -1 line
     archived: [node({ id: 'old', name: 'Old workspace', cwd: '/work/old', status: 'archived', summary: 'asleep' })],
   }
   server.superagents = { superagents: [
-    { id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'session-app', companionSessionId: 'superagent-companion-pm',
+    { id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'session-app',
       workers: [{ ticketId: 't-live', title: 'Fix the sidebar', summary: 'Fix the sidebar', sessionId: 'worker-t-live', stage: 'working', executor: 'dsh', archived: false, updatedAt: '2026-09-23T00:00:00.000Z' }] },
   ] }
   const opened: string[] = []
@@ -70,11 +70,11 @@ it('renders Alice plus active nodes, and pulls a compressed node up on a -1 line
     expect(view.host.textContent).toContain(zh.workspaceAlice)
     expect(view.host.textContent).toContain(zh.workspaceAliceRole)
     expect(view.host.querySelector('[data-node-id="alice"]')).toBeNull()
-    // Specialist worker/companion leaves start collapsed with a count badge and reveal on toggle.
+    // Specialist worker leaves start collapsed with a count badge and reveal on toggle.
     expect(view.host.querySelector('[data-node-id="app"] .dt-ws-leaf-count')?.textContent).toBe('1')
-    expect(view.host.textContent).not.toContain(zh.rosterCompanion)
+    expect(view.host.textContent).not.toContain('Fix the sidebar')
     await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-node-id="app"] .dt-roster-twist')!.click() })
-    expect(view.host.textContent).toContain(zh.rosterCompanion)
+    expect(view.host.textContent).toContain('Fix the sidebar')
     await act(async () => { view.host.querySelector<HTMLButtonElement>('.dt-ws-root-row')!.click() })
     expect(opened).toEqual(['superagent-alice'])
     await act(async () => { view.host.querySelector<HTMLButtonElement>('.dt-roster-bob')!.click() })

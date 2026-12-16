@@ -5,8 +5,9 @@ import { Button, Icon, Input, Modal } from './controls.tsx'
 import type { Presence } from './presence.ts'
 import { usePanel } from './provider.tsx'
 import { errorText } from './text.ts'
-import { activateWorkspace, fetchWorkspaceRoster, isAbsoluteWorkspacePath, placeWorkspaceNodes, WORKSPACE_ROOT_ID,
-  type PlacedWorkspaceNode, type WorkspaceRosterRow, type WorkspaceTreeNode } from './workspace-model.ts'
+import { activateWorkspace, fetchWorkspaceRoster, isAbsoluteWorkspacePath, isWorkspaceRoot, placeWorkspaceNodes,
+  WORKSPACE_ROOT_ID, type PlacedWorkspaceNode, type WorkspaceRosterRow, type WorkspaceTreeNode } from './workspace-model.ts'
+import { roleKindLabel } from './resident-form.tsx'
 
 export interface WorkspaceNodeMeta {
   avatar?: ReactNode
@@ -20,9 +21,10 @@ export interface WorkspaceNodeMeta {
   forceExpandLeaves?: boolean
 }
 
-export function WorkspaceAdminBody({ archived, loading = false, onActivate }: {
+export function WorkspaceAdminBody({ archived, loading = false, rootId, onActivate }: {
   archived: readonly WorkspaceRosterRow[]
   loading?: boolean
+  rootId?: string
   onActivate: (path: string) => Promise<void> | void
 }) {
   const { t } = usePanel()
@@ -30,7 +32,7 @@ export function WorkspaceAdminBody({ archived, loading = false, onActivate }: {
   const [pathError, setPathError] = useState(false)
   const [busy, setBusy] = useState(false)
   // Defense-in-depth: Alice is the permanent L0 root and must never appear in archived workspaces.
-  const archivedRows = archived.filter(row => row.id !== WORKSPACE_ROOT_ID)
+  const archivedRows = archived.filter(row => !isWorkspaceRoot(row, rootId))
   const submit = async (value: string) => {
     const next = value.trim()
     if (!isAbsoluteWorkspacePath(next)) { setPathError(true); return }
@@ -64,10 +66,11 @@ export function WorkspaceAdminBody({ archived, loading = false, onActivate }: {
   </div>
 }
 
-export function WorkspaceAdminModal({ open, onClose, archived, onActivate, onChanged }: {
+export function WorkspaceAdminModal({ open, onClose, archived, rootId, onActivate, onChanged }: {
   open: boolean
   onClose: () => void
   archived?: readonly WorkspaceRosterRow[]
+  rootId?: string
   onActivate?: (path: string) => Promise<void> | void
   onChanged?: () => Promise<void> | void
 }) {
@@ -113,7 +116,7 @@ export function WorkspaceAdminModal({ open, onClose, archived, onActivate, onCha
   }
   return <Modal open={open} onClose={onClose} title={t('workspaceManageTitle')} description={t('workspaceManageHint')}
     closeLabel={t('close')} className="dt-ws-admin-modal">
-    <WorkspaceAdminBody archived={managed ? archived : fetched} loading={!managed && loading} onActivate={handleActivate} />
+    <WorkspaceAdminBody archived={managed ? archived : fetched} loading={!managed && loading} rootId={rootId} onActivate={handleActivate} />
   </Modal>
 }
 
@@ -126,7 +129,7 @@ export function WorkspaceTree({
   isLeavesExpanded, onToggleLeaves,
   forceExpandTree = false,
 }: {
-  root?: Pick<WorkspaceTreeNode, 'name'>
+  root?: Pick<WorkspaceTreeNode, 'name'> & { id?: string }
   rootActive?: boolean
   rootPresence?: Presence
   rootPresenceLabel?: string
@@ -150,8 +153,9 @@ export function WorkspaceTree({
   const [manageOpen, setManageOpen] = useState(false)
   const [localRootOpen, setLocalRootOpen] = useState(rootOpen)
   const placed = placeWorkspaceNodes(nodes)
+  const rootId = root?.id
   // Defense-in-depth: Alice is the permanent L0 root and must never appear in archived workspaces.
-  const archivedRows = archived.filter(row => row.id !== WORKSPACE_ROOT_ID)
+  const archivedRows = archived.filter(row => !isWorkspaceRoot(row, rootId))
   const rootName = root?.name?.trim() || t('workspaceAlice')
   const rootRole = rootPresence && rootPresence !== 'idle' && rootPresenceLabel
     ? `${t('workspaceAliceRole')} · ${rootPresenceLabel}`
@@ -182,7 +186,7 @@ export function WorkspaceTree({
           </button>
         </div>
         {placed.length > 0 && effectiveRootOpen && <ul className="dt-ws-children">
-          {placed.map(item => <TreeNode key={item.node.id} item={item} onOpenNode={onOpenNode}
+          {placed.map(item => <TreeNode key={item.node.id} item={item} rootId={rootId} onOpenNode={onOpenNode}
             nodeMeta={nodeMeta} renderLeaves={renderLeaves}
             isNodeExpanded={isNodeExpanded} onToggleNode={onToggleNode}
             isLeavesExpanded={isLeavesExpanded} onToggleLeaves={onToggleLeaves}
@@ -196,7 +200,7 @@ export function WorkspaceTree({
         <span>{archivedRows.length > 0 ? t('workspaceManageCount', { count: archivedRows.length }) : t('workspaceManage')}</span>
       </button>
     </div>
-    <WorkspaceAdminModal open={manageOpen} onClose={() => setManageOpen(false)} archived={archivedRows} onActivate={onActivate} />
+    <WorkspaceAdminModal open={manageOpen} onClose={() => setManageOpen(false)} archived={archivedRows} rootId={rootId} onActivate={onActivate} />
   </div>
 }
 
@@ -206,10 +210,11 @@ function cwdBasename(cwd: string): string {
 }
 
 function TreeNode({
-  item, onOpenNode, nodeMeta, renderLeaves,
+  item, rootId, onOpenNode, nodeMeta, renderLeaves,
   isNodeExpanded, onToggleNode, isLeavesExpanded, onToggleLeaves, forceExpandTree,
 }: {
   item: PlacedWorkspaceNode
+  rootId?: string
   onOpenNode: (node: WorkspaceTreeNode) => void
   nodeMeta?: (node: WorkspaceTreeNode) => WorkspaceNodeMeta
   renderLeaves?: (node: WorkspaceTreeNode) => ReactNode
@@ -246,8 +251,14 @@ function TreeNode({
     else setLocalLeavesOpen(next)
   }
 
-  // Only show the `-1` compression indicator on genuine multi-level links, not every L1 direct child of Alice.
-  const showCompressedBadge = node.compressed && !!node.parentId && node.parentId !== WORKSPACE_ROOT_ID
+  // Only show the `-1` compression indicator on genuine multi-level path links, never on explicit parents or direct L1 children of root.
+  const showCompressedBadge = node.compressed && node.parentSource !== 'explicit'
+    && !!node.parentId && node.parentId !== WORKSPACE_ROOT_ID && (!rootId || node.parentId !== rootId)
+  const showRoleBadge = node.layer === 'specialist' || (Boolean(node.roleKind) && node.roleKind !== 'pm')
+  const roleBadge = showRoleBadge ? roleKindLabel(t, node.roleKind, node.layer) : undefined
+  const warningText = node.parentWarning
+    ? t(`workspaceParentWarning.${node.parentWarning.code}`, { id: node.parentWarning.requestedParentSessionId })
+    : undefined
   const statusLabel = node.status && node.status !== 'active'
     ? (node.status === 'disabled' ? t('superagentDisabled') : node.status)
     : undefined
@@ -257,15 +268,18 @@ function TreeNode({
   const subtitle = subtitleParts.length > 0
     ? subtitleParts.join(' · ')
     : (cwdBase && cwdBase.toLocaleLowerCase() !== node.name.trim().toLocaleLowerCase() ? cwdBase : '')
-  const rowTitle = [node.name, node.summary?.trim(), node.currentFocus?.trim(), node.cwd].filter(Boolean).join('\n')
+  const rowTitle = [node.name, roleBadge, warningText, node.summary?.trim(), node.currentFocus?.trim(), node.cwd].filter(Boolean).join('\n')
 
   const renderedLeaves = open && hasLeaves && leavesOpen
     ? (precomputedLeaves !== undefined ? precomputedLeaves : renderLeaves?.(node))
     : null
 
-  return <li className={node.compressed ? 'dt-ws-node dt-ws-direct' : 'dt-ws-node'} data-node-id={node.id}
+  return <li className={node.compressed && node.parentSource !== 'explicit' ? 'dt-ws-node dt-ws-direct' : 'dt-ws-node'} data-node-id={node.id}
     data-compressed={node.compressed ? 'true' : 'false'}
     data-compressed-badge={showCompressedBadge ? 'true' : undefined}
+    data-parent-source={node.parentSource}
+    data-parent-warning={node.parentWarning?.code}
+    data-role-kind={node.roleKind}
     data-depth={node.depth}>
     <div className="dt-roster-line">
       {nested ? <button type="button" className="dt-roster-twist" aria-expanded={open}
@@ -282,6 +296,13 @@ function TreeNode({
         <span className="dt-roster-copy">
           <span className="dt-roster-name">
             <span title={node.name}>{node.name}</span>
+            {roleBadge && <span className="dt-roster-pill dt-ws-role-pill" title={roleBadge}>{roleBadge}</span>}
+            {node.parentSource === 'explicit' && (
+              <span className="dt-ws-explicit-mark" title={t('workspaceExplicitParentHint')} aria-label={t('workspaceExplicitParentHint')}>↳</span>
+            )}
+            {warningText && (
+              <span className="dt-ws-warn-badge" role="img" title={warningText} aria-label={warningText}>!</span>
+            )}
             {hasLeaves && (meta?.leafCount ?? 0) > 0 && (
               <span className="dt-roster-pill dt-ws-leaf-count" title={meta?.leafCountTitle ?? String(meta?.leafCount)}>
                 {meta?.leafCount}
@@ -293,7 +314,7 @@ function TreeNode({
       </button>
     </div>
     {nested && open && <ul className="dt-ws-children dt-roster-children">
-      {item.children.map(child => <TreeNode key={child.node.id} item={child} onOpenNode={onOpenNode}
+      {item.children.map(child => <TreeNode key={child.node.id} item={child} rootId={rootId} onOpenNode={onOpenNode}
         nodeMeta={nodeMeta} renderLeaves={renderLeaves}
         isNodeExpanded={isNodeExpanded} onToggleNode={onToggleNode}
         isLeavesExpanded={isLeavesExpanded} onToggleLeaves={onToggleLeaves}

@@ -84,6 +84,11 @@ export const USER_ERRORS = {
   invalidSessionCapabilities: ['refused', 'Session capabilities need boolean pm and resident fields and an absolute homeCwd, with pm matching the superagent layer and any bound directory matching homeCwd'],
   sessionCapabilitiesFrozen: ['refused', 'Session capabilities are frozen once declared and cannot be changed for superagent {superagent}'],
   sourceSessionNotPromotable: ['refused', 'That Session cannot be promoted: it is the orchestrator\'s, a companion\'s or a worker\'s ({sessionId})'],
+  workspacePmExists: ['refused', 'Another active PM ({existingSessionId}) is already bound to workspace {cwd}'],
+  rootCannotHaveParent: ['refused', 'The root business superagent cannot have a parent'],
+  invalidParentSelf: ['refused', 'A superagent cannot be its own parent'],
+  invalidParentNotResident: ['refused', 'Parent {parentSessionId} must be an existing active resident superagent'],
+  parentCycleDetected: ['refused', 'Setting parent {parentSessionId} would create a cycle in the hierarchy'],
 } as const satisfies Record<string, readonly ['missing' | 'refused', string]>
 export type UserErrorCode = keyof typeof USER_ERRORS
 
