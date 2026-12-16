@@ -1040,8 +1040,10 @@ export function apply(ctx: ClientContext): void {
 }
 
 function sessionStatus(ctx: ClientContext): StatusSource | undefined {
-  try { return (ctx.get?.('uiSession') as { sessionStatus?: StatusSource } | undefined)?.sessionStatus }
-  catch { return undefined }
+  try {
+    return (ctx.get?.('uiSession.sessionStatus') as StatusSource | undefined)
+      ?? (ctx.get?.('uiSession') as { sessionStatus?: StatusSource } | undefined)?.sessionStatus
+  } catch { return undefined }
 }
 function selectPanel(ctx: ClientContext, id: MainPanelId = PANEL_ID): void {
   try {

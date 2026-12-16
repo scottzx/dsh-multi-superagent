@@ -22,6 +22,8 @@ export interface WorkspaceNodeMeta {
   avatar?: ReactNode
   /** Unified folder+avatar icon for nodes with children (replaces dual folder + avatar icons). */
   renderAvatar?: (open: boolean) => ReactNode
+  /** Native DSH 0.3 status indicator rendered at the trailing right edge of the row. */
+  trailing?: ReactNode
   active?: boolean
   presence?: Presence
   presenceLabel?: string
@@ -132,7 +134,7 @@ export function WorkspaceAdminModal({ open, onClose, archived, rootId, onActivat
 }
 
 export function WorkspaceTree({
-  root, rootActive, rootPresence, rootPresenceLabel, rootAvatar, renderRootAvatar,
+  root, rootActive, rootPresence, rootPresenceLabel, rootAvatar, renderRootAvatar, rootTrailing,
   rootOpen = true, onToggleRoot,
   nodes, archived, onOpenNode, onOpenRoot, onActivate,
   nodeMeta, renderLeaves,
@@ -146,6 +148,7 @@ export function WorkspaceTree({
   rootPresenceLabel?: string
   rootAvatar?: ReactNode
   renderRootAvatar?: (open: boolean) => ReactNode
+  rootTrailing?: ReactNode
   rootOpen?: boolean
   onToggleRoot?: () => void
   nodes: readonly WorkspaceTreeNode[]
@@ -169,7 +172,7 @@ export function WorkspaceTree({
   // Defense-in-depth: Alice is the permanent L0 root and must never appear in archived workspaces.
   const archivedRows = archived.filter(row => !isWorkspaceRoot(row, rootId))
   const rootName = root?.name?.trim() || t('workspaceAlice')
-  const rootRole = rootPresence && rootPresence !== 'idle' && rootPresenceLabel
+  const rootRole = rootPresenceLabel
     ? `${t('workspaceAliceRole')} · ${rootPresenceLabel}`
     : t('workspaceAliceRole')
   const rootTitle = `${rootName} · ${rootRole}`
@@ -194,10 +197,12 @@ export function WorkspaceTree({
           <button type="button" className="dt-roster-row dt-ws-root-row"
             data-active={rootActive ? 'true' : undefined}
             data-presence={rootPresence}
+            aria-label={rootTitle}
             title={rootTitle}
             onClick={onOpenRoot}>
             {!rootUnifiedIcon && rootAvatar}
             <span className="dt-roster-name"><span title={rootName}>{rootName}</span></span>
+            {rootTrailing}
           </button>
         </div>
         {placed.length > 0 && effectiveRootOpen && <ul className="dt-ws-children">
@@ -272,9 +277,10 @@ function TreeNode({
   const statusLabel = node.status && node.status !== 'active'
     ? (node.status === 'disabled' ? t('superagentDisabled') : node.status)
     : undefined
-  const presencePart = meta?.presence && meta.presence !== 'idle' ? meta.presenceLabel : undefined
+  const presencePart = meta?.presenceLabel
   const rowTitle = [node.name, roleBadge, statusLabel, presencePart, warningText, node.summary?.trim(), node.currentFocus?.trim(), node.cwd]
     .filter(Boolean).join('\n')
+  const rowAriaLabel = presencePart ? `${node.name} · ${presencePart}` : node.name
 
   const renderedLeaves = open && hasLeaves && leavesOpen
     ? (precomputedLeaves !== undefined ? precomputedLeaves : renderLeaves?.(node))
@@ -297,6 +303,7 @@ function TreeNode({
       <button type="button" className="dt-roster-row dt-ws-node-row"
         data-active={meta?.active ? 'true' : undefined}
         data-presence={meta?.presence}
+        aria-label={rowAriaLabel}
         disabled={meta?.disabled}
         title={rowTitle}
         onClick={() => onOpenNode(node)}>
@@ -317,6 +324,7 @@ function TreeNode({
             </span>
           )}
         </span>
+        {meta?.trailing}
       </button>
     </div>
     {nested && open && <ul className="dt-ws-children">

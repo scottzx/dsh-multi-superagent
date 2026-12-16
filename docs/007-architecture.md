@@ -459,6 +459,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/resident-form.tsx` | Compact shared resident configuration form and create/edit modals: identity layer (unique PM vs specialist), role-kind presets, tool boundary controls, declarative trigger rules, explicit parent picker with cycle filtering, and workspace PM conflict preview |
 | `src/client/roster.tsx`, `roster.css` | The specialist roster that takes the sidebar's session list: who is on the team, each one's status, the group chats, and the first-letter avatars |
 | `src/client/presence.ts` | The status a roster row shows (idle, asking, working, done) and the local memory of which finished rows a person has not opened yet |
+| `src/client/session-status-dot.tsx` | DSH 0.3 native session status resolver (`warning / ongoing / error / done / idle`, including subagent counts) and breathing dual-arc `NativeStateDot` / trailing `NativeStatusSlot` components |
 | `src/client/chat.tsx`, `chat.css` | The shared superagent profile editor; room conversation is rendered by `group-chat.tsx` |
 | `src/client/room-live.ts` | Room snapshot and SSE state: bounded history upsert, membership, wake hops, and process requests |
 | `src/client/workspace-decisions.tsx` | Pending residency decisions: promote, stage1-template, and ignore |

@@ -13,6 +13,10 @@ import { isViewing, presenceShape, usePresence, type Presence } from './presence
 import { usePanel, usePanelData } from './provider.tsx'
 import { isRootRow, ResidentCreateModal, residentSessionId } from './resident-form.tsx'
 import { requestGroupChat, requestTeam } from './route.ts'
+import {
+  NativeStatusSlot, nativeStateToAvatarPresence, resolveNativeSessionStatus, runningSubagentCountFor,
+  type ResolvedNativeStatus, type SessionCatalogLike, type SessionListRowLike, type SessionStatusEntry,
+} from './session-status-dot.tsx'
 import { errorText, teamName } from './text.ts'
 import { WorkspaceTree } from './workspace-tree.tsx'
 import { activateWorkspace, activeTreeNodes, fetchWorkspaceRoster, useWorkspaceQuery, WORKSPACE_ROOT_ID, workspaceRootNode, type WorkspaceTreeNode } from './workspace-model.ts'
@@ -73,7 +77,7 @@ function writeCollapseState(next: RosterCollapseState): void {
 }
 
 export interface StatusSource {
-  getSnapshot(): ReadonlyMap<string, { pendingInteraction?: { kind: string } }>
+  getSnapshot(): ReadonlyMap<string, SessionStatusEntry>
   subscribe(listener: () => void): () => void
 }
 
@@ -107,7 +111,7 @@ function kittenRoleForNode(node: WorkspaceTreeNode, member?: SuperagentRow): { r
   return { role: 'pm' }
 }
 
-function Avatar({ role, presence, label, active, size = 22, accent, shape, folderState }: {
+function Avatar({ role, presence, label, active, size = 22, accent, shape, folderState, nativeStatus, showCornerDot = false }: {
   role: KittenAvatarRole
   presence: Presence
   label: string
@@ -116,17 +120,21 @@ function Avatar({ role, presence, label, active, size = 22, accent, shape, folde
   accent?: string
   shape?: string
   folderState?: KittenFolderState
+  nativeStatus?: ResolvedNativeStatus
+  showCornerDot?: boolean
 }) {
-  return <KittenSquareAvatar role={role} presence={presence} dotState={presence} folderState={folderState} size={size} label={label}
+  const avatarPresence = nativeStatus ? nativeStateToAvatarPresence(nativeStatus.state) : presence
+  return <KittenSquareAvatar role={role} presence={avatarPresence} dotState={presence} nativeStatus={nativeStatus}
+    showCornerDot={showCornerDot} folderState={folderState} size={size} label={nativeStatus?.label ?? label}
     shape={shape ?? presenceShape(presence)} accentColor={accent} active={active} />
 }
 
-function rowOf(sessions: Pick<ISessions, 'list'> | undefined, id: string | undefined) {
-  if (!sessions || !id) return undefined
-  return sessions?.list?.getSnapshot?.()?.byId?.[id as SessionId] as { running?: boolean; retainedBy?: { mainView?: number } } | undefined
+function rowOf(catalog: SessionCatalogLike | undefined, id: string | undefined): SessionListRowLike | undefined {
+  if (!catalog || !id) return undefined
+  return catalog.byId?.[id]
 }
-function requested(status: StatusSource | undefined, id: string | undefined): boolean {
-  const kind = id ? status?.getSnapshot?.()?.get?.(id)?.pendingInteraction?.kind : undefined
+function requested(statusMap: ReadonlyMap<string, SessionStatusEntry> | undefined, id: string | undefined): boolean {
+  const kind = id ? statusMap?.get?.(id)?.pendingInteraction?.kind : undefined
   return kind !== undefined && REQUESTS.has(kind)
 }
 
@@ -234,22 +242,28 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
     const member = memberOf(node)
     return node.sessionId?.trim() || (member ? residentSessionId(member) : undefined) || node.superagentId || node.id
   }
-  const bobRow = rowOf(sessions, masterId)
+  const catalog = sessions?.list?.getSnapshot?.() as SessionCatalogLike | undefined
+  const statusMap = status?.getSnapshot?.()
+  const bobRow = rowOf(catalog, masterId)
   const bobKey = masterId ?? 'bob'
   const aliceSessionId = state?.businessSessionId
     || aliceRoot?.sessionId
     || (aliceMember ? residentSessionId(aliceMember) : undefined)
     || rootId
   const aliceName = aliceRoot?.name?.trim() || aliceMember?.name?.trim() || t('workspaceAlice')
-  const aliceRow = rowOf(sessions, aliceSessionId)
+  const aliceRow = rowOf(catalog, aliceSessionId)
+  const isRunningSession = (id: string | undefined, row: SessionListRowLike | undefined) =>
+    (id ? statusMap?.get?.(id)?.running : undefined) === true
+    || row?.running === true
+    || runningSubagentCountFor(catalog, id, statusMap) > 0
   const entries = [
-    { id: bobKey, request: requested(status, masterId), running: bobRow?.running === true, open: (bobRow?.retainedBy?.mainView ?? 0) > 0 },
-    { id: aliceSessionId, request: requested(status, aliceSessionId), running: aliceRow?.running === true, open: (aliceRow?.retainedBy?.mainView ?? 0) > 0 },
+    { id: bobKey, request: requested(statusMap, masterId), running: isRunningSession(masterId, bobRow), open: (bobRow?.retainedBy?.mainView ?? 0) > 0 },
+    { id: aliceSessionId, request: requested(statusMap, aliceSessionId), running: isRunningSession(aliceSessionId, aliceRow), open: (aliceRow?.retainedBy?.mainView ?? 0) > 0 },
     ...sourceNodes.flatMap(node => {
       const id = nodeSession(node)
       if (!id) return []
-      const row = rowOf(sessions, id)
-      return [{ id, request: requested(status, id), running: row?.running === true,
+      const row = rowOf(catalog, id)
+      return [{ id, request: requested(statusMap, id), running: isRunningSession(id, row),
         open: (row?.retainedBy?.mainView ?? 0) > 0 }]
     }),
     ...groups.map(team => ({ id: `team:${team.id}`, request: false,
@@ -257,16 +271,28 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       open: isViewing(`team:${team.id}`) })),
   ]
   const presence = usePresence(entries)
-  const label = (value: Presence) => t(`rosterStatus.${value}`)
+  const nativeOf = (id: string | undefined, fallback: Presence): ResolvedNativeStatus => resolveNativeSessionStatus({
+    entry: id ? statusMap?.get?.(id) : undefined,
+    row: rowOf(catalog, id),
+    runningSubagentCount: runningSubagentCountFor(catalog, id, statusMap),
+    fallbackPresence: fallback,
+    t,
+  })
+  const groupNativeOf = (value: Presence): ResolvedNativeStatus => (
+    value === 'idle'
+      ? { state: 'idle', label: t('nativeStatus.idle') }
+      : { state: 'done', label: t('nativeStatus.unread') }
+  )
   const bobPresence = presence[bobKey] ?? 'idle'
   const alicePresence = presence[aliceSessionId] ?? 'idle'
+  const bobNative = nativeOf(masterId, bobPresence)
+  const aliceNative = nativeOf(aliceSessionId, alicePresence)
   const openBob = () => {
     if (!masterId) return
     void openSession(masterId).catch((error: unknown) => {
       notify(error instanceof SessionNavigationError ? t('sessionNotListed') : errorText(error))
     })
   }
-  const catalog = sessions?.list?.getSnapshot?.()
   const listed = (id: string) => catalog?.phase !== 'ready' || !!catalog.byId?.[id as SessionId]
   const openMember = (member: SuperagentRow, target = sessionId(member)) => {
     // A released/unloaded specialist Session is not an error to broadcast: say so quietly and never call the host with a dead id.
@@ -302,52 +328,56 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
     : t('rosterGroupsCountTitle', { active: primaryGroups.length })
   const renderGroupRow = (team: TeamSummary) => {
     const value = presence[`team:${team.id}`] ?? 'idle'
+    const groupNative = groupNativeOf(value)
     const name = teamName(t, team)
     const bots = team.members.filter(member => member.role !== 'human')
     const membersLabel = bots.map(member => member.name).join(t('listSeparator'))
-    const rowTitle = membersLabel ? `${name}\n${membersLabel}` : name
+    const rowTitle = [name, groupNative.state !== 'idle' ? groupNative.label : undefined, membersLabel].filter(Boolean).join('\n')
     const active = activeGroupId === team.id
     return <li key={team.id}>
       <button type="button" className="dt-roster-row" data-active={active ? 'true' : undefined}
-        title={rowTitle} onClick={() => openGroupChat(team.id)}>
-        <Avatar role="group" presence={value} label={label(value)} active={active} />
+        aria-label={`${name} · ${groupNative.label}`} title={rowTitle} onClick={() => openGroupChat(team.id)}>
+        <Avatar role="group" presence={value} nativeStatus={groupNative} showCornerDot={false} label={groupNative.label} active={active} />
         <span className="dt-roster-name" title={name}>{name}</span>
+        <NativeStatusSlot status={groupNative} />
       </button>
     </li>
   }
   if (!wide) return <div className="dt-roster dt-roster-rail" aria-label={t('superagentsTitle')}>
     <button type="button" className="dt-roster-mark dt-roster-mark-bob" title={`${t('bobName')} · ${t('bobRole')}`}
-      aria-label={`${t('bobName')} · ${label(bobPresence)}`}
+      aria-label={`${t('bobName')} · ${bobNative.label}`}
       data-active={bobActive ? 'true' : undefined} disabled={!masterId} onClick={openBob}>
-      <Avatar role="bob" presence={bobPresence} label={label(bobPresence)} active={bobActive} size={26} />
+      <Avatar role="bob" presence={bobPresence} nativeStatus={bobNative} showCornerDot label={bobNative.label} active={bobActive} size={26} />
     </button>
     <span className="dt-roster-rail-sep" aria-hidden />
     <button type="button" className="dt-roster-mark dt-roster-mark-alice" title={`${aliceName} · ${t('workspaceAliceRole')}`}
-      aria-label={`${aliceName} · ${label(alicePresence)}`}
+      aria-label={`${aliceName} · ${aliceNative.label}`}
       data-active={aliceActive ? 'true' : undefined} onClick={openRoot}>
-      <Avatar role="alice" presence={alicePresence} label={label(alicePresence)} active={aliceActive} size={26} />
+      <Avatar role="alice" presence={alicePresence} nativeStatus={aliceNative} showCornerDot label={aliceNative.label} active={aliceActive} size={26} />
     </button>
     {sourceNodes.map(node => {
       const id = nodeSession(node)
       const member = memberOf(node)
       const nodePresence = id ? presence[id] ?? 'idle' : 'idle'
-      const active = !!id && inConversation && (rowOf(sessions, id)?.retainedBy?.mainView ?? 0) > 0
+      const nodeNative = nativeOf(id, nodePresence)
+      const active = !!id && inConversation && (rowOf(catalog, id)?.retainedBy?.mainView ?? 0) > 0
       const kitten = kittenRoleForNode(node, member)
       return <button key={node.id} type="button" className="dt-roster-mark" title={node.name}
-        aria-label={`${node.name} · ${label(nodePresence)}`}
+        aria-label={`${node.name} · ${nodeNative.label}`}
         data-active={active ? 'true' : undefined} disabled={!!member?.disabled || node.status === 'archived'} onClick={() => openNode(node)}>
-        <Avatar role={kitten.role} accent={kitten.accent} presence={nodePresence} label={label(nodePresence)} active={active} size={26} />
+        <Avatar role={kitten.role} accent={kitten.accent} presence={nodePresence} nativeStatus={nodeNative} showCornerDot label={nodeNative.label} active={active} size={26} />
       </button>
     })}
     {primaryGroups.length > 0 && <span className="dt-roster-rail-sep" aria-hidden />}
     {primaryGroups.map(team => {
       const name = teamName(t, team)
       const value = presence[`team:${team.id}`] ?? 'idle'
+      const groupNative = groupNativeOf(value)
       const active = activeGroupId === team.id
       return <button key={team.id} type="button" className="dt-roster-mark" title={name}
-        aria-label={`${name} · ${label(value)}`}
+        aria-label={`${name} · ${groupNative.label}`}
         data-active={active ? 'true' : undefined} onClick={() => openGroupChat(team.id)}>
-        <Avatar role="group" presence={value} label={label(value)} active={active} size={26} />
+        <Avatar role="group" presence={value} nativeStatus={groupNative} showCornerDot label={groupNative.label} active={active} size={26} />
       </button>
     })}
   </div>
@@ -361,7 +391,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       <p className="dt-roster-loading">{t('rosterLoading')}</p>
     </div>
   </div>
-  const bobStatusText = bobPresence === 'idle' ? t('bobRole') : `${t('bobRole')} · ${label(bobPresence)}`
+  const bobStatusText = bobNative.state === 'idle' ? t('bobRole') : `${t('bobRole')} · ${bobNative.label}`
   return <div className="dt-roster">
     <div className="dt-roster-top">
       <div className="dt-roster-head"><span>{t('rosterOrchestrator')}</span></div>
@@ -373,13 +403,15 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
     </div>
     <div ref={bindScrollerRef} className="dt-roster-scroll">
       <button type="button" className="dt-roster-row dt-roster-bob" data-active={bobActive ? 'true' : undefined}
+        aria-label={`${t('bobName')} · ${bobNative.label}`}
         disabled={!masterId} title={`${t('bobName')} · ${bobStatusText}\n${t('bobSessionHint')}`} onClick={openBob}>
-        <Avatar role="bob" presence={bobPresence} label={label(bobPresence)} active={bobActive} />
+        <Avatar role="bob" presence={bobPresence} nativeStatus={bobNative} showCornerDot={false} label={bobNative.label} active={bobActive} />
         <span className="dt-roster-name">
           <span title={t('bobName')}>{t('bobName')}</span>
           <span className="dt-roster-badge" title={t('bobBadge')}>{t('bobBadge')}</span>
         </span>
         <span className="dt-roster-status dt-roster-sr">{bobStatusText}</span>
+        <NativeStatusSlot status={bobNative} />
       </button>
       <div className="dt-roster-sep" aria-hidden />
       <div className="dt-roster-head">
@@ -388,9 +420,10 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       </div>
       {visibleNodes.length === 0 && <p className="dt-roster-empty">{normalized ? t('rosterNoMatch') : t('rosterEmpty')}</p>}
       <WorkspaceTree root={{ id: rootId, name: aliceName }} rootActive={aliceActive} rootPresence={alicePresence}
-        rootPresenceLabel={label(alicePresence)}
-        rootAvatar={<Avatar role="alice" presence={alicePresence} label={label(alicePresence)} active={aliceActive} />}
-        renderRootAvatar={open => <Avatar role="alice" folderState={open ? 'open' : 'closed'} presence={alicePresence} label={label(alicePresence)} active={aliceActive} />}
+        rootPresenceLabel={aliceNative.label}
+        rootAvatar={<Avatar role="alice" presence={alicePresence} nativeStatus={aliceNative} showCornerDot={false} label={aliceNative.label} active={aliceActive} />}
+        renderRootAvatar={open => <Avatar role="alice" folderState={open ? 'open' : 'closed'} presence={alicePresence} nativeStatus={aliceNative} showCornerDot={false} label={aliceNative.label} active={aliceActive} />}
+        rootTrailing={<NativeStatusSlot status={aliceNative} />}
         rootOpen={collapse.aliceOpen}
         onToggleRoot={() => updateCollapse(prev => ({ ...prev, aliceOpen: !prev.aliceOpen }))}
         forceExpandTree={!!effectiveFilter}
@@ -401,14 +434,16 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
           const member = memberOf(node)
           const id = nodeSession(node)
           const nodePresence = id ? presence[id] ?? 'idle' : 'idle'
-          const active = !!id && inConversation && (rowOf(sessions, id)?.retainedBy?.mainView ?? 0) > 0
+          const nodeNative = nativeOf(id, nodePresence)
+          const active = !!id && inConversation && (rowOf(catalog, id)?.retainedBy?.mainView ?? 0) > 0
           const kitten = kittenRoleForNode(node, member)
           return {
-            avatar: <Avatar role={kitten.role} accent={kitten.accent} presence={nodePresence} label={label(nodePresence)} active={active} />,
-            renderAvatar: open => <Avatar role={kitten.role} accent={kitten.accent} folderState={open ? 'open' : 'closed'} presence={nodePresence} label={label(nodePresence)} active={active} />,
+            avatar: <Avatar role={kitten.role} accent={kitten.accent} presence={nodePresence} nativeStatus={nodeNative} showCornerDot={false} label={nodeNative.label} active={active} />,
+            renderAvatar: open => <Avatar role={kitten.role} accent={kitten.accent} folderState={open ? 'open' : 'closed'} presence={nodePresence} nativeStatus={nodeNative} showCornerDot={false} label={nodeNative.label} active={active} />,
+            trailing: <NativeStatusSlot status={nodeNative} />,
             active,
             presence: nodePresence,
-            presenceLabel: label(nodePresence),
+            presenceLabel: nodeNative.label,
             disabled: !!member?.disabled || node.status === 'archived',
           }
         }} />
