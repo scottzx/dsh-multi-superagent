@@ -580,6 +580,20 @@ export class Sessions {
     // reads the brief of its own directory rather than the one it had.
     if (moveIfNeeded && (role === 'superagent' || role === 'person')) await this.moveTo(agent, cwd)
     if (role !== 'person') {
+      const registry = ctx.workspaceRegistry as {
+        archivedSessionIds?: readonly SessionId[]
+        unarchiveSession?: (sessionId: SessionId) => Promise<void> | void
+      } | undefined
+      if (typeof registry?.unarchiveSession === 'function') {
+        const archived = registry.archivedSessionIds
+        if (!Array.isArray(archived) || archived.includes(id as SessionId)) {
+          try {
+            await registry.unarchiveSession(id as SessionId)
+          } catch (error) {
+            ctx.logger.warn('dsh-superagent could not unarchive %s session %s: %s', role, id, String(error))
+          }
+        }
+      }
       const settings = this.host.store.settings()
       const member = role === 'superagent' ? this.superagentOf(agent) : undefined
       const model = role === 'orchestrator' || (member && isRootSuperagent(member)) ? settings.eval.model : settings.executor.model

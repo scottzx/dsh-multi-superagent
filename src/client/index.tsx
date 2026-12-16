@@ -332,6 +332,33 @@ export function installDesktopSwitcher(layout: LayoutLike | undefined): () => vo
   }
 }
 
+type WorkspacesLike = {
+  list?: { getSnapshot?: () => { archivedSessionIds?: readonly string[] } | undefined }
+}
+type UiWorkspaceLike = {
+  openSession(sessionId: SessionId): void
+  unarchiveSession?: (sessionId: SessionId) => Promise<void> | void
+}
+
+/**
+ * Open `target` in DSH's workspace, unarchiving it first if DSH currently lists it in `archivedSessionIds`
+ * (for example when another port sharing `workspace.json` archived the session).
+ */
+export async function openWorkspaceSession(
+  ctx: Pick<ClientContext, 'uiWorkspace' | 'get'> & { workspaces?: WorkspacesLike },
+  target: SessionId,
+  signal?: AbortSignal,
+): Promise<void> {
+  const workspaces = (ctx.workspaces ?? ctx.get?.('workspaces')) as WorkspacesLike | undefined
+  const archived = workspaces?.list?.getSnapshot?.()?.archivedSessionIds
+  const uiWorkspace = ctx.uiWorkspace as UiWorkspaceLike | undefined
+  if (Array.isArray(archived) && archived.includes(target) && typeof uiWorkspace?.unarchiveSession === 'function') {
+    await Promise.resolve().then(() => uiWorkspace.unarchiveSession!(target)).catch(() => {})
+    if (signal?.aborted) return
+  }
+  uiWorkspace?.openSession(target)
+}
+
 function useOpenSession(ctx: ClientContext, t: T) {
   const pending = useRef<AbortController>(undefined)
   useEffect(() => () => { pending.current?.abort() }, [])
@@ -339,7 +366,12 @@ function useOpenSession(ctx: ClientContext, t: T) {
     pending.current?.abort()
     const request = new AbortController(); pending.current = request
     try {
-      await openKnownSession(ctx.sessions, id as SessionId, target => { ctx.uiWorkspace.openSession(target) }, request.signal)
+      await openKnownSession(
+        ctx.sessions,
+        id as SessionId,
+        target => openWorkspaceSession(ctx, target, request.signal),
+        request.signal,
+      )
     } catch (error) {
       if (error instanceof SessionNavigationError) throw new Error(t(error.code === 'not-ready' ? 'sessionListNotReady' : 'sessionNotListed'))
       throw error

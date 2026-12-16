@@ -11,7 +11,8 @@ import { act, type ReactNode } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import type { SuperagentRow } from '../src/app/views/teams.ts'
-import { GuideInspector, superagentOfSession } from '../src/client/index.tsx'
+import { GuideInspector, openWorkspaceSession, superagentOfSession } from '../src/client/index.tsx'
+import { openKnownSession } from '../src/navigation.ts'
 import { zh } from '../src/client/locales.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
 import { eligibleParentOptions, findWorkspacePmConflict, ResidentCreateModal } from '../src/client/resident-form.tsx'
@@ -260,5 +261,37 @@ describe('native session resident flag lifecycle: bind / fork / wake / demote / 
       // Once demoted, superagentOfSession no longer treats it as a resident, so the panel transitions back to ResidentBindPanel.
       expect(compView.host.querySelector('.dt-si-promote')).not.toBeNull()
     } finally { compView.dispose() }
+  })
+
+  it('unarchives an archived DSH session before calling uiWorkspace.openSession and skips unarchive for unarchived sessions', async () => {
+    const archivedId = 'session-93c2c05b-acd8-4a18-bf53-bff94be41c1a' as never
+    const activeId = 'session-active-pm' as never
+    const calls: string[] = []
+    const archivedSessionIds = [archivedId as string]
+    const workspaces = { list: { getSnapshot: () => ({ archivedSessionIds }) } }
+    const uiWorkspace = {
+      unarchiveSession: vi.fn(async (id: string) => {
+        calls.push(`unarchive:${id}`)
+        const idx = archivedSessionIds.indexOf(id)
+        if (idx >= 0) archivedSessionIds.splice(idx, 1)
+      }),
+      openSession: vi.fn((id: string) => { calls.push(`open:${id}`) }),
+    }
+    const sessions = {
+      list: { getSnapshot: () => ({ phase: 'ready' as const, byId: { [archivedId]: {}, [activeId]: {} } }) },
+      refresh: vi.fn(async () => {}),
+    }
+    const ctx = {
+      uiWorkspace,
+      get: (name: string) => name === 'workspaces' ? workspaces : undefined,
+    }
+    const controller = new AbortController()
+
+    await openKnownSession(sessions as never, archivedId, target => openWorkspaceSession(ctx as never, target, controller.signal), controller.signal)
+    expect(calls).toEqual([`unarchive:${archivedId}`, `open:${archivedId}`])
+
+    calls.length = 0
+    await openKnownSession(sessions as never, activeId, target => openWorkspaceSession(ctx as never, target, controller.signal), controller.signal)
+    expect(calls).toEqual([`open:${activeId}`])
   })
 })

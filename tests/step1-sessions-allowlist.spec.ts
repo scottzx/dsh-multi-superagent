@@ -45,6 +45,7 @@ function harness(options: {
   executorModel?: { provider: string; model: string }
   /** Makes `restrict()` refuse the lists this returns true for, as a registry that names an unknown tool does. */
   restrictRefuses?: (allow: readonly string[]) => boolean
+  archivedSessionIds?: string[]
 } = {}) {
   const stateDir = mkdtempSync(join(tmpdir(), 'sessions-allowlist-'))
   cleanup.push(stateDir)
@@ -103,7 +104,16 @@ function harness(options: {
   }
   ctx.reflect.provide('sessionController', controller)
   ctx.reflect.provide('agents', agents)
-  ctx.reflect.provide('workspaceRegistry', { create: workspaceCreate })
+  const archivedSessionIds = [...options.archivedSessionIds ?? []]
+  const unarchiveSession = vi.fn(async (sessionId: string) => {
+    const idx = archivedSessionIds.indexOf(sessionId)
+    if (idx >= 0) archivedSessionIds.splice(idx, 1)
+  })
+  ctx.reflect.provide('workspaceRegistry', {
+    create: workspaceCreate,
+    get archivedSessionIds() { return archivedSessionIds },
+    unarchiveSession,
+  })
   ctx.reflect.provide('permissionPresets', { set: permissionSet })
   ctx.reflect.provide('llm', { resolveCallConfig })
   const store = {
@@ -146,7 +156,8 @@ function harness(options: {
     ctx.emit('tools/change')
   }
   return { sessions: new Sessions(host), host, ctx, stateDir, roster, pool, allows, guards, registered,
-    restrictionReleases, restrictCalls, registerGlobal, bindSession, workspaceCreate, presets, promptSections, permissionSet, resolveCallConfig }
+    restrictionReleases, restrictCalls, registerGlobal, bindSession, workspaceCreate, unarchiveSession, archivedSessionIds,
+    presets, promptSections, permissionSet, resolveCallConfig }
 }
 
 describe('the frozen 1ACP Step 1 coordinator allow-lists', () => {
@@ -486,5 +497,47 @@ describe('the tools/change signal', () => {
     await new Promise(resolve => setTimeout(resolve, 10))
     expect(restrictCalls.get('superagent-alice')).toBe(applied)
     expect(allows.get('superagent-alice')).toEqual([...MEMORY_TOOLS])
+  })
+
+  it('automatically unarchives archived active resident sessions on ensure and skips unarchived sessions', async () => {
+    const archivedId = 'session-93c2c05b-acd8-4a18-bf53-bff94be41c1a'
+    const pm1acp: Superagent = {
+      id: archivedId,
+      sessionId: archivedId,
+      name: '1acp PM',
+      role: 'specialist',
+      layer: 'pm',
+      level: 1,
+      directory: '/tmp/1acp',
+      createdAt: '2026-01-01T00:00:00Z',
+    }
+    const pmOther: Superagent = {
+      id: 'pm',
+      name: 'PM',
+      role: 'specialist',
+      layer: 'pm',
+      level: 1,
+      directory: '/tmp/other',
+      createdAt: '2026-01-01T00:00:00Z',
+    }
+    const { sessions, stateDir, unarchiveSession } = harness({
+      roster: [alice, pmOther, pm1acp],
+      archivedSessionIds: [archivedId],
+    })
+    sessions.install()
+
+    // Archived resident triggers unarchiveSession once.
+    await sessions.ensure(archivedId, sessionWorkingDirectory(pm1acp, stateDir), '1acp PM', 'superagent')
+    expect(unarchiveSession).toHaveBeenCalledTimes(1)
+    expect(unarchiveSession).toHaveBeenCalledWith(archivedId)
+
+    // Unarchived resident does not trigger redundant unarchive writes.
+    await sessions.ensure('superagent-pm', sessionWorkingDirectory(pmOther, stateDir), 'PM', 'superagent')
+    expect(unarchiveSession).toHaveBeenCalledTimes(1)
+
+    // Person seat never triggers unarchiveSession.
+    await sessions.ensurePersonSeat('person-me', stateDir)
+    expect(unarchiveSession).toHaveBeenCalledTimes(1)
+    sessions.dispose()
   })
 })
