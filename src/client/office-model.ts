@@ -2,14 +2,21 @@
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { RosterWorkerRow, SuperagentRow, TeamSummary } from '../app/views/teams.ts'
 import type { WorkbenchApprovalItem, WorkbenchTaskSummary } from '../app/workbench-client.ts'
+import type { ResidentRoleKind } from '../core/model.ts'
 import type { StateView } from './api.ts'
-import type { WorkspaceRosterView, WorkspaceTreeNode } from './workspace-model.ts'
+import { isWorkspaceRoot, WORKSPACE_ROOT_ID, type WorkspaceRosterView, type WorkspaceTreeNode } from './workspace-model.ts'
 
-export type AgentActivityState = 'working' | 'attention' | 'idle'
-export type ZonePmState = 'working' | 'attention' | 'done' | 'idle'
+export type AgentActivityState = 'working' | 'chat' | 'attention' | 'done' | 'idle'
+export type ZonePmState = 'working' | 'chat' | 'attention' | 'done' | 'idle'
 export type TempDeskState = 'working' | 'attention' | 'queued'
 export type OfficeFilter = 'all' | 'busy' | 'attention'
 export type SourceHealthState = 'ok' | 'error' | 'off'
+
+export interface OfficeLounge {
+  idleCount: number
+  runnerActive: boolean
+  standbyNames: string[]
+}
 
 export interface OfficeSourceNode {
   id: 'feishu' | 'github'
@@ -47,6 +54,7 @@ export interface OfficeAssistant {
   id: string
   name: string
   kind: 'companion' | 'child'
+  roleKind?: ResidentRoleKind
   sessionId?: string
   state: AgentActivityState
   summary?: string
@@ -114,6 +122,7 @@ export interface OfficeModel {
   projectZones: OfficeProjectZone[]
   tempPool: OfficeTempDesk[]
   overflowCount: number
+  lounge: OfficeLounge
   metrics: OfficeMetrics
 }
 
@@ -140,13 +149,16 @@ export interface PlacedAnchor {
 export interface OfficeLayout {
   width: number
   height: number
+  shellFrame: { x: number; y: number; width: number; height: number }
   deck: { cx: number; cy: number; w: number; d: number; h: number }
   bob: Point2D
   alice: Point2D
   sources: Record<'feishu' | 'github', Point2D>
+  plants: Point2D[]
   zoneSize: { w: number; d: number; h: number }
   zones: PlacedAnchor[]
   zoneMap: Record<string, Point2D>
+  loungeFrame: { x: number; y: number; width: number; height: number }
   poolFrame: { x: number; y: number; width: number; height: number }
   deskSize: { w: number; d: number; h: number }
   desks: PlacedAnchor[]
@@ -154,7 +166,6 @@ export interface OfficeLayout {
 
 export const MAX_TEMP_DESKS = 12
 const MAX_ATTENTION_ITEMS = 8
-const ALICE_ROOT_ID = 'alice'
 const ALL_HANDS_ID = 'all-hands'
 
 const ATTENTION_WORKER_STAGES = new Set(['delivery', 'answer', 'review', 'blocked', 'failed'])
@@ -232,24 +243,41 @@ function safeWorkbenchUrl(gatewayUrl: string | undefined, jobId: string | undefi
 }
 
 function sessionOf(member: SuperagentRow): string {
-  return member.sessionId || `superagent-${member.id}`
+  return member.sessionId || member.id
+}
+
+function isRootMember(
+  member: SuperagentRow,
+  rootId: string | undefined,
+  businessSessionId: string | undefined,
+): boolean {
+  if (member.isRoot === true || member.level === 0) return true
+  const sid = sessionOf(member)
+  if (businessSessionId && (sid === businessSessionId || member.id === businessSessionId)) return true
+  if (rootId && (member.id === rootId || sid === rootId)) return true
+  return member.id === WORKSPACE_ROOT_ID || member.legacyId === WORKSPACE_ROOT_ID
 }
 
 function activeRosterNodes(view: WorkspaceRosterView | undefined): WorkspaceTreeNode[] {
   if (!view) return []
+  const rootId = view.tree?.root?.id
   const archived = new Set((view.archived ?? []).map(row => row.id))
-  const keep = (node: { id: string; level?: number; status?: string }) =>
-    node.id !== ALICE_ROOT_ID && node.level !== 0 && !archived.has(node.id) && node.status !== 'archived'
+  const keep = (node: { id: string; level?: number; status?: string; isRoot?: boolean; parentSource?: WorkspaceTreeNode['parentSource']; sessionId?: string }) =>
+    !isWorkspaceRoot(node, rootId) && !archived.has(node.id) && node.status !== 'archived'
   const treeNodes = (view.tree?.nodes ?? []).filter(keep)
   if (treeNodes.length > 0) return treeNodes
   return (view.active ?? []).filter(keep).map(row => ({
     id: row.id,
     name: row.name,
     cwd: row.cwd,
+    ...row.layer ? { layer: row.layer } : {},
+    ...row.roleKind ? { roleKind: row.roleKind } : {},
     level: row.level ?? 1,
     status: row.status,
     updatedAt: row.updatedAt ?? '',
     parentId: row.parentId ?? null,
+    ...row.parentSource ? { parentSource: row.parentSource } : {},
+    ...row.parentWarning ? { parentWarning: row.parentWarning } : {},
     compressed: row.compressed === true,
     depth: row.depth ?? 1,
     ...row.summary ? { summary: row.summary } : {},
@@ -337,19 +365,25 @@ export function buildOfficeModel(input: OfficeModelInput): OfficeModel {
   const sessionById = sessions?.list?.getSnapshot?.()?.byId as Record<string, { running?: boolean } | undefined> | undefined
   const isRunning = (sessionId: string | undefined): boolean => Boolean(sessionId && sessionById?.[sessionId]?.running === true)
 
-  const activeSuperagents = (state?.superagents ?? []).filter(member => member.role !== 'human' && !member.disabled)
+  const activeSuperagents = (state?.superagents ?? []).filter(member => member.role !== 'human' && member.resident !== false && !member.disabled)
   const superagentById = new Map(activeSuperagents.map(member => [member.id, member]))
   const superagentBySession = new Map(activeSuperagents.map(member => [sessionOf(member), member]))
   const superagentByDir = new Map<string, SuperagentRow>()
   for (const member of activeSuperagents) {
     const dir = normalizePath(member.directory)
-    if (dir && !superagentByDir.has(dir)) superagentByDir.set(dir, member)
+    if (!dir) continue
+    const existing = superagentByDir.get(dir)
+    if (!existing || ((existing.layer ?? 'pm') === 'specialist' && (member.layer ?? 'pm') === 'pm')) {
+      superagentByDir.set(dir, member)
+    }
   }
 
-  const aliceMember = superagentById.get(ALICE_ROOT_ID)
-    ?? (state?.businessSessionId ? superagentBySession.get(state.businessSessionId) : undefined)
-    ?? superagentBySession.get('superagent-alice')
-  const aliceSessionId = state?.businessSessionId || (aliceMember ? sessionOf(aliceMember) : 'superagent-alice')
+  const rootNodeId = rosterView?.tree?.root?.id
+  const aliceMember = activeSuperagents.find(member => isRootMember(member, rootNodeId, state?.businessSessionId))
+  const aliceSessionId = state?.businessSessionId
+    || rosterView?.tree?.root?.sessionId
+    || (aliceMember ? sessionOf(aliceMember) : undefined)
+    || rootNodeId
 
   // Index approvals by jobId / sourceJobId and by originSessionId.
   const approvalsByJob = new Map<string, WorkbenchApprovalItem[]>()
@@ -372,7 +406,7 @@ export function buildOfficeModel(input: OfficeModelInput): OfficeModel {
     let cursor: WorkspaceTreeNode | undefined = node
     const seen = new Set<string>([node.id])
     let rootId: string | undefined
-    while (cursor && !cursor.compressed && cursor.parentId && nodeById.has(cursor.parentId)) {
+    while (cursor && (cursor.parentSource === 'explicit' || !cursor.compressed) && cursor.parentId && nodeById.has(cursor.parentId)) {
       if (seen.has(cursor.parentId)) break
       seen.add(cursor.parentId)
       rootId = cursor.parentId
@@ -401,6 +435,7 @@ export function buildOfficeModel(input: OfficeModelInput): OfficeModel {
     if (byId) return byId
     const bySession = node.sessionId ? superagentBySession.get(node.sessionId) : undefined
     if (bySession) return bySession
+    if (node.layer === 'specialist') return undefined
     const dir = normalizePath(node.cwd)
     return dir ? superagentByDir.get(dir) : undefined
   }
@@ -445,9 +480,26 @@ export function buildOfficeModel(input: OfficeModelInput): OfficeModel {
     })
   }
 
-  // Append active unbound superagents (excluding Alice) so every active specialist has a zone.
-  for (const member of activeSuperagents) {
-    if (matchedSuperagentIds.has(member.id) || member.id === ALICE_ROOT_ID) continue
+  // Append active unbound superagents (excluding Alice). When rosterView is absent, group specialists
+  // under their explicit parent or same-directory PM zone so they render cleanly as assistants.
+  const unmatched = activeSuperagents.filter(member =>
+    !matchedSuperagentIds.has(member.id) && !isRootMember(member, rootNodeId, state?.businessSessionId))
+  const pendingSpecialists: SuperagentRow[] = []
+  const findZoneForParentRef = (ref: string | undefined): RawZone | undefined => {
+    if (!ref) return undefined
+    return rawZones.find(zone =>
+      zone.id === ref
+      || zone.sessionId === ref
+      || zone.superagent?.id === ref
+      || (zone.superagent && sessionOf(zone.superagent) === ref)
+      || zone.childNodes.some(child => child.id === ref || child.sessionId === ref || child.superagentId === ref)
+      || zone.childSuperagents.some(child => child.id === ref || sessionOf(child) === ref))
+  }
+  const findPmZoneByDir = (dir: string): RawZone | undefined => {
+    if (!dir) return undefined
+    return rawZones.find(zone => normalizePath(zone.cwd) === dir && (zone.superagent?.layer ?? 'pm') === 'pm')
+  }
+  const appendZoneForMember = (member: SuperagentRow) => {
     const cwd = member.directory
     rawZones.push({
       id: member.id,
@@ -462,6 +514,23 @@ export function buildOfficeModel(input: OfficeModelInput): OfficeModel {
     })
   }
 
+  for (const member of unmatched) {
+    if (member.layer === 'specialist' || Boolean(member.parentSessionId)) {
+      pendingSpecialists.push(member)
+    } else {
+      appendZoneForMember(member)
+    }
+  }
+  for (const member of pendingSpecialists) {
+    const parentZone = findZoneForParentRef(member.parentSessionId)
+      ?? (member.layer === 'specialist' ? findPmZoneByDir(normalizePath(member.directory)) : undefined)
+    if (parentZone) {
+      parentZone.childSuperagents.push(member)
+    } else {
+      appendZoneForMember(member)
+    }
+  }
+
   // Build reverse lookup maps from sessionId / superagentId / directory -> zoneId.
   const zoneIdBySuperagent = new Map<string, string>()
   const zoneIdBySession = new Map<string, string>()
@@ -473,7 +542,6 @@ export function buildOfficeModel(input: OfficeModelInput): OfficeModel {
     if (zone.superagent) {
       zoneIdBySuperagent.set(zone.superagent.id, zone.id)
       zoneIdBySession.set(sessionOf(zone.superagent), zone.id)
-      if (zone.superagent.companionSessionId) zoneIdBySession.set(zone.superagent.companionSessionId, zone.id)
     }
     if (zone.sessionId) zoneIdBySession.set(zone.sessionId, zone.id)
     const dir = normalizePath(zone.cwd)
@@ -521,7 +589,7 @@ export function buildOfficeModel(input: OfficeModelInput): OfficeModel {
   // 1) Process workers from all active superagents (including Alice).
   for (const member of activeSuperagents) {
     const memberSession = sessionOf(member)
-    const isAlice = member.id === ALICE_ROOT_ID || memberSession === aliceSessionId
+    const isAlice = isRootMember(member, rootNodeId, aliceSessionId)
     for (const worker of member.workers ?? []) {
       if (worker.archived) continue
       const ownerZoneId = resolveOwnerZone(member.id, memberSession, worker.cwd)
@@ -690,26 +758,35 @@ export function buildOfficeModel(input: OfficeModelInput): OfficeModel {
   // Assemble finalized L1 project zones.
   const projectZones: OfficeProjectZone[] = rawZones.map(raw => {
     const assistants: OfficeAssistant[] = []
-    if (raw.superagent?.companionRoleId || raw.superagent?.companionSessionId) {
-      const compSession = raw.superagent.companionSessionId
-      assistants.push({
-        id: `${raw.id}-companion`,
-        name: raw.superagent.companionRoleId || 'Companion',
-        kind: 'companion',
-        ...compSession ? { sessionId: compSession } : {},
-        state: isRunning(compSession) ? 'working' : 'idle',
-      })
-    }
+    const seenAssistantIds = new Set<string>()
     for (const child of raw.childNodes) {
       const childMember = matchSuperagentForNode(child)
       const childSession = child.sessionId || (childMember ? sessionOf(childMember) : undefined)
+      const roleKind = child.roleKind ?? childMember?.roleKind
+      if (childMember) seenAssistantIds.add(childMember.id)
+      seenAssistantIds.add(child.id)
       assistants.push({
         id: child.id,
         name: child.name || childMember?.name || child.id,
-        kind: 'child',
+        kind: roleKind === 'companion' ? 'companion' : 'child',
+        ...roleKind ? { roleKind } : {},
         ...childSession ? { sessionId: childSession } : {},
         state: isRunning(childSession) ? 'working' : 'idle',
         ...child.currentFocus || child.summary ? { summary: child.currentFocus || child.summary } : {},
+      })
+    }
+    for (const childMember of raw.childSuperagents) {
+      if (seenAssistantIds.has(childMember.id)) continue
+      seenAssistantIds.add(childMember.id)
+      const childSession = sessionOf(childMember)
+      const roleKind = childMember.roleKind
+      assistants.push({
+        id: childMember.id,
+        name: childMember.name || childMember.id,
+        kind: roleKind === 'companion' ? 'companion' : 'child',
+        ...roleKind ? { roleKind } : {},
+        ...childSession ? { sessionId: childSession } : {},
+        state: isRunning(childSession) ? 'working' : 'idle',
       })
     }
 
@@ -718,20 +795,29 @@ export function buildOfficeModel(input: OfficeModelInput): OfficeModel {
     const completedCount = zoneCompletedMap.get(raw.id) ?? 0
     const pmRunning = isRunning(raw.sessionId)
     const assistantWorking = assistants.some(a => a.state === 'working')
+    const team = matchTeamForZone(teams, raw.superagent?.id, raw.sessionId)
+    const latestSummary = raw.summary || zoneLatestWorkerSummary.get(raw.id)
+    const hasTeamCollab = Boolean(team) && (assistants.length > 0 || team!.members.length > 1 || Boolean(raw.summary))
 
     const pmState: ZonePmState = attentionCount > 0
       ? 'attention'
       : pmRunning || activeCount > 0 || assistantWorking
         ? 'working'
-        : completedCount > 0
-          ? 'done'
-          : 'idle'
+        : hasTeamCollab
+          ? 'chat'
+          : completedCount > 0
+            ? 'done'
+            : 'idle'
+
+    // Reflect companion/child collaboration state when PM is active/chatting/done without inflating activeDesks.
+    for (const assistant of assistants) {
+      if (assistant.state === 'working') continue
+      if (pmState === 'working' || pmState === 'chat') assistant.state = 'chat'
+      else if (pmState === 'done') assistant.state = 'done'
+    }
 
     const heatScore = activeCount + attentionCount * 2 + (pmRunning ? 1 : 0) + (assistantWorking ? 1 : 0)
     const heat: 0 | 1 | 2 | 3 = heatScore <= 0 ? 0 : heatScore === 1 ? 1 : heatScore <= 3 ? 2 : 3
-
-    const team = matchTeamForZone(teams, raw.superagent?.id, raw.sessionId)
-    const latestSummary = raw.summary || zoneLatestWorkerSummary.get(raw.id)
 
     return {
       id: raw.id,
@@ -757,19 +843,31 @@ export function buildOfficeModel(input: OfficeModelInput): OfficeModel {
     || state?.setup?.feishuProblem
     || state?.health?.runtime?.state === 'error',
   )
-  const bobState: AgentActivityState = hasSystemProblem
-    ? 'attention'
-    : isRunning(state?.masterId)
-      ? 'working'
-      : 'idle'
-
   const aliceHealthError = state?.health?.assessment?.state === 'error' || state?.health?.relay?.state === 'error'
   const totalZoneActive = projectZones.reduce((sum, z) => sum + z.activeCount, 0)
+  const activeTeamCount = teams.filter(team => !team.closed && team.id !== ALL_HANDS_ID).length
+  const bobRunning = isRunning(state?.masterId)
+  const aliceRunning = isRunning(aliceSessionId)
+
+  const bobState: AgentActivityState = hasSystemProblem
+    ? 'attention'
+    : bobRunning
+      ? 'working'
+      : !state?.paused && (aliceRunning || aliceActiveCount > 0 || totalZoneActive > 0)
+        ? 'chat'
+        : completedKeys.size > 0
+          ? 'done'
+          : 'idle'
+
   const aliceState: AgentActivityState = aliceAttentionCount > 0 || aliceHealthError
     ? 'attention'
-    : isRunning(aliceSessionId) || aliceActiveCount > 0
+    : aliceRunning || aliceActiveCount > 0
       ? 'working'
-      : 'idle'
+      : !state?.paused && (bobRunning || totalZoneActive > 0 || activeTeamCount > 0)
+        ? 'chat'
+        : completedKeys.size > 0
+          ? 'done'
+          : 'idle'
 
   const bob: OfficeCommandMember = {
     id: 'bob',
@@ -795,7 +893,7 @@ export function buildOfficeModel(input: OfficeModelInput): OfficeModel {
       from: 'bob',
       to: 'alice',
       kind: 'collab',
-      active: bob.state === 'working' || alice.state === 'working',
+      active: bob.state === 'working' || alice.state === 'working' || bob.state === 'chat' || alice.state === 'chat',
       attention: bob.state === 'attention' || alice.state === 'attention',
     },
     ...projectZones.map(zone => ({
@@ -803,7 +901,7 @@ export function buildOfficeModel(input: OfficeModelInput): OfficeModel {
       from: 'alice' as const,
       to: zone.id,
       kind: 'dispatch' as const,
-      active: zone.pmState === 'working' || zone.activeCount > 0,
+      active: zone.pmState === 'working' || zone.pmState === 'chat' || zone.activeCount > 0,
       attention: zone.pmState === 'attention' || zone.attentionCount > 0,
     })),
   ]
@@ -933,17 +1031,35 @@ export function buildOfficeModel(input: OfficeModelInput): OfficeModel {
     attentionItems: allAttentionItems.slice(0, MAX_ATTENTION_ITEMS),
   }
 
+  // Lounge standby summary (idle zones + queued temp desks + idle L0 leads).
+  const standbyNames: string[] = []
+  if (bob.state === 'idle') standbyNames.push(bob.name)
+  if (alice.state === 'idle') standbyNames.push(alice.name)
+  for (const zone of projectZones) {
+    if (zone.pmState === 'idle') standbyNames.push(zone.name)
+  }
+  for (const desk of allDesks) {
+    if (desk.state === 'queued') standbyNames.push(desk.title)
+  }
+  const lounge: OfficeLounge = {
+    idleCount: standbyNames.length,
+    runnerActive: standbyNames.length > 0,
+    standbyNames: standbyNames.slice(0, 6),
+  }
+
   return {
     commandDeck,
     projectZones,
     tempPool,
     overflowCount,
+    lounge,
     metrics,
   }
 }
 
 /**
- * Computes compact, collision-free SVG viewBox dimensions and isometric anchors for any number of project zones and temp desks.
+ * Computes compact, collision-free SVG viewBox dimensions and Option B glass command office layout
+ * (L0 glass cabin + Feishu/GitHub cabinets, L1 rounded glass studio islands, bottom 24% Catnip Lounge + 74% Hot-Desk Array).
  */
 export function computeOfficeLayout(model: OfficeModel): OfficeLayout {
   const zoneCount = model.projectZones.length
@@ -951,26 +1067,29 @@ export function computeOfficeLayout(model: OfficeModel): OfficeLayout {
   const cols = zoneCount <= 4 ? Math.max(1, Math.min(2, zoneCount || 2)) : 3
   const zoneRows = Math.max(1, Math.ceil(zoneCount / cols))
 
-  const zoneSize = { w: 112, d: 68, h: 14 }
-  const colPitch = 232
-  const rowPitch = 148
-  const sideMargin = 132
+  // Option B Glass Studio Island dimensions and generous grid spacing.
+  const zoneSize = { w: 216, d: 84, h: 8 }
+  const colPitch = 276
+  const rowPitch = 144
 
-  const gridWidth = cols * colPitch
-  const width = Math.max(660, gridWidth + sideMargin * 2 - 40)
-  const centerX = round1(width / 2)
+  const width = 1000
+  const centerX = 500
 
-  // L0 Command Deck at top center with extra headroom above top vertex for the floating title pill.
-  const deck = { cx: centerX, cy: 124, w: 150, d: 78, h: 16 }
-  const bob = { x: round1(centerX - 44), y: round1(deck.cy + 8) }
-  const alice = { x: round1(centerX + 44), y: round1(deck.cy + 8) }
+  // L0 Glass Command Cabin at top center with clear headroom above top edge for floating title pill.
+  const deck = { cx: centerX, cy: 120, w: 288, d: 120, h: 10 }
+  const bob = { x: round1(centerX - 54), y: round1(deck.cy + 8) }
+  const alice = { x: round1(centerX + 54), y: round1(deck.cy + 8) }
   const sources: Record<'feishu' | 'github', Point2D> = {
-    feishu: { x: round1(centerX - 156), y: round1(deck.cy - 22) },
-    github: { x: round1(centerX + 156), y: round1(deck.cy - 22) },
+    feishu: { x: round1(centerX - 294), y: round1(deck.cy - 2) },
+    github: { x: round1(centerX + 294), y: round1(deck.cy - 2) },
   }
+  const plants: Point2D[] = [
+    { x: 76, y: round1(deck.cy - 2) },
+    { x: round1(width - 76), y: round1(deck.cy - 2) },
+  ]
 
-  // L1 Project Zones in balanced centered rows below L0.
-  const zoneStartY = 278
+  // L1 Glass Rounded Studio Islands in balanced centered rows below L0.
+  const zoneStartY = 266
   const zones: PlacedAnchor[] = []
   const zoneMap: Record<string, Point2D> = {}
 
@@ -986,47 +1105,67 @@ export function computeOfficeLayout(model: OfficeModel): OfficeLayout {
     zoneMap[id] = { x: cx, y: cy }
   }
 
-  // Tier 3: Elastic Temp Worker Pool below the project zones.
-  const poolTopY = zoneCount > 0 ? zoneStartY + (zoneRows - 1) * rowPitch + 106 : zoneStartY + 86
-  const deskCols = cols >= 3 ? 6 : 4
-  const deskPitchX = cols >= 3 ? 114 : 126
-  const deskPitchY = 82
-  const deskRows = deskCount > 0 ? Math.ceil(deskCount / deskCols) : 1
-  const poolHeight = 56 + deskRows * deskPitchY + 18
-  const poolMarginX = 44
+  // Tier 3 Split Bottom: Left 24% Catnip Coffee Bar & Treadmill Lounge + Right 74% Elastic Hot-Desk Array (2 x 6 max).
+  const bottomTopY = zoneCount > 0 ? zoneStartY + (zoneRows - 1) * rowPitch + 88 : zoneStartY + 88
+  const deskCols = 6
+  const deskRows = deskCount > 0 ? Math.min(2, Math.ceil(deskCount / deskCols)) : 1
+  const deskPitchX = 108
+  const deskPitchY = 72
+  const bottomHeight = Math.max(180, 48 + deskRows * deskPitchY + 14)
+
+  const innerMarginX = 44
+  const innerWidth = width - innerMarginX * 2
+  const gap = 16
+  const loungeWidth = 216
+  const poolWidth = innerWidth - loungeWidth - gap
+
+  const loungeFrame = {
+    x: innerMarginX,
+    y: bottomTopY,
+    width: loungeWidth,
+    height: bottomHeight,
+  }
   const poolFrame = {
-    x: poolMarginX,
-    y: poolTopY,
-    width: width - poolMarginX * 2,
-    height: poolHeight,
+    x: innerMarginX + loungeWidth + gap,
+    y: bottomTopY,
+    width: poolWidth,
+    height: bottomHeight,
   }
 
-  const deskSize = { w: 42, d: 30, h: 8 }
+  const deskSize = { w: 88, d: 58, h: 6 }
   const desks: PlacedAnchor[] = []
-  const deskStartY = poolTopY + 58
+  const deskStartX = round1(poolFrame.x + 68)
+  const deskStartY = round1(poolFrame.y + 68)
 
   for (let index = 0; index < deskCount; index++) {
     const row = Math.floor(index / deskCols)
     const col = index % deskCols
-    const rowItems = Math.min(deskCols, deskCount - row * deskCols)
-    const rowSpan = (rowItems - 1) * deskPitchX
-    const cx = round1(centerX - rowSpan / 2 + col * deskPitchX)
+    const cx = round1(deskStartX + col * deskPitchX)
     const cy = round1(deskStartY + row * deskPitchY)
     desks.push({ id: model.tempPool[index]!.id, cx, cy })
   }
 
-  const height = round1(poolTopY + poolHeight + 28)
+  const height = round1(bottomTopY + bottomHeight + 34)
+  const shellFrame = {
+    x: 24,
+    y: 18,
+    width: width - 48,
+    height: height - 34,
+  }
 
   return {
     width,
     height,
+    shellFrame,
     deck,
     bob,
     alice,
     sources,
+    plants,
     zoneSize,
     zones,
     zoneMap,
+    loungeFrame,
     poolFrame,
     deskSize,
     desks,

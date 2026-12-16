@@ -10,6 +10,7 @@ import type { WorkbenchApprovalItem, WorkbenchTaskSummary } from '../src/app/wor
 import { clearSharedEtagCache, type StateView } from '../src/client/api.ts'
 import { App } from '../src/client/app.tsx'
 import { en, zh } from '../src/client/locales.ts'
+import { KittenActor, KittenPreview, type KittenRole, type KittenState } from '../src/client/office-kittens.tsx'
 import {
   buildOfficeModel,
   computeOfficeLayout,
@@ -139,14 +140,24 @@ describe('office-model: pure domain mapping & 2:1 isometric geometry', () => {
       id: 'pm-alpha',
       name: 'Alpha PM',
       role: 'specialist',
+      layer: 'pm',
+      roleKind: 'pm',
       sessionId: 'superagent-pm-alpha',
       directory: '/Users/scott/src/dsh-superagent',
-      companionRoleId: 'alpha-reviewer',
-      companionSessionId: 'superagent-companion-pm-alpha',
       workers: [
         makeWorker('t-work-1', 'working', { executor: 'dsh', summary: 'Implement 2.5D scene' }),
         makeWorker('t-done-1', 'ended', { executor: 'dsh', summary: 'Ship Wave 4' }),
       ],
+    }
+    const alphaCompanion: SuperagentRow = {
+      id: 'session-alpha-companion',
+      name: 'Alpha Companion',
+      role: 'specialist',
+      layer: 'specialist',
+      roleKind: 'companion',
+      parentSessionId: 'superagent-pm-alpha',
+      sessionId: 'session-alpha-companion',
+      directory: '/Users/scott/src/dsh-superagent',
     }
     const pmBeta: SuperagentRow = {
       id: 'pm-beta',
@@ -186,8 +197,15 @@ describe('office-model: pure domain mapping & 2:1 isometric geometry', () => {
         nodes: [
           {
             id: 'ws-alpha', name: 'dsh-superagent', cwd: '/Users/scott/src/dsh-superagent', level: 1, status: 'active',
+            layer: 'pm', roleKind: 'pm',
             updatedAt: '2026-12-16T00:00:00Z', parentId: null, compressed: false, depth: 1,
             superagentId: 'pm-alpha', sessionId: 'superagent-pm-alpha', currentFocus: 'Wave 5 Office',
+          },
+          {
+            id: 'session-alpha-companion', name: 'Alpha Companion', cwd: '/Users/scott/src/dsh-superagent', level: 1, status: 'active',
+            layer: 'specialist', roleKind: 'companion', parentSource: 'explicit',
+            updatedAt: '2026-12-16T00:00:00Z', parentId: 'ws-alpha', compressed: false, depth: 2,
+            superagentId: 'session-alpha-companion', sessionId: 'session-alpha-companion',
           },
           {
             id: 'ws-alpha-sub', name: 'Alpha UI Sub', cwd: '/Users/scott/src/dsh-superagent/ui', level: 2, status: 'active',
@@ -216,7 +234,7 @@ describe('office-model: pure domain mapping & 2:1 isometric geometry', () => {
     ]
 
     const state = makeState({
-      superagents: [alice, pmAlpha, pmBeta, unboundGamma, disabledMember],
+      superagents: [alice, pmAlpha, alphaCompanion, pmBeta, unboundGamma, disabledMember],
       health: {
         feishu: { state: 'ready', detail: 'ready' },
         github: { state: 'error', detail: 'rate limit' },
@@ -227,7 +245,7 @@ describe('office-model: pure domain mapping & 2:1 isometric geometry', () => {
       state,
       rosterView,
       teams,
-      sessions: makeSessions(['master-bob', 'superagent-alice', 'superagent-pm-alpha', 'superagent-companion-pm-alpha']),
+      sessions: makeSessions(['master-bob', 'superagent-alice', 'superagent-pm-alpha', 'session-alpha-companion']),
     })
 
     // L0 Command Deck
@@ -255,7 +273,7 @@ describe('office-model: pure domain mapping & 2:1 isometric geometry', () => {
       latestSummary: 'Wave 5 Office',
     })
     expect(alphaZone.assistants).toHaveLength(2)
-    expect(alphaZone.assistants[0]).toMatchObject({ kind: 'companion', state: 'working', sessionId: 'superagent-companion-pm-alpha' })
+    expect(alphaZone.assistants[0]).toMatchObject({ kind: 'companion', roleKind: 'companion', state: 'working', sessionId: 'session-alpha-companion' })
     expect(alphaZone.assistants[1]).toMatchObject({ kind: 'child', id: 'ws-alpha-sub', sessionId: 'session-alpha-sub' })
     expect(alphaZone.heat).toBeGreaterThanOrEqual(2)
 
@@ -272,6 +290,111 @@ describe('office-model: pure domain mapping & 2:1 isometric geometry', () => {
     expect(model.metrics.completedCount).toBe(1)
     expect(model.metrics.activeDesks).toBe(3)
     expect(model.metrics.attentionCount).toBe(2) // t-fail-1 + github health error
+    expect(model.lounge.idleCount).toBeGreaterThanOrEqual(1)
+    expect(model.lounge.runnerActive).toBe(true)
+  })
+
+  it('derives 5-state chat & done modes smoothly without inflating activeDesks', () => {
+    const pmChat: SuperagentRow = {
+      id: 'pm-chat',
+      name: 'Chat PM',
+      role: 'specialist',
+      layer: 'pm',
+      sessionId: 'superagent-pm-chat',
+      directory: '/srv/chat-proj',
+    }
+    const chatCompanion: SuperagentRow = {
+      id: 'session-chat-companion',
+      name: 'Chat Companion',
+      role: 'specialist',
+      layer: 'specialist',
+      roleKind: 'companion',
+      parentSessionId: 'superagent-pm-chat',
+      sessionId: 'session-chat-companion',
+      directory: '/srv/chat-proj',
+    }
+    const pmDone: SuperagentRow = {
+      id: 'pm-done',
+      name: 'Done PM',
+      role: 'specialist',
+      sessionId: 'superagent-pm-done',
+      directory: '/srv/done-proj',
+      workers: [makeWorker('t-shipped', 'ended', { executor: 'dsh', summary: 'Shipped v1' })],
+    }
+    const teams: TeamSummary[] = [
+      { id: 'team-chat', name: 'Chat Room', kind: 'group', leadId: 'pm-chat', members: [pmChat] },
+    ]
+    const model = buildOfficeModel({
+      state: makeState({ superagents: [pmChat, chatCompanion, pmDone], health: {} }),
+      teams,
+    })
+    expect(model.projectZones.find(z => z.id === 'pm-chat')?.pmState).toBe('chat')
+    expect(model.projectZones.find(z => z.id === 'pm-chat')?.assistants).toHaveLength(1)
+    expect(model.projectZones.find(z => z.id === 'pm-done')?.pmState).toBe('done')
+    expect(model.commandDeck.alice.state).toBe('chat')
+    expect(model.metrics.activeDesks).toBe(0)
+  })
+
+  it('keeps explicit-parent specialists and same-directory specialists attached to their parent studio zone even when compressed', () => {
+    const pmRoot: SuperagentRow = {
+      id: 'session-pm-a',
+      name: 'Project A PM',
+      role: 'specialist',
+      layer: 'pm',
+      roleKind: 'pm',
+      sessionId: 'session-pm-a',
+      directory: '/srv/project-a',
+    }
+    const crossDirExplicit: SuperagentRow = {
+      id: 'session-spec-explicit',
+      name: 'Cross-dir Dev',
+      role: 'specialist',
+      layer: 'specialist',
+      roleKind: 'developer',
+      parentSessionId: 'session-pm-a',
+      sessionId: 'session-spec-explicit',
+      directory: '/other/tools',
+    }
+    const sameDirCompanion: SuperagentRow = {
+      id: 'session-comp-a',
+      name: 'Project A Companion',
+      role: 'specialist',
+      layer: 'specialist',
+      roleKind: 'companion',
+      sessionId: 'session-comp-a',
+      directory: '/srv/project-a',
+    }
+    const rosterView: WorkspaceRosterView = {
+      tree: {
+        root: { id: 'session-root-alice', name: 'Alice', cwd: '/srv/state', level: 0, status: 'active', updatedAt: '', compressed: false, depth: 0, parentSource: 'root', isRoot: true, sessionId: 'session-root-alice' },
+        nodes: [
+          { id: 'session-pm-a', name: 'Project A PM', cwd: '/srv/project-a', layer: 'pm', roleKind: 'pm', level: 1, status: 'active', updatedAt: '', parentId: 'session-root-alice', parentSource: 'path', compressed: false, depth: 1, sessionId: 'session-pm-a', superagentId: 'session-pm-a' },
+          { id: 'session-spec-explicit', name: 'Cross-dir Dev', cwd: '/other/tools', layer: 'specialist', roleKind: 'developer', level: 1, status: 'active', updatedAt: '', parentId: 'session-pm-a', parentSource: 'explicit', compressed: true, depth: 2, sessionId: 'session-spec-explicit', superagentId: 'session-spec-explicit' },
+          { id: 'session-comp-a', name: 'Project A Companion', cwd: '/srv/project-a', layer: 'specialist', roleKind: 'companion', level: 1, status: 'active', updatedAt: '', parentId: 'session-pm-a', parentSource: 'path', compressed: false, depth: 2, sessionId: 'session-comp-a', superagentId: 'session-comp-a' },
+        ],
+      },
+      active: [],
+      archived: [],
+    }
+    const model = buildOfficeModel({
+      state: makeState({
+        businessSessionId: 'session-root-alice',
+        superagents: [
+          { id: 'session-root-alice', name: 'Alice', role: 'specialist', isRoot: true, level: 0, sessionId: 'session-root-alice' },
+          pmRoot,
+          crossDirExplicit,
+          sameDirCompanion,
+        ],
+      }),
+      rosterView,
+    })
+    expect(model.commandDeck.alice.sessionId).toBe('session-root-alice')
+    expect(model.projectZones).toHaveLength(1)
+    expect(model.projectZones[0]!.id).toBe('session-pm-a')
+    expect(model.projectZones[0]!.assistants.map(a => ({ id: a.id, kind: a.kind, roleKind: a.roleKind }))).toEqual([
+      { id: 'session-spec-explicit', kind: 'child', roleKind: 'developer' },
+      { id: 'session-comp-a', kind: 'companion', roleKind: 'companion' },
+    ])
   })
 
   it('reports metrics.activeDesks === 0 and metrics.attentionCount > 0 when only historical attention alerts exist with no working seats', () => {
@@ -382,14 +505,24 @@ describe('<OfficePage /> rendering, drill-down, filters, zoom, motion, and bandw
       id: 'pm-alpha',
       name: 'Alpha PM',
       role: 'specialist',
+      layer: 'pm',
+      roleKind: 'pm',
       sessionId: 'superagent-pm-alpha',
       directory: '/Users/scott/src/dsh-superagent',
-      companionRoleId: 'alpha-advisor',
-      companionSessionId: 'superagent-companion-pm-alpha',
       workers: [
         makeWorker('t-ticket-1', 'failed', { executor: 'a2a', jobId: 'job-1', summary: 'Fix gateway retry', workbenchUrl: 'http://127.0.0.1:36814/tasks/job-1' }),
         makeWorker('t-ticket-2', 'working', { executor: 'dsh', summary: 'Build office UI' }),
       ],
+    }
+    const alphaCompanion: SuperagentRow = {
+      id: 'session-alpha-advisor',
+      name: 'Alpha Advisor',
+      role: 'specialist',
+      layer: 'specialist',
+      roleKind: 'companion',
+      parentSessionId: 'superagent-pm-alpha',
+      sessionId: 'session-alpha-advisor',
+      directory: '/Users/scott/src/dsh-superagent',
     }
     const pmIdle: SuperagentRow = {
       id: 'pm-idle',
@@ -402,6 +535,7 @@ describe('<OfficePage /> rendering, drill-down, filters, zoom, motion, and bandw
       superagents: [
         { id: 'alice', name: 'Alice', role: 'specialist', sessionId: 'superagent-alice', builtin: true },
         pmAlpha,
+        alphaCompanion,
         pmIdle,
       ],
     })
@@ -414,6 +548,7 @@ describe('<OfficePage /> rendering, drill-down, filters, zoom, motion, and bandw
           tree: {
             nodes: [
               { id: 'ws-alpha', name: 'dsh-superagent', cwd: '/Users/scott/src/dsh-superagent', level: 1, status: 'active', updatedAt: '', parentId: null, compressed: false, depth: 1, superagentId: 'pm-alpha', sessionId: 'superagent-pm-alpha' },
+              { id: 'session-alpha-advisor', name: 'Alpha Advisor', cwd: '/Users/scott/src/dsh-superagent', layer: 'specialist', roleKind: 'companion', parentSource: 'explicit', level: 1, status: 'active', updatedAt: '', parentId: 'ws-alpha', compressed: false, depth: 2, superagentId: 'session-alpha-advisor', sessionId: 'session-alpha-advisor' },
               { id: 'ws-idle', name: 'standby', cwd: '/Users/scott/src/standby', level: 1, status: 'active', updatedAt: '', parentId: null, compressed: false, depth: 1, superagentId: 'pm-idle', sessionId: 'superagent-pm-idle' },
             ],
           },
@@ -459,20 +594,29 @@ describe('<OfficePage /> rendering, drill-down, filters, zoom, motion, and bandw
     )
     await flush()
 
-    // L0, L1, Temp Pool all rendered in the 2.5D SVG.
+    // L0, L1, Lounge, Sources, and Temp Pool all rendered with 6-role inline Kitten Crew SVGs (zero <use>).
     expect(view.host.querySelector('[data-office-node="bob"]')).not.toBeNull()
     expect(view.host.querySelector('[data-office-node="alice"]')).not.toBeNull()
+    expect(view.host.querySelector('[data-source-id="feishu"]')).not.toBeNull()
+    expect(view.host.querySelector('[data-source-id="github"]')).not.toBeNull()
+    expect(view.host.querySelector('[data-office-node="lounge"]')).not.toBeNull()
+    expect(view.host.querySelectorAll('.dt-off-svg use')).toHaveLength(0)
+    for (const role of ['bob', 'alice', 'pm', 'assistant', 'worker-dsh', 'worker-a2a'] as const) {
+      expect(view.host.querySelector(`.dt-off-svg .char-actor.dsh-role-${role}`)).not.toBeNull()
+    }
     const alphaZoneNode = view.host.querySelector<SVGGElement>('[data-office-node="zone:ws-alpha"]')
     const failDeskNode = view.host.querySelector<SVGGElement>('[data-office-node="desk:t-ticket-1"]')
+    const loungeNode = view.host.querySelector<SVGGElement>('[data-office-node="lounge"]')
     expect(alphaZoneNode).not.toBeNull()
     expect(failDeskNode).not.toBeNull()
 
     // Zero extra GET superagents calls: reuses state.superagents directly!
     expect(seenPaths).not.toContain('superagents')
 
-    // Click Project Zone -> focus card updates + drill down to 1:1 session & project group chat.
+    // Click Project Zone -> focus card updates with KittenPreview + drill down to 1:1 session & project group chat.
     await act(async () => { alphaZoneNode!.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     expect(view.host.querySelector('.dt-off-focus')?.textContent).toContain('dsh-superagent')
+    expect(view.host.querySelector('.dt-off-focus .dt-off-kitten-preview .dsh-role-pm')).not.toBeNull()
 
     const directBtn = view.host.querySelector<HTMLButtonElement>('.dt-off-focus [data-office-action="direct"]')!
     const groupBtn = view.host.querySelector<HTMLButtonElement>('.dt-off-focus [data-office-action="group"]')!
@@ -481,12 +625,18 @@ describe('<OfficePage /> rendering, drill-down, filters, zoom, motion, and bandw
     expect(openedSessions).toContain('superagent-pm-alpha')
     expect(openedGroups).toEqual(['team-alpha'])
 
-    // Click Temp Desk -> focus card updates + drill down to ticket detail page.
+    // Click Temp Desk -> focus card updates with worker KittenPreview + drill down to ticket detail page.
     await act(async () => { failDeskNode!.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
     expect(view.host.querySelector('.dt-off-focus')?.textContent).toContain('Fix gateway retry')
+    expect(view.host.querySelector('.dt-off-focus .dt-off-kitten-preview .dsh-role-worker-a2a')).not.toBeNull()
     const ticketBtn = view.host.querySelector<HTMLButtonElement>('.dt-off-focus [data-office-action="ticket"]')!
     await act(async () => { ticketBtn.click() })
     expect(navigated).toContainEqual({ page: 'execution', id: 't-ticket-1' })
+
+    // Click Catnip Lounge -> focus card renders standby lounge details & KittenPreview.
+    await act(async () => { loungeNode!.dispatchEvent(new MouseEvent('click', { bubbles: true })) })
+    expect(view.host.querySelector('.dt-off-focus')?.textContent).toContain(zh.officeLoungeTitle)
+    expect(view.host.querySelector('.dt-off-focus .dt-off-kitten-preview')).not.toBeNull()
 
     // Click Switch to Attended button.
     const switchBtn = view.host.querySelector<HTMLButtonElement>('[data-office-switch-attended="true"]')!
@@ -560,12 +710,14 @@ describe('<OfficePage /> rendering, drill-down, filters, zoom, motion, and bandw
     expect(svg().getAttribute('data-fit')).toBe('zoomed')
     expect(Number(svg().getAttribute('width'))).toBeLessThan(viewBoxWidth)
 
-    // Reduced motion toggle sets data-reduced-motion="true" on shell and SVG.
+    // Reduced motion toggle sets both .motion-paused and data-reduced-motion="true" on shell and SVG.
     const motionBtn = view.host.querySelector<HTMLButtonElement>('[data-office-motion="toggle"]')!
     expect(motionBtn.getAttribute('aria-pressed')).toBe('false')
     await act(async () => { motionBtn.click() })
     expect(motionBtn.getAttribute('aria-pressed')).toBe('true')
-    expect(view.host.querySelector('.dt-off-shell')?.getAttribute('data-reduced-motion')).toBe('true')
+    const shellEl = view.host.querySelector('.dt-off-shell')
+    expect(shellEl?.getAttribute('data-reduced-motion')).toBe('true')
+    expect(shellEl?.classList.contains('motion-paused')).toBe(true)
     expect(svg().getAttribute('data-reduced-motion')).toBe('true')
   })
 
@@ -649,15 +801,65 @@ describe('<OfficePage /> rendering, drill-down, filters, zoom, motion, and bandw
   })
 })
 
-describe('Wave 5 CSS & i18n guards', () => {
-  it('enforces dark theme, prefers-reduced-motion, one rule per line, explicit fallbacks on every var(--dt-*), and bilingual copy', () => {
+describe('Wave 5 Kitten Crew SVG component, CSS motion tokens & i18n guards', () => {
+  it('renders all 6 KittenRole actors & 5 KittenState classes with 7 SPEC layers and zero <use>', () => {
+    const roles: KittenRole[] = ['bob', 'alice', 'pm', 'assistant', 'worker-dsh', 'worker-a2a']
+    const states: KittenState[] = ['idle', 'working', 'chat', 'done', 'attention']
+    const view = mountNode(
+      <div>
+        <svg viewBox="0 0 200 200">
+          {roles.map((role, i) => (
+            <KittenActor key={role} role={role} state={states[i % states.length]!} x={i * 30} y={40} />
+          ))}
+        </svg>
+        {states.map(state => (
+          <KittenPreview key={state} role="bob" state={state} size={48} />
+        ))}
+      </div>,
+    )
+    expect(view.host.querySelectorAll('use')).toHaveLength(0)
+    for (const role of roles) {
+      const actor = view.host.querySelector(`.char-actor.dsh-role-${role}`)!
+      expect(actor).not.toBeNull()
+      for (const layer of [
+        'layer-shadow', 'layer-desk-group', 'layer-torso', 'layer-head',
+        'layer-arms', 'layer-screen-group', 'layer-beacon-group',
+      ]) {
+        expect(actor.querySelector(`.${layer}`)).not.toBeNull()
+      }
+      expect(actor.querySelector('.cat-tail')).not.toBeNull()
+      expect(actor.querySelector('.bot-eyes-blink')).not.toBeNull()
+      expect(actor.querySelector('.arm-l')).not.toBeNull()
+      expect(actor.querySelector('.arm-r')).not.toBeNull()
+      expect(actor.querySelector('.code-line-1')).not.toBeNull()
+      expect(actor.querySelector('.code-line-2')).not.toBeNull()
+    }
+    for (const state of states) {
+      expect(view.host.querySelector(`.dt-off-kitten-preview .char-actor.is-${state}`)).not.toBeNull()
+    }
+  })
+
+  it('enforces dark theme, 15 motion keyframes, .motion-paused, prefers-reduced-motion, one rule per line, explicit fallbacks on var(--dt-*), zero CDN, and bilingual copy', () => {
     const css = readFileSync(join(process.cwd(), 'src/client/office.css'), 'utf8')
     expect(css).toContain('@media (prefers-reduced-motion: reduce)')
+    expect(css).toContain('.motion-paused')
     expect(css).toContain('body[data-ds-dark-theme]')
+    expect(css).toContain('--dsh-desk-top: #28354f')
     expect(css).toContain('var(--dt-')
+    // All 15 designer Kitten Crew GPU motion keyframes present.
+    for (const kf of [
+      'catTailWag', 'catTailFast', 'botBlink', 'isoIdleFloat', 'zzzFloat',
+      'isoWorkLean', 'isoTypeLeft', 'isoTypeRight', 'isoCodeScroll', 'isoChatBounce',
+      'isoBubbleFloat', 'isoDoneHop', 'isoDoneRing', 'isoAlertPulse', 'isoAlertWave',
+    ]) {
+      expect(css).toContain(`@keyframes ${kf} `)
+    }
     // Legend is a static footer bar below the canvas, never position: absolute overlapping bottom desks.
     const legendRule = css.split('\n').find(line => line.trim().startsWith('.dt-off-legend {')) ?? ''
     expect(legendRule).not.toContain('position: absolute')
+    // Focus card header wraps gracefully when a long pill (e.g. catnip lounge standby badge) accompanies the title.
+    const cardHeadRule = css.split('\n').find(line => line.trim().startsWith('.dt-off-card-head {')) ?? ''
+    expect(cardHeadRule).toContain('flex-wrap: wrap')
     // Zero bare var(--dt-*) without explicit literal fallback.
     expect([...css.matchAll(/var\(--dt-[a-zA-Z0-9-]+\)/g)].map(match => match[0])).toEqual([])
 
@@ -668,11 +870,20 @@ describe('Wave 5 CSS & i18n guards', () => {
       expect(line).toMatch(/^[^{}]+\{[^{}]*\}$|^@keyframes [\w-]+ \{( [^{}]+ \{[^{}]*\})+ \}$/)
     }
 
+    // Zero external CDN or runtime animation library references across all Wave 5 client modules.
+    for (const file of ['office-kittens.tsx', 'office-model.ts', 'office-scene.tsx', 'office-page.tsx', 'office.css']) {
+      const src = readFileSync(join(process.cwd(), 'src/client', file), 'utf8')
+      expect(src).not.toMatch(/cdn\.tailwindcss|lottie-web|https?:\/\/cdn\./i)
+    }
+
     // Bilingual copy non-empty for every Wave 5 key.
     for (const key of [
       'officePanel', 'officeSwitchToUnattended', 'officeSwitchToAttended', 'officeTitle',
-      'officeDeckTitle', 'officeTempPoolTitle', 'officeKpiActive', 'officeKpiProjects',
-      'officeKpiAttention', 'officeKpiCompleted', 'officeAlertsTitle', 'officeAlertsEmpty',
+      'officeDeckTitle', 'officeTempPoolTitle', 'officeSourceFeishuScreen', 'officeSourceGithubCabinet',
+      'officeLoungeTitle', 'officeLoungeJogging', 'officeLoungeAllHands', 'officeLegendChat',
+      'officeLegendDone', 'officeLegendVector', 'officeStateChat',
+      'officeKpiActive', 'officeKpiProjects', 'officeKpiAttention', 'officeKpiCompleted',
+      'officeAlertsTitle', 'officeAlertsEmpty',
     ] as const) {
       expect(zh[key].length).toBeGreaterThan(0)
       expect(en[key].length).toBeGreaterThan(0)

@@ -4,12 +4,15 @@ import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { TeamSummary } from '../app/views/teams.ts'
 import { useA2ALive } from './a2a-live.ts'
 import { Button, Icon } from './controls.tsx'
+import { KittenPreview, type KittenState } from './office-kittens.tsx'
 import {
   buildOfficeModel,
+  type AgentActivityState,
   type OfficeAttentionItem,
   type OfficeFilter,
   type OfficeProjectZone,
   type OfficeTempDesk,
+  type TempDeskState,
 } from './office-model.ts'
 import { OfficeScene, type OfficeSceneLabels, type OfficeSelection } from './office-scene.tsx'
 import { usePanel, usePanelData } from './provider.tsx'
@@ -31,12 +34,19 @@ function useTick(source: { subscribe(listener: () => void): () => void } | undef
   useEffect(() => typeof source?.subscribe === 'function' ? source.subscribe(() => bump(value => value + 1)) : undefined, [source])
 }
 
-function stateLabel(t: T, state: 'working' | 'attention' | 'done' | 'idle' | 'queued'): string {
+function stateLabel(t: T, state: AgentActivityState | TempDeskState): string {
   if (state === 'working') return t('officeStateWorking')
+  if (state === 'chat') return t('officeStateChat')
   if (state === 'attention') return t('officeStateAttention')
   if (state === 'done') return t('officeStateDone')
   if (state === 'queued') return t('officeStateQueued')
   return t('officeStateIdle')
+}
+
+function deskPreviewState(state: TempDeskState): KittenState {
+  if (state === 'attention') return 'attention'
+  if (state === 'working') return 'working'
+  return 'idle'
 }
 
 function alertKindLabel(t: T, kind: OfficeAttentionItem['kind']): string {
@@ -77,8 +87,8 @@ export function OfficePage({ sessions, onSwitchAttended, openGroupChat }: Office
     const ids = new Set<string>()
     if (state?.businessSessionId) ids.add(state.businessSessionId)
     for (const member of state?.superagents ?? []) {
-      if (member.role === 'human' || member.disabled) continue
-      ids.add(member.sessionId || `superagent-${member.id}`)
+      if (member.role === 'human' || member.resident === false || member.disabled) continue
+      ids.add(member.sessionId || member.id)
     }
     return [...ids]
   }, [state?.businessSessionId, state?.superagents])
@@ -118,14 +128,21 @@ export function OfficePage({ sessions, onSwitchAttended, openGroupChat }: Office
     tempPoolTitle: t('officeTempPoolTitle'),
     tempPoolStandby: t('officeTempPoolStandby'),
     zonesEmpty: t('officeZonesEmpty'),
-    sourceFeishu: t('officeSourceFeishu'),
-    sourceGithub: t('officeSourceGithub'),
+    sourceFeishuScreen: t('officeSourceFeishuScreen'),
+    sourceGithubCabinet: t('officeSourceGithubCabinet'),
+    bobBadgeName: `${model.commandDeck.bob.name} · ${t('officeBobShortRole')}`,
+    aliceBadgeName: `${model.commandDeck.alice.name} · ${t('officeAliceShortRole')}`,
+    loungeTitle: t('officeLoungeTitle'),
+    loungeJogging: (count: number) => t('officeLoungeJogging', { count }),
+    loungeAllHands: t('officeLoungeAllHands'),
+    loungeCatTree: t('officeLoungeCatTree'),
     bobLabel: `${model.commandDeck.bob.name} · ${stateLabel(t, model.commandDeck.bob.state)}`,
     aliceLabel: `${model.commandDeck.alice.name} · ${stateLabel(t, model.commandDeck.alice.state)}`,
+    loungeAria: `${t('officeLoungeTitle')} · ${model.lounge.idleCount}`,
     zoneAria: (zone: OfficeProjectZone) => `${zone.name} · ${stateLabel(t, zone.pmState)}`,
     deskAria: (desk: OfficeTempDesk) => `${desk.title} · ${desk.executor.toUpperCase()} · ${stateLabel(t, desk.state)}`,
     overflowMore: (count: number) => t('officeTempOverflow', { count }),
-  }), [t, model.commandDeck.bob.name, model.commandDeck.bob.state, model.commandDeck.alice.name, model.commandDeck.alice.state])
+  }), [t, model.commandDeck.bob.name, model.commandDeck.bob.state, model.commandDeck.alice.name, model.commandDeck.alice.state, model.lounge.idleCount])
 
   const selectedZone = selection?.kind === 'zone'
     ? model.projectZones.find(zone => zone.id === selection.id)
@@ -142,7 +159,7 @@ export function OfficePage({ sessions, onSwitchAttended, openGroupChat }: Office
   }
 
   return (
-    <div className="dt-off-shell" data-reduced-motion={reducedMotion ? 'true' : undefined}>
+    <div className={reducedMotion ? 'dt-off-shell motion-paused' : 'dt-off-shell'} data-reduced-motion={reducedMotion ? 'true' : undefined}>
       <style>{officeStyles}</style>
 
       {/* Top Command Bar */}
@@ -246,9 +263,11 @@ export function OfficePage({ sessions, onSwitchAttended, openGroupChat }: Office
 
           <div className="dt-off-legend" aria-hidden="true">
             <span className="dt-off-legend-item"><span className="dt-off-swatch" data-kind="working" />{t('officeLegendWorking')}</span>
+            <span className="dt-off-legend-item"><span className="dt-off-swatch" data-kind="chat" />{t('officeLegendChat')}</span>
             <span className="dt-off-legend-item"><span className="dt-off-swatch" data-kind="attention" />{t('officeLegendAttention')}</span>
+            <span className="dt-off-legend-item"><span className="dt-off-swatch" data-kind="done" />{t('officeLegendDone')}</span>
             <span className="dt-off-legend-item"><span className="dt-off-swatch" data-kind="idle" />{t('officeLegendIdle')}</span>
-            <span className="dt-off-legend-item"><span className="dt-off-swatch-line" />{t('officeLegendDispatch')}</span>
+            <span className="dt-off-legend-tag">{t('officeLegendVector')}</span>
           </div>
         </section>
 
@@ -282,11 +301,18 @@ export function OfficePage({ sessions, onSwitchAttended, openGroupChat }: Office
           {/* 2. Selected Object Focus Card */}
           <section className="dt-off-card dt-off-focus" aria-label={t('officeFocusTitle')}>
             {selection?.kind === 'bob' && <>
-              <div className="dt-off-card-head">
-                <h2 className="dt-off-card-title">{model.commandDeck.bob.name} · {t('bobBadge')}</h2>
-                <span className="dt-off-pill" data-tone={model.commandDeck.bob.state}>{stateLabel(t, model.commandDeck.bob.state)}</span>
+              <div className="dt-off-focus-hero">
+                <div className="dt-off-preview-box">
+                  <KittenPreview role="bob" state={model.commandDeck.bob.state} size={50} alertCount={model.commandDeck.bob.attentionCount} />
+                </div>
+                <div className="dt-off-focus-info">
+                  <div className="dt-off-card-head">
+                    <h2 className="dt-off-card-title">{model.commandDeck.bob.name} · {t('bobBadge')}</h2>
+                    <span className="dt-off-pill" data-tone={model.commandDeck.bob.state}>{stateLabel(t, model.commandDeck.bob.state)}</span>
+                  </div>
+                  <p className="dt-off-card-sub">{t('bobSessionHint')}</p>
+                </div>
               </div>
-              <p className="dt-off-card-sub">{t('bobSessionHint')}</p>
               <div className="dt-off-actions">
                 <button type="button" className="dt-off-link-btn" disabled={!model.commandDeck.bob.sessionId}
                   onClick={() => openDirect(model.commandDeck.bob.sessionId)}>
@@ -297,17 +323,24 @@ export function OfficePage({ sessions, onSwitchAttended, openGroupChat }: Office
             </>}
 
             {selection?.kind === 'alice' && <>
-              <div className="dt-off-card-head">
-                <h2 className="dt-off-card-title">{model.commandDeck.alice.name} · {t('officeAliceRole')}</h2>
-                <span className="dt-off-pill" data-tone={model.commandDeck.alice.state}>{stateLabel(t, model.commandDeck.alice.state)}</span>
-              </div>
-              <div className="dt-off-meta-row">
-                {model.commandDeck.sources.map(src => (
-                  <span key={src.id} className="dt-off-pill"
-                    data-tone={src.state === 'ok' ? 'done' : src.state === 'error' ? 'attention' : undefined}>
-                    {src.id === 'feishu' ? t('officeSourceFeishu') : t('officeSourceGithub')} · {src.state.toUpperCase()}
-                  </span>
-                ))}
+              <div className="dt-off-focus-hero">
+                <div className="dt-off-preview-box">
+                  <KittenPreview role="alice" state={model.commandDeck.alice.state} size={50} alertCount={model.commandDeck.alice.attentionCount} />
+                </div>
+                <div className="dt-off-focus-info">
+                  <div className="dt-off-card-head">
+                    <h2 className="dt-off-card-title">{model.commandDeck.alice.name} · {t('officeAliceRole')}</h2>
+                    <span className="dt-off-pill" data-tone={model.commandDeck.alice.state}>{stateLabel(t, model.commandDeck.alice.state)}</span>
+                  </div>
+                  <div className="dt-off-meta-row">
+                    {model.commandDeck.sources.map(src => (
+                      <span key={src.id} className="dt-off-pill"
+                        data-tone={src.state === 'ok' ? 'done' : src.state === 'error' ? 'attention' : undefined}>
+                        {src.id === 'feishu' ? t('officeSourceFeishu') : t('officeSourceGithub')} · {src.state.toUpperCase()}
+                      </span>
+                    ))}
+                  </div>
+                </div>
               </div>
               <div className="dt-off-actions">
                 <button type="button" className="dt-off-link-btn" disabled={!model.commandDeck.alice.sessionId}
@@ -319,14 +352,21 @@ export function OfficePage({ sessions, onSwitchAttended, openGroupChat }: Office
             </>}
 
             {selectedZone && <>
-              <div className="dt-off-card-head">
-                <h2 className="dt-off-card-title">{selectedZone.name}</h2>
-                <span className="dt-off-pill" data-tone={selectedZone.pmState}>{stateLabel(t, selectedZone.pmState)}</span>
-              </div>
-              <div className="dt-off-meta-row">
-                <span>{selectedZone.cwdBasename}</span>
-                <span>·</span>
-                <span>{t('officeZoneCounts', { active: selectedZone.activeCount, attention: selectedZone.attentionCount, done: selectedZone.completedCount })}</span>
+              <div className="dt-off-focus-hero">
+                <div className="dt-off-preview-box">
+                  <KittenPreview role="pm" state={selectedZone.pmState} size={50} alertCount={selectedZone.attentionCount} />
+                </div>
+                <div className="dt-off-focus-info">
+                  <div className="dt-off-card-head">
+                    <h2 className="dt-off-card-title">{selectedZone.name}</h2>
+                    <span className="dt-off-pill" data-tone={selectedZone.pmState}>{stateLabel(t, selectedZone.pmState)}</span>
+                  </div>
+                  <div className="dt-off-meta-row">
+                    <span>{selectedZone.cwdBasename}</span>
+                    <span>·</span>
+                    <span>{t('officeZoneCounts', { active: selectedZone.activeCount, attention: selectedZone.attentionCount, done: selectedZone.completedCount })}</span>
+                  </div>
+                </div>
               </div>
               {selectedZone.latestSummary && <p className="dt-off-card-sub">{selectedZone.latestSummary}</p>}
               {selectedZone.assistants.length > 0 && (
@@ -362,14 +402,26 @@ export function OfficePage({ sessions, onSwitchAttended, openGroupChat }: Office
             </>}
 
             {selectedDesk && <>
-              <div className="dt-off-card-head">
-                <h2 className="dt-off-card-title">{selectedDesk.title}</h2>
-                <span className="dt-off-pill" data-tone={selectedDesk.state}>{stateLabel(t, selectedDesk.state)}</span>
-              </div>
-              <div className="dt-off-meta-row">
-                <span className="dt-off-pill">{selectedDesk.executor.toUpperCase()}</span>
-                {selectedDesk.ownerName && <span>{selectedDesk.ownerName}</span>}
-                <span>· {selectedDesk.stage}</span>
+              <div className="dt-off-focus-hero">
+                <div className="dt-off-preview-box">
+                  <KittenPreview
+                    role={selectedDesk.executor === 'a2a' ? 'worker-a2a' : 'worker-dsh'}
+                    state={deskPreviewState(selectedDesk.state)}
+                    size={50}
+                    alertCount={selectedDesk.pendingCount}
+                  />
+                </div>
+                <div className="dt-off-focus-info">
+                  <div className="dt-off-card-head">
+                    <h2 className="dt-off-card-title">{selectedDesk.title}</h2>
+                    <span className="dt-off-pill" data-tone={selectedDesk.state}>{stateLabel(t, selectedDesk.state)}</span>
+                  </div>
+                  <div className="dt-off-meta-row">
+                    <span className="dt-off-pill">{selectedDesk.executor.toUpperCase()}</span>
+                    {selectedDesk.ownerName && <span>{selectedDesk.ownerName}</span>}
+                    <span>· {selectedDesk.stage}</span>
+                  </div>
+                </div>
               </div>
               <div className="dt-off-actions">
                 {selectedDesk.ticketId && (
@@ -393,6 +445,30 @@ export function OfficePage({ sessions, onSwitchAttended, openGroupChat }: Office
                   </a>
                 )}
               </div>
+            </>}
+
+            {selection?.kind === 'lounge' && <>
+              <div className="dt-off-focus-hero">
+                <div className="dt-off-preview-box">
+                  <KittenPreview role="worker-dsh" state={model.lounge.runnerActive ? 'done' : 'idle'} size={50} showDesk={false} />
+                </div>
+                <div className="dt-off-focus-info">
+                  <div className="dt-off-card-head">
+                    <h2 className="dt-off-card-title">{t('officeLoungeTitle')}</h2>
+                    <span className="dt-off-pill" data-tone={model.lounge.runnerActive ? 'done' : undefined}>
+                      {model.lounge.runnerActive ? t('officeLoungeJogging', { count: model.lounge.idleCount }) : t('officeLoungeAllHands')}
+                    </span>
+                  </div>
+                  <p className="dt-off-card-sub">{t('officeLoungeDesc')}</p>
+                </div>
+              </div>
+              {model.lounge.standbyNames.length > 0 && (
+                <div className="dt-off-meta-row">
+                  {model.lounge.standbyNames.map(name => (
+                    <span key={name} className="dt-off-pill">{name}</span>
+                  ))}
+                </div>
+              )}
             </>}
 
             {!selection || (selection.kind === 'zone' && !selectedZone) || (selection.kind === 'desk' && !selectedDesk) ? (
