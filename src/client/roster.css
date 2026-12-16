@@ -10,8 +10,9 @@
 .dt-roster-head-title { display: inline-flex; align-items: center; gap: 5px; }
 .dt-roster-count { flex: none; min-width: 2ch; font-weight: 400; font-variant-numeric: tabular-nums; color: var(--dt-ink-muted, var(--dsw-alias-label-caption, var(--dsw-alias-label-tertiary))); }
 .dt-roster-status { display: inline-block; flex: none; min-width: 12ch; font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.dt-roster-add { border: 0; background: none; padding: 0; font: inherit; font-size: var(--dt-text-sm, 12px); font-weight: 500; color: var(--dt-ink-secondary, var(--dsw-alias-label-secondary)); cursor: pointer; }
-.dt-roster-add:hover { color: var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)); }
+.dt-roster-add { display: inline-flex; align-items: center; gap: 4px; height: 24px; padding: 0 8px; border: 0.5px solid var(--dt-hairline, rgba(0, 0, 0, 0.12)); border-radius: var(--dt-radius-control, 10px); background: transparent; font: inherit; font-size: var(--dt-text-xs, 11px); line-height: 16px; font-weight: 500; color: var(--dt-ink-secondary, var(--dsw-alias-label-secondary)); cursor: pointer; white-space: nowrap; transition: color 120ms ease, background 120ms ease, border-color 120ms ease; }
+.dt-roster-add:hover { border-color: var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)); background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, 0.04)); color: var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)); }
+.dt-roster-add:focus-visible { outline: 2px solid var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)); outline-offset: 1px; }
 .dt-roster-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 2px; }
 .dt-roster-row { box-sizing: border-box; width: 100%; display: flex; align-items: center; gap: 8px; border: 0; border-radius: 8px; background: none; padding: 6px 8px; text-align: left; color: inherit; cursor: pointer; transition: background 120ms ease; }
 .dt-roster-row:hover:not(:disabled) { background: var(--dsw-alias-interactive-bg-hover); }
@@ -96,8 +97,11 @@
 .dt-ws-leaf-count { margin-left: auto; font-variant-numeric: tabular-nums; }
 .dt-ws-node[data-compressed-badge='true'] > .dt-roster-line { box-shadow: inset 2px 0 0 var(--dt-ink-muted, var(--dsw-alias-label-tertiary)); }
 .dt-ws-twist-gap { flex: none; width: 22px; }
-.dt-ws-archived-wrap { margin: 2px 0 0 8px; }
-.dt-ws-archived-row { position: relative; display: flex; align-items: center; gap: 6px; padding-right: 52px; }
-.dt-ws-revive { opacity: 1; pointer-events: auto; position: absolute; }
-.dt-ws-activate { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin: 4px 8px 8px; }
-.dt-ws-activate .dt-input, .dt-ws-activate input { flex: 1; min-width: 0; }
+.dt-ws-footer { display: flex; align-items: center; padding: 2px 8px 4px; }
+.dt-roster-manage-ws { display: inline-flex; align-items: center; gap: 5px; height: 24px; padding: 0 8px; border: 0.5px solid var(--dt-hairline, rgba(0, 0, 0, 0.12)); border-radius: var(--dt-radius-control, 10px); background: transparent; font: inherit; font-size: var(--dt-text-xs, 11px); line-height: 16px; color: var(--dt-ink-muted, var(--dsw-alias-label-tertiary)); cursor: pointer; transition: color 120ms ease, background 120ms ease, border-color 120ms ease; }
+.dt-roster-manage-ws:hover { border-color: var(--dt-hairline, rgba(0, 0, 0, 0.18)); background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, 0.04)); color: var(--dt-ink-primary, var(--dsw-alias-label-primary)); }
+.dt-roster-manage-ws:focus-visible { outline: 2px solid var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)); outline-offset: 1px; }
+.dt-roster-folded-groups { margin-top: 2px; }
+.dt-roster-folded-groups-toggle { display: inline-flex; align-items: center; gap: 4px; font-size: var(--dt-text-xs, 11px); line-height: 16px; color: var(--dt-ink-muted, var(--dsw-alias-label-tertiary)); }
+.dt-roster-folded-groups-toggle:hover { color: var(--dt-ink-secondary, var(--dsw-alias-label-secondary)); }
+.dt-roster-folded-groups-list { opacity: 0.85; }

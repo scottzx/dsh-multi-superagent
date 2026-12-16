@@ -2,7 +2,7 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
-import { WorkspaceDecisions } from '../src/client/workspace-decisions.tsx'
+import { workspaceBasename, WorkspaceDecisions } from '../src/client/workspace-decisions.tsx'
 import { zh } from '../src/client/locales.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
 import { ROSTER_COLLAPSE_STORAGE_KEY, Roster } from '../src/client/roster.tsx'
@@ -87,7 +87,7 @@ it('renders Alice plus active nodes, and pulls a compressed node up on a -1 line
   }
 })
 
-it('keeps an archived workspace out of the active roster and revives it by absolute path', async () => {
+it('keeps an archived workspace out of the active roster and revives it via the manage workspaces modal', async () => {
   server.workspaceRoster = {
     tree: { nodes: [node({ id: 'app', name: 'App', cwd: '/work/app', sessionId: 'session-app' })] },
     active: [node({ id: 'app', name: 'App', cwd: '/work/app' })],
@@ -97,14 +97,21 @@ it('keeps an archived workspace out of the active roster and revives it by absol
   try {
     expect(view.host.querySelector('.dt-ws-active')?.textContent).not.toContain('/work/old')
     expect(view.host.querySelector('.dt-roster-mark[title="Old workspace"]')).toBeNull()
-    const reveal = [...view.host.querySelectorAll('button')].find(button => button.textContent?.includes('已归档工作区'))!
-    await act(async () => { reveal.click() })
-    expect(view.host.querySelector('.dt-ws-archived')?.textContent).toContain('/work/old')
-    const input = view.host.querySelector<HTMLInputElement>('[aria-label="用绝对路径激活工作区"]')!
+    // Sidebar main view stays clean: no inline /absolute/path input or archived list.
+    expect(view.host.querySelector('.dt-ws-activate')).toBeNull()
+    expect(view.host.querySelector('[aria-label="用绝对路径激活工作区"]')).toBeNull()
+    expect(view.host.querySelector('.dt-ws-archived')).toBeNull()
+    const manage = view.host.querySelector<HTMLButtonElement>('.dt-roster-manage-ws')!
+    expect(manage.textContent).toContain('管理工作区 · 1')
+    await act(async () => { manage.click() })
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+    expect(dialog).not.toBeNull()
+    expect(dialog.querySelector('.dt-ws-archived')?.textContent).toContain('/work/old')
+    const input = dialog.querySelector<HTMLInputElement>('[aria-label="用绝对路径激活工作区"]')!
     await type(input, 'work/old')
-    const activate = [...view.host.querySelectorAll('button')].find(button => button.textContent === zh.workspaceActivate)!
+    const activate = [...dialog.querySelectorAll('button')].find(button => button.textContent === zh.workspaceActivate)!
     await act(async () => { activate.click() })
-    expect(view.host.textContent).toContain(zh.workspaceActivateNeedAbsolute)
+    expect(dialog.textContent).toContain(zh.workspaceActivateNeedAbsolute)
     expect(server.requests.some(request => request.path === 'workspace-roster/activate')).toBe(false)
     await type(input, '/work/old')
     await act(async () => { activate.click() })
@@ -130,12 +137,16 @@ it('never renders Alice inside the archived workspace list even when archived pa
     ],
   }
   const view = await renderRoster([])
-  const toggle = view.host.querySelector<HTMLButtonElement>('.dt-ws-archived-toggle')!
-  expect(toggle.textContent).toContain('已归档工作区 1')
-  await act(async () => { toggle.click() })
-  expect(view.host.querySelector('.dt-ws-archived [data-workspace-id="alice"]')).toBeNull()
-  expect(view.host.querySelector('.dt-ws-archived [data-workspace-id="old"]')).not.toBeNull()
-  view.dispose()
+  try {
+    const manage = view.host.querySelector<HTMLButtonElement>('.dt-roster-manage-ws')!
+    expect(manage.textContent).toContain('管理工作区 · 1')
+    await act(async () => { manage.click() })
+    const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+    expect(dialog.querySelector('.dt-ws-archived [data-workspace-id="alice"]')).toBeNull()
+    expect(dialog.querySelector('.dt-ws-archived [data-workspace-id="old"]')).not.toBeNull()
+  } finally {
+    view.dispose()
+  }
 })
 
 function decision(id: string, cwd: string, jobs: string[]) {
@@ -158,38 +169,101 @@ it('submits promote and stage1-template directly, and refuses ignore without sil
     decision('d-ignore', '/srv/ignore', ['job-d']),
   ] }
   const view = await renderDecisions()
-  const card = (id: string) => view.host.querySelector<HTMLElement>(`[data-decision-id="${id}"]`)!
-  expect(card('d-promote').textContent).toContain('/srv/promote')
-  expect(card('d-promote').textContent).toContain('job-a, job-b')
-  const choice = (id: string, name: string) => card(id).querySelector<HTMLButtonElement>(`[data-choice="${name}"]`)!
-  await act(async () => { choice('d-promote', 'promote').click() })
-  await settle()
-  expect(server.requests.filter(request => request.method === 'POST' && request.path.startsWith('workspace-decisions/'))
-    .map(request => [request.path, request.body])).toEqual([['workspace-decisions/d-promote', { choice: 'promote' }]])
-  expect(view.host.querySelector('[data-decision-id="d-promote"]')).toBeNull()
-  await act(async () => { choice('d-template', 'stage1-template').click() })
-  await settle()
-  expect(server.requests.filter(request => request.method === 'POST').at(-1)).toMatchObject({
-    path: 'workspace-decisions/d-template', body: { choice: 'stage1-template' },
-  })
-  const before = server.requests.filter(request => request.method === 'POST').length
-  await act(async () => { choice('d-ignore', 'ignore').click() })
-  await settle()
-  expect(server.requests.filter(request => request.method === 'POST')).toHaveLength(before)
-  expect(card('d-ignore').querySelector('[role="alert"]')?.textContent).toContain(zh.workspaceSilenceRequired)
-  const silence = card('d-ignore').querySelector<HTMLInputElement>('[aria-label="静默毫秒"]')!
-  await type(silence, '0')
-  await act(async () => { choice('d-ignore', 'ignore').click() })
-  await settle()
-  expect(server.requests.filter(request => request.method === 'POST')).toHaveLength(before)
-  await type(silence, '60000')
-  await act(async () => { choice('d-ignore', 'ignore').click() })
-  await settle()
-  expect(server.requests.filter(request => request.method === 'POST').at(-1)).toMatchObject({
-    path: 'workspace-decisions/d-ignore', body: { choice: 'ignore', silenceMs: 60000 },
-  })
-  expect(view.host.querySelector('[data-decision-id="d-ignore"]')).toBeNull()
-  view.dispose()
+  try {
+    const card = (id: string) => view.host.querySelector<HTMLElement>(`[data-decision-id="${id}"]`)!
+    expect(card('d-promote').querySelector('.dt-ws-decision-name')?.textContent).toBe('promote')
+    expect(card('d-promote').querySelector('.dt-ws-decision-name')?.getAttribute('title')).toBe('/srv/promote')
+    expect(card('d-promote').textContent).toContain('/srv/promote')
+    expect(card('d-promote').textContent).toContain('job-a, job-b')
+    const choice = (id: string, name: string) => card(id).querySelector<HTMLButtonElement>(`[data-choice="${name}"]`)!
+    await act(async () => { choice('d-promote', 'promote').click() })
+    await settle()
+    expect(server.requests.filter(request => request.method === 'POST' && request.path.startsWith('workspace-decisions/'))
+      .map(request => [request.path, request.body])).toEqual([['workspace-decisions/d-promote', { choice: 'promote' }]])
+    expect(view.host.querySelector('[data-decision-id="d-promote"]')).toBeNull()
+    await act(async () => { choice('d-template', 'stage1-template').click() })
+    await settle()
+    expect(server.requests.filter(request => request.method === 'POST').at(-1)).toMatchObject({
+      path: 'workspace-decisions/d-template', body: { choice: 'stage1-template' },
+    })
+    const before = server.requests.filter(request => request.method === 'POST').length
+    await act(async () => { choice('d-ignore', 'ignore').click() })
+    await settle()
+    expect(server.requests.filter(request => request.method === 'POST')).toHaveLength(before)
+    expect(card('d-ignore').querySelector('[role="alert"]')?.textContent).toContain(zh.workspaceSilenceRequired)
+    const customBtn = card('d-ignore').querySelector<HTMLButtonElement>('[data-silence-custom="true"]')!
+    await act(async () => { customBtn.click() })
+    const silence = card('d-ignore').querySelector<HTMLInputElement>('[aria-label="静默毫秒"]')!
+    await type(silence, '0')
+    await act(async () => { choice('d-ignore', 'ignore').click() })
+    await settle()
+    expect(server.requests.filter(request => request.method === 'POST')).toHaveLength(before)
+    await type(silence, '60000')
+    await act(async () => { choice('d-ignore', 'ignore').click() })
+    await settle()
+    expect(server.requests.filter(request => request.method === 'POST').at(-1)).toMatchObject({
+      path: 'workspace-decisions/d-ignore', body: { choice: 'ignore', silenceMs: 60000 },
+    })
+    expect(view.host.querySelector('[data-decision-id="d-ignore"]')).toBeNull()
+  } finally {
+    view.dispose()
+  }
+})
+
+it('shows directory basename, collapses technical details with copy, supports collapsing section, and submits natural-language silence presets', async () => {
+  expect(workspaceBasename('/Users/scott/Documents/07-项目/健康城数字化项目/')).toBe('健康城数字化项目')
+  const writeText = vi.fn(async () => {})
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+  server.workspaceDecisions = { decisions: [
+    { ...decision('d-1m', '/Users/scott/Documents/07-项目/健康城数字化项目', ['uuid-1111', 'uuid-2222']), summary: '连续两次触发' },
+    decision('d-10m', '/srv/project-b', ['uuid-3333']),
+    decision('d-1h', '/srv/project-c', ['uuid-4444']),
+    decision('d-24h', '/srv/project-d', ['uuid-5555']),
+  ] }
+  const view = await renderDecisions()
+  try {
+    const first = view.host.querySelector<HTMLElement>('[data-decision-id="d-1m"]')!
+    expect(first.querySelector('.dt-ws-decision-name')?.textContent).toBe('健康城数字化项目')
+    expect(first.querySelector('.dt-ws-decision-name')?.getAttribute('title')).toBe('/Users/scott/Documents/07-项目/健康城数字化项目')
+    expect(first.querySelector('.dt-ws-decision-pill')?.textContent).toContain('2')
+    expect(first.querySelector('.dt-ws-decision-summary')?.textContent).toBe('连续两次触发')
+    const details = first.querySelector<HTMLDetailsElement>('details.dt-ws-decision-tech')!
+    expect(details.open).toBe(false)
+    expect(details.querySelector('summary')?.textContent).toContain('2')
+    const copyBtn = [...details.querySelectorAll<HTMLButtonElement>('button')].find(btn => btn.textContent?.includes(zh.workspaceCopyPath))!
+    await act(async () => { copyBtn.click() })
+    expect(writeText).toHaveBeenCalledWith('/Users/scott/Documents/07-项目/健康城数字化项目')
+
+    // Collapsible section header hides and restores the decision list.
+    const sectionToggle = view.host.querySelector<HTMLButtonElement>('.dt-ws-decisions-toggle')!
+    expect(sectionToggle.getAttribute('aria-expanded')).toBe('true')
+    await act(async () => { sectionToggle.click() })
+    expect(sectionToggle.getAttribute('aria-expanded')).toBe('false')
+    expect(view.host.querySelector('.dt-ws-decision-list')).toBeNull()
+    await act(async () => { sectionToggle.click() })
+    expect(view.host.querySelector('.dt-ws-decision-list')).not.toBeNull()
+
+    // Each natural-language silence preset submits the exact millisecond value without typing raw numbers.
+    const cases: readonly [string, number][] = [
+      ['d-1m', 60_000],
+      ['d-10m', 600_000],
+      ['d-1h', 3_600_000],
+      ['d-24h', 86_400_000],
+    ]
+    for (const [id, ms] of cases) {
+      const card = view.host.querySelector<HTMLElement>(`[data-decision-id="${id}"]`)!
+      const preset = card.querySelector<HTMLButtonElement>(`[data-silence-ms="${ms}"]`)!
+      await act(async () => { preset.click() })
+      expect(preset.getAttribute('aria-pressed')).toBe('true')
+      await act(async () => { card.querySelector<HTMLButtonElement>('[data-choice="ignore"]')!.click() })
+      await settle()
+      expect(server.requests.filter(request => request.method === 'POST').at(-1)).toMatchObject({
+        path: `workspace-decisions/${id}`, body: { choice: 'ignore', silenceMs: ms },
+      })
+    }
+  } finally {
+    view.dispose()
+  }
 })
 
 /** The smallest EventSource the workspace and A2A hooks use. */

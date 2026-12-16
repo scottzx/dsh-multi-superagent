@@ -1,5 +1,5 @@
 /** Shared panel React contexts, state polling, restart detection, and action runner hook. */
-import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import { caller, sharedEtagCache, usePoll, type ApiMessages, type Call, type SetupView, type StateView } from './api.ts'
 import type { Route } from './route.ts'
@@ -28,6 +28,54 @@ export interface PanelData {
 }
 const Panel = createContext<PanelContext | undefined>(undefined)
 const PanelState = createContext<PanelData | undefined>(undefined)
+
+let sharedPanelState: StateView | undefined
+const sharedStateListeners = new Set<() => void>()
+function subscribeSharedPanelState(listener: () => void): () => void {
+  sharedStateListeners.add(listener)
+  return () => { sharedStateListeners.delete(listener) }
+}
+function getSharedPanelState(): StateView | undefined { return sharedPanelState }
+/** Publishes the latest `StateView` so standalone slots (such as `shell.bottom`) read it without polling again. */
+export function publishSharedPanelState(next: StateView | undefined): void {
+  if (next === sharedPanelState) return
+  sharedPanelState = next
+  for (const listener of [...sharedStateListeners]) listener()
+}
+/** Zero-polling subscription to the latest `StateView` published by any mounted `PanelProvider`. */
+export function useSharedPanelState(): StateView | undefined {
+  return useSyncExternalStore(subscribeSharedPanelState, getSharedPanelState, getSharedPanelState)
+}
+
+const PERSON_WORKER_STAGES = new Set(['delivery', 'answer', 'review', 'blocked', 'failed'])
+/**
+ * Aggregates pending human decisions/approvals, failed/blocked workers, and system problems from `StateView`
+ * for the mobile command bar's Todo badge, matching the Overview cockpit semantics without extra HTTP requests.
+ */
+export function mobileTodoBadgeCount(state: StateView | undefined): number {
+  if (!state) return 0
+  let total = 0
+  const seenTickets = new Set<string>()
+  for (const member of state.superagents ?? []) {
+    for (const worker of member.workers ?? []) {
+      if (worker.archived || seenTickets.has(worker.ticketId)) continue
+      const needsAttention = PERSON_WORKER_STAGES.has(worker.stage)
+        || Boolean(worker.pendingApprovalId)
+        || (worker.pendingRequestCount ?? 0) > 0
+        || Boolean(worker.hasPendingQuestion)
+      if (!needsAttention) continue
+      seenTickets.add(worker.ticketId)
+      total += 1
+    }
+  }
+  if (state.setup?.problem) total += 1
+  if (state.setup?.feishuProblem) total += 1
+  if (state.paused) total += 1
+  for (const [name, item] of Object.entries(state.health ?? {})) {
+    if (!name.startsWith('sync:') && item?.state === 'error') total += 1
+  }
+  return total
+}
 export function usePanel(): PanelContext {
   const value = useContext(Panel)
   if (!value) throw new Error('dsh-superagent page rendered outside its panel')
@@ -92,6 +140,9 @@ export function PanelProvider({ t, interval = 5000, openSession, navigate = stay
   const [restarts, setRestarts] = useState(0)
   const restart = useCallback(() => setRestarting({ down: false }), [])
   const { data: state, error, reload } = usePoll(() => call('GET state'), [call], restarting ? 1000 : interval)
+  useEffect(() => {
+    if (state !== undefined) publishSharedPanelState(state)
+  }, [state])
   if (restarting && !!error !== restarting.down) {
     setRestarting(error ? { down: true } : undefined)
     if (!error) setRestarts(restarts + 1)

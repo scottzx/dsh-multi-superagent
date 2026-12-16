@@ -19,6 +19,7 @@ import { Button, Input } from './controls.tsx'
 import { PluginConfig, usePageForm } from './deployment.tsx'
 import { GroupChatPage } from './group-chat.tsx'
 import { en, zh } from './locales.ts'
+import { MobileCommandBar } from './mobile-bar.tsx'
 import { Roster } from './roster.tsx'
 import { useAction, useEnclosingPanel, usePanel, usePanelData, PanelProvider } from './provider.tsx'
 import { usePoll, type Call, type StateView } from './api.ts'
@@ -35,6 +36,7 @@ export type SidebarRightLike = {
 }
 type LayoutLike = {
   selectPanel?(id: MainPanelId | null): void
+  toggleSidebar?(): void
   openRightbar?(track?: boolean, fullscreen?: boolean): void
   closeRightbar?(): void
   panelInfo?: { getSnapshot?(): PanelInfo; subscribe?(listener: () => void): () => void }
@@ -89,7 +91,8 @@ function DesktopSessionTrailing({ wide }: { wide: boolean }) {
 }
 
 const NARROW_VIEWPORT_MAX = 768
-const RIGHTBAR_GESTURE_WINDOW_MS = 1200
+const RIGHTBAR_GESTURE_WINDOW_MS = 1500
+const RIGHTBAR_GESTURE_EVENTS = ['pointerdown', 'touchstart', 'click', 'keydown'] as const
 
 /**
  * Keeps DSH's session rightbar closed whenever a non-session main panel (such as Superagent or Group Chat) is active,
@@ -117,8 +120,7 @@ export function installRightbarGuard(
   const hasRecentGesture = () => lastGestureAt > 0 && Date.now() - lastGestureAt <= RIGHTBAR_GESTURE_WINDOW_MS
   const onGesture = () => { lastGestureAt = Date.now() }
   if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
-    window.addEventListener('pointerdown', onGesture, true)
-    window.addEventListener('keydown', onGesture, true)
+    for (const eventName of RIGHTBAR_GESTURE_EVENTS) window.addEventListener(eventName, onGesture, true)
   }
 
   let collapseQueued = false
@@ -164,10 +166,16 @@ export function installRightbarGuard(
         return
       }
       // On H5 (< 768px), block async persisted auto-restore unless triggered by a recent user gesture.
-      if (isNarrow() && !hasRecentGesture()) {
-        close()
-        scheduleCollapseSidebarRight()
-        return
+      // When allowed by a recent gesture, force fullscreen (`track = false, fullscreen = true`) so manual opens
+      // never render half-screen and clipped off the right edge.
+      if (isNarrow()) {
+        if (!hasRecentGesture()) {
+          close()
+          scheduleCollapseSidebarRight()
+          return
+        }
+        const forwardArgs: [track?: boolean, fullscreen?: boolean] = args[1] === true ? args : [false, true]
+        return originalOpenRightbar.apply(this === undefined ? layout : this, forwardArgs)
       }
       return originalOpenRightbar.apply(this === undefined ? layout : this, args)
     }
@@ -271,8 +279,7 @@ export function installRightbarGuard(
     timers.clear()
     if (unsubscribe) { try { unsubscribe() } catch {}; unsubscribe = undefined }
     if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
-      window.removeEventListener('pointerdown', onGesture, true)
-      window.removeEventListener('keydown', onGesture, true)
+      for (const eventName of RIGHTBAR_GESTURE_EVENTS) window.removeEventListener(eventName, onGesture, true)
     }
     if (wrappedOpenRightbar && layout.openRightbar === wrappedOpenRightbar) {
       if (ownOpenDescriptor) Object.defineProperty(layout, 'openRightbar', ownOpenDescriptor)
@@ -703,7 +710,7 @@ function MountedGroupChat({ ctx, t }: { ctx: ClientContext; t: T }) {
   const navigate = usePanelNavigate(ctx)
   const groupId = useSelectedGroup()
   return <PanelProvider t={t} openSession={openSession} navigate={navigate}>
-    <GroupChatPage teamId={groupId} onOpenManage={() => selectPanel(ctx, PANEL_ID)} />
+    <GroupChatPage teamId={groupId} sessions={ctx.sessions} onOpenManage={() => selectPanel(ctx, PANEL_ID)} />
   </PanelProvider>
 }
 
@@ -739,6 +746,26 @@ function SidebarWorkspaces({ ctx, t, wide, useSectionScroller }: {
   return typeof useSectionScroller === 'function'
     ? <MountedRosterWithScroller ctx={ctx} t={t} wide={wide} useSectionScroller={useSectionScroller} />
     : <MountedRoster ctx={ctx} t={t} wide={wide} />
+}
+
+/** Mounted H5 shell.bottom command bar reusing shared panel state without starting a second poll. */
+function MountedMobileBar({ ctx, t }: { ctx: ClientContext; t: T }) {
+  const activePanel = useActivePanelId(ctx)
+  const select = useCallback((id: MainPanelId | null) => {
+    try {
+      const layout = ctx.get?.('layout') as LayoutLike | undefined
+      layout?.selectPanel?.(id)
+      if (id === PANEL_ID || id === GROUP_PANEL_ID) layout?.closeRightbar?.()
+    } catch {}
+  }, [ctx])
+  const toggleSidebar = useCallback(() => {
+    try { (ctx.get?.('layout') as LayoutLike | undefined)?.toggleSidebar?.() } catch {}
+  }, [ctx])
+  const closeRightbar = useCallback(() => {
+    try { (ctx.get?.('layout') as LayoutLike | undefined)?.closeRightbar?.() } catch {}
+  }, [ctx])
+  return <MobileCommandBar t={t} activePanelId={activePanel} panelId={PANEL_ID} groupPanelId={GROUP_PANEL_ID}
+    selectPanel={select} toggleSidebar={toggleSidebar} closeRightbar={closeRightbar} />
 }
 
 function readWorkspaceOccupants(slots: SlotDiagnosticsAccess | undefined): {
@@ -903,6 +930,12 @@ export function apply(ctx: ClientContext): void {
   } catch (error) {
     console.error('[dsh-superagent] registerSessionSidebar registration failed:', error)
   }
+  try {
+    ctx.slots.inject('shell.bottom', () => ctx.slots.register({ name: 'shell.bottom', locale: NS },
+      (props?: { t?: T }) => <MobileBarBoundary><MountedMobileBar ctx={ctx} t={props?.t ?? t} /></MobileBarBoundary>))
+  } catch (error) {
+    console.error('[dsh-superagent] shell.bottom registration failed:', error)
+  }
 }
 
 function sessionStatus(ctx: ClientContext): StatusSource | undefined {
@@ -915,6 +948,16 @@ function selectPanel(ctx: ClientContext, id: MainPanelId = PANEL_ID): void {
     layout?.selectPanel?.(id)
     if (id === PANEL_ID || id === GROUP_PANEL_ID) layout?.closeRightbar?.()
   } catch {}
+}
+
+/** Isolates shell.bottom rendering errors so a failure never disrupts the host shell. */
+class MobileBarBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false }
+  static getDerivedStateFromError() { return { failed: true } }
+  override componentDidCatch(error: Error, info: ErrorInfo): void {
+    console.error('[dsh-superagent] shell.bottom error:', error, info)
+  }
+  render() { return this.state.failed ? null : this.props.children }
 }
 
 /** Keeps a roster failure in the sidebar instead of handing the seat back to the session list. */

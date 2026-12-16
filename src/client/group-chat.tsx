@@ -1,8 +1,9 @@
 /** Dedicated full-height Group Chat workspace backed by one room snapshot and its SSE stream. */
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { RoomMessageView, RoomProcessRequestView } from '../app/api.ts'
-import type { SuperagentRow, TeamDetailView, TeamListView, TeamSummary } from '../app/views/teams.ts'
-import type { WorkbenchApprovalItem } from '../app/workbench-client.ts'
+import type { RosterWorkerRow, SuperagentRow, TeamDetailView, TeamListView, TeamSummary } from '../app/views/teams.ts'
+import type { WorkbenchApprovalItem, WorkbenchTaskSummary } from '../app/workbench-client.ts'
 import { ALL_HANDS_ID } from '../core/model.ts'
 import { SessionNavigationError } from '../navigation.ts'
 import { useA2ALive } from './a2a-live.ts'
@@ -13,7 +14,8 @@ import { PendingRequestList } from './pending-request-card.tsx'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { useRoomLive } from './room-live.ts'
 import { mergeRoomMessages, roomMembersToRoster, roomMessageToRow } from './room-view.ts'
-import { ConversationRightSidebar, liveSidebarOutcomes, liveSidebarTasks, sidebarStyles, type SidebarTask } from './right-sidebar.tsx'
+import { ConversationRightSidebar, liveSidebarOutcomes, liveSidebarTasks, partitionA2ATasks, partitionSidebarTasks,
+  sidebarStyles, type SidebarBucketKey, type SidebarFocusBucket, type SidebarTask } from './right-sidebar.tsx'
 import { errorText, teamName } from './text.ts'
 import { MarkdownLite, When } from './widgets.tsx'
 import groupChatStyles from './group-chat.css?raw'
@@ -24,6 +26,132 @@ const AVATAR_COLORS = ['#3b6ea5', '#2f7d6d', '#8a5a2b', '#7a4e8a', '#3f6f4e', '#
 const HUMAN = 'me'
 const isBotMember = (member: SuperagentRow): boolean =>
   member.role !== 'human' && member.id !== HUMAN && !member.id.startsWith('person-') && !member.sessionId?.startsWith('person-')
+
+/** Re-render when a host Session store emits a change, without introducing any polling interval. */
+function useTick(source: { subscribe(listener: () => void): () => void } | undefined): void {
+  const [, bump] = useState(0)
+  useEffect(() => typeof source?.subscribe === 'function' ? source.subscribe(() => bump(value => value + 1)) : undefined, [source])
+}
+
+export interface GroupPulseInput {
+  bots: readonly SuperagentRow[]
+  sessions?: Pick<ISessions, 'list'>
+  rosterRows?: readonly SuperagentRow[]
+  a2aTasks?: readonly WorkbenchTaskSummary[]
+  approvals?: readonly WorkbenchApprovalItem[]
+}
+
+export interface GroupPulse {
+  workingMemberIds: Set<string>
+  workingMembers: SuperagentRow[]
+  runningTaskCount: number
+  attentionCount: number
+  completedCount: number
+}
+
+const NON_WORKING_A2A_STATUSES = new Set([
+  'completed', 'failed', 'cancelled', 'canceled', 'ended', 'done', 'merged', 'closed', 'dropped', 'blocked', 'waiting_for_user',
+])
+const COMPLETED_WORKER_STAGES = new Set(['ended', 'completed', 'done', 'merged', 'closed', 'dropped', 'cancelled', 'canceled'])
+
+/** Aggregate live group collaboration signals from sessions, roster workers, A2A tasks and approvals without polling. */
+export function deriveGroupPulse({
+  bots,
+  sessions,
+  rosterRows,
+  a2aTasks = [],
+  approvals = [],
+}: GroupPulseInput): GroupPulse {
+  const botList = bots.filter(isBotMember)
+  const sessionById = sessions?.list?.getSnapshot?.()?.byId as Record<string, { running?: boolean } | undefined> | undefined
+  const rosterById = new Map((rosterRows ?? []).map(row => [row.id, row]))
+
+  const workingMemberIds = new Set<string>()
+  const seenWorkerIds = new Set<string>()
+  const memberWorkers: RosterWorkerRow[] = []
+
+  const activeA2ASessions = new Set<string>()
+  for (const task of a2aTasks) {
+    if (!task.originSessionId) continue
+    if (!NON_WORKING_A2A_STATUSES.has(task.executionStatus ?? '')) activeA2ASessions.add(task.originSessionId)
+  }
+
+  for (const bot of botList) {
+    const sid = bot.sessionId || `superagent-${bot.id}`
+    const row = rosterById.get(bot.id)
+    const workers = (row ? row.workers : bot.workers) ?? []
+    let hasWorkingWorker = false
+    for (const worker of workers) {
+      if (worker.archived) continue
+      if (worker.stage === 'working' || worker.stage === 'queued') hasWorkingWorker = true
+      if (!seenWorkerIds.has(worker.ticketId)) {
+        seenWorkerIds.add(worker.ticketId)
+        memberWorkers.push(worker)
+      }
+    }
+    if (sessionById?.[sid]?.running === true || hasWorkingWorker || activeA2ASessions.has(sid)) {
+      workingMemberIds.add(bot.id)
+    }
+  }
+
+  const workingMembers = botList.filter(bot => workingMemberIds.has(bot.id))
+
+  const a2aBuckets = partitionA2ATasks(a2aTasks)
+  const sidebarTasks = liveSidebarTasks(memberWorkers)
+  const sidebarBuckets = partitionSidebarTasks(sidebarTasks)
+  const failedWorkers = memberWorkers.filter(worker => worker.stage === 'failed')
+  const completedWorkers = memberWorkers.filter(worker => COMPLETED_WORKER_STAGES.has(worker.stage))
+
+  const a2aActiveJobIds = new Set(a2aBuckets.active.map(task => task.jobId))
+  const localActiveCount = sidebarBuckets.active.filter(task => !task.jobId || !a2aActiveJobIds.has(task.jobId)).length
+  const runningTaskCount = a2aBuckets.active.length + localActiveCount
+
+  const seenApprovalKeys = new Set<string>()
+  const approvalJobIds = new Set<string>()
+  const approvalRequestIds = new Set<string>()
+  for (const approval of approvals) {
+    const key = approvalKey(approval)
+    if (seenApprovalKeys.has(key)) continue
+    seenApprovalKeys.add(key)
+    if (approval.jobId) approvalJobIds.add(approval.jobId)
+    if (approval.sourceJobId) approvalJobIds.add(approval.sourceJobId)
+    if (approval.requestId) approvalRequestIds.add(approval.requestId)
+  }
+  const countedAttentionJobIds = new Set<string>(approvalJobIds)
+  let a2aAttentionCount = 0
+  for (const task of a2aBuckets.attention) {
+    const coveredByApproval = approvalJobIds.has(task.jobId)
+      || (!!task.pendingApprovalId && approvalRequestIds.has(task.pendingApprovalId))
+    if (coveredByApproval) continue
+    a2aAttentionCount += 1
+    countedAttentionJobIds.add(task.jobId)
+  }
+  const seenLocalAttentionIds = new Set<string>()
+  let localAttentionCount = 0
+  for (const task of sidebarBuckets.attention) {
+    if (seenLocalAttentionIds.has(task.id)) continue
+    seenLocalAttentionIds.add(task.id)
+    if (task.jobId && countedAttentionJobIds.has(task.jobId)) continue
+    if (task.pendingApprovalId && approvalRequestIds.has(task.pendingApprovalId)) continue
+    localAttentionCount += 1
+    if (task.jobId) countedAttentionJobIds.add(task.jobId)
+  }
+  for (const worker of failedWorkers) {
+    if (seenLocalAttentionIds.has(worker.ticketId)) continue
+    seenLocalAttentionIds.add(worker.ticketId)
+    if (worker.jobId && countedAttentionJobIds.has(worker.jobId)) continue
+    if (worker.pendingApprovalId && approvalRequestIds.has(worker.pendingApprovalId)) continue
+    localAttentionCount += 1
+    if (worker.jobId) countedAttentionJobIds.add(worker.jobId)
+  }
+  const attentionCount = seenApprovalKeys.size + a2aAttentionCount + localAttentionCount
+
+  const a2aCompletedJobIds = new Set(a2aBuckets.completed.map(task => task.jobId))
+  const localCompletedCount = completedWorkers.filter(worker => !worker.jobId || !a2aCompletedJobIds.has(worker.jobId)).length
+  const completedCount = a2aBuckets.completed.length + localCompletedCount
+
+  return { workingMemberIds, workingMembers, runningTaskCount, attentionCount, completedCount }
+}
 
 /** One management read per subscription. Mutations call `reload` explicitly; there is no timer or visibility refresh. */
 function useOnce<T>(load: () => Promise<T>, deps: readonly unknown[]) {
@@ -68,8 +196,12 @@ function narrowInspector(): boolean {
   return matched ?? window.innerWidth <= 1200
 }
 
-function Avatar({ id, name, human, className = 'dt-gc-avatar' }: { id: string; name: string; human?: boolean; className?: string }) {
-  return <span className={className} style={{ background: human ? '#5a6473' : color(id) }} aria-hidden>{letter(name)}</span>
+function Avatar({ id, name, human, working, className = 'dt-gc-avatar' }: {
+  id: string; name: string; human?: boolean; working?: boolean; className?: string
+}) {
+  return <span className={working ? `${className} dt-gc-avatar-working` : className}
+    data-working={working ? 'true' : undefined}
+    style={{ background: human ? '#5a6473' : color(id) }} aria-hidden>{letter(name)}</span>
 }
 
 function MentionChip({ name, onRemove }: { name: string; onRemove?: () => void }) {
@@ -79,14 +211,15 @@ function MentionChip({ name, onRemove }: { name: string; onRemove?: () => void }
 }
 
 /** Room traffic is discussion only. Reply, task, report and decision cards have no room contract. */
-function MessageTurn({ message, members, ownerId }: {
-  message: MessageRow; members: SuperagentRow[]; ownerId?: string
+function MessageTurn({ message, members, ownerId, workingMemberIds }: {
+  message: MessageRow; members: SuperagentRow[]; ownerId?: string; workingMemberIds?: ReadonlySet<string>
 }) {
   const { t } = usePanel()
   const own = message.from === HUMAN
   const member = members.find(item => item.id === message.from)
+  const working = !own && (member ? isBotMember(member) && !!workingMemberIds?.has(member.id) : !!workingMemberIds?.has(message.from))
   return <li className={`dt-gc-turn${own ? ' dt-gc-turn-own' : ''}`}>
-    {!own && <Avatar id={member?.id ?? message.from} name={member?.name ?? message.fromName} human={member?.role === 'human'} />}
+    {!own && <Avatar id={member?.id ?? message.from} name={member?.name ?? message.fromName} human={member?.role === 'human'} working={working} />}
     <div className="dt-gc-turn-body">
       <div className="dt-gc-turn-head">
         {!own && <span className="dt-gc-who">{message.fromName}</span>}
@@ -308,9 +441,10 @@ function GroupComposer({ team, members, roomId, pendingMention, onConsumeMention
   </div>
 }
 
-function InfoDrawer({ team, members, onOpenProfile, onOpenManage }: {
+function InfoDrawer({ team, members, workingMemberIds, onOpenProfile, onOpenManage }: {
   team: TeamSummary
   members: SuperagentRow[]
+  workingMemberIds?: ReadonlySet<string>
   onOpenProfile: (member: SuperagentRow) => void
   onOpenManage?: () => void
 }) {
@@ -328,18 +462,22 @@ function InfoDrawer({ team, members, onOpenProfile, onOpenManage }: {
         <span className="dt-count">{bots.length}</span>
       </div>
       <ul className="dt-gc-member-list">
-        {bots.map(member => <li key={member.id} className="dt-gc-member-item">
-          <div className="dt-gc-member-top">
-            <Avatar id={member.id} name={member.name} className="dt-gc-avatar-mini" />
-            <span className="dt-gc-member-name">{member.name}</span>
-            {team.leadId === member.id && <Tag tone="quiet">{t('rosterOwner')}</Tag>}
-          </div>
-          <div className="dt-gc-member-btns">
-            <Button variant="ghost" size="sm" icon={<Icon name="session" size={13} />} disabled={!!member.disabled}
-              onClick={() => openDirect(member)}>{t('groupDirectChat')}</Button>
-            <Button variant="ghost" size="sm" onClick={() => onOpenProfile(member)}>{t('superagentProfile')}</Button>
-          </div>
-        </li>)}
+        {bots.map(member => {
+          const working = !!workingMemberIds?.has(member.id)
+          return <li key={member.id} className="dt-gc-member-item">
+            <div className="dt-gc-member-top">
+              <Avatar id={member.id} name={member.name} className="dt-gc-avatar-mini" working={working} />
+              <span className="dt-gc-member-name">{member.name}</span>
+              {team.leadId === member.id && <Tag tone="quiet">{t('rosterOwner')}</Tag>}
+              {working && <span className="dt-gc-member-status" data-state="working">{t('chatStatus.working')}</span>}
+            </div>
+            <div className="dt-gc-member-btns">
+              <Button variant="ghost" size="sm" icon={<Icon name="session" size={13} />} disabled={!!member.disabled}
+                onClick={() => openDirect(member)}>{t('groupDirectChat')}</Button>
+              <Button variant="ghost" size="sm" onClick={() => onOpenProfile(member)}>{t('superagentProfile')}</Button>
+            </div>
+          </li>
+        })}
       </ul>
     </section>
     {onOpenManage && <section className="dt-gc-drawer-sec">
@@ -367,9 +505,14 @@ function approvalKey(approval: WorkbenchApprovalItem): string {
 }
 
 /** Dedicated Group Chat page: team metadata is read once; messages, members and requests come from the room live hook. */
-export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpenManage?: () => void }) {
+export function GroupChatPage({ teamId, sessions, onOpenManage }: {
+  teamId?: string
+  sessions?: Pick<ISessions, 'list'>
+  onOpenManage?: () => void
+}) {
   const { t, call, navigate, openSession, notify } = usePanel()
   const { state, error: stateError } = usePanelData()
+  useTick(sessions?.list)
   const list = useOnce<TeamListView>(() => call('GET teams'), [])
   const hasStateSuperagents = (state?.superagents?.length ?? 0) > 0
   const needDirectory = (state !== undefined || stateError !== undefined) && !hasStateSuperagents
@@ -398,6 +541,13 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
 
   const [drawerOpen, setDrawerOpen] = useState(false)
   const [inspectorOpen, setInspectorOpen] = useState(() => typeof window === 'undefined' ? false : window.innerWidth >= 1200)
+  const [focusBucket, setFocusBucket] = useState<SidebarFocusBucket>()
+  const focusNonce = useRef(0)
+  const openSidebarBucket = useCallback((bucket: SidebarBucketKey) => {
+    setInspectorOpen(true)
+    setDrawerOpen(false)
+    setFocusBucket({ bucket, nonce: ++focusNonce.current })
+  }, [])
   const [profile, setProfile] = useState<SuperagentRow>()
   const [pendingMention, setPendingMention] = useState<{ sessionId: string; nonce: number }>()
   const [postedMessages, setPostedMessages] = useState<RoomMessageView[]>([])
@@ -501,7 +651,6 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
   const { team } = activeDetail
   const bots = members.filter(isBotMember)
   const ownerName = team.leadId ? (members.find(member => member.id === team.leadId)?.name ?? team.leadId) : undefined
-  const activeTasks = live.tasks.filter(task => !['completed', 'failed', 'cancelled', 'ended'].includes(task.executionStatus ?? '')).length
   const title = teamName(t, team)
   const standing = team.id === ALL_HANDS_ID
   const observer = !!team.observerOnly
@@ -509,6 +658,8 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
   const memberWorkers = bots.flatMap(member => rosterRows.find(row => row.id === member.id)?.workers ?? [])
   const sidebarTasks: SidebarTask[] = liveSidebarTasks(memberWorkers)
   const sidebarOutcomes: SidebarTask[] = liveSidebarOutcomes(memberWorkers)
+  const pulse = deriveGroupPulse({ bots, sessions, rosterRows, a2aTasks: live.tasks, approvals })
+  const showPulseBar = !team.closed && (pulse.workingMembers.length > 0 || pulse.runningTaskCount > 0 || pulse.attentionCount > 0)
 
   const jumpToBottom = () => {
     stick.current = true
@@ -535,11 +686,19 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
             <span className="dt-gc-subtitle">
               {ownerName ? `${t('teamOwnerLabel', { name: ownerName })} · ` : ''}
               {t('groupMembersCount', { count: bots.length })}
+              {pulse.workingMembers.length > 0 && <span className="dt-gc-subtitle-working">
+                {' · '}{t('groupWorkingShort', { count: pulse.workingMembers.length })}
+              </span>}
             </span>
           </div>
         </div>
       </div>
       <div className="dt-gc-header-right">
+        {pulse.workingMembers.length > 0 && <button type="button" className="dt-gc-busy-pill"
+          onClick={() => openSidebarBucket('active')}>
+          <span className="dt-gc-busy-dot" aria-hidden />
+          <span>{t('groupWorkingMembers', { count: pulse.workingMembers.length })}</span>
+        </button>}
         <button type="button" className="dt-gc-inspector-toggle" aria-label={t('sidebarToggle')} title={inspectorOpen ? t('sidebarHide') : t('sidebarToggle')}
           aria-expanded={inspectorOpen} onClick={() => setInspectorOpen(open => {
             const next = !open
@@ -555,9 +714,10 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
             return next
           })}>
           <span className="dt-gc-avatar-stack" aria-hidden>
-            {bots.slice(0, 3).map(member => <Avatar key={member.id} id={member.id} name={member.name} className="dt-gc-avatar-mini" />)}
+            {bots.slice(0, 3).map(member => <Avatar key={member.id} id={member.id} name={member.name}
+              className="dt-gc-avatar-mini" working={pulse.workingMemberIds.has(member.id)} />)}
           </span>
-          {activeTasks > 0 && <span className="dt-gc-badge-count">{activeTasks}</span>}
+          {pulse.runningTaskCount > 0 && <span className="dt-gc-badge-count">{pulse.runningTaskCount}</span>}
           <Icon name="sidebar" size={15} />
         </button>
         {onOpenManage && <Button variant="ghost" size="sm" icon={<Icon name="settings" size={15} />}
@@ -575,7 +735,8 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
             setScrolledUp(!nearBottom)
           }}>
             {messages.length ? <ul className="dt-gc-track">
-              {messages.map(message => <MessageTurn key={message.id} message={message} members={members} ownerId={team.leadId} />)}
+              {messages.map(message => <MessageTurn key={message.id} message={message} members={members}
+                ownerId={team.leadId} workingMemberIds={pulse.workingMemberIds} />)}
               <div ref={bottom} />
             </ul> : <div className="dt-gc-empty-wrap">
               <Avatar id={team.id} name={title} className="dt-gc-empty-avatar" />
@@ -584,7 +745,8 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
               {!observer && !team.closed && bots.length > 0 && <div className="dt-gc-quick-list">
                 {bots.filter(member => !member.disabled).map(member => <button key={member.id} type="button" className="dt-gc-quick-chip"
                   onClick={() => setPendingMention({ sessionId: member.sessionId, nonce: Date.now() })}>
-                  <Avatar id={member.id} name={member.name} className="dt-gc-avatar-mini" />
+                  <Avatar id={member.id} name={member.name} className="dt-gc-avatar-mini"
+                    working={pulse.workingMemberIds.has(member.id)} />
                   <span>@{member.name}</span>
                 </button>)}
               </div>}
@@ -604,6 +766,32 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
           {t('a2aUnavailable', { reason: live.unavailable })}
         </p> : null}
 
+        {showPulseBar && <div className="dt-gc-pulse-bar" role="region" aria-label={t('groupPulseLabel')}>
+          <div className="dt-gc-pulse-pills">
+            {pulse.attentionCount > 0 && <button type="button" className="dt-gc-pulse-pill dt-gc-pulse-attention"
+              data-pulse-bucket="attention" title={t('groupPulseAttentionTitle')} onClick={() => openSidebarBucket('attention')}>
+              <span className="dt-gc-pulse-dot" aria-hidden />
+              <span>{t('groupPulseAttention', { count: pulse.attentionCount })}</span>
+            </button>}
+            {(pulse.workingMembers.length > 0 || pulse.runningTaskCount > 0) && <button type="button"
+              className="dt-gc-pulse-pill dt-gc-pulse-active" data-pulse-bucket="active"
+              onClick={() => openSidebarBucket('active')}>
+              <span className="dt-gc-busy-dot" aria-hidden />
+              <span>{pulse.workingMembers.length > 0
+                ? t('groupWorkingMembers', { count: pulse.workingMembers.length })
+                : t('groupPulseActiveTasks', { count: pulse.runningTaskCount })}</span>
+              {pulse.workingMembers.length > 0 && pulse.runningTaskCount > 0 && <span className="dt-gc-pulse-sub">
+                {' · '}{t('groupPulseActiveTasks', { count: pulse.runningTaskCount })}
+              </span>}
+            </button>}
+          </div>
+          <button type="button" className="dt-gc-pulse-link" onClick={() => setInspectorOpen(open => {
+            const next = !open
+            if (next) setDrawerOpen(false)
+            return next
+          })}>{t('groupPulseSidebar')}</button>
+        </div>}
+
         <GroupComposer team={team} members={members} roomId={roomId} pendingMention={pendingMention}
           onConsumeMention={consumeMention} onPosted={onPosted} />
       </div>
@@ -611,13 +799,14 @@ export function GroupChatPage({ teamId, onOpenManage }: { teamId?: string; onOpe
       {inspectorOpen && <button type="button" className="dt-gc-sidebar-backdrop" aria-label={t('sidebarHide')}
         onClick={() => setInspectorOpen(false)} />}
 
-      {drawerOpen && <InfoDrawer team={team} members={members} onOpenProfile={setProfile} onOpenManage={onOpenManage} />}
+      {drawerOpen && <InfoDrawer team={team} members={members} workingMemberIds={pulse.workingMemberIds}
+        onOpenProfile={setProfile} onOpenManage={onOpenManage} />}
 
       {inspectorOpen && <div className="dt-gc-sidebar-slot">
         <style>{sidebarStyles}</style>
         <ConversationRightSidebar mode={{ kind: 'group', teamId: team.id, teamName: title, ownerId: team.leadId, ownerName,
           members, tasks: sidebarTasks, outcomes: sidebarOutcomes, closed: !!team.closed }}
-          gatewayUrl={state?.a2aWorkbenchUrl} a2aTasks={live.tasks} onA2AReload={live.reload}
+          gatewayUrl={state?.a2aWorkbenchUrl} a2aTasks={live.tasks} onA2AReload={live.reload} focusBucket={focusBucket}
           open={inspectorOpen} onToggle={next => { setInspectorOpen(next); if (next) setDrawerOpen(false) }} onClose={() => setInspectorOpen(false)} onOpenManage={onOpenManage}
           onOpenTicket={id => navigate({ page: 'execution', id })}
           onOpenDirect={member => { void openSession(member.sessionId || `superagent-${member.id}`).catch(error => notify(errorText(error))) }} />

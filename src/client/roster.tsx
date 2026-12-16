@@ -2,7 +2,7 @@
 import { useEffect, useState } from 'react'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
-import type { RosterWorkerRow, SuperagentRow, TeamListView } from '../app/views/teams.ts'
+import type { RosterWorkerRow, SuperagentRow, TeamListView, TeamSummary } from '../app/views/teams.ts'
 import { ALL_HANDS_ID } from '../core/model.ts'
 import { SessionNavigationError } from '../navigation.ts'
 import { usePoll } from './api.ts'
@@ -71,6 +71,15 @@ export interface StatusSource {
   subscribe(listener: () => void): () => void
 }
 
+const TEST_GROUP_RE = /^(?:e2e|mcp)(?:[\s\-_:：]|$)/i
+
+/** Closed groups and `E2E-*` / `MCP-*` test groups fold out of the primary roster list; All-hands stays pinned active. */
+export function isFoldedGroup(team: Pick<TeamSummary, 'id' | 'closed'>, name: string): boolean {
+  if (team.id === ALL_HANDS_ID) return false
+  if (team.closed) return true
+  return TEST_GROUP_RE.test(name.trim())
+}
+
 function Create({ onDone }: { onDone: () => void }) {
   const { t, call } = usePanel()
   const [open, setOpen] = useState(false)
@@ -86,7 +95,10 @@ function Create({ onDone }: { onDone: () => void }) {
       ...draft.companionRoleId.trim() ? { companionRoleId: draft.companionRoleId.trim() } : {} } })
   })
   return <>
-    <button type="button" className="dt-roster-add" onClick={() => setOpen(true)}>{t('superagentCreate')}</button>
+    <button type="button" className="dt-roster-add" onClick={() => setOpen(true)}>
+      <Icon name="plus" size={12} />
+      <span>{t('superagentCreate')}</span>
+    </button>
     <Modal open={open} onClose={() => setOpen(false)} title={t('superagentCreate')} closeLabel={t('close')}
       footer={<><Button variant="ghost" onClick={() => setOpen(false)}>{t('cancel')}</Button>
         <Button variant="primary" disabled={create.busy} onClick={() => {
@@ -290,6 +302,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
   const { t, call, navigate, openSession, notify } = usePanel()
   const [filter, setFilter] = useState('')
   const [profile, setProfile] = useState<SuperagentRow>()
+  const [showFoldedGroups, setShowFoldedGroups] = useState(false)
   const [collapse, setCollapse] = useState<RosterCollapseState>(() => readCollapseState())
   const updateCollapse = (updater: (previous: RosterCollapseState) => RosterCollapseState) => {
     setCollapse(previous => {
@@ -316,8 +329,10 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
   const groups = ((teams.data as TeamListView | undefined)?.teams ?? [])
     .filter(team => team.kind === 'group')
     .sort((a, b) => Number(b.id === ALL_HANDS_ID) - Number(a.id === ALL_HANDS_ID) || Number(!!a.closed) - Number(!!b.closed))
-    .filter(team => !effectiveFilter || matchesFilter(`${team.name} ${team.members.map(member => member.name).join(' ')} ${team.closed ? 'closed' : ''}`,
+    .filter(team => !effectiveFilter || matchesFilter(`${team.name} ${teamName(t, team)} ${team.members.map(member => member.name).join(' ')} ${team.closed ? 'closed' : ''}`,
       effectiveFilter))
+  const primaryGroups = groups.filter(team => !isFoldedGroup(team, teamName(t, team)))
+  const foldedGroups = groups.filter(team => isFoldedGroup(team, teamName(t, team)))
   const ranked = members
     .filter(member => member.role !== 'human')
     .sort((a, b) => Number(!!b.builtin) - Number(!!a.builtin) || Number(!!a.disabled) - Number(!!b.disabled))
@@ -427,6 +442,27 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
     return { member, leaves: specialistLeafData(member, label(id ? presence[id] ?? 'idle' : 'idle'), normalized, t) }
   }
   const effectiveGroupsOpen = collapse.groupsOpen || (!!effectiveFilter && groups.length > 0)
+  const effectiveShowFoldedGroups = showFoldedGroups || (!!effectiveFilter && foldedGroups.length > 0)
+  const groupsCountTitle = foldedGroups.length > 0
+    ? t('rosterGroupsCountFoldedTitle', { active: primaryGroups.length, folded: foldedGroups.length })
+    : t('rosterGroupsCountTitle', { active: primaryGroups.length })
+  const renderGroupRow = (team: TeamSummary) => {
+    const value = presence[`team:${team.id}`] ?? 'idle'
+    const name = teamName(t, team)
+    const bots = team.members.filter(member => member.role !== 'human')
+    return <li key={team.id}>
+      <button type="button" className="dt-roster-row" data-active={activeGroupId === team.id ? 'true' : undefined}
+        onClick={() => openGroupChat(team.id)}>
+        <Avatar name={name} id={team.id} presence={value} label={label(value)} />
+        <span className="dt-roster-copy">
+          <span className="dt-roster-name" title={name}>{name}</span>
+          <span className="dt-roster-role" title={bots.map(member => member.name).join(t('listSeparator'))}>
+            {bots.map(member => member.name).join(t('listSeparator'))}
+          </span>
+        </span>
+      </button>
+    </li>
+  }
   if (!wide) return <div className="dt-roster dt-roster-rail" aria-label={t('superagentsTitle')}>
     <button type="button" className="dt-roster-mark dt-roster-mark-bob" title={`${t('bobName')} · ${t('bobRole')}`}
       aria-label={`${t('bobName')} · ${label(bobPresence)}`}
@@ -450,8 +486,8 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
         <Avatar name={node.name} id={node.superagentId || node.id} presence={nodePresence} label={label(nodePresence)} />
       </button>
     })}
-    {groups.length > 0 && <span className="dt-roster-rail-sep" aria-hidden />}
-    {groups.map(team => {
+    {primaryGroups.length > 0 && <span className="dt-roster-rail-sep" aria-hidden />}
+    {primaryGroups.map(team => {
       const name = teamName(t, team)
       const value = presence[`team:${team.id}`] ?? 'idle'
       return <button key={team.id} type="button" className="dt-roster-mark" title={name}
@@ -496,7 +532,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       </button>
       <div className="dt-roster-sep" aria-hidden />
       <div className="dt-roster-head">
-        <span className="dt-roster-head-title">{t('superagentsTitle')}<span className="dt-roster-count">{visibleNodes.length}</span></span>
+        <span className="dt-roster-head-title">{t('superagentsTitle')}<span className="dt-roster-count" title={t('rosterSpecialistsCountTitle')}>{visibleNodes.length}</span></span>
         <Create onDone={() => { void reloadMembers() }} />
       </div>
       {visibleNodes.length === 0 && <p className="dt-roster-empty">{normalized ? t('rosterNoMatch') : t('rosterEmpty')}</p>}
@@ -538,26 +574,21 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
         <button type="button" className="dt-roster-section-toggle" aria-expanded={effectiveGroupsOpen}
           onClick={() => updateCollapse(prev => ({ ...prev, groupsOpen: !prev.groupsOpen }))}>
           <span className="dt-roster-section-caret" aria-hidden>{effectiveGroupsOpen ? '▾' : '▸'}</span>
-          <span className="dt-roster-head-title">{t('rosterGroups')}<span className="dt-roster-count">{groups.length}</span></span>
+          <span className="dt-roster-head-title">{t('rosterGroups')}<span className="dt-roster-count" title={groupsCountTitle}>{primaryGroups.length}</span></span>
         </button>
       </div>
-      {effectiveGroupsOpen && (groups.length ? <ul className="dt-roster-list">{groups.map(team => {
-        const value = presence[`team:${team.id}`] ?? 'idle'
-        const name = teamName(t, team)
-        const bots = team.members.filter(member => member.role !== 'human')
-        return <li key={team.id}>
-          <button type="button" className="dt-roster-row" data-active={activeGroupId === team.id ? 'true' : undefined}
-            onClick={() => openGroupChat(team.id)}>
-            <Avatar name={name} id={team.id} presence={value} label={label(value)} />
-            <span className="dt-roster-copy">
-              <span className="dt-roster-name" title={name}>{name}</span>
-              <span className="dt-roster-role" title={bots.map(member => member.name).join(t('listSeparator'))}>
-                {bots.map(member => member.name).join(t('listSeparator'))}
-              </span>
-            </span>
+      {effectiveGroupsOpen && (groups.length ? <>
+        {primaryGroups.length > 0 && <ul className="dt-roster-list">{primaryGroups.map(renderGroupRow)}</ul>}
+        {foldedGroups.length > 0 && <div className="dt-roster-folded-groups">
+          <button type="button" className="dt-roster-archived dt-roster-folded-groups-toggle"
+            aria-expanded={effectiveShowFoldedGroups}
+            onClick={() => setShowFoldedGroups(value => !value)}>
+            <span aria-hidden>{effectiveShowFoldedGroups ? '▾' : '▸'}</span>
+            <span>{t('rosterFoldedGroups', { count: foldedGroups.length })}</span>
           </button>
-        </li>
-      })}</ul> : <p className="dt-roster-empty">{normalized && teams.data ? t('rosterNoMatch') : t('rosterGroupsEmpty')}</p>)}
+          {effectiveShowFoldedGroups && <ul className="dt-roster-list dt-roster-folded-groups-list">{foldedGroups.map(renderGroupRow)}</ul>}
+        </div>}
+      </> : <p className="dt-roster-empty">{normalized && teams.data ? t('rosterNoMatch') : t('rosterGroupsEmpty')}</p>)}
     </div>
   </div>
 }

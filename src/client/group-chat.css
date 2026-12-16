@@ -8,10 +8,11 @@
 .dt-gc-title-row .dt-tag { flex-shrink: 0; white-space: nowrap; }
 .dt-gc-title { margin: 0; min-width: 0; font-size: 15px; line-height: 20px; font-weight: 600; color: var(--dsw-alias-label-primary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .dt-gc-subtitle { font-size: 12px; line-height: 16px; color: var(--dsw-alias-label-tertiary); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.dt-gc-subtitle-working { display: none; color: var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)); font-weight: 500; }
 .dt-gc-header-right { flex: 0 0 auto; display: flex; align-items: center; gap: 6px; }
-.dt-gc-busy-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border: 0.5px solid color-mix(in srgb, var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)) 25%, transparent); border-radius: 999px; background: color-mix(in srgb, var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)) 8%, transparent); color: var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)); font: inherit; font-size: 12px; line-height: 16px; cursor: pointer; }
+.dt-gc-busy-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border: 0.5px solid color-mix(in srgb, var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)) 25%, transparent); border-radius: 999px; background: color-mix(in srgb, var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)) 8%, transparent); color: var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)); font: inherit; font-size: 12px; line-height: 16px; font-variant-numeric: tabular-nums; white-space: nowrap; cursor: pointer; }
 .dt-gc-busy-pill:hover { background: color-mix(in srgb, var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)) 14%, transparent); }
-.dt-gc-busy-dot { width: 6px; height: 6px; border-radius: 50%; background: currentColor; animation: dt-gc-pulse 1.5s ease-in-out infinite; }
+.dt-gc-busy-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: currentColor; animation: dt-gc-pulse 1.5s ease-in-out infinite; }
 @keyframes dt-gc-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 .dt-gc-drawer-toggle { flex-shrink: 0; white-space: nowrap; display: inline-flex; align-items: center; gap: 8px; height: 32px; padding: 0 10px; border: 0.5px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.1)); border-radius: 9px; background: transparent; color: var(--dsw-alias-label-secondary); font: inherit; font-size: 12px; line-height: 16px; cursor: pointer; transition: background 120ms ease, border-color 120ms ease; }
 .dt-gc-drawer-toggle:hover, .dt-gc-drawer-toggle[aria-expanded='true'] { background: var(--dsw-alias-interactive-bg-hover); color: var(--dsw-alias-label-primary); border-color: var(--dsw-alias-border-l4, rgba(0, 0, 0, 0.16)); }
@@ -139,9 +140,13 @@
   .dt-gc-breadcrumb { flex: 1 1 100%; order: 0; }
   .dt-gc-header-identity { flex: 1 1 0; min-width: 0; order: 1; gap: 8px; }
   .dt-gc-header-right { flex: 0 0 auto; order: 2; margin-left: auto; gap: 4px; }
+  .dt-gc-busy-pill { display: none; }
+  .dt-gc-subtitle-working { display: inline; }
   .dt-gc-drawer-toggle { padding: 0 8px; gap: 6px; }
   .dt-gc-drawer-toggle .dt-gc-avatar-stack { display: none; }
   .dt-gc-inspector-toggle { padding: 0 8px; gap: 4px; }
+  .dt-gc-pulse-bar { padding: 0 12px 6px; gap: 6px; }
+  .dt-gc-pulse-sub { display: none; }
 }
 @container (max-width: 640px) {
   .dt-gc-header { padding: 8px 12px; row-gap: 6px; column-gap: 8px; }
@@ -149,9 +154,13 @@
   .dt-gc-breadcrumb { flex: 1 1 100%; order: 0; }
   .dt-gc-header-identity { flex: 1 1 0; min-width: 0; order: 1; gap: 8px; }
   .dt-gc-header-right { flex: 0 0 auto; order: 2; margin-left: auto; gap: 4px; }
+  .dt-gc-busy-pill { display: none; }
+  .dt-gc-subtitle-working { display: inline; }
   .dt-gc-drawer-toggle { padding: 0 8px; gap: 6px; }
   .dt-gc-drawer-toggle .dt-gc-avatar-stack { display: none; }
   .dt-gc-inspector-toggle { padding: 0 8px; gap: 4px; }
+  .dt-gc-pulse-bar { padding: 0 12px 6px; gap: 6px; }
+  .dt-gc-pulse-sub { display: none; }
 }
 .dt-gc-sidebar-slot { width: 320px; max-width: 340px; flex: none; min-width: 0; overflow: hidden; border-left: 0.5px solid var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08)); background: var(--dsw-alias-bg-base); }
 /* The backdrop only exists on narrow viewports, where the inspector becomes an overlay drawer. */
@@ -167,3 +176,24 @@
 
 /* A Workbench that is momentarily unreachable says so once, without replacing the conversation or the composer. */
 .dt-gc-requests-note { margin: 0 16px 8px; font-size: 12px; line-height: 18px; color: var(--dsw-alias-label-tertiary); }
+
+/* Wave 3 WP-3: gentle breathing ring on working member avatars and compact single-line collaboration pulse bar. */
+.dt-gc-avatar-working { box-shadow: 0 0 0 2px var(--dsw-alias-bg-base, #fff), 0 0 0 4px color-mix(in srgb, var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)) 48%, transparent); animation: dt-gc-breathe 2.2s ease-in-out infinite; }
+.dt-gc-avatar-mini.dt-gc-avatar-working { position: relative; z-index: 1; box-shadow: 0 0 0 1.5px var(--dsw-alias-bg-base, #fff), 0 0 0 3px color-mix(in srgb, var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)) 52%, transparent); }
+@keyframes dt-gc-breathe { 0%, 100% { box-shadow: 0 0 0 2px var(--dsw-alias-bg-base, #fff), 0 0 0 3.5px color-mix(in srgb, var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)) 42%, transparent); } 50% { box-shadow: 0 0 0 2px var(--dsw-alias-bg-base, #fff), 0 0 0 5.5px color-mix(in srgb, var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)) 18%, transparent); } }
+.dt-gc-pulse-bar { flex: none; box-sizing: border-box; max-width: 780px; width: 100%; margin: 0 auto; padding: 0 clamp(16px, 3vw, 28px) 6px; display: flex; align-items: center; justify-content: space-between; gap: 8px; min-width: 0; overflow: hidden; }
+.dt-gc-pulse-pills { display: flex; align-items: center; gap: 6px; min-width: 0; overflow: hidden; flex: 1 1 auto; }
+.dt-gc-pulse-pill { display: inline-flex; align-items: center; gap: 5px; max-width: 100%; min-width: 0; padding: 3px 9px; border-radius: 999px; font: inherit; font-size: 12px; line-height: 16px; font-weight: 500; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; transition: background 120ms ease, border-color 120ms ease; }
+.dt-gc-pulse-attention { border: 0.5px solid color-mix(in srgb, var(--dt-danger, var(--dsw-alias-state-error-primary, #c4382e)) 28%, transparent); background: color-mix(in srgb, var(--dt-danger, var(--dsw-alias-state-error-primary, #c4382e)) 8%, transparent); color: var(--dt-danger, var(--dsw-alias-state-error-primary, #c4382e)); }
+.dt-gc-pulse-attention:hover { background: color-mix(in srgb, var(--dt-danger, var(--dsw-alias-state-error-primary, #c4382e)) 14%, transparent); }
+.dt-gc-pulse-active { border: 0.5px solid color-mix(in srgb, var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)) 25%, transparent); background: color-mix(in srgb, var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)) 8%, transparent); color: var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)); }
+.dt-gc-pulse-active:hover { background: color-mix(in srgb, var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)) 14%, transparent); }
+.dt-gc-pulse-dot { width: 6px; height: 6px; flex: none; border-radius: 50%; background: currentColor; }
+.dt-gc-pulse-sub { opacity: 0.85; }
+.dt-gc-pulse-link { flex: none; border: 0; background: none; padding: 2px 4px; border-radius: 6px; color: var(--dt-ink-secondary, var(--dsw-alias-label-secondary, #5F6368)); font: inherit; font-size: 12px; line-height: 16px; white-space: nowrap; cursor: pointer; }
+.dt-gc-pulse-link:hover { color: var(--dt-ink-primary, var(--dsw-alias-label-primary, #1f2329)); background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, 0.05)); }
+@media (prefers-reduced-motion: reduce) {
+  .dt-gc-avatar-working { animation: none; box-shadow: 0 0 0 2px var(--dsw-alias-bg-base, #fff), 0 0 0 3.5px var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)); }
+  .dt-gc-avatar-mini.dt-gc-avatar-working { animation: none; box-shadow: 0 0 0 1.5px var(--dsw-alias-bg-base, #fff), 0 0 0 3px var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)); }
+  .dt-gc-busy-dot { animation: none; }
+}

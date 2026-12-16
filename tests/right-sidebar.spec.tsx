@@ -9,8 +9,8 @@ import { SuperagentSessionInspector } from '../src/client/index.tsx'
 import { zh } from '../src/client/locales.ts'
 import type { Presence } from '../src/client/presence.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
-import { a2aWorkbenchUrl, ConversationRightSidebar, ticketWorkbenchUrl, type ConversationRightSidebarProps,
-  type ConversationSidebarMode, type SidebarTask } from '../src/client/right-sidebar.tsx'
+import { a2aWorkbenchUrl, ConversationRightSidebar, partitionA2ATasks, partitionSidebarTasks, ticketWorkbenchUrl,
+  type ConversationRightSidebarProps, type ConversationSidebarMode, type SidebarTask } from '../src/client/right-sidebar.tsx'
 import { settle, translator, usePanel } from './fixtures/panel.tsx'
 
 usePanel()
@@ -422,4 +422,94 @@ it('computes the specialist Session presence from the live host instead of a har
     await switchTab(host, zh['sidebarTab.status'])
     expect(host.querySelector<HTMLElement>('[role="tabpanel"]')?.textContent).toContain(zh['rosterStatus.request'])
   } finally { act(() => root.unmount()); host.remove() }
+})
+
+it('partitions local and A2A tasks into 3 priority buckets while preserving order', () => {
+  const local = partitionSidebarTasks([
+    task('done-1', 'Done 1', 'ended'),
+    task('work-1', 'Working 1', 'working'),
+    task('fail-1', 'Failed 1', 'failed'),
+    task('q-1', 'Question 1', 'working', { hasPendingQuestion: true }),
+    task('appr-1', 'Approval 1', 'queued', { pendingApprovalId: 'appr-1' }),
+    task('req-1', 'Request 1', 'working', { pendingRequestCount: 2 }),
+    task('rev-1', 'Review 1', 'review'),
+    task('ans-1', 'Answer 1', 'answer'),
+    task('blk-1', 'Blocked 1', 'blocked'),
+    task('done-2', 'Done 2', 'completed'),
+    task('queue-1', 'Queued 1', 'queued'),
+  ])
+  expect(local.attention.map(item => item.id)).toEqual(['fail-1', 'q-1', 'appr-1', 'req-1', 'rev-1', 'ans-1', 'blk-1'])
+  expect(local.active.map(item => item.id)).toEqual(['work-1', 'queue-1'])
+  expect(local.completed.map(item => item.id)).toEqual(['done-1', 'done-2'])
+
+  const a2a = partitionA2ATasks([
+    { jobId: 'j-done-1', title: 'Done A', executionStatus: 'completed' },
+    { jobId: 'j-fail', title: 'Failed A', executionStatus: 'failed' },
+    { jobId: 'j-work', title: 'Working A', executionStatus: 'working' },
+    { jobId: 'j-appr', title: 'Approval A', executionStatus: 'completed', pendingApprovalId: 'a-1' },
+    { jobId: 'j-done-2', title: 'Done B', executionStatus: 'ended' },
+  ])
+  expect(a2a.attention.map(item => item.jobId)).toEqual(['j-fail', 'j-appr'])
+  expect(a2a.active.map(item => item.jobId)).toEqual(['j-work'])
+  expect(a2a.completed.map(item => item.jobId)).toEqual(['j-done-1', 'j-done-2'])
+})
+
+it('renders attention and active buckets expanded and completed bucket collapsed by default for both local and A2A tasks', async () => {
+  const view = await render(
+    {
+      kind: 'specialist',
+      member: member('writer', 'Writer'),
+      tasks: [
+        task('t-done-1', '已完成的本地任务 1', 'ended'),
+        task('t-work', '进行中的本地任务', 'working'),
+        task('t-fail', '失败的本地任务', 'failed'),
+        task('t-ask', '待回答的本地任务', 'answer'),
+        task('t-done-2', '已完成的本地任务 2', 'completed'),
+      ],
+    },
+    {
+      a2aTasks: [
+        { jobId: 'a2a-done-1', title: 'Completed A2A 1', executionStatus: 'completed' },
+        { jobId: 'a2a-fail', title: 'Failed A2A', executionStatus: 'failed' },
+        { jobId: 'a2a-work', title: 'Running A2A', executionStatus: 'working' },
+        { jobId: 'a2a-done-2', title: 'Completed A2A 2', executionStatus: 'completed' },
+      ],
+    },
+  )
+  try {
+    const panel = view.panel()
+    // Attention and active buckets are expanded by default; completed cards are hidden behind collapsed toggles.
+    expect(panel.textContent).toContain('失败的本地任务')
+    expect(panel.textContent).toContain('待回答的本地任务')
+    expect(panel.textContent).toContain('进行中的本地任务')
+    expect(panel.textContent).not.toContain('已完成的本地任务 1')
+    expect(panel.textContent).not.toContain('已完成的本地任务 2')
+
+    expect(panel.textContent).toContain('Failed A2A')
+    expect(panel.textContent).toContain('Running A2A')
+    expect(panel.textContent).not.toContain('Completed A2A 1')
+    expect(panel.textContent).not.toContain('Completed A2A 2')
+
+    // Subtle attention accents mark danger vs warning cards.
+    expect(panel.querySelector('.dt-rsb-task[data-stage="failed"]')?.getAttribute('data-attention')).toBe('danger')
+    expect(panel.querySelector('.dt-rsb-task[data-stage="answer"]')?.getAttribute('data-attention')).toBe('warning')
+    expect(panel.querySelector('.dt-rsb-a2a-row[data-status="failed"]')?.getAttribute('data-attention')).toBe('danger')
+
+    // Both A2A and local completed toggles start collapsed (`aria-expanded="false"`) and expand on click.
+    const toggles = [...panel.querySelectorAll<HTMLButtonElement>('.dt-rsb-bucket-toggle')]
+    expect(toggles).toHaveLength(2)
+    expect(toggles.every(btn => btn.getAttribute('aria-expanded') === 'false')).toBe(true)
+    expect(toggles[0]!.textContent).toContain(zh.sidebarBucketCompleted.replace('{count}', '2'))
+    expect(toggles[1]!.textContent).toContain(zh.sidebarBucketCompleted.replace('{count}', '2'))
+
+    await act(async () => { toggles[0]!.click() })
+    expect(toggles[0]!.getAttribute('aria-expanded')).toBe('true')
+    expect(panel.textContent).toContain('Completed A2A 1')
+    expect(panel.textContent).toContain('Completed A2A 2')
+
+    await act(async () => { toggles[1]!.click() })
+    expect(toggles[1]!.getAttribute('aria-expanded')).toBe('true')
+    expect(panel.textContent).toContain('已完成的本地任务 1')
+    expect(panel.textContent).toContain('已完成的本地任务 2')
+  } finally { view.dispose() }
 })

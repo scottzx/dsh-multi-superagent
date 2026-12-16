@@ -5,7 +5,10 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { ApiError, caller, usePoll } from '../src/client/api.ts'
 import { DESKTOP_SWITCHER_ID, GROUP_PANEL_ID, apply } from '../src/client/index.tsx'
 import { zh } from '../src/client/locales.ts'
+import { OverviewPage } from '../src/client/overview.tsx'
 import { keepMark, presenceOf, presenceStore } from '../src/client/presence.ts'
+import { PanelProvider } from '../src/client/provider.tsx'
+import type { Route } from '../src/client/route.ts'
 import { SettingsSchema } from '../src/policy.ts'
 
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
@@ -69,8 +72,9 @@ it('registers the management panel, dedicated group chat panel, sidebar entry an
   const { entries, dictionaries, main, groupMain, nav, desktopNav } = fixture([])
   expect(entries.map(entry => entry.options.name)).toEqual([
     'main', 'main', 'sidebar.workspaces', 'sidebar.panellist', 'sidebar.panellist.trailing', 'sidebar.panellist',
-    'plugins.row.config', 'rightbar.session', 'sidebar.right.tab.guide',
+    'plugins.row.config', 'rightbar.session', 'sidebar.right.tab.guide', 'shell.bottom',
   ])
+  expect(entries.find(entry => entry.options.name === 'shell.bottom')!.options).toMatchObject({ name: 'shell.bottom', locale: 'dshSuperagent' })
   expect(entries.find(entry => entry.options.name === 'rightbar.session')!.options).toMatchObject({ name: 'rightbar.session', priority: 1_000_000 })
   const guide = entries.find(entry => entry.options.name === 'sidebar.right.tab.guide')!
   expect(guide.options.locale).toBe('dshSuperagent')
@@ -347,4 +351,92 @@ it('sends If-None-Match on repeat GET requests and reuses cached data on 304 Not
   const fourth = await call('GET teams')
   expect(seenHeaders[3]!['if-none-match']).toBe('W/"bbb222"')
   expect(fourth).toBe(third)
+})
+
+it('renders the 4-card Overview cockpit from existing state and overview data and navigates cleanly', async () => {
+  const routes: Route[] = []
+  const seenPaths: string[] = []
+  const formatT = ((key: keyof typeof zh, params?: Record<string, unknown>) => {
+    const template = zh[key] ?? String(key)
+    return params ? template.replace(/\{(\w+)\}/g, (_match, name: string) => name in params ? String(params[name]) : _match) : template
+  }) as never
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL) => {
+    const path = new URL(String(input), 'http://127.0.0.1').pathname.replace('/orchestrator/api/', '')
+    seenPaths.push(path)
+    if (path === 'overview') {
+      return Response.json({
+        problems: [{ kind: 'executor-paused' }],
+        person: [
+          { id: 't1', title: 'Ask user', stage: 'person', action: 'answer', threads: [], actions: {} },
+          { id: 't2', title: 'Failed task', stage: 'person', action: 'failed', threads: [], actions: {} },
+        ],
+        executor: { running: 2, a2aRunning: 3, queued: 1, maxWorkers: 4, idle: 1 },
+        flow: { received: 5, filtered: 0, judged: 5, accepted: 2, dropped: 0 },
+        policyVersion: 'v1',
+      })
+    }
+    if (path === 'state') {
+      return Response.json({
+        masterId: 'master',
+        superagents: [
+          { id: 'me', name: 'You', role: 'human' },
+          { id: 'alice', name: 'Alice', role: 'specialist' },
+          { id: 'pm', name: 'PM', role: 'specialist' },
+          { id: 'old', name: 'Old', role: 'specialist', disabled: true },
+        ],
+        settings: SettingsSchema.parse({}),
+        revisions: { policy: 0, eval: 0, executor: 0 },
+        sources: [],
+        policy_version: 'v1',
+        health: {},
+        outgoing: [],
+        load: { running: 2, queued: 1, maxWorkers: 4 },
+        setup: { machine: { stateDir: '/srv/state', worktreeRoot: '/srv/state/worktrees', blockedCommands: [], promptMaxChars: 100000, admissionContextMaxPages: 10, admissionContextTimeoutMs: 15000 }, problem: null, feishuProblem: null, accounts: null },
+      })
+    }
+    if (path === 'workspace-decisions') return Response.json({ decisions: [] })
+    if (path === 'workspace-signals') return Response.json({ signals: [] })
+    return Response.json({})
+  }))
+  const container = document.createElement('div')
+  document.body.append(container)
+  const root = createRoot(container)
+  try {
+    await act(async () => {
+      root.render(<PanelProvider t={formatT} navigate={route => routes.push(route)}>
+        <OverviewPage />
+      </PanelProvider>)
+    })
+    for (let i = 0; i < 6; i++) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)) })
+
+    const cards = [...container.querySelectorAll<HTMLButtonElement>('.dt-cockpit-card')]
+    expect(cards).toHaveLength(4)
+    const byKpi = (kpi: string) => container.querySelector<HTMLButtonElement>(`.dt-cockpit-card[data-kpi="${kpi}"]`)!
+    expect(byKpi('needs-you').querySelector('.dt-cockpit-value')?.textContent).toBe('2')
+    expect(byKpi('needs-you').dataset.tone).toBe('warning')
+    expect(byKpi('issues').querySelector('.dt-cockpit-value')?.textContent).toBe('2')
+    expect(byKpi('issues').dataset.tone).toBe('danger')
+    expect(byKpi('issues').querySelector('.dt-cockpit-sub')?.textContent).toBe('系统 1 · 工单 1')
+    expect(byKpi('running').querySelector('.dt-cockpit-value')?.textContent).toBe('5')
+    expect(byKpi('running').dataset.tone).toBe('active')
+    expect(byKpi('running').querySelector('.dt-cockpit-sub')?.textContent).toBe('本地 2 · A2A 3')
+    expect(byKpi('superagents').querySelector('.dt-cockpit-value')?.textContent).toBe('2')
+
+    // Zero extra endpoints introduced: only existing state/overview/workspace routes are read.
+    expect([...new Set(seenPaths)].every(path => ['state', 'overview', 'workspace-decisions', 'workspace-signals'].includes(path))).toBe(true)
+
+    await act(async () => { byKpi('needs-you').click() })
+    await act(async () => { byKpi('issues').click() })
+    await act(async () => { byKpi('running').click() })
+    await act(async () => { byKpi('superagents').click() })
+    expect(routes).toEqual([
+      { page: 'execution', query: { filter: 'open' } },
+      { page: 'execution' },
+      { page: 'execution' },
+      { page: 'team' },
+    ])
+  } finally {
+    act(() => { root.unmount() })
+    container.remove()
+  }
 })

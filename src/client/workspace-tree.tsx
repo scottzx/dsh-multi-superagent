@@ -1,9 +1,12 @@
-/** Alice-rooted workspace tree: active nodes, compressed `-1` links, collapsible leaves, and an archived fold. */
-import { useState, type ReactNode } from 'react'
-import { Button, Input } from './controls.tsx'
+/** Alice-rooted workspace tree: active nodes, compressed `-1` links, collapsible leaves, and a workspace admin modal. */
+import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { notifyWorkspaceChanged } from './a2a-live.ts'
+import { Button, Icon, Input, Modal } from './controls.tsx'
 import type { Presence } from './presence.ts'
 import { usePanel } from './provider.tsx'
-import { isAbsoluteWorkspacePath, placeWorkspaceNodes, WORKSPACE_ROOT_ID, type PlacedWorkspaceNode, type WorkspaceRosterRow, type WorkspaceTreeNode } from './workspace-model.ts'
+import { errorText } from './text.ts'
+import { activateWorkspace, fetchWorkspaceRoster, isAbsoluteWorkspacePath, placeWorkspaceNodes, WORKSPACE_ROOT_ID,
+  type PlacedWorkspaceNode, type WorkspaceRosterRow, type WorkspaceTreeNode } from './workspace-model.ts'
 
 export interface WorkspaceNodeMeta {
   avatar?: ReactNode
@@ -15,6 +18,103 @@ export interface WorkspaceNodeMeta {
   leafCount?: number
   leafCountTitle?: string
   forceExpandLeaves?: boolean
+}
+
+export function WorkspaceAdminBody({ archived, loading = false, onActivate }: {
+  archived: readonly WorkspaceRosterRow[]
+  loading?: boolean
+  onActivate: (path: string) => Promise<void> | void
+}) {
+  const { t } = usePanel()
+  const [path, setPath] = useState('')
+  const [pathError, setPathError] = useState(false)
+  const [busy, setBusy] = useState(false)
+  // Defense-in-depth: Alice is the permanent L0 root and must never appear in archived workspaces.
+  const archivedRows = archived.filter(row => row.id !== WORKSPACE_ROOT_ID)
+  const submit = async (value: string) => {
+    const next = value.trim()
+    if (!isAbsoluteWorkspacePath(next)) { setPathError(true); return }
+    setPathError(false)
+    setBusy(true)
+    try { await onActivate(next); setPath('') }
+    finally { setBusy(false) }
+  }
+  return <div className="dt-ws-admin">
+    <form className="dt-ws-activate" onSubmit={event => { event.preventDefault(); void submit(path) }}>
+      <Input value={path} spellCheck={false} aria-label={t('workspaceActivateLabel')} placeholder={t('workspaceActivatePlaceholder')}
+        onChange={event => { setPath(event.target.value); setPathError(false) }} />
+      <Button variant="outline" size="sm" disabled={busy} type="submit">{t('workspaceActivate')}</Button>
+      {pathError && <p className="dt-error dt-ws-activate-error" role="alert">{t('workspaceActivateNeedAbsolute')}</p>}
+    </form>
+    <div className="dt-ws-archived-wrap">
+      <h3 className="dt-ws-admin-title">{t('workspaceArchivedListTitle', { count: archivedRows.length })}</h3>
+      {loading ? <p className="dt-hint">{t('loading')}</p>
+        : archivedRows.length > 0 ? <ul className="dt-ws-archived">
+          {archivedRows.map(row => <li key={row.id} className="dt-ws-archived-row" data-workspace-id={row.id}>
+            <span className="dt-ws-archived-copy">
+              <span className="dt-ws-archived-name" title={row.name}>{row.name}</span>
+              <span className="dt-ws-archived-cwd dt-mono" title={row.cwd}>{row.cwd}</span>
+            </span>
+            <Button variant="outline" size="sm" className="dt-ws-revive" disabled={busy} aria-label={t('workspaceRevive')}
+              onClick={() => { void submit(row.cwd) }}>{t('workspaceRevive')}</Button>
+          </li>)}
+        </ul>
+        : <p className="dt-hint">{t('workspaceArchivedEmpty')}</p>}
+    </div>
+  </div>
+}
+
+export function WorkspaceAdminModal({ open, onClose, archived, onActivate, onChanged }: {
+  open: boolean
+  onClose: () => void
+  archived?: readonly WorkspaceRosterRow[]
+  onActivate?: (path: string) => Promise<void> | void
+  onChanged?: () => Promise<void> | void
+}) {
+  const { t, call, notify } = usePanel()
+  const managed = archived !== undefined
+  const [fetched, setFetched] = useState<readonly WorkspaceRosterRow[]>([])
+  const [loading, setLoading] = useState(false)
+  const loadOnce = useCallback(async () => {
+    setLoading(true)
+    try {
+      const view = await fetchWorkspaceRoster(call)
+      setFetched(view.archived)
+    } catch {
+      setFetched([])
+    } finally {
+      setLoading(false)
+    }
+  }, [call])
+  useEffect(() => {
+    if (!open || managed) return
+    let active = true
+    setLoading(true)
+    void fetchWorkspaceRoster(call)
+      .then(view => { if (active) setFetched(view.archived) })
+      .catch(() => { if (active) setFetched([]) })
+      .finally(() => { if (active) setLoading(false) })
+    return () => { active = false }
+  }, [open, managed, call])
+  const handleActivate = async (path: string) => {
+    if (onActivate) {
+      await onActivate(path)
+      await onChanged?.()
+      return
+    }
+    try {
+      await activateWorkspace(call, path.trim())
+      notifyWorkspaceChanged()
+      await loadOnce()
+      await onChanged?.()
+    } catch (error) {
+      notify(errorText(error))
+    }
+  }
+  return <Modal open={open} onClose={onClose} title={t('workspaceManageTitle')} description={t('workspaceManageHint')}
+    closeLabel={t('close')} className="dt-ws-admin-modal">
+    <WorkspaceAdminBody archived={managed ? archived : fetched} loading={!managed && loading} onActivate={handleActivate} />
+  </Modal>
 }
 
 export function WorkspaceTree({
@@ -47,11 +147,8 @@ export function WorkspaceTree({
   forceExpandTree?: boolean
 }) {
   const { t } = usePanel()
-  const [showArchived, setShowArchived] = useState(false)
+  const [manageOpen, setManageOpen] = useState(false)
   const [localRootOpen, setLocalRootOpen] = useState(rootOpen)
-  const [path, setPath] = useState('')
-  const [pathError, setPathError] = useState(false)
-  const [busy, setBusy] = useState(false)
   const placed = placeWorkspaceNodes(nodes)
   // Defense-in-depth: Alice is the permanent L0 root and must never appear in archived workspaces.
   const archivedRows = archived.filter(row => row.id !== WORKSPACE_ROOT_ID)
@@ -63,14 +160,6 @@ export function WorkspaceTree({
   const toggleRoot = () => {
     if (onToggleRoot) onToggleRoot()
     else setLocalRootOpen(value => !value)
-  }
-  const submit = async (value: string) => {
-    const next = value.trim()
-    if (!isAbsoluteWorkspacePath(next)) { setPathError(true); return }
-    setPathError(false)
-    setBusy(true)
-    try { await onActivate(next); setPath('') }
-    finally { setBusy(false) }
   }
   return <div className="dt-ws">
     <ul className="dt-ws-active dt-roster-list">
@@ -101,28 +190,13 @@ export function WorkspaceTree({
         </ul>}
       </li>
     </ul>
-    {archivedRows.length > 0 && <div className="dt-ws-archived-wrap">
-      <button type="button" className="dt-roster-archived dt-ws-archived-toggle" aria-expanded={showArchived}
-        onClick={() => setShowArchived(value => !value)}>
-        {t('workspaceArchived', { count: archivedRows.length })}
+    <div className="dt-ws-footer">
+      <button type="button" className="dt-roster-manage-ws" onClick={() => setManageOpen(true)}>
+        <Icon name="settings" size={12} />
+        <span>{archivedRows.length > 0 ? t('workspaceManageCount', { count: archivedRows.length }) : t('workspaceManage')}</span>
       </button>
-      {showArchived && <ul className="dt-ws-archived dt-roster-list">
-        {archivedRows.map(row => <li key={row.id} className="dt-ws-archived-row" data-workspace-id={row.id}>
-          <span className="dt-roster-copy">
-            <span className="dt-roster-name"><span title={row.name}>{row.name}</span></span>
-            <span className="dt-roster-role dt-mono" title={row.cwd}>{row.cwd}</span>
-          </span>
-          <button type="button" className="dt-roster-archive dt-ws-revive" aria-label={t('workspaceRevive')}
-            onClick={() => { void submit(row.cwd) }}>{t('workspaceRevive')}</button>
-        </li>)}
-      </ul>}
-    </div>}
-    <form className="dt-ws-activate" onSubmit={event => { event.preventDefault(); void submit(path) }}>
-      <Input value={path} spellCheck={false} aria-label={t('workspaceActivateLabel')} placeholder={t('workspaceActivatePlaceholder')}
-        onChange={event => { setPath(event.target.value); setPathError(false) }} />
-      <Button variant="outline" size="sm" disabled={busy} type="submit">{t('workspaceActivate')}</Button>
-      {pathError && <p className="dt-roster-empty" role="alert">{t('workspaceActivateNeedAbsolute')}</p>}
-    </form>
+    </div>
+    <WorkspaceAdminModal open={manageOpen} onClose={() => setManageOpen(false)} archived={archivedRows} onActivate={onActivate} />
   </div>
 }
 

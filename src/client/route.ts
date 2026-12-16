@@ -57,13 +57,21 @@ const GROUP_KEY = 'dsh-superagent/group'
 export const TEAM_OPEN = 'dsh-superagent:open-team'
 /** Opens one group conversation in the dedicated Group Chat main panel without disturbing settings/management routes. */
 export const GROUP_OPEN = 'dsh-superagent:open-group'
+/** Broadcast whenever the active management panel route is updated so other slots stay in sync without polling. */
+export const ROUTE_CHANGED = 'dsh-superagent:route-changed'
+function notifyRouteChanged(route: Route): void {
+  if (typeof window === 'undefined' || typeof window.dispatchEvent !== 'function') return
+  window.dispatchEvent(new CustomEvent(ROUTE_CHANGED, { detail: route }))
+}
 export function requestTeam(id: string): void {
+  const route: Route = { page: 'team', id }
   try {
     const stored = JSON.parse(sessionStorage.getItem(ROUTE_KEY) ?? 'null') as { stack?: unknown; group?: unknown } | null
-    sessionStorage.setItem(ROUTE_KEY, JSON.stringify({ route: { page: 'team', id },
+    sessionStorage.setItem(ROUTE_KEY, JSON.stringify({ route,
       stack: Array.isArray(stored?.stack) ? stored.stack : [], ...stored?.group ? { group: stored.group } : {} }))
   } catch { /* Route memory is a convenience. */ }
   window.dispatchEvent(new CustomEvent(TEAM_OPEN, { detail: id }))
+  notifyRouteChanged(route)
 }
 export function currentGroupChat(): string | undefined {
   try { return sessionStorage.getItem(GROUP_KEY) || undefined } catch { return undefined }
@@ -82,7 +90,10 @@ export function requestRoute(route: Route): void {
       stack: Array.isArray(stored?.stack) ? stored.stack : [], ...stored?.group ? { group: stored.group } : {} }))
   } catch { /* Route memory is a convenience. */ }
   window.dispatchEvent(new CustomEvent(ROUTE_OPEN, { detail: route }))
+  notifyRouteChanged(route)
 }
+/** Reads the currently persisted management route (falling back to `HOME`). */
+export function currentRoute(): Route { return initialLocation().route }
 export interface Location { route: Route; stack: Route[]; group?: SettingsGroup | undefined }
 export const lastSettingsGroup = ({ route, group }: Location): SettingsGroup => route.page === 'settings' ? route.query.group
   : group ?? 'source'
@@ -100,4 +111,5 @@ export function initialLocation(): Location {
 }
 export function remember(location: Location): void {
   try { sessionStorage.setItem(ROUTE_KEY, JSON.stringify(location)) } catch (failure) { void failure /* Route memory is a convenience. */ }
+  notifyRouteChanged(location.route)
 }

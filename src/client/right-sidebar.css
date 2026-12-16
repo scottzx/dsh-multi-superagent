@@ -116,3 +116,17 @@ body:not([data-ds-dark-theme]) .dt-rsb-root { --dsw-alias-label-secondary: #5F63
 .dt-rsb-a2a-mark { flex: none; width: 12px; text-align: center; color: var(--dsw-alias-state-error-primary, #c4382e); }
 .dt-rsb-a2a-check[data-ok='true'] .dt-rsb-a2a-mark { color: var(--dsw-alias-state-success-primary, #15803d); }
 .dt-rsb-a2a-detail .dt-pr-card { padding: 8px 10px; }
+
+/* Wave 1 WP-1A: 3-bucket priority grouping and high-signal attention accents. */
+.dt-rsb-buckets { display: flex; flex-direction: column; gap: 10px; }
+.dt-rsb-bucket { display: flex; flex-direction: column; gap: 6px; }
+.dt-rsb-bucket-head { display: flex; align-items: center; gap: 6px; font-size: 11px; line-height: 16px; font-weight: 600; color: var(--dsw-alias-label-secondary, #5F6368); }
+.dt-rsb-bucket-attention { color: var(--dsw-alias-state-error-primary, #c4382e); }
+.dt-rsb-bucket-count { font-weight: 500; font-variant-numeric: tabular-nums; color: var(--dsw-alias-label-caption, #6B7075); }
+.dt-rsb-bucket-toggle { display: inline-flex; align-items: center; gap: 4px; align-self: flex-start; padding: 3px 8px 3px 6px; border: 0.5px solid var(--dsw-alias-border-l3, rgba(0, 0, 0, 0.1)); border-radius: 8px; background: var(--dsw-alias-bg-layer-2, transparent); color: var(--dsw-alias-label-secondary, #5F6368); font: inherit; font-size: 11px; line-height: 16px; font-weight: 500; cursor: pointer; }
+.dt-rsb-bucket-toggle:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, 0.05)); color: var(--dsw-alias-label-primary, #1f2329); }
+.dt-rsb-bucket-toggle:focus-visible { outline: 2px solid var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)); outline-offset: 1px; }
+.dt-rsb-task[data-attention], .dt-rsb-a2a-row[data-attention] { position: relative; padding-left: 14px; }
+.dt-rsb-task[data-attention]::before, .dt-rsb-a2a-row[data-attention]::before { content: ''; position: absolute; left: 5px; top: 8px; bottom: 8px; width: 3px; border-radius: 999px; }
+.dt-rsb-task[data-attention='danger']::before, .dt-rsb-a2a-row[data-attention='danger']::before { background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #c4382e) 82%, transparent); }
+.dt-rsb-task[data-attention='warning']::before, .dt-rsb-a2a-row[data-attention='warning']::before { background: color-mix(in srgb, var(--dsw-alias-state-warn-primary, #c47b12) 82%, transparent); }

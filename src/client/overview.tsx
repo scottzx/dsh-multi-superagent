@@ -68,9 +68,16 @@ function ProblemLine({ problem, onChanged }: { problem: Problem; onChanged: () =
 
 export function OverviewPage() {
   const { t, call, navigate } = usePanel()
-  const { setup } = usePanelData()
+  const { setup, state } = usePanelData()
   const { data, error, reload } = usePoll(() => call('GET overview'), [])
   if (!data) return <LoadState error={error} loading />
+  const needsYou = data.person.length
+  const failedTickets = data.person.filter(ticket => ticket.stage === 'person' && (ticket.action === 'failed' || ticket.action === 'blocked')).length
+  const issueCount = data.problems.length + failedTickets
+  const localRunning = data.executor.running ?? 0
+  const a2aRunning = data.executor.a2aRunning ?? 0
+  const totalRunning = localRunning + a2aRunning
+  const activeSuperagents = (state?.superagents ?? []).filter(member => member.role !== 'human' && !member.disabled).length
   const stat = (label: string, value: ReactNode, route?: Route) => <span className="dt-stat">
     <span className="dt-stat-label">{label}</span>
     {route ? <button type="button" className="dt-textlink dt-stat-value" onClick={() => navigate(route)}>{value}</button> : <span
@@ -79,6 +86,34 @@ export function OverviewPage() {
   const more = (route: Route) => <button type="button" className="dt-textlink dt-more-link"
     onClick={() => navigate(route)}>{t('details')}</button>
   return <>
+    <section className="dt-cockpit" aria-label={t('cockpitLabel')}>
+      <button type="button" className="dt-cockpit-card" data-kpi="needs-you" data-tone={needsYou > 0 ? 'warning' : 'neutral'}
+        onClick={() => navigate({ page: 'execution', query: { filter: 'open' } })}>
+        <span className="dt-cockpit-label">{t('cockpitNeedsYou')}</span>
+        <strong className="dt-cockpit-value">{needsYou}</strong>
+      </button>
+      <button type="button" className="dt-cockpit-card" data-kpi="issues" data-tone={issueCount > 0 ? 'danger' : 'neutral'}
+        onClick={() => navigate({ page: 'execution' })}>
+        <span className="dt-cockpit-label">{t('cockpitIssues')}</span>
+        <strong className="dt-cockpit-value">{issueCount}</strong>
+        {data.problems.length > 0 && failedTickets > 0 && <span className="dt-cockpit-sub">
+          {t('cockpitIssuesSub', { problems: String(data.problems.length), failed: String(failedTickets) })}
+        </span>}
+      </button>
+      <button type="button" className="dt-cockpit-card" data-kpi="running" data-tone={totalRunning > 0 ? 'active' : 'neutral'}
+        onClick={() => navigate({ page: 'execution' })}>
+        <span className="dt-cockpit-label">{t('cockpitRunning')}</span>
+        <strong className="dt-cockpit-value">{totalRunning}</strong>
+        {a2aRunning > 0 && <span className="dt-cockpit-sub">
+          {t('cockpitRunningSub', { local: String(localRunning), a2a: String(a2aRunning) })}
+        </span>}
+      </button>
+      <button type="button" className="dt-cockpit-card" data-kpi="superagents" data-tone="neutral"
+        onClick={() => navigate({ page: 'team' })}>
+        <span className="dt-cockpit-label">{t('cockpitSuperagents')}</span>
+        <strong className="dt-cockpit-value">{activeSuperagents}</strong>
+      </button>
+    </section>
     <StageSignals />
     <WorkspaceDecisions />
     {error && <LoadState error={error} loading={false} />}

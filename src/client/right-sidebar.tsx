@@ -1,5 +1,5 @@
 /** Compact Muse-inspired conversation inspector: delegated tasks, live status, and read-only memory. */
-import { useEffect, useId, useMemo, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { RosterWorkerRow, SuperagentRow } from '../app/views/teams.ts'
 import type { WorkbenchTaskDetail, WorkbenchTaskSummary } from '../app/workbench-client.ts'
 import { usePoll } from './api.ts'
@@ -52,6 +52,13 @@ export type ConversationSidebarMode =
       outcomes?: SidebarTask[]; closed?: boolean; paused?: boolean }
   | { kind: 'specialist'; member: SuperagentRow; presence?: Presence; tasks?: SidebarTask[]; outcomes?: SidebarTask[] }
 
+export type SidebarBucketKey = 'attention' | 'active' | 'completed'
+
+export interface SidebarFocusBucket {
+  bucket: SidebarBucketKey
+  nonce: number
+}
+
 export interface ConversationRightSidebarProps {
   mode: ConversationSidebarMode
   /** Defaults to true. When provided the caller can also drive the rail from outside. */
@@ -68,6 +75,8 @@ export interface ConversationRightSidebarProps {
   a2aTasks?: WorkbenchTaskSummary[]
   /** Refresh the live A2A rows after an approval was answered from the inline job detail. */
   onA2AReload?: () => void
+  /** When updated by the caller, switches to the tasks tab, expands `completed` if targeted, and scrolls that bucket into view. */
+  focusBucket?: SidebarFocusBucket
   /** Mounted inside DSH DockKit's resizable right panel, which owns collapse and width. */
   docked?: boolean
   className?: string
@@ -170,6 +179,58 @@ function lastSegment(path: string): string {
   const trimmed = path.replace(/\/+$/, '')
   return trimmed.split('/').pop() || trimmed
 }
+const TERMINAL_TASK_STAGES = new Set(['ended', 'completed', 'done', 'merged', 'closed', 'dropped', 'cancelled', 'canceled'])
+
+/** Three priority buckets for the conversation sidebar task list: attention first, then active, then collapsible completed. */
+export interface SidebarTaskBuckets<Item = SidebarTask> {
+  attention: Item[]
+  active: Item[]
+  completed: Item[]
+}
+
+/** Attention accent tone for a delegated task: soft danger for failures/blocks, soft warning for pending human action. */
+function sidebarAttentionTone(task: SidebarTask): 'danger' | 'warning' | undefined {
+  if (task.stage === 'failed' || task.stage === 'blocked') return 'danger'
+  if (task.hasPendingQuestion || task.pendingApprovalId || (task.pendingRequestCount ?? 0) > 0
+    || task.stage === 'answer' || task.stage === 'review') return 'warning'
+  return undefined
+}
+
+/** Partition delegated tasks into 3 priority buckets while preserving relative order inside each bucket. */
+export function partitionSidebarTasks(tasks: readonly SidebarTask[]): SidebarTaskBuckets<SidebarTask> {
+  const attention: SidebarTask[] = []
+  const active: SidebarTask[] = []
+  const completed: SidebarTask[] = []
+  for (const task of tasks) {
+    if (sidebarAttentionTone(task)) attention.push(task)
+    else if (TERMINAL_TASK_STAGES.has(task.stage)) completed.push(task)
+    else active.push(task)
+  }
+  return { attention, active, completed }
+}
+
+/** Attention accent tone for a live Workbench A2A task. */
+function a2aAttentionTone(task: WorkbenchTaskSummary): 'danger' | 'warning' | undefined {
+  const status = task.executionStatus ?? ''
+  if (status === 'failed' || status === 'blocked') return 'danger'
+  if ((task.pendingProcessRequestCount ?? 0) > 0 || task.pendingApprovalId
+    || status === 'answer' || status === 'review' || status === 'waiting_for_user') return 'warning'
+  return undefined
+}
+
+/** Partition live Workbench A2A tasks into the same 3 priority buckets so completed cards never bury failures or live work. */
+export function partitionA2ATasks(tasks: readonly WorkbenchTaskSummary[]): SidebarTaskBuckets<WorkbenchTaskSummary> {
+  const attention: WorkbenchTaskSummary[] = []
+  const active: WorkbenchTaskSummary[] = []
+  const completed: WorkbenchTaskSummary[] = []
+  for (const task of tasks) {
+    if (a2aAttentionTone(task)) attention.push(task)
+    else if (TERMINAL_TASK_STAGES.has(task.executionStatus ?? '')) completed.push(task)
+    else active.push(task)
+  }
+  return { attention, active, completed }
+}
+
 /** Compact ticket rows with signal badges, a detail action, and, for remote work, a workbench link. */
 function TaskRows({ tasks, onOpenTicket, compact, gatewayUrl }: { tasks: readonly SidebarTask[]; onOpenTicket?: (id: string) => void;
   compact?: boolean; gatewayUrl?: string }) {
@@ -179,7 +240,8 @@ function TaskRows({ tasks, onOpenTicket, compact, gatewayUrl }: { tasks: readonl
       const label = stageLabel(t, task.stage)
       const workbench = ticketWorkbenchUrl(task, gatewayUrl)
       const verdictTone = task.reviewVerdict === 'accepted' ? 'success' : task.reviewVerdict === 'stopped' ? 'danger' : 'warning'
-      return <li key={task.id} className="dt-rsb-task" data-stage={task.stage}>
+      const attention = sidebarAttentionTone(task)
+      return <li key={task.id} className="dt-rsb-task" data-stage={task.stage} data-attention={attention}>
         <div className="dt-rsb-task-top">
           <Dot state={stageLamp(task.stage)} label={label} />
           <span className="dt-rsb-task-summary" title={task.title ?? task.summary}>{task.summary}</span>
@@ -351,42 +413,106 @@ function A2AJobDetail({ jobId, gatewayUrl, onClose, onReload }: { jobId: string;
  * The live A2A tasks above the delegated ticket rows. Each row is one Workbench task: what it is doing, whether it waits on
  * a person, its receipt verdict, and the Workbench link. Opening a row reads that job's detail lazily into the same rail.
  */
-function A2ATaskSection({ tasks, gatewayUrl, onReload }: { tasks?: WorkbenchTaskSummary[]; gatewayUrl?: string
-  onReload?: () => void }) {
+function A2ATaskSection({ tasks, gatewayUrl, onReload, focusBucket }: { tasks?: WorkbenchTaskSummary[]; gatewayUrl?: string
+  onReload?: () => void; focusBucket?: SidebarFocusBucket }) {
   const { t } = usePanel()
   const [open, setOpen] = useState<string>()
+  const [showCompleted, setShowCompleted] = useState(false)
+  useEffect(() => {
+    if (focusBucket?.bucket === 'completed') setShowCompleted(true)
+  }, [focusBucket?.bucket, focusBucket?.nonce])
   if (!tasks?.length) return null
+  const buckets = partitionA2ATasks(tasks)
+  const renderRows = (items: readonly WorkbenchTaskSummary[]) => <ul className="dt-rsb-a2a-list">
+    {items.map(task => {
+      const workbench = a2aWorkbenchUrl(gatewayUrl ?? configuredGateway(), task.jobId)
+      const attention = a2aAttentionTone(task)
+      return <li key={task.jobId} className="dt-rsb-a2a-row" data-status={task.executionStatus} data-attention={attention}>
+        <button type="button" className="dt-rsb-a2a-open" aria-expanded={open === task.jobId} title={t('a2aOpenJobDetail')}
+          onClick={() => setOpen(current => current === task.jobId ? undefined : task.jobId)}>
+          <span className="dt-rsb-a2a-title">{task.title ?? task.resultSummary ?? task.jobId}</span>
+        </button>
+        <div className="dt-rsb-task-meta">
+          {task.executionStatus ? <span className="dt-rsb-stage">{task.executionStatus}</span> : null}
+          {(task.pendingProcessRequestCount ?? 0) > 0 ? <Tag tone="warning">{t('a2aTaskNeedsAnswer')}</Tag>
+            : task.pendingApprovalId ? <Tag tone="warning" title={task.pendingApprovalId}>{t('a2aTaskPendingApproval')}</Tag> : null}
+          {readOnlyTask(task) ? <Tag tone="neutral">{t('a2aTaskReadOnly')}</Tag> : null}
+          {task.atomicTaskId ? <span className="dt-rsb-meta-item"><span className="dt-rsb-meta-label">{t('atomicTaskLabel')}</span>
+            <span className="dt-rsb-meta-value" title={task.atomicTaskId}>{task.atomicTaskId}</span></span> : null}
+          {typeof task.atomicTaskOk === 'boolean' ? <Tag tone={task.atomicTaskOk ? 'success' : 'danger'}>
+            {t(task.atomicTaskOk ? 'a2aTaskReceiptPass' : 'a2aTaskReceiptFail')}</Tag> : null}
+        </div>
+        {workbench ? <div className="dt-rsb-task-actions">
+          <a className="dt-rsb-action" href={workbench} target="_blank" rel="noopener noreferrer"
+            title={t('a2aOpenWorkbench')}>{t('a2aOpenWorkbench')}</a>
+        </div> : null}
+        {open === task.jobId ? <A2AJobDetail jobId={task.jobId} gatewayUrl={gatewayUrl} onClose={() => setOpen(undefined)}
+          onReload={onReload} /> : null}
+      </li>
+    })}
+  </ul>
   return <section className="dt-rsb-section dt-rsb-a2a">
     <h3 className="dt-rsb-section-title">{t('a2aTasksSection')}<span className="dt-count">{tasks.length}</span>
       <Tag tone="quiet">{t('a2aLive')}</Tag></h3>
-    <ul className="dt-rsb-a2a-list">
-      {tasks.map(task => {
-        const workbench = a2aWorkbenchUrl(gatewayUrl ?? configuredGateway(), task.jobId)
-        return <li key={task.jobId} className="dt-rsb-a2a-row">
-          <button type="button" className="dt-rsb-a2a-open" aria-expanded={open === task.jobId} title={t('a2aOpenJobDetail')}
-            onClick={() => setOpen(current => current === task.jobId ? undefined : task.jobId)}>
-            <span className="dt-rsb-a2a-title">{task.title ?? task.resultSummary ?? task.jobId}</span>
-          </button>
-          <div className="dt-rsb-task-meta">
-            {task.executionStatus ? <span className="dt-rsb-stage">{task.executionStatus}</span> : null}
-            {(task.pendingProcessRequestCount ?? 0) > 0 ? <Tag tone="warning">{t('a2aTaskNeedsAnswer')}</Tag>
-              : task.pendingApprovalId ? <Tag tone="warning" title={task.pendingApprovalId}>{t('a2aTaskPendingApproval')}</Tag> : null}
-            {readOnlyTask(task) ? <Tag tone="neutral">{t('a2aTaskReadOnly')}</Tag> : null}
-            {task.atomicTaskId ? <span className="dt-rsb-meta-item"><span className="dt-rsb-meta-label">{t('atomicTaskLabel')}</span>
-              <span className="dt-rsb-meta-value" title={task.atomicTaskId}>{task.atomicTaskId}</span></span> : null}
-            {typeof task.atomicTaskOk === 'boolean' ? <Tag tone={task.atomicTaskOk ? 'success' : 'danger'}>
-              {t(task.atomicTaskOk ? 'a2aTaskReceiptPass' : 'a2aTaskReceiptFail')}</Tag> : null}
-          </div>
-          {workbench ? <div className="dt-rsb-task-actions">
-            <a className="dt-rsb-action" href={workbench} target="_blank" rel="noopener noreferrer"
-              title={t('a2aOpenWorkbench')}>{t('a2aOpenWorkbench')}</a>
-          </div> : null}
-          {open === task.jobId ? <A2AJobDetail jobId={task.jobId} gatewayUrl={gatewayUrl} onClose={() => setOpen(undefined)}
-            onReload={onReload} /> : null}
-        </li>
-      })}
-    </ul>
+    <div className="dt-rsb-buckets">
+      {buckets.attention.length > 0 && <div className="dt-rsb-bucket" data-bucket="attention">
+        <div className="dt-rsb-bucket-head dt-rsb-bucket-attention">
+          <span>{t('sidebarBucketAttention')}</span>
+          <span className="dt-rsb-bucket-count">{buckets.attention.length}</span>
+        </div>
+        {renderRows(buckets.attention)}
+      </div>}
+      {buckets.active.length > 0 && <div className="dt-rsb-bucket" data-bucket="active">
+        <div className="dt-rsb-bucket-head">
+          <span>{t('sidebarBucketActive')}</span>
+          <span className="dt-rsb-bucket-count">{buckets.active.length}</span>
+        </div>
+        {renderRows(buckets.active)}
+      </div>}
+      {buckets.completed.length > 0 && <div className="dt-rsb-bucket" data-bucket="completed">
+        <button type="button" className="dt-rsb-bucket-toggle" aria-expanded={showCompleted}
+          onClick={() => setShowCompleted(value => !value)}>
+          <Icon name={showCompleted ? 'chevron-down' : 'chevron-right'} size={12} />
+          <span>{t('sidebarBucketCompleted', { count: String(buckets.completed.length) })}</span>
+        </button>
+        {showCompleted ? renderRows(buckets.completed) : null}
+      </div>}
+    </div>
   </section>
+}
+
+function TaskBuckets({ tasks, onOpenTicket, gatewayUrl, focusBucket }: { tasks: readonly SidebarTask[]; onOpenTicket?: (id: string) => void
+  gatewayUrl?: string; focusBucket?: SidebarFocusBucket }) {
+  const { t } = usePanel()
+  const [showCompleted, setShowCompleted] = useState(false)
+  useEffect(() => {
+    if (focusBucket?.bucket === 'completed') setShowCompleted(true)
+  }, [focusBucket?.bucket, focusBucket?.nonce])
+  const buckets = partitionSidebarTasks(tasks)
+  return <div className="dt-rsb-buckets">
+    {buckets.attention.length > 0 && <div className="dt-rsb-bucket" data-bucket="attention">
+      <div className="dt-rsb-bucket-head dt-rsb-bucket-attention">
+        <span>{t('sidebarBucketAttention')}</span>
+        <span className="dt-rsb-bucket-count">{buckets.attention.length}</span>
+      </div>
+      <TaskRows tasks={buckets.attention} onOpenTicket={onOpenTicket} gatewayUrl={gatewayUrl} />
+    </div>}
+    {buckets.active.length > 0 && <div className="dt-rsb-bucket" data-bucket="active">
+      <div className="dt-rsb-bucket-head">
+        <span>{t('sidebarBucketActive')}</span>
+        <span className="dt-rsb-bucket-count">{buckets.active.length}</span>
+      </div>
+      <TaskRows tasks={buckets.active} onOpenTicket={onOpenTicket} gatewayUrl={gatewayUrl} />
+    </div>}
+    {buckets.completed.length > 0 && <div className="dt-rsb-bucket" data-bucket="completed">
+      <button type="button" className="dt-rsb-bucket-toggle" aria-expanded={showCompleted}
+        onClick={() => setShowCompleted(value => !value)}>
+        <Icon name={showCompleted ? 'chevron-down' : 'chevron-right'} size={12} />
+        <span>{t('sidebarBucketCompleted', { count: String(buckets.completed.length) })}</span>
+      </button>
+      {showCompleted ? <TaskRows tasks={buckets.completed} onOpenTicket={onOpenTicket} gatewayUrl={gatewayUrl} /> : null}
+    </div>}
+  </div>
 }
 
 type TaskFilter = 'all' | 'pending' | 'active'
@@ -396,17 +522,20 @@ function taskBucket(stage: string): TaskFilter | 'other' {
   if (stage === 'working') return 'active'
   return 'other'
 }
-function TasksPanel({ tasks, mode, onOpenTicket, gatewayUrl, a2aTasks, onA2AReload }: { tasks?: SidebarTask[]
+function TasksPanel({ tasks, mode, onOpenTicket, gatewayUrl, a2aTasks, onA2AReload, focusBucket }: { tasks?: SidebarTask[]
   mode: ConversationSidebarMode; onOpenTicket?: (id: string) => void; gatewayUrl?: string
-  a2aTasks?: WorkbenchTaskSummary[]; onA2AReload?: () => void }) {
+  a2aTasks?: WorkbenchTaskSummary[]; onA2AReload?: () => void; focusBucket?: SidebarFocusBucket }) {
   const { t, navigate } = usePanel()
   const [filter, setFilter] = useState<TaskFilter>('all')
+  useEffect(() => {
+    if (focusBucket) setFilter('all')
+  }, [focusBucket?.bucket, focusBucket?.nonce])
   // The live A2A rows sit above the Tickets in both modes, and never replace the panel's own empty states.
   const openAll = mode.kind === 'specialist' && <button type="button" className="dt-rsb-open-all"
     onClick={() => navigate({ page: 'execution', query: { superagent: mode.member.id } })}>{t('sidebarOpenAllTickets')}</button>
   const shown = tasks?.length ? (filter === 'all' ? tasks : tasks.filter(task => taskBucket(task.stage) === filter)) : []
   return <div className="dt-rsb-tasks-wrap">
-    <A2ATaskSection tasks={a2aTasks} gatewayUrl={gatewayUrl} onReload={onA2AReload} />
+    <A2ATaskSection tasks={a2aTasks} gatewayUrl={gatewayUrl} onReload={onA2AReload} focusBucket={focusBucket} />
     {!tasks?.length ? <div className="dt-rsb-empty-block">
       <p className="dt-rsb-empty">{t('sidebarTasksEmpty')}</p>
       <p className="dt-rsb-hint">{t('sidebarTasksHint')}</p>
@@ -417,7 +546,7 @@ function TasksPanel({ tasks, mode, onOpenTicket, gatewayUrl, a2aTasks, onA2ARelo
           aria-pressed={filter === key} data-active={filter === key ? 'true' : undefined}
           onClick={() => setFilter(key)}>{t(`sidebarFilter.${key}`)}</button>)}
       </div>}
-      {shown.length ? <TaskRows tasks={shown} onOpenTicket={onOpenTicket} gatewayUrl={gatewayUrl} />
+      {shown.length ? <TaskBuckets tasks={shown} onOpenTicket={onOpenTicket} gatewayUrl={gatewayUrl} focusBucket={focusBucket} />
         : <p className="dt-rsb-empty">{t('sidebarFilterEmpty')}</p>}
       {openAll}
     </>}
@@ -535,12 +664,18 @@ function MemoryPanel({ mode, onOpenTicket, gatewayUrl }: { mode: ConversationSid
  * and still notify the caller, while a changed prop resynchronizes the rail for callers that own the state.
  */
 export function ConversationRightSidebar({ mode, open, onToggle, onClose, onOpenManage, onOpenTicket, onOpenDirect,
-  onOpenGroupChat, gatewayUrl, a2aTasks, onA2AReload, docked, className }: ConversationRightSidebarProps): JSX.Element {
+  onOpenGroupChat, gatewayUrl, a2aTasks, onA2AReload, focusBucket, docked, className }: ConversationRightSidebarProps): JSX.Element {
   const { t } = usePanel()
   const [shown, setShown] = useState(open ?? true)
   const [tab, setTab] = useState<TabKey>('tasks')
+  const panelRef = useRef<HTMLDivElement>(null)
+  const handledFocusNonce = useRef<number | undefined>(undefined)
   const uid = useId()
   useEffect(() => { setShown(open ?? true) }, [open])
+  useEffect(() => {
+    if (!focusBucket) return
+    setTab('tasks')
+  }, [focusBucket?.bucket, focusBucket?.nonce])
 
   const changeOpen = (next: boolean) => {
     setShown(next)
@@ -571,6 +706,13 @@ export function ConversationRightSidebar({ mode, open, onToggle, onClose, onOpen
 
   const tasks = mode.tasks
   const expanded = docked ? true : shown
+  useEffect(() => {
+    if (!focusBucket || !expanded || tab !== 'tasks') return
+    if (handledFocusNonce.current === focusBucket.nonce) return
+    handledFocusNonce.current = focusBucket.nonce
+    const target = panelRef.current?.querySelector<HTMLElement>(`[data-bucket="${focusBucket.bucket}"]`)
+    if (target && typeof target.scrollIntoView === 'function') target.scrollIntoView({ block: 'nearest' })
+  }, [expanded, tab, focusBucket?.bucket, focusBucket?.nonce])
   const asideClass = [
     'dt-rsb-root',
     expanded ? '' : 'dt-rsb-root-closed',
@@ -595,10 +737,10 @@ export function ConversationRightSidebar({ mode, open, onToggle, onClose, onOpen
             tabIndex={item.key === tab ? 0 : -1} className="dt-rsb-tab"
             onClick={() => setTab(item.key)}>{item.label}</button>)}
         </div>
-        <div role="tabpanel" id={`${uid}-panel-${tab}`} aria-labelledby={`${uid}-tab-${tab}`}
+        <div ref={panelRef} role="tabpanel" id={`${uid}-panel-${tab}`} aria-labelledby={`${uid}-tab-${tab}`}
           className="dt-rsb-panel" tabIndex={0}>
           {tab === 'tasks' ? <TasksPanel tasks={tasks} mode={mode} onOpenTicket={onOpenTicket} gatewayUrl={gatewayUrl}
-            a2aTasks={a2aTasks} onA2AReload={onA2AReload} />
+            a2aTasks={a2aTasks} onA2AReload={onA2AReload} focusBucket={focusBucket} />
             : tab === 'status' ? mode.kind === 'group'
               ? <GroupStatus mode={mode} onOpenDirect={onOpenDirect} onOpenManage={onOpenManage} onOpenGroupChat={onOpenGroupChat} />
               : <SpecialistStatus mode={mode} onOpenDirect={onOpenDirect} />

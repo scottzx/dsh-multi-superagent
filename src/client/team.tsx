@@ -10,6 +10,7 @@ import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { Field } from './settings-kit.tsx'
 import { errorText, teamName } from './text.ts'
 import { ConfirmButton, PageHead, Section, StageMark, When } from './widgets.tsx'
+import { WorkspaceAdminModal } from './workspace-tree.tsx'
 
 const AVATAR_COLORS = ['#3b6ea5', '#2f7d6d', '#8a5a2b', '#7a4e8a', '#3f6f4e', '#8a4a4a', '#3e5f8a', '#6e6a32']
 const BOB_COLOR = '#1f3a5f'
@@ -24,7 +25,7 @@ function color(id: string): string {
   return AVATAR_COLORS[hash % AVATAR_COLORS.length]!
 }
 
-function BobCard({ specialistCount, activeGroupCount }: { specialistCount: number; activeGroupCount: number }) {
+function BobCard({ specialistCount, activeGroupCount, totalGroupCount }: { specialistCount: number; activeGroupCount: number; totalGroupCount: number }) {
   const { t, openSession, notify } = usePanel()
   const { state } = usePanelData()
   const masterId = state?.masterId
@@ -58,8 +59,8 @@ function BobCard({ specialistCount, activeGroupCount }: { specialistCount: numbe
         <Tag tone="neutral">{t('bobCapDissolve')}</Tag>
       </div>
       <div className="dt-stats">
-        <span className="dt-stat"><span className="dt-stat-value">{specialistCount}</span>{t('bobStatSpecialists')}</span>
-        <span className="dt-stat"><span className="dt-stat-value">{activeGroupCount}</span>{t('bobStatGroups')}</span>
+        <span className="dt-stat" title={t('teamStatSpecialistsTitle')}><span className="dt-stat-value">{specialistCount}</span>{t('bobStatSpecialists')}</span>
+        <span className="dt-stat" title={t('teamStatGroupsTitle', { active: activeGroupCount, total: totalGroupCount })}><span className="dt-stat-value">{activeGroupCount}</span>{t('bobStatGroups')}</span>
       </div>
     </div>
   </section>
@@ -152,10 +153,20 @@ function EditSpecialistModal({ member, onClose, onSaved }: { member: SuperagentR
   </Modal>
 }
 
+function ManageWorkspacesButton({ onChanged }: { onChanged: () => Promise<void> | void }) {
+  const { t } = usePanel()
+  const [open, setOpen] = useState(false)
+  return <>
+    <Button variant="outline" size="sm" icon={<Icon name="settings" size={14} />} onClick={() => setOpen(true)}>{t('workspaceManage')}</Button>
+    <WorkspaceAdminModal open={open} onClose={() => setOpen(false)} onChanged={onChanged} />
+  </>
+}
+
 function SpecialistsSection({ members, onReload }: { members: SuperagentRow[]; onReload: () => Promise<void> | void }) {
   const { t, call, openSession, notify } = usePanel()
   const [profile, setProfile] = useState<SuperagentRow | undefined>()
   const [editing, setEditing] = useState<SuperagentRow | undefined>()
+  const enabledCount = members.filter(member => !member.disabled).length
   const toggle = useAction(async (member: SuperagentRow) => {
     await call('POST superagents/:id', { id: member.id, body: { disabled: !member.disabled } })
   }, { reload: async () => { await onReload() } })
@@ -164,7 +175,9 @@ function SpecialistsSection({ members, onReload }: { members: SuperagentRow[]; o
       notify(error instanceof SessionNavigationError ? t('rosterOpenFailed') : errorText(error))
     })
   }
-  return <Section title={t('superagentsTitle')} count={members.length} action={<CreateSpecialist onCreated={onReload} />}>
+  return <Section title={t('superagentsTitle')} count={members.length}
+    countTitle={t('teamSpecialistsCountTitle', { total: members.length, enabled: enabledCount })}
+    action={<span className="dt-actions"><ManageWorkspacesButton onChanged={onReload} /><CreateSpecialist onCreated={onReload} /></span>}>
     {members.length ? <ul className="dt-member-grid">{members.map(member =>
       <li key={member.id} className="dt-member-card" data-disabled={member.disabled ? 'true' : undefined}>
         <div className="dt-member-head">
@@ -362,13 +375,16 @@ function TeamHome({ openGroup }: { openGroup?: (id: string) => void }) {
     .filter(member => member.role !== 'human')
     .sort((a, b) => Number(!!b.builtin) - Number(!!a.builtin) || Number(!!a.disabled) - Number(!!b.disabled))
   const reloadSuperagents = () => (needSuperagents ? Promise.all([reloadState(), superagents.reload()]).then(() => {}) : reloadState())
-  const activeGroups = list.filter(team => !team.closed).length
   const groups = list.filter(team => team.kind === 'group')
+  const openGroups = groups.filter(team => !team.closed).length
+  const activeGroups = list.filter(team => !team.closed).length
   const directs = list.filter(team => team.kind !== 'group')
   return <>
-    <BobCard specialistCount={specialists.filter(member => !member.disabled).length} activeGroupCount={activeGroups} />
+    <BobCard specialistCount={specialists.filter(member => !member.disabled).length} activeGroupCount={activeGroups} totalGroupCount={groups.length} />
     <SpecialistsSection members={specialists} onReload={reloadSuperagents} />
-    <Section title={t('rosterGroups')} count={groups.length} action={<CreateTeam specialists={specialists} onCreated={() => teams.reload()} />}>
+    <Section title={t('rosterGroups')} count={groups.length}
+      countTitle={t('teamGroupsCountTitle', { total: groups.length, open: openGroups })}
+      action={<CreateTeam specialists={specialists} onCreated={() => teams.reload()} />}>
       {groups.length ? <ul className="dt-list dt-cards">{groups.map(team => <TeamLine key={team.id} team={team}
         onOpen={teamId => navigate({ page: 'team', id: teamId })} onChat={openGroup} />)}</ul>
         : <p className="dt-hint">{t('rosterGroupsEmpty')}</p>}

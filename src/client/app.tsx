@@ -7,6 +7,7 @@ import { EvalStatus } from './eval.tsx'
 import { ExecutionStatus } from './execution.tsx'
 import { ticketMark } from './marks.ts'
 import { GLOSSARY, GLOSSARY_VALUES, en, zh, type DshSuperagentKey } from './locales.ts'
+import { useNarrowViewport } from './mobile-bar.tsx'
 import { OverviewPage } from './overview.tsx'
 import { PanelProvider, usePanel, usePanelData } from './provider.tsx'
 import { clearViewing, viewing } from './presence.ts'
@@ -218,11 +219,60 @@ function Header({ masterId }: { masterId: string | undefined }) {
   </header>
 }
 
+const MOBILE_PRIMARY_TABS: readonly Tab[] = ['overview', 'execution', 'team']
+const MOBILE_MORE_PAGES = new Set<Tab>(['source', 'trigger', 'eval', 'settings'])
+
+function MobileTabs({ route, openTab }: { route: Route; openTab: (tab: Tab) => void }) {
+  const { t, navigate } = usePanel()
+  const [moreOpen, setMoreOpen] = useState(false)
+  useEffect(() => { setMoreOpen(false) }, [route])
+  const inMore = MOBILE_MORE_PAGES.has(route.page)
+  const activeMoreLabel = route.page === 'settings'
+    ? (route.query.group === 'prompts' ? t('settingsGroup.prompts')
+      : route.query.group === 'deployment' ? t('settingsGroup.deployment') : t('tab.settings'))
+    : inMore ? t(`tab.${route.page}`) : ''
+  const chooseTab = (tab: Tab) => { setMoreOpen(false); openTab(tab) }
+  const chooseRoute = (next: Route) => { setMoreOpen(false); navigate(next) }
+  return <div className="dt-tabs-mobile-wrap">
+    <div role="tablist" aria-label={t('pagesLabel')} className="dt-tabs dt-tabs-mobile">
+      {MOBILE_PRIMARY_TABS.map(value => <button key={value} type="button" role="tab" id={`dt-tab-${value}`} aria-controls="dt-page"
+        aria-selected={route.page === value} tabIndex={route.page === value ? 0 : -1} className="dt-tab"
+        onClick={() => chooseTab(value)}>{t(`tab.${value}`)}</button>)}
+      <button type="button" id={inMore ? `dt-tab-${route.page}` : 'dt-tab-more'} className="dt-tab dt-tab-more"
+        aria-expanded={moreOpen} aria-controls="dt-more-menu" data-active={inMore ? 'true' : undefined}
+        onClick={() => setMoreOpen(open => !open)}>
+        <span className="dt-tab-more-text">
+          {inMore ? t('mobileMoreSettingsCurrent', { current: activeMoreLabel }) : t('mobileMoreSettings')}
+        </span>
+        <Icon name={moreOpen ? 'chevron-up' : 'chevron-down'} size={13} />
+      </button>
+    </div>
+    {moreOpen && <div id="dt-more-menu" className="dt-more-menu" role="region" aria-label={t('mobileMoreSettings')}>
+      <button type="button" className="dt-more-item" data-more-item="source"
+        aria-current={route.page === 'source' ? 'page' : undefined} onClick={() => chooseTab('source')}>{t('tab.source')}</button>
+      <button type="button" className="dt-more-item" data-more-item="trigger"
+        aria-current={route.page === 'trigger' ? 'page' : undefined} onClick={() => chooseTab('trigger')}>{t('tab.trigger')}</button>
+      <button type="button" className="dt-more-item" data-more-item="eval"
+        aria-current={route.page === 'eval' ? 'page' : undefined} onClick={() => chooseTab('eval')}>{t('tab.eval')}</button>
+      <button type="button" className="dt-more-item" data-more-item="prompts"
+        aria-current={route.page === 'settings' && route.query.group === 'prompts' ? 'page' : undefined}
+        onClick={() => chooseRoute(settingsRoute('prompts'))}>{t('settingsGroup.prompts')}</button>
+      <button type="button" className="dt-more-item" data-more-item="deployment"
+        aria-current={route.page === 'settings' && route.query.group === 'deployment' ? 'page' : undefined}
+        onClick={() => chooseRoute(settingsRoute('deployment'))}>{t('settingsGroup.deployment')}</button>
+      <button type="button" className="dt-more-item" data-more-item="settings"
+        aria-current={route.page === 'settings' && route.query.group !== 'prompts' && route.query.group !== 'deployment' ? 'page' : undefined}
+        onClick={() => chooseTab('settings')}>{t('mobileAllSettings')}</button>
+    </div>}
+  </div>
+}
+
 function Pages({ route, openTab, deploymentForm, openGroupChat }: {
   route: Route; openTab: (tab: Tab) => void; deploymentForm: DeploymentForm; openGroupChat?: (teamId: string) => void
 }) {
   const { t } = usePanel()
   const { state, error, reload } = usePanelData()
+  const narrow = useNarrowViewport()
   // Keep the active tab scrolled into view on narrow screens when routes change via links.
   useEffect(() => { document.getElementById(`dt-tab-${route.page}`)?.scrollIntoView?.({ block: 'nearest', inline: 'nearest' }) }, [route.page])
   const waiting = error ? <p className="dt-error" role="alert">{error.message}</p> : <p className="dt-hint">{t('loading')}</p>
@@ -246,8 +296,9 @@ function Pages({ route, openTab, deploymentForm, openGroupChat }: {
     <div className="dt-column">
       <Header masterId={state?.masterId} />
       {error && state && <p className="dt-error" role="status">{error.message}</p>}
-      <SegmentedTabs className="dt-tabs" label={t('pagesLabel')} value={route.page} onChange={openTab}
-        items={TABS.map(value => ({ value, label: t(`tab.${value}`), id: `dt-tab-${value}`, panelId: 'dt-page' }))} />
+      {narrow ? <MobileTabs route={route} openTab={openTab} />
+        : <SegmentedTabs className="dt-tabs" label={t('pagesLabel')} value={route.page} onChange={openTab}
+          items={TABS.map(value => ({ value, label: t(`tab.${value}`), id: `dt-tab-${value}`, panelId: 'dt-page' }))} />}
       <main id="dt-page" role="tabpanel" aria-labelledby={`dt-tab-${route.page}`} className="dt-main">{page}</main>
     </div>
   </div>

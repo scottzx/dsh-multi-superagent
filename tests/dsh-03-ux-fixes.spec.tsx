@@ -782,14 +782,40 @@ describe('7. 2026-12-15 Desktop + H5 QA audit fixes (P1/P2 + ETag sharing)', () 
       expect(toggleExpanded).toHaveBeenCalledTimes(2)
       expect(expanded).toBe(true)
 
-      // Clean disposal restores prototype descriptor and removes capture-phase window listeners.
+      // 2b) Manual mobile re-open via `click` or `touchstart` (even ~1300ms later after slide-in animation)
+      // is allowed through AND forces fullscreen `(false, true)` when `args[1]` isn't explicitly `true`.
+      vi.advanceTimersByTime(2000)
+      window.dispatchEvent(new Event('click'))
+      vi.advanceTimersByTime(1300)
+      layout.openRightbar(true, false)
+      await Promise.resolve()
+      expect(layout.opened).toEqual([[false, true], [false, true]])
+      expect(toggleExpanded).toHaveBeenCalledTimes(2)
+
+      vi.advanceTimersByTime(2000)
+      window.dispatchEvent(new Event('touchstart'))
+      layout.openRightbar()
+      await Promise.resolve()
+      expect(layout.opened).toEqual([[false, true], [false, true], [false, true]])
+      expect(toggleExpanded).toHaveBeenCalledTimes(2)
+
+      // Once the 1500ms gesture window expires, unprompted auto-restore is blocked again.
+      vi.advanceTimersByTime(1600)
+      expanded = true
+      layout.openRightbar(false, true)
+      await Promise.resolve()
+      expect(layout.opened).toHaveLength(3)
+      expect(toggleExpanded).toHaveBeenCalledTimes(3)
+      expect(expanded).toBe(false)
+
+      // Clean disposal restores prototype descriptor and removes all 4 capture-phase window listeners.
       disposeMobile()
       expect(Object.prototype.hasOwnProperty.call(layout, 'openRightbar')).toBe(false)
       expect(layout.openRightbar).toBe(FakeLayout.prototype.openRightbar)
-      expect(addSpy).toHaveBeenCalledWith('pointerdown', expect.any(Function), true)
-      expect(addSpy).toHaveBeenCalledWith('keydown', expect.any(Function), true)
-      expect(removeSpy).toHaveBeenCalledWith('pointerdown', expect.any(Function), true)
-      expect(removeSpy).toHaveBeenCalledWith('keydown', expect.any(Function), true)
+      for (const eventName of ['pointerdown', 'touchstart', 'click', 'keydown']) {
+        expect(addSpy).toHaveBeenCalledWith(eventName, expect.any(Function), true)
+        expect(removeSpy).toHaveBeenCalledWith(eventName, expect.any(Function), true)
+      }
 
       // 3) Desktop (>= 768px): switching from 1:1 session to Superagent blocks openRightbar, closes rightbar, and fires a single resize reflow.
       Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 })
@@ -958,5 +984,19 @@ describe('7. 2026-12-15 Desktop + H5 QA audit fixes (P1/P2 + ETag sharing)', () 
     const rsbCss = readClient('right-sidebar.css')
     expect(rsbCss).toContain('.dt-rsb-caps { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap;')
     expect(rsbCss).toContain('.dt-rsb-cap { display: inline-flex; align-items: center; width: auto;')
+
+    // Wave 1 WP-1A H5 (< 768px) rightbar manual open fix: scoped strictly under @media (max-width: 767.98px)
+    // so desktop (>= 768px) keeps native DSH animations untouched.
+    const mobileRightbarBlock = /@media \(max-width: 767\.98px\) \{([\s\S]*?)\n\}/.exec(clientCss)?.[1]
+    expect(mobileRightbarBlock).toBeDefined()
+    expect(mobileRightbarBlock).toContain('[data-sidebar-right-panel][data-sidebar-right-open] { --dsh-sidebar-right-panel-width: calc(100vw + 1px); width: calc(100vw + 1px); }')
+    expect(mobileRightbarBlock).toContain("[data-sidebar-right-panel] [data-dockkit-host='dock']")
+    expect(mobileRightbarBlock).toContain('transition: none !important;')
+    expect(mobileRightbarBlock).toContain("[data-sidebar-right-panel][data-sidebar-right-open] [data-dockkit-host='dock']")
+    expect(mobileRightbarBlock).toContain('transform: none !important; visibility: visible !important;')
+    // Verify none of these host-panel overrides leak outside the mobile media query.
+    const withoutMobileBlock = clientCss.replace(/@media \(max-width: 767\.98px\) \{[\s\S]*?\n\}/g, '')
+    expect(withoutMobileBlock).not.toContain('data-sidebar-right-panel')
+    expect(withoutMobileBlock).not.toContain('data-dockkit-host')
   })
 })
