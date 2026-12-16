@@ -76,15 +76,116 @@ it('hides temporary DSH workers and A2A subtasks from the left sidebar while exp
   // Resident parent -> resident child hierarchy expands/collapses and opens resident sessions.
   const pmTwist = view.host.querySelector<HTMLButtonElement>('[data-node-id="pm"] .dt-roster-twist')!
   expect(pmTwist.getAttribute('aria-expanded')).toBe('true')
+  expect(pmTwist.getAttribute('data-folder-state')).toBe('open')
+  expect(pmTwist.querySelector('.dt-folder-slot[data-folder-state="open"]')).not.toBeNull()
   expect(view.host.querySelector('[data-node-id="pm"] [data-node-id="sub-dev"]')).not.toBeNull()
   await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-node-id="sub-dev"] .dt-ws-node-row')!.click() })
   expect(opened).toEqual(['session-sub-dev'])
   await act(async () => { pmTwist.click() })
   expect(pmTwist.getAttribute('aria-expanded')).toBe('false')
+  expect(pmTwist.getAttribute('data-folder-state')).toBe('closed')
+  expect(pmTwist.querySelector('.dt-folder-slot[data-folder-state="closed"]')).not.toBeNull()
   expect(view.host.querySelector('[data-node-id="sub-dev"]')).toBeNull()
+  // Alice root and Groups header both render native folder toggles with data-folder-state.
+  const aliceTwist = view.host.querySelector<HTMLButtonElement>('.dt-ws-root-twist')!
+  expect(aliceTwist.getAttribute('data-folder-state')).toBe('open')
+  await act(async () => { aliceTwist.click() })
+  expect(aliceTwist.getAttribute('data-folder-state')).toBe('closed')
+  await act(async () => { aliceTwist.click() })
+  expect(aliceTwist.getAttribute('data-folder-state')).toBe('open')
+  const groupsToggle = view.host.querySelector<HTMLButtonElement>('.dt-roster-section-toggle')!
+  expect(groupsToggle.getAttribute('data-folder-state')).toBe('open')
+  expect(groupsToggle.querySelector('.dt-folder-slot[data-folder-state="open"]')).not.toBeNull()
+  await act(async () => { groupsToggle.click() })
+  expect(groupsToggle.getAttribute('data-folder-state')).toBe('closed')
+  await act(async () => { groupsToggle.click() })
+  expect(groupsToggle.getAttribute('data-folder-state')).toBe('open')
   // Standing group chats remain visible.
   expect(view.host.textContent).toContain('文案团队')
   view.dispose()
+})
+
+it('renders rounded-square Kitten Crew SVG avatars with role and presence data-state in wide and rail modes', async () => {
+  server.superagents = { superagents: [
+    { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+    { id: 'alice', name: 'Alice', role: 'specialist', sessionId: 'superagent-alice', builtin: true },
+    { id: 'pm', name: 'Mina', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 'superagent-pm' },
+    { id: 'dev', name: 'Dev Cat', role: 'specialist', layer: 'specialist', roleKind: 'developer', parentSessionId: 'superagent-pm', sessionId: 'session-dev' },
+  ] }
+  server.workspaceRoster = {
+    tree: {
+      nodes: [
+        { id: 'alice', name: 'Alice', cwd: '/state', level: 0, status: 'active', updatedAt: '', compressed: false, depth: 0, sessionId: 'superagent-alice' },
+        { id: 'pm', name: 'Mina', cwd: '/srv/app', layer: 'pm', roleKind: 'pm', level: 1, status: 'active', updatedAt: '', parentId: 'alice', parentSource: 'path', compressed: false, depth: 1, superagentId: 'pm', sessionId: 'superagent-pm' },
+        { id: 'dev', name: 'Dev Cat', cwd: '/srv/app', layer: 'specialist', roleKind: 'developer', level: 1, status: 'active', updatedAt: '', parentId: 'pm', parentSource: 'explicit', compressed: false, depth: 2, superagentId: 'dev', sessionId: 'session-dev' },
+      ],
+    },
+    active: [],
+    archived: [],
+  }
+  const sessions = {
+    list: {
+      getSnapshot: () => ({
+        byId: {
+          master: { running: false, retainedBy: { mainView: 1 } },
+          'superagent-alice': { running: true },
+          'superagent-pm': { running: false },
+          'session-dev': { running: false },
+        },
+      }),
+      subscribe: () => () => {},
+    },
+  }
+  const status = {
+    getSnapshot: () => new Map([['session-dev', { pendingInteraction: { kind: 'approval' } }]]),
+    subscribe: () => () => {},
+  }
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => {
+      root.render(<PanelProvider t={translator(zh)}>
+        <Roster wide sessions={sessions} status={status} />
+      </PanelProvider>)
+    })
+    await settle()
+    const bobAvatar = host.querySelector<HTMLElement>('.dt-roster-bob [data-kitten-avatar]')!
+    expect(bobAvatar.dataset.kittenAvatar).toBe('bob')
+    expect(bobAvatar.dataset.state).toBe('open')
+    expect(bobAvatar.querySelector('svg.dt-kitten-sq-svg')).not.toBeNull()
+
+    const aliceAvatar = host.querySelector<HTMLElement>('.dt-ws-root-row [data-kitten-avatar]')!
+    expect(aliceAvatar.dataset.kittenAvatar).toBe('alice')
+    expect(aliceAvatar.dataset.state).toBe('working')
+
+    const pmAvatar = host.querySelector<HTMLElement>('[data-node-id="pm"] .dt-ws-node-row [data-kitten-avatar]')!
+    expect(pmAvatar.dataset.kittenAvatar).toBe('pm')
+    expect(pmAvatar.dataset.state).toBe('idle')
+
+    const devAvatar = host.querySelector<HTMLElement>('[data-node-id="dev"] .dt-ws-node-row [data-kitten-avatar]')!
+    expect(devAvatar.dataset.kittenAvatar).toBe('assistant')
+    expect(devAvatar.dataset.state).toBe('request')
+    expect(devAvatar.querySelector('.dt-roster-presence')?.getAttribute('data-state')).toBe('request')
+
+    const groupAvatar = host.querySelector<HTMLElement>('[data-kitten-avatar="group"]')!
+    expect(groupAvatar).not.toBeNull()
+    expect(groupAvatar.querySelector('svg.dt-kitten-sq-svg')).not.toBeNull()
+
+    // Narrow rail also renders 26px rounded-square kitten badges.
+    await act(async () => {
+      root.render(<PanelProvider t={translator(zh)}>
+        <Roster wide={false} sessions={sessions} status={status} />
+      </PanelProvider>)
+    })
+    await settle()
+    const railBob = host.querySelector<HTMLElement>('.dt-roster-mark-bob [data-kitten-avatar="bob"] .dt-kitten-sq')!
+    expect(railBob.style.width).toBe('26px')
+    expect(host.querySelector('.dt-roster-mark-alice [data-kitten-avatar="alice"]')).not.toBeNull()
+  } finally {
+    act(() => { root.unmount() })
+    host.remove()
+  }
 })
 
 it('creates a resident without slug id, sends ACP role when provided, and omits it when blank', async () => {
@@ -137,7 +238,7 @@ it('renders Alice as the single workspace root and keeps Bob as a separate Sessi
   const wide = await render(true, opened)
   const root = wide.host.querySelector<HTMLButtonElement>('.dt-ws-root-row')!
   expect(root.textContent).toContain(zh.workspaceAlice)
-  expect(root.textContent).toContain(zh.workspaceAliceRole)
+  expect(root.title).toContain(zh.workspaceAliceRole)
   expect(wide.host.querySelector('[data-node-id="alice"]')).toBeNull()
   expect(wide.host.querySelector('.dt-roster-bob')?.textContent).toContain(zh.bobName)
   await act(async () => { root.click() })

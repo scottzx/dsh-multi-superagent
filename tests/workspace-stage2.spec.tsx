@@ -58,27 +58,28 @@ it('renders Alice plus active nodes, and pulls a compressed node up on a -1 line
     expect(direct).not.toContain('detail')
     expect(direct).not.toContain('old')
     const web = view.host.querySelector<HTMLElement>('[data-node-id="web"]')!
+    const webButton = [...web.querySelectorAll('button')].find(button => button.classList.contains('dt-ws-node-row'))!
     expect(web.dataset.compressed).toBe('true')
     expect(web.classList.contains('dt-ws-direct')).toBe(true)
     expect(web.textContent).toContain('-1')
-    expect(web.textContent).toContain('Web summary')
-    expect(web.textContent).toContain('fix tree')
-    expect(web.textContent).toContain('focused')
+    expect(webButton.title).toContain('Web summary')
+    expect(webButton.title).toContain('fix tree')
+    expect(webButton.title).toContain('focused')
     expect(view.host.querySelector('[data-node-id="app"] [data-node-id="web"]')).toBeNull()
     expect(view.host.querySelector('[data-node-id="web"] [data-node-id="detail"]')).not.toBeNull()
     expect(view.host.querySelector('.dt-ws-active')?.textContent).not.toContain('/work/old')
-    expect(view.host.textContent).toContain(zh.workspaceAlice)
-    expect(view.host.textContent).toContain(zh.workspaceAliceRole)
+    const rootBtn = view.host.querySelector<HTMLButtonElement>('.dt-ws-root-row')!
+    expect(rootBtn.textContent).toContain(zh.workspaceAlice)
+    expect(rootBtn.title).toContain(zh.workspaceAliceRole)
     expect(view.host.querySelector('[data-node-id="alice"]')).toBeNull()
     // Temporary worker leaves stay out of the left sidebar; only resident nodes appear in the tree.
     expect(view.host.querySelector('[data-node-id="app"] .dt-ws-leaf-count')).toBeNull()
     expect(view.host.querySelector('.dt-roster-worker')).toBeNull()
     expect(view.host.textContent).not.toContain('Fix the sidebar')
-    await act(async () => { view.host.querySelector<HTMLButtonElement>('.dt-ws-root-row')!.click() })
+    await act(async () => { rootBtn.click() })
     expect(opened).toEqual(['superagent-alice'])
     await act(async () => { view.host.querySelector<HTMLButtonElement>('.dt-roster-bob')!.click() })
     expect(opened).toEqual(['superagent-alice', 'master'])
-    const webButton = [...web.querySelectorAll('button')].find(button => button.classList.contains('dt-ws-node-row'))!
     await act(async () => { webButton.click() })
     expect(opened).toContain('session-web')
   } finally {

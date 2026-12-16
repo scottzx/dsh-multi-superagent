@@ -263,3 +263,146 @@ export function KittenPreview({
     </svg>
   )
 }
+
+export type KittenAvatarRole = KittenRole | 'group'
+export type KittenAvatarPresence = 'idle' | 'working' | 'request' | 'done' | 'open'
+
+export interface KittenSquareAvatarProps {
+  role: KittenAvatarRole
+  presence?: KittenAvatarPresence
+  /** Raw presence state passed to `.dt-roster-presence[data-state]` for accessibility & status dots. */
+  dotState?: 'idle' | 'working' | 'request' | 'done'
+  size?: number
+  label?: string
+  shape?: string
+  accentColor?: string
+  active?: boolean
+  className?: string
+}
+
+/** Compact 24x24 head portrait cropped from the 6-role Kitten Crew family for sidebar rounded-square badges. */
+function KittenHeadGlyph({ role, accentColor }: { role: KittenAvatarRole; accentColor?: string }) {
+  if (role === 'group') {
+    const tint = accentColor ?? '#38bdf8'
+    return (
+      <g>
+        {/* Back kitten silhouette */}
+        <polygon points="10.2,9.2 9.4,4.2 13.8,7.4" fill="#334155" />
+        <polygon points="19.8,9.2 20.6,4.2 16.2,7.4" fill="#334155" />
+        <ellipse cx="15" cy="11.8" rx="5.2" ry="4.2" fill="#334155" />
+        <circle cx="13.5" cy="11.6" r="0.9" fill="#e2e8f0" />
+        <circle cx="16.7" cy="11.6" r="0.9" fill="#e2e8f0" />
+        {/* Front kitten silhouette */}
+        <polygon points="4.4,13.6 3.5,8.0 8.5,11.4" fill="#161a24" stroke="#64748b" strokeWidth="0.6" strokeLinejoin="round" />
+        <polygon points="5.1,12.8 4.6,9.5 7.4,11.6" fill="#fda4af" />
+        <polygon points="15.0,13.6 15.9,8.0 10.9,11.4" fill="#161a24" stroke="#64748b" strokeWidth="0.6" strokeLinejoin="round" />
+        <polygon points="14.3,12.8 14.8,9.5 12.0,11.6" fill="#fda4af" />
+        <ellipse cx="9.7" cy="15.6" rx="5.8" ry="4.6" fill="#161a24" stroke="#64748b" strokeWidth="0.65" />
+        <circle cx="7.9" cy="15.4" r="1.2" fill="#ffffff" />
+        <circle cx="8.1" cy="15.4" r="0.55" fill="#0f172a" />
+        <circle cx="11.6" cy="15.4" r="1.2" fill="#ffffff" />
+        <circle cx="11.8" cy="15.4" r="0.55" fill="#0f172a" />
+        <polygon points="9.1,17.0 10.4,17.0 9.75,17.8" fill="#fda4af" />
+        <path d="M 6.0 19.8 Q 9.7 21.1 13.4 19.8" fill="none" stroke={tint} strokeWidth="1.6" strokeLinecap="round" />
+      </g>
+    )
+  }
+
+  const palette = ROLE_PALETTE[role]
+  const collar = accentColor ?? palette.collar
+  return (
+    <g>
+      {/* Ears */}
+      <polygon points="5.2,11.2 3.8,3.6 10.0,8.2" fill={palette.fur} stroke="#64748b" strokeWidth="0.7" strokeLinejoin="round" />
+      <polygon points="5.9,10.2 5.0,5.6 8.8,8.4" fill="#fda4af" />
+      <polygon points="18.8,11.2 20.2,3.6 14.0,8.2" fill={palette.fur} stroke="#64748b" strokeWidth="0.7" strokeLinejoin="round" />
+      <polygon points="18.1,10.2 19.0,5.6 15.2,8.4" fill="#fda4af" />
+      {/* Head */}
+      <ellipse cx="12" cy="13.8" rx="7.6" ry="6.0" fill={palette.fur} stroke="#64748b" strokeWidth="0.75" />
+      {/* Eyes */}
+      <ellipse cx="9.3" cy="13.5" rx="2.0" ry="1.9" fill={palette.eyeFill} />
+      <ellipse cx="9.6" cy="13.5" rx="0.75" ry="1.35" fill="#0f172a" />
+      <circle cx="8.9" cy="12.9" r="0.5" fill="#ffffff" />
+      <ellipse cx="14.7" cy="13.5" rx="2.0" ry="1.9" fill={palette.eyeFill} />
+      <ellipse cx="15.0" cy="13.5" rx="0.75" ry="1.35" fill="#0f172a" />
+      <circle cx="14.3" cy="12.9" r="0.5" fill="#ffffff" />
+      {/* Nose */}
+      <polygon points="11.2,15.5 12.8,15.5 12.0,16.5" fill="#fda4af" />
+      {/* Collar hint */}
+      <path d="M 7.2 19.5 Q 12 21.2 16.8 19.5" fill="none" stroke={collar} strokeWidth="2.0" strokeLinecap="round" />
+      {/* Signature role accessories */}
+      {role === 'bob' && <>
+        <rect x="6.6" y="11.3" width="4.8" height="3.8" rx="1.4" fill="none" stroke="#38bdf8" strokeWidth="1.15" />
+        <rect x="12.6" y="11.3" width="4.8" height="3.8" rx="1.4" fill="none" stroke="#38bdf8" strokeWidth="1.15" />
+        <line x1="11.4" y1="13.2" x2="12.6" y2="13.2" stroke="#38bdf8" strokeWidth="1.0" />
+      </>}
+      {role === 'alice' && <>
+        <circle cx="6.8" cy="8.2" r="1.4" fill="#ec4899" />
+        <polygon points="6.8,8.2 4.2,6.7 4.7,9.6" fill="#f472b6" />
+        <polygon points="6.8,8.2 9.4,6.8 9.0,9.6" fill="#f472b6" />
+      </>}
+      {role === 'pm' && <>
+        <line x1="10.2" y1="8.7" x2="10.6" y2="10.7" stroke="#f59e0b" strokeWidth="1.2" strokeLinecap="round" />
+        <line x1="12.0" y1="8.4" x2="12.0" y2="10.8" stroke="#f59e0b" strokeWidth="1.3" strokeLinecap="round" />
+        <line x1="13.8" y1="8.7" x2="13.4" y2="10.7" stroke="#f59e0b" strokeWidth="1.2" strokeLinecap="round" />
+      </>}
+      {role === 'assistant' && <>
+        <circle cx="5.2" cy="12.2" r="1.5" fill={collar} />
+        <path d="M 10.2 17.6 Q 12 18.8 13.8 17.6" fill="none" stroke="#f8fafc" strokeWidth="1.1" strokeLinecap="round" />
+      </>}
+      {role === 'worker-dsh' && (
+        <rect x="6.8" y="8.4" width="10.4" height="2.4" rx="1.2" fill="#0284c7" stroke="#bae6fd" strokeWidth="0.6" />
+      )}
+      {role === 'worker-a2a' && (
+        <circle cx="17.8" cy="6.2" r="1.9" fill="#a855f7" stroke="#ffffff" strokeWidth="0.7" />
+      )}
+    </g>
+  )
+}
+
+/** Rounded-square Kitten Crew status avatar badge shared by wide sidebar rows and narrow rail marks. */
+export function KittenSquareAvatar({
+  role,
+  presence = 'idle',
+  dotState,
+  size = 20,
+  label,
+  shape,
+  accentColor,
+  active,
+  className,
+}: KittenSquareAvatarProps) {
+  const badgeState: KittenAvatarPresence = presence === 'idle' && active ? 'open' : presence
+  const markerState = dotState ?? (presence === 'open' ? 'idle' : presence)
+  const sqClass = className ? `dt-roster-avatar dt-kitten-sq ${className}` : 'dt-roster-avatar dt-kitten-sq'
+  return (
+    <span
+      className="dt-roster-avatar-wrap"
+      data-kitten-avatar={role}
+      data-state={badgeState}
+      data-active={active ? 'true' : undefined}
+    >
+      <span
+        className={sqClass}
+        data-role={role}
+        data-state={badgeState}
+        style={{ width: size, height: size }}
+        aria-hidden="true"
+      >
+        <svg viewBox="0 0 24 24" width={size} height={size} className="dt-kitten-sq-svg" aria-hidden="true">
+          <KittenHeadGlyph role={role} accentColor={accentColor} />
+        </svg>
+      </span>
+      {label !== undefined && (
+        <span
+          className="dt-roster-presence"
+          data-state={markerState}
+          data-shape={shape}
+          title={label}
+          role="img"
+          aria-label={label}
+        />
+      )}
+    </span>
+  )
+}

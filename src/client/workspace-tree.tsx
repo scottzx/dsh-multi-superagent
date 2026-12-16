@@ -9,6 +9,15 @@ import { activateWorkspace, fetchWorkspaceRoster, isAbsoluteWorkspacePath, isWor
   WORKSPACE_ROOT_ID, type PlacedWorkspaceNode, type WorkspaceRosterRow, type WorkspaceTreeNode } from './workspace-model.ts'
 import { roleKindLabel } from './resident-form.tsx'
 
+/** DSH 0.3 native folder-open / folder-close glyph that swaps to a rotating chevron on hover. */
+export function FolderGlyph({ open, active }: { open: boolean; active?: boolean }) {
+  return <span className={active ? 'dt-folder-slot dt-folder-active' : 'dt-folder-slot'}
+    data-folder-state={open ? 'open' : 'closed'} aria-hidden="true">
+    <span className="dt-folder-icon"><Icon name={open ? 'folder-open' : 'folder-close'} size={15} /></span>
+    <span className="dt-folder-chevron"><Icon name="chevron-right" size={14} /></span>
+  </span>
+}
+
 export interface WorkspaceNodeMeta {
   avatar?: ReactNode
   active?: boolean
@@ -160,6 +169,7 @@ export function WorkspaceTree({
   const rootRole = rootPresence && rootPresence !== 'idle' && rootPresenceLabel
     ? `${t('workspaceAliceRole')} · ${rootPresenceLabel}`
     : t('workspaceAliceRole')
+  const rootTitle = `${rootName} · ${rootRole}`
   const effectiveRootOpen = forceExpandTree || (onToggleRoot ? rootOpen : localRootOpen)
   const toggleRoot = () => {
     if (onToggleRoot) onToggleRoot()
@@ -168,21 +178,22 @@ export function WorkspaceTree({
   return <div className="dt-ws">
     <ul className="dt-ws-active dt-roster-list">
       <li className="dt-ws-root">
-        <div className="dt-roster-line">
-          {placed.length > 0
-            ? <button type="button" className="dt-roster-twist dt-ws-root-twist" aria-expanded={effectiveRootOpen}
-                aria-label={effectiveRootOpen ? t('rosterCollapse') : t('rosterExpand')}
-                onClick={toggleRoot}>{effectiveRootOpen ? '▾' : '▸'}</button>
-            : <span className="dt-ws-twist-gap" aria-hidden />}
+        <div className="dt-roster-line" data-active={rootActive ? 'true' : undefined}>
+          {placed.length > 0 && (
+            <button type="button" className="dt-roster-twist dt-ws-root-twist" aria-expanded={effectiveRootOpen}
+              data-folder-state={effectiveRootOpen ? 'open' : 'closed'}
+              aria-label={effectiveRootOpen ? t('rosterCollapse') : t('rosterExpand')}
+              onClick={toggleRoot}>
+              <FolderGlyph open={effectiveRootOpen} active={rootActive} />
+            </button>
+          )}
           <button type="button" className="dt-roster-row dt-ws-root-row"
             data-active={rootActive ? 'true' : undefined}
             data-presence={rootPresence}
+            title={rootTitle}
             onClick={onOpenRoot}>
             {rootAvatar}
-            <span className="dt-roster-copy">
-              <span className="dt-roster-name"><span title={rootName}>{rootName}</span></span>
-              <span className="dt-roster-role dt-roster-status" title={rootRole}>{rootRole}</span>
-            </span>
+            <span className="dt-roster-name"><span title={rootName}>{rootName}</span></span>
           </button>
         </div>
         {placed.length > 0 && effectiveRootOpen && <ul className="dt-ws-children">
@@ -202,11 +213,6 @@ export function WorkspaceTree({
     </div>
     <WorkspaceAdminModal open={manageOpen} onClose={() => setManageOpen(false)} archived={archivedRows} rootId={rootId} onActivate={onActivate} />
   </div>
-}
-
-function cwdBasename(cwd: string): string {
-  const trimmed = cwd.replace(/\/+$/, '')
-  return trimmed.split('/').pop() || trimmed
 }
 
 function TreeNode({
@@ -263,12 +269,8 @@ function TreeNode({
     ? (node.status === 'disabled' ? t('superagentDisabled') : node.status)
     : undefined
   const presencePart = meta?.presence && meta.presence !== 'idle' ? meta.presenceLabel : undefined
-  const subtitleParts = [node.summary?.trim(), node.currentFocus?.trim(), statusLabel, presencePart].filter(Boolean) as string[]
-  const cwdBase = node.cwd ? cwdBasename(node.cwd) : ''
-  const subtitle = subtitleParts.length > 0
-    ? subtitleParts.join(' · ')
-    : (cwdBase && cwdBase.toLocaleLowerCase() !== node.name.trim().toLocaleLowerCase() ? cwdBase : '')
-  const rowTitle = [node.name, roleBadge, warningText, node.summary?.trim(), node.currentFocus?.trim(), node.cwd].filter(Boolean).join('\n')
+  const rowTitle = [node.name, roleBadge, statusLabel, presencePart, warningText, node.summary?.trim(), node.currentFocus?.trim(), node.cwd]
+    .filter(Boolean).join('\n')
 
   const renderedLeaves = open && hasLeaves && leavesOpen
     ? (precomputedLeaves !== undefined ? precomputedLeaves : renderLeaves?.(node))
@@ -281,10 +283,12 @@ function TreeNode({
     data-parent-warning={node.parentWarning?.code}
     data-role-kind={node.roleKind}
     data-depth={node.depth}>
-    <div className="dt-roster-line">
-      {nested ? <button type="button" className="dt-roster-twist" aria-expanded={open}
-        aria-label={open ? t('rosterCollapse') : t('rosterExpand')} onClick={toggleNode}>{open ? '▾' : '▸'}</button>
-        : <span className="dt-ws-twist-gap" aria-hidden />}
+    <div className="dt-roster-line" data-active={meta?.active ? 'true' : undefined}>
+      {nested && <button type="button" className="dt-roster-twist" aria-expanded={open}
+        data-folder-state={open ? 'open' : 'closed'}
+        aria-label={open ? t('rosterCollapse') : t('rosterExpand')} onClick={toggleNode}>
+        <FolderGlyph open={open} active={meta?.active} />
+      </button>}
       <button type="button" className="dt-roster-row dt-ws-node-row"
         data-active={meta?.active ? 'true' : undefined}
         data-presence={meta?.presence}
@@ -293,27 +297,24 @@ function TreeNode({
         onClick={() => onOpenNode(node)}>
         {showCompressedBadge && <span className="dt-ws-compress" aria-label={t('workspaceCompressed')}>{t('workspaceCompressed')}</span>}
         {meta?.avatar}
-        <span className="dt-roster-copy">
-          <span className="dt-roster-name">
-            <span title={node.name}>{node.name}</span>
-            {roleBadge && <span className="dt-roster-pill dt-ws-role-pill" title={roleBadge}>{roleBadge}</span>}
-            {node.parentSource === 'explicit' && (
-              <span className="dt-ws-explicit-mark" title={t('workspaceExplicitParentHint')} aria-label={t('workspaceExplicitParentHint')}>↳</span>
-            )}
-            {warningText && (
-              <span className="dt-ws-warn-badge" role="img" title={warningText} aria-label={warningText}>!</span>
-            )}
-            {hasLeaves && (meta?.leafCount ?? 0) > 0 && (
-              <span className="dt-roster-pill dt-ws-leaf-count" title={meta?.leafCountTitle ?? String(meta?.leafCount)}>
-                {meta?.leafCount}
-              </span>
-            )}
-          </span>
-          {subtitle && <span className="dt-roster-role dt-ws-subtitle" title={node.cwd || subtitle}>{subtitle}</span>}
+        <span className="dt-roster-name">
+          <span title={node.name}>{node.name}</span>
+          {roleBadge && <span className="dt-roster-pill dt-ws-role-pill" title={roleBadge}>{roleBadge}</span>}
+          {node.parentSource === 'explicit' && (
+            <span className="dt-ws-explicit-mark" title={t('workspaceExplicitParentHint')} aria-label={t('workspaceExplicitParentHint')}>↳</span>
+          )}
+          {warningText && (
+            <span className="dt-ws-warn-badge" role="img" title={warningText} aria-label={warningText}>!</span>
+          )}
+          {hasLeaves && (meta?.leafCount ?? 0) > 0 && (
+            <span className="dt-roster-pill dt-ws-leaf-count" title={meta?.leafCountTitle ?? String(meta?.leafCount)}>
+              {meta?.leafCount}
+            </span>
+          )}
         </span>
       </button>
     </div>
-    {nested && open && <ul className="dt-ws-children dt-roster-children">
+    {nested && open && <ul className="dt-ws-children">
       {item.children.map(child => <TreeNode key={child.node.id} item={child} rootId={rootId} onOpenNode={onOpenNode}
         nodeMeta={nodeMeta} renderLeaves={renderLeaves}
         isNodeExpanded={isNodeExpanded} onToggleNode={onToggleNode}

@@ -3,23 +3,31 @@ import { useEffect, useState } from 'react'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { SuperagentRow, TeamListView, TeamSummary } from '../app/views/teams.ts'
-import { ALL_HANDS_ID } from '../core/model.ts'
+import { ALL_HANDS_ID, type ResidentRoleKind } from '../core/model.ts'
 import { SessionNavigationError } from '../navigation.ts'
 import { usePoll } from './api.ts'
 import { ProfileForm } from './chat.tsx'
 import { Icon, Input } from './controls.tsx'
+import { KittenSquareAvatar, type KittenAvatarRole } from './office-kittens.tsx'
 import { isViewing, presenceShape, usePresence, type Presence } from './presence.ts'
 import { usePanel, usePanelData } from './provider.tsx'
 import { isRootRow, ResidentCreateModal, residentSessionId } from './resident-form.tsx'
 import { requestGroupChat, requestTeam } from './route.ts'
 import { errorText, teamName } from './text.ts'
-import { WorkspaceTree } from './workspace-tree.tsx'
+import { FolderGlyph, WorkspaceTree } from './workspace-tree.tsx'
 import { activateWorkspace, activeTreeNodes, fetchWorkspaceRoster, useWorkspaceQuery, WORKSPACE_ROOT_ID, workspaceRootNode, type WorkspaceTreeNode } from './workspace-model.ts'
 import { notifyWorkspaceChanged } from './a2a-live.ts'
 
 const REQUESTS = new Set(['approval', 'plan-review', 'question'])
-const AVATAR_COLORS = ['#3b6ea5', '#2f7d6d', '#8a5a2b', '#7a4e8a', '#3f6f4e', '#8a4a4a', '#3e5f8a', '#6e6a32']
-const BOB_COLOR = '#1f3a5f'
+const ROLE_KIND_ACCENT: Partial<Record<ResidentRoleKind, string>> = {
+  companion: '#38bdf8',
+  developer: '#6366f1',
+  architect: '#8b5cf6',
+  product: '#14b8a6',
+  uiux: '#ec4899',
+  deployer: '#f97316',
+  tester: '#10b981',
+}
 export const ROSTER_COLLAPSE_STORAGE_KEY = 'dsh-superagent.roster.collapse.v1'
 
 interface RosterCollapseState {
@@ -90,22 +98,26 @@ function Create({ members, onDone }: { members: readonly SuperagentRow[]; onDone
   </>
 }
 
-function letter(name: string): string {
-  const first = [...name.trim()][0] ?? '?'
-  return first.toLocaleUpperCase()
+function kittenRoleForNode(node: WorkspaceTreeNode, member?: SuperagentRow): { role: KittenAvatarRole; accent?: string } {
+  const layer = node.layer ?? member?.layer
+  const roleKind = node.roleKind ?? member?.roleKind
+  if (layer === 'specialist' || (roleKind && roleKind !== 'pm')) {
+    return { role: 'assistant', accent: roleKind ? ROLE_KIND_ACCENT[roleKind] : undefined }
+  }
+  return { role: 'pm' }
 }
-function color(id: string): string {
-  let hash = 0
-  for (const char of id) hash = (hash * 33 + char.charCodeAt(0)) >>> 0
-  return AVATAR_COLORS[hash % AVATAR_COLORS.length]!
-}
-function Avatar({ name, id, presence, label, bob, shape }: { name: string; id: string; presence: Presence; label: string; bob?: boolean; shape?: string }) {
-  // The letter is decorative, but the presence marker is a real image with a label: keep it outside the aria-hidden span.
-  return <span className="dt-roster-avatar-wrap">
-    <span className={bob ? 'dt-roster-avatar dt-roster-avatar-bob' : 'dt-roster-avatar'}
-      style={{ background: bob ? BOB_COLOR : color(id) }} aria-hidden>{letter(name)}</span>
-    <span className="dt-roster-presence" data-state={presence} data-shape={shape ?? presenceShape(presence)} title={label} role="img" aria-label={label} />
-  </span>
+
+function Avatar({ role, presence, label, active, size = 20, accent, shape }: {
+  role: KittenAvatarRole
+  presence: Presence
+  label: string
+  active?: boolean
+  size?: number
+  accent?: string
+  shape?: string
+}) {
+  return <KittenSquareAvatar role={role} presence={presence} dotState={presence} size={size} label={label}
+    shape={shape ?? presenceShape(presence)} accentColor={accent} active={active} />
 }
 
 function rowOf(sessions: Pick<ISessions, 'list'> | undefined, id: string | undefined) {
@@ -291,16 +303,14 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
     const value = presence[`team:${team.id}`] ?? 'idle'
     const name = teamName(t, team)
     const bots = team.members.filter(member => member.role !== 'human')
+    const membersLabel = bots.map(member => member.name).join(t('listSeparator'))
+    const rowTitle = membersLabel ? `${name}\n${membersLabel}` : name
+    const active = activeGroupId === team.id
     return <li key={team.id}>
-      <button type="button" className="dt-roster-row" data-active={activeGroupId === team.id ? 'true' : undefined}
-        onClick={() => openGroupChat(team.id)}>
-        <Avatar name={name} id={team.id} presence={value} label={label(value)} />
-        <span className="dt-roster-copy">
-          <span className="dt-roster-name" title={name}>{name}</span>
-          <span className="dt-roster-role" title={bots.map(member => member.name).join(t('listSeparator'))}>
-            {bots.map(member => member.name).join(t('listSeparator'))}
-          </span>
-        </span>
+      <button type="button" className="dt-roster-row" data-active={active ? 'true' : undefined}
+        title={rowTitle} onClick={() => openGroupChat(team.id)}>
+        <Avatar role="group" presence={value} label={label(value)} active={active} />
+        <span className="dt-roster-name" title={name}>{name}</span>
       </button>
     </li>
   }
@@ -308,33 +318,35 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
     <button type="button" className="dt-roster-mark dt-roster-mark-bob" title={`${t('bobName')} · ${t('bobRole')}`}
       aria-label={`${t('bobName')} · ${label(bobPresence)}`}
       data-active={bobActive ? 'true' : undefined} disabled={!masterId} onClick={openBob}>
-      <Avatar name={t('bobName')} id="bob" presence={bobPresence} label={label(bobPresence)} bob />
+      <Avatar role="bob" presence={bobPresence} label={label(bobPresence)} active={bobActive} size={26} />
     </button>
     <span className="dt-roster-rail-sep" aria-hidden />
     <button type="button" className="dt-roster-mark dt-roster-mark-alice" title={`${aliceName} · ${t('workspaceAliceRole')}`}
       aria-label={`${aliceName} · ${label(alicePresence)}`}
       data-active={aliceActive ? 'true' : undefined} onClick={openRoot}>
-      <Avatar name={aliceName} id={rootId} presence={alicePresence} label={label(alicePresence)} />
+      <Avatar role="alice" presence={alicePresence} label={label(alicePresence)} active={aliceActive} size={26} />
     </button>
     {sourceNodes.map(node => {
       const id = nodeSession(node)
       const member = memberOf(node)
       const nodePresence = id ? presence[id] ?? 'idle' : 'idle'
       const active = !!id && inConversation && (rowOf(sessions, id)?.retainedBy?.mainView ?? 0) > 0
+      const kitten = kittenRoleForNode(node, member)
       return <button key={node.id} type="button" className="dt-roster-mark" title={node.name}
         aria-label={`${node.name} · ${label(nodePresence)}`}
         data-active={active ? 'true' : undefined} disabled={!!member?.disabled || node.status === 'archived'} onClick={() => openNode(node)}>
-        <Avatar name={node.name} id={node.superagentId || node.id} presence={nodePresence} label={label(nodePresence)} />
+        <Avatar role={kitten.role} accent={kitten.accent} presence={nodePresence} label={label(nodePresence)} active={active} size={26} />
       </button>
     })}
     {primaryGroups.length > 0 && <span className="dt-roster-rail-sep" aria-hidden />}
     {primaryGroups.map(team => {
       const name = teamName(t, team)
       const value = presence[`team:${team.id}`] ?? 'idle'
+      const active = activeGroupId === team.id
       return <button key={team.id} type="button" className="dt-roster-mark" title={name}
         aria-label={`${name} · ${label(value)}`}
-        data-active={activeGroupId === team.id ? 'true' : undefined} onClick={() => openGroupChat(team.id)}>
-        <Avatar name={name} id={team.id} presence={value} label={label(value)} />
+        data-active={active ? 'true' : undefined} onClick={() => openGroupChat(team.id)}>
+        <Avatar role="group" presence={value} label={label(value)} active={active} size={26} />
       </button>
     })}
   </div>
@@ -348,6 +360,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       <p className="dt-roster-loading">{t('rosterLoading')}</p>
     </div>
   </div>
+  const bobStatusText = bobPresence === 'idle' ? t('bobRole') : `${t('bobRole')} · ${label(bobPresence)}`
   return <div className="dt-roster">
     <div className="dt-roster-top">
       <div className="dt-roster-head"><span>{t('rosterOrchestrator')}</span></div>
@@ -359,17 +372,13 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
     </div>
     <div ref={bindScrollerRef} className="dt-roster-scroll">
       <button type="button" className="dt-roster-row dt-roster-bob" data-active={bobActive ? 'true' : undefined}
-        disabled={!masterId} title={t('bobSessionHint')} onClick={openBob}>
-        <Avatar name={t('bobName')} id="bob" presence={bobPresence} label={label(bobPresence)} bob />
-        <span className="dt-roster-copy">
-          <span className="dt-roster-name">
-            <span title={t('bobName')}>{t('bobName')}</span>
-            <span className="dt-roster-badge" title={t('bobBadge')}>{t('bobBadge')}</span>
-          </span>
-          <span className="dt-roster-role dt-roster-status" title={bobPresence === 'idle' ? t('bobRole') : `${t('bobRole')} · ${label(bobPresence)}`}>
-            {bobPresence === 'idle' ? t('bobRole') : `${t('bobRole')} · ${label(bobPresence)}`}
-          </span>
+        disabled={!masterId} title={`${t('bobName')} · ${bobStatusText}\n${t('bobSessionHint')}`} onClick={openBob}>
+        <Avatar role="bob" presence={bobPresence} label={label(bobPresence)} active={bobActive} />
+        <span className="dt-roster-name">
+          <span title={t('bobName')}>{t('bobName')}</span>
+          <span className="dt-roster-badge" title={t('bobBadge')}>{t('bobBadge')}</span>
         </span>
+        <span className="dt-roster-status dt-roster-sr">{bobStatusText}</span>
       </button>
       <div className="dt-roster-sep" aria-hidden />
       <div className="dt-roster-head">
@@ -379,7 +388,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       {visibleNodes.length === 0 && <p className="dt-roster-empty">{normalized ? t('rosterNoMatch') : t('rosterEmpty')}</p>}
       <WorkspaceTree root={{ id: rootId, name: aliceName }} rootActive={aliceActive} rootPresence={alicePresence}
         rootPresenceLabel={label(alicePresence)}
-        rootAvatar={<Avatar name={aliceName} id={rootId} presence={alicePresence} label={label(alicePresence)} />}
+        rootAvatar={<Avatar role="alice" presence={alicePresence} label={label(alicePresence)} active={aliceActive} />}
         rootOpen={collapse.aliceOpen}
         onToggleRoot={() => updateCollapse(prev => ({ ...prev, aliceOpen: !prev.aliceOpen }))}
         forceExpandTree={!!effectiveFilter}
@@ -391,8 +400,9 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
           const id = nodeSession(node)
           const nodePresence = id ? presence[id] ?? 'idle' : 'idle'
           const active = !!id && inConversation && (rowOf(sessions, id)?.retainedBy?.mainView ?? 0) > 0
+          const kitten = kittenRoleForNode(node, member)
           return {
-            avatar: <Avatar name={node.name} id={node.superagentId || node.id} presence={nodePresence} label={label(nodePresence)} />,
+            avatar: <Avatar role={kitten.role} accent={kitten.accent} presence={nodePresence} label={label(nodePresence)} active={active} />,
             active,
             presence: nodePresence,
             presenceLabel: label(nodePresence),
@@ -402,8 +412,9 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       {profile && <ProfileForm member={profile} onClose={() => setProfile(undefined)} />}
       <div className="dt-roster-head dt-roster-head-gap">
         <button type="button" className="dt-roster-section-toggle" aria-expanded={effectiveGroupsOpen}
+          data-folder-state={effectiveGroupsOpen ? 'open' : 'closed'}
           onClick={() => updateCollapse(prev => ({ ...prev, groupsOpen: !prev.groupsOpen }))}>
-          <span className="dt-roster-section-caret" aria-hidden>{effectiveGroupsOpen ? '▾' : '▸'}</span>
+          <FolderGlyph open={effectiveGroupsOpen} />
           <span className="dt-roster-head-title">{t('rosterGroups')}<span className="dt-roster-count" title={groupsCountTitle}>{primaryGroups.length}</span></span>
         </button>
       </div>
