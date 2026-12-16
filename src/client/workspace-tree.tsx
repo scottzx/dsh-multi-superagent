@@ -20,6 +20,8 @@ export function FolderGlyph({ open, active }: { open: boolean; active?: boolean 
 
 export interface WorkspaceNodeMeta {
   avatar?: ReactNode
+  /** Unified folder+avatar icon for nodes with children (replaces dual folder + avatar icons). */
+  renderAvatar?: (open: boolean) => ReactNode
   active?: boolean
   presence?: Presence
   presenceLabel?: string
@@ -130,7 +132,7 @@ export function WorkspaceAdminModal({ open, onClose, archived, rootId, onActivat
 }
 
 export function WorkspaceTree({
-  root, rootActive, rootPresence, rootPresenceLabel, rootAvatar,
+  root, rootActive, rootPresence, rootPresenceLabel, rootAvatar, renderRootAvatar,
   rootOpen = true, onToggleRoot,
   nodes, archived, onOpenNode, onOpenRoot, onActivate,
   nodeMeta, renderLeaves,
@@ -143,6 +145,7 @@ export function WorkspaceTree({
   rootPresence?: Presence
   rootPresenceLabel?: string
   rootAvatar?: ReactNode
+  renderRootAvatar?: (open: boolean) => ReactNode
   rootOpen?: boolean
   onToggleRoot?: () => void
   nodes: readonly WorkspaceTreeNode[]
@@ -175,6 +178,7 @@ export function WorkspaceTree({
     if (onToggleRoot) onToggleRoot()
     else setLocalRootOpen(value => !value)
   }
+  const rootUnifiedIcon = placed.length > 0 && Boolean(renderRootAvatar)
   return <div className="dt-ws">
     <ul className="dt-ws-active dt-roster-list">
       <li className="dt-ws-root">
@@ -184,7 +188,7 @@ export function WorkspaceTree({
               data-folder-state={effectiveRootOpen ? 'open' : 'closed'}
               aria-label={effectiveRootOpen ? t('rosterCollapse') : t('rosterExpand')}
               onClick={toggleRoot}>
-              <FolderGlyph open={effectiveRootOpen} active={rootActive} />
+              {renderRootAvatar ? renderRootAvatar(effectiveRootOpen) : <FolderGlyph open={effectiveRootOpen} active={rootActive} />}
             </button>
           )}
           <button type="button" className="dt-roster-row dt-ws-root-row"
@@ -192,7 +196,7 @@ export function WorkspaceTree({
             data-presence={rootPresence}
             title={rootTitle}
             onClick={onOpenRoot}>
-            {rootAvatar}
+            {!rootUnifiedIcon && rootAvatar}
             <span className="dt-roster-name"><span title={rootName}>{rootName}</span></span>
           </button>
         </div>
@@ -276,6 +280,7 @@ function TreeNode({
     ? (precomputedLeaves !== undefined ? precomputedLeaves : renderLeaves?.(node))
     : null
 
+  const nodeUnifiedIcon = nested && Boolean(meta?.renderAvatar)
   return <li className={node.compressed && node.parentSource !== 'explicit' ? 'dt-ws-node dt-ws-direct' : 'dt-ws-node'} data-node-id={node.id}
     data-compressed={node.compressed ? 'true' : 'false'}
     data-compressed-badge={showCompressedBadge ? 'true' : undefined}
@@ -287,7 +292,7 @@ function TreeNode({
       {nested && <button type="button" className="dt-roster-twist" aria-expanded={open}
         data-folder-state={open ? 'open' : 'closed'}
         aria-label={open ? t('rosterCollapse') : t('rosterExpand')} onClick={toggleNode}>
-        <FolderGlyph open={open} active={meta?.active} />
+        {meta?.renderAvatar ? meta.renderAvatar(open) : <FolderGlyph open={open} active={meta?.active} />}
       </button>}
       <button type="button" className="dt-roster-row dt-ws-node-row"
         data-active={meta?.active ? 'true' : undefined}
@@ -296,7 +301,7 @@ function TreeNode({
         title={rowTitle}
         onClick={() => onOpenNode(node)}>
         {showCompressedBadge && <span className="dt-ws-compress" aria-label={t('workspaceCompressed')}>{t('workspaceCompressed')}</span>}
-        {meta?.avatar}
+        {!nodeUnifiedIcon && meta?.avatar}
         <span className="dt-roster-name">
           <span title={node.name}>{node.name}</span>
           {roleBadge && <span className="dt-roster-pill dt-ws-role-pill" title={roleBadge}>{roleBadge}</span>}

@@ -8,13 +8,13 @@ import { SessionNavigationError } from '../navigation.ts'
 import { usePoll } from './api.ts'
 import { ProfileForm } from './chat.tsx'
 import { Icon, Input } from './controls.tsx'
-import { KittenSquareAvatar, type KittenAvatarRole } from './office-kittens.tsx'
+import { KittenSquareAvatar, type KittenAvatarRole, type KittenFolderState } from './office-kittens.tsx'
 import { isViewing, presenceShape, usePresence, type Presence } from './presence.ts'
 import { usePanel, usePanelData } from './provider.tsx'
 import { isRootRow, ResidentCreateModal, residentSessionId } from './resident-form.tsx'
 import { requestGroupChat, requestTeam } from './route.ts'
 import { errorText, teamName } from './text.ts'
-import { FolderGlyph, WorkspaceTree } from './workspace-tree.tsx'
+import { WorkspaceTree } from './workspace-tree.tsx'
 import { activateWorkspace, activeTreeNodes, fetchWorkspaceRoster, useWorkspaceQuery, WORKSPACE_ROOT_ID, workspaceRootNode, type WorkspaceTreeNode } from './workspace-model.ts'
 import { notifyWorkspaceChanged } from './a2a-live.ts'
 
@@ -107,7 +107,7 @@ function kittenRoleForNode(node: WorkspaceTreeNode, member?: SuperagentRow): { r
   return { role: 'pm' }
 }
 
-function Avatar({ role, presence, label, active, size = 20, accent, shape }: {
+function Avatar({ role, presence, label, active, size = 22, accent, shape, folderState }: {
   role: KittenAvatarRole
   presence: Presence
   label: string
@@ -115,8 +115,9 @@ function Avatar({ role, presence, label, active, size = 20, accent, shape }: {
   size?: number
   accent?: string
   shape?: string
+  folderState?: KittenFolderState
 }) {
-  return <KittenSquareAvatar role={role} presence={presence} dotState={presence} size={size} label={label}
+  return <KittenSquareAvatar role={role} presence={presence} dotState={presence} folderState={folderState} size={size} label={label}
     shape={shape ?? presenceShape(presence)} accentColor={accent} active={active} />
 }
 
@@ -389,6 +390,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       <WorkspaceTree root={{ id: rootId, name: aliceName }} rootActive={aliceActive} rootPresence={alicePresence}
         rootPresenceLabel={label(alicePresence)}
         rootAvatar={<Avatar role="alice" presence={alicePresence} label={label(alicePresence)} active={aliceActive} />}
+        renderRootAvatar={open => <Avatar role="alice" folderState={open ? 'open' : 'closed'} presence={alicePresence} label={label(alicePresence)} active={aliceActive} />}
         rootOpen={collapse.aliceOpen}
         onToggleRoot={() => updateCollapse(prev => ({ ...prev, aliceOpen: !prev.aliceOpen }))}
         forceExpandTree={!!effectiveFilter}
@@ -403,6 +405,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
           const kitten = kittenRoleForNode(node, member)
           return {
             avatar: <Avatar role={kitten.role} accent={kitten.accent} presence={nodePresence} label={label(nodePresence)} active={active} />,
+            renderAvatar: open => <Avatar role={kitten.role} accent={kitten.accent} folderState={open ? 'open' : 'closed'} presence={nodePresence} label={label(nodePresence)} active={active} />,
             active,
             presence: nodePresence,
             presenceLabel: label(nodePresence),
@@ -410,11 +413,11 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
           }
         }} />
       {profile && <ProfileForm member={profile} onClose={() => setProfile(undefined)} />}
-      <div className="dt-roster-head dt-roster-head-gap">
+      <div className="dt-roster-head dt-roster-head-gap dt-roster-head-groups">
         <button type="button" className="dt-roster-section-toggle" aria-expanded={effectiveGroupsOpen}
           data-folder-state={effectiveGroupsOpen ? 'open' : 'closed'}
           onClick={() => updateCollapse(prev => ({ ...prev, groupsOpen: !prev.groupsOpen }))}>
-          <FolderGlyph open={effectiveGroupsOpen} />
+          <KittenSquareAvatar role="group" folderState={effectiveGroupsOpen ? 'open' : 'closed'} size={22} />
           <span className="dt-roster-head-title">{t('rosterGroups')}<span className="dt-roster-count" title={groupsCountTitle}>{primaryGroups.length}</span></span>
         </button>
       </div>

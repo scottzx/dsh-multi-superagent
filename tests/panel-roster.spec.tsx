@@ -71,33 +71,49 @@ it('hides temporary DSH workers and A2A subtasks from the left sidebar while exp
   expect(view.host.textContent).not.toContain('Remote A2A job')
   expect(view.host.textContent).not.toContain('Old draft')
   expect(view.host.textContent).not.toContain('Solo temp task')
-  // Leaf resident node with only workers has no expand twistie.
+  // Leaf resident node with only workers has no expand twistie and renders a single pure-kitten icon without folderState.
   expect(view.host.querySelector('[data-node-id="solo"] .dt-roster-twist')).toBeNull()
-  // Resident parent -> resident child hierarchy expands/collapses and opens resident sessions.
-  const pmTwist = view.host.querySelector<HTMLButtonElement>('[data-node-id="pm"] .dt-roster-twist')!
+  const soloIcons = view.host.querySelectorAll<HTMLElement>('[data-node-id="solo"] > .dt-roster-line [data-kitten-avatar]')
+  expect(soloIcons).toHaveLength(1)
+  expect(soloIcons[0]!.dataset.folderState).toBeUndefined()
+  expect(soloIcons[0]!.querySelector('[data-kitten-head="true"]')).not.toBeNull()
+  // Resident parent -> resident child hierarchy merges folder + kitten into 1 single icon (no dual logos).
+  const pmLine = view.host.querySelector<HTMLElement>('[data-node-id="pm"] > .dt-roster-line')!
+  expect(pmLine.querySelectorAll('[data-kitten-avatar]')).toHaveLength(1)
+  const pmTwist = pmLine.querySelector<HTMLButtonElement>('.dt-roster-twist')!
   expect(pmTwist.getAttribute('aria-expanded')).toBe('true')
   expect(pmTwist.getAttribute('data-folder-state')).toBe('open')
-  expect(pmTwist.querySelector('.dt-folder-slot[data-folder-state="open"]')).not.toBeNull()
+  expect(pmTwist.querySelector('[data-kitten-avatar="pm"]')?.getAttribute('data-folder-state')).toBe('open')
+  expect(pmTwist.querySelector('[data-kitten-head="true"]')).not.toBeNull()
+  expect(pmLine.querySelector('.dt-ws-node-row [data-kitten-avatar]')).toBeNull()
   expect(view.host.querySelector('[data-node-id="pm"] [data-node-id="sub-dev"]')).not.toBeNull()
   await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-node-id="sub-dev"] .dt-ws-node-row')!.click() })
   expect(opened).toEqual(['session-sub-dev'])
   await act(async () => { pmTwist.click() })
   expect(pmTwist.getAttribute('aria-expanded')).toBe('false')
   expect(pmTwist.getAttribute('data-folder-state')).toBe('closed')
-  expect(pmTwist.querySelector('.dt-folder-slot[data-folder-state="closed"]')).not.toBeNull()
+  expect(pmTwist.querySelector('[data-kitten-avatar="pm"]')?.getAttribute('data-folder-state')).toBe('closed')
+  expect(pmTwist.querySelector('[data-kitten-head="true"]')).toBeNull()
   expect(view.host.querySelector('[data-node-id="sub-dev"]')).toBeNull()
-  // Alice root and Groups header both render native folder toggles with data-folder-state.
-  const aliceTwist = view.host.querySelector<HTMLButtonElement>('.dt-ws-root-twist')!
+  // Alice root and Groups header both render a single unified folder+kitten icon.
+  const aliceLine = view.host.querySelector<HTMLElement>('.dt-ws-root > .dt-roster-line')!
+  expect(aliceLine.querySelectorAll('[data-kitten-avatar]')).toHaveLength(1)
+  const aliceTwist = aliceLine.querySelector<HTMLButtonElement>('.dt-ws-root-twist')!
   expect(aliceTwist.getAttribute('data-folder-state')).toBe('open')
+  expect(aliceTwist.querySelector('[data-kitten-head="true"]')).not.toBeNull()
   await act(async () => { aliceTwist.click() })
   expect(aliceTwist.getAttribute('data-folder-state')).toBe('closed')
+  expect(aliceTwist.querySelector('[data-kitten-head="true"]')).toBeNull()
   await act(async () => { aliceTwist.click() })
   expect(aliceTwist.getAttribute('data-folder-state')).toBe('open')
   const groupsToggle = view.host.querySelector<HTMLButtonElement>('.dt-roster-section-toggle')!
+  expect(groupsToggle.querySelectorAll('[data-kitten-avatar]')).toHaveLength(1)
   expect(groupsToggle.getAttribute('data-folder-state')).toBe('open')
-  expect(groupsToggle.querySelector('.dt-folder-slot[data-folder-state="open"]')).not.toBeNull()
+  expect(groupsToggle.querySelector('[data-kitten-avatar="group"]')?.getAttribute('data-folder-state')).toBe('open')
+  expect(groupsToggle.querySelector('[data-kitten-head="true"]')).not.toBeNull()
   await act(async () => { groupsToggle.click() })
   expect(groupsToggle.getAttribute('data-folder-state')).toBe('closed')
+  expect(groupsToggle.querySelector('[data-kitten-head="true"]')).toBeNull()
   await act(async () => { groupsToggle.click() })
   expect(groupsToggle.getAttribute('data-folder-state')).toBe('open')
   // Standing group chats remain visible.
@@ -105,7 +121,7 @@ it('hides temporary DSH workers and A2A subtasks from the left sidebar while exp
   view.dispose()
 })
 
-it('renders rounded-square Kitten Crew SVG avatars with role and presence data-state in wide and rail modes', async () => {
+it('renders unified folder+kitten icons for expandable rows and pure square kittens for leaves in wide and rail modes', async () => {
   server.superagents = { superagents: [
     { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
     { id: 'alice', name: 'Alice', role: 'specialist', sessionId: 'superagent-alice', builtin: true },
@@ -152,27 +168,38 @@ it('renders rounded-square Kitten Crew SVG avatars with role and presence data-s
     await settle()
     const bobAvatar = host.querySelector<HTMLElement>('.dt-roster-bob [data-kitten-avatar]')!
     expect(bobAvatar.dataset.kittenAvatar).toBe('bob')
+    expect(bobAvatar.dataset.folderState).toBeUndefined()
     expect(bobAvatar.dataset.state).toBe('open')
     expect(bobAvatar.querySelector('svg.dt-kitten-sq-svg')).not.toBeNull()
 
-    const aliceAvatar = host.querySelector<HTMLElement>('.dt-ws-root-row [data-kitten-avatar]')!
+    const aliceLine = host.querySelector<HTMLElement>('.dt-ws-root > .dt-roster-line')!
+    expect(aliceLine.querySelectorAll('[data-kitten-avatar]')).toHaveLength(1)
+    const aliceAvatar = aliceLine.querySelector<HTMLElement>('[data-kitten-avatar]')!
     expect(aliceAvatar.dataset.kittenAvatar).toBe('alice')
+    expect(aliceAvatar.dataset.folderState).toBe('open')
     expect(aliceAvatar.dataset.state).toBe('working')
 
-    const pmAvatar = host.querySelector<HTMLElement>('[data-node-id="pm"] .dt-ws-node-row [data-kitten-avatar]')!
+    const pmLine = host.querySelector<HTMLElement>('[data-node-id="pm"] > .dt-roster-line')!
+    expect(pmLine.querySelectorAll('[data-kitten-avatar]')).toHaveLength(1)
+    const pmAvatar = pmLine.querySelector<HTMLElement>('[data-kitten-avatar]')!
     expect(pmAvatar.dataset.kittenAvatar).toBe('pm')
+    expect(pmAvatar.dataset.folderState).toBe('open')
     expect(pmAvatar.dataset.state).toBe('idle')
 
-    const devAvatar = host.querySelector<HTMLElement>('[data-node-id="dev"] .dt-ws-node-row [data-kitten-avatar]')!
+    const devLine = host.querySelector<HTMLElement>('[data-node-id="dev"] > .dt-roster-line')!
+    expect(devLine.querySelectorAll('[data-kitten-avatar]')).toHaveLength(1)
+    const devAvatar = devLine.querySelector<HTMLElement>('[data-kitten-avatar]')!
     expect(devAvatar.dataset.kittenAvatar).toBe('assistant')
+    expect(devAvatar.dataset.folderState).toBeUndefined()
     expect(devAvatar.dataset.state).toBe('request')
     expect(devAvatar.querySelector('.dt-roster-presence')?.getAttribute('data-state')).toBe('request')
 
-    const groupAvatar = host.querySelector<HTMLElement>('[data-kitten-avatar="group"]')!
-    expect(groupAvatar).not.toBeNull()
-    expect(groupAvatar.querySelector('svg.dt-kitten-sq-svg')).not.toBeNull()
+    const groupRowAvatar = host.querySelector<HTMLElement>('.dt-roster-list [data-kitten-avatar="group"]')!
+    expect(groupRowAvatar).not.toBeNull()
+    expect(groupRowAvatar.dataset.folderState).toBeUndefined()
+    expect(groupRowAvatar.querySelector('svg.dt-kitten-sq-svg')).not.toBeNull()
 
-    // Narrow rail also renders 26px rounded-square kitten badges.
+    // Narrow rail also renders 26px rounded-square kitten badges without folders.
     await act(async () => {
       root.render(<PanelProvider t={translator(zh)}>
         <Roster wide={false} sessions={sessions} status={status} />

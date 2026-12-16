@@ -266,12 +266,15 @@ export function KittenPreview({
 
 export type KittenAvatarRole = KittenRole | 'group'
 export type KittenAvatarPresence = 'idle' | 'working' | 'request' | 'done' | 'open'
+export type KittenFolderState = 'open' | 'closed'
 
 export interface KittenSquareAvatarProps {
   role: KittenAvatarRole
   presence?: KittenAvatarPresence
   /** Raw presence state passed to `.dt-roster-presence[data-state]` for accessibility & status dots. */
   dotState?: 'idle' | 'working' | 'request' | 'done'
+  /** When set, merges the folder toggle and kitten into a single unified icon (`open` peeks kitten out; `closed` hides kitten). */
+  folderState?: KittenFolderState
   size?: number
   label?: string
   shape?: string
@@ -360,12 +363,62 @@ function KittenHeadGlyph({ role, accentColor }: { role: KittenAvatarRole; accent
   )
 }
 
-/** Rounded-square Kitten Crew status avatar badge shared by wide sidebar rows and narrow rail marks. */
+function folderAccentColor(role: KittenAvatarRole, accentColor?: string): string {
+  if (accentColor) return accentColor
+  if (role === 'group') return '#38bdf8'
+  return ROLE_PALETTE[role].collar
+}
+
+/** Unified folder+kitten SVG glyph: open folder reveals peeking kitten; closed folder hides kitten. */
+function FolderKittenGlyph({ role, folderState, accentColor }: {
+  role: KittenAvatarRole
+  folderState: KittenFolderState
+  accentColor?: string
+}) {
+  const tabColor = folderAccentColor(role, accentColor)
+  if (folderState === 'closed') {
+    return (
+      <g>
+        <path
+          className="dt-folder-back"
+          d="M2.5 6.4 C2.5 5.4 3.3 4.6 4.3 4.6 L8.8 4.6 C9.5 4.6 10.1 4.9 10.5 5.5 L11.7 7.0 L19.7 7.0 C20.7 7.0 21.5 7.8 21.5 8.8 L21.5 18.8 C21.5 19.9 20.6 20.8 19.5 20.8 L4.5 20.8 C3.4 20.8 2.5 19.9 2.5 18.8 Z"
+        />
+        <path d="M4.3 5.8 L8.9 5.8" stroke={tabColor} strokeWidth="1.6" strokeLinecap="round" />
+        <path
+          className="dt-folder-front"
+          d="M2.5 9.2 C2.5 8.5 3.1 8.0 3.8 8.0 L20.2 8.0 C20.9 8.0 21.5 8.5 21.5 9.2 L21.5 18.8 C21.5 19.9 20.6 20.8 19.5 20.8 L4.5 20.8 C3.4 20.8 2.5 19.9 2.5 18.8 Z"
+        />
+        <line x1="7.5" y1="14.4" x2="16.5" y2="14.4" stroke={tabColor} strokeWidth="1.4" strokeLinecap="round" opacity="0.6" />
+      </g>
+    )
+  }
+  const headTransform = role === 'group' ? 'translate(2.4, -0.6) scale(0.8)' : 'translate(2.64, 0.2) scale(0.78)'
+  return (
+    <g>
+      <path
+        className="dt-folder-back"
+        d="M2.5 5.6 C2.5 4.6 3.3 3.8 4.3 3.8 L8.5 3.8 C9.2 3.8 9.8 4.1 10.2 4.6 L11.3 6.0 L19.7 6.0 C20.7 6.0 21.5 6.8 21.5 7.8 L21.5 18.8 C21.5 19.9 20.6 20.8 19.5 20.8 L4.5 20.8 C3.4 20.8 2.5 19.9 2.5 18.8 Z"
+      />
+      <path d="M4.2 4.9 L8.6 4.9" stroke={tabColor} strokeWidth="1.5" strokeLinecap="round" />
+      <g data-kitten-head="true" transform={headTransform}>
+        <KittenHeadGlyph role={role} accentColor={accentColor} />
+      </g>
+      <path
+        className="dt-folder-front"
+        d="M1.5 14.6 C1.4 13.9 2.0 13.4 2.7 13.4 L21.3 13.4 C22.0 13.4 22.6 13.9 22.5 14.6 L21.4 19.8 C21.2 20.6 20.5 21.2 19.6 21.2 L4.4 21.2 C3.5 21.2 2.8 20.6 2.6 19.8 Z"
+      />
+      <line x1="8.6" y1="17.3" x2="15.4" y2="17.3" stroke={tabColor} strokeWidth="1.5" strokeLinecap="round" opacity="0.85" />
+    </g>
+  )
+}
+
+/** Rounded-square Kitten Crew status avatar badge (or unified folder+kitten icon when `folderState` is set). */
 export function KittenSquareAvatar({
   role,
   presence = 'idle',
   dotState,
-  size = 20,
+  folderState,
+  size = 22,
   label,
   shape,
   accentColor,
@@ -374,23 +427,28 @@ export function KittenSquareAvatar({
 }: KittenSquareAvatarProps) {
   const badgeState: KittenAvatarPresence = presence === 'idle' && active ? 'open' : presence
   const markerState = dotState ?? (presence === 'open' ? 'idle' : presence)
-  const sqClass = className ? `dt-roster-avatar dt-kitten-sq ${className}` : 'dt-roster-avatar dt-kitten-sq'
+  const baseClass = folderState ? 'dt-roster-avatar dt-kitten-folder' : 'dt-roster-avatar dt-kitten-sq'
+  const sqClass = className ? `${baseClass} ${className}` : baseClass
   return (
     <span
       className="dt-roster-avatar-wrap"
       data-kitten-avatar={role}
+      data-folder-state={folderState}
       data-state={badgeState}
       data-active={active ? 'true' : undefined}
     >
       <span
         className={sqClass}
         data-role={role}
+        data-folder-state={folderState}
         data-state={badgeState}
         style={{ width: size, height: size }}
         aria-hidden="true"
       >
         <svg viewBox="0 0 24 24" width={size} height={size} className="dt-kitten-sq-svg" aria-hidden="true">
-          <KittenHeadGlyph role={role} accentColor={accentColor} />
+          {folderState
+            ? <FolderKittenGlyph role={role} folderState={folderState} accentColor={accentColor} />
+            : <g data-kitten-head="true"><KittenHeadGlyph role={role} accentColor={accentColor} /></g>}
         </svg>
       </span>
       {label !== undefined && (
