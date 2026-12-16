@@ -349,8 +349,18 @@ export async function openWorkspaceSession(
   target: SessionId,
   signal?: AbortSignal,
 ): Promise<void> {
-  const workspaces = (ctx.workspaces ?? ctx.get?.('workspaces')) as WorkspacesLike | undefined
-  const archived = workspaces?.list?.getSnapshot?.()?.archivedSessionIds
+  let workspaces: WorkspacesLike | undefined
+  try {
+    workspaces = (typeof ctx.get === 'function' ? ctx.get('workspaces') : ctx.workspaces) as WorkspacesLike | undefined
+  } catch {
+    workspaces = undefined
+  }
+  let archived: readonly string[] | undefined
+  try {
+    archived = workspaces?.list?.getSnapshot?.()?.archivedSessionIds
+  } catch {
+    archived = undefined
+  }
   const uiWorkspace = ctx.uiWorkspace as UiWorkspaceLike | undefined
   if (Array.isArray(archived) && archived.includes(target) && typeof uiWorkspace?.unarchiveSession === 'function') {
     await Promise.resolve().then(() => uiWorkspace.unarchiveSession!(target)).catch(() => {})

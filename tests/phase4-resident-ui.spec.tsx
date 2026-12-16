@@ -294,4 +294,33 @@ describe('native session resident flag lifecycle: bind / fork / wake / demote / 
     await openKnownSession(sessions as never, activeId, target => openWorkspaceSession(ctx as never, target, controller.signal), controller.signal)
     expect(calls).toEqual([`open:${activeId}`])
   })
+
+  it('never touches uninjected ctx.workspaces on a Cordis proxy and still opens sessions cleanly via ctx.get', async () => {
+    const targetId = 'session-93c2c05b-acd8-4a18-bf53-bff94be41c1a' as never
+    const calls: string[] = []
+    const uiWorkspace = {
+      unarchiveSession: vi.fn(async (id: string) => { calls.push(`unarchive:${id}`) }),
+      openSession: vi.fn((id: string) => { calls.push(`open:${id}`) }),
+    }
+    const makeCordisProxy = (workspacesService: unknown) => new Proxy({
+      uiWorkspace,
+      get: (name: string) => name === 'workspaces' ? workspacesService : undefined,
+    }, {
+      get(target, prop, receiver) {
+        if (prop === 'workspaces') throw new Error('cannot get property "workspaces" without inject')
+        return Reflect.get(target, prop, receiver)
+      },
+    })
+
+    // Case 1: ctx.get('workspaces') returns archived list -> unarchives then opens without touching ctx.workspaces.
+    const ctxWithWorkspaces = makeCordisProxy({ list: { getSnapshot: () => ({ archivedSessionIds: [targetId] }) } })
+    await expect(openWorkspaceSession(ctxWithWorkspaces as never, targetId)).resolves.toBeUndefined()
+    expect(calls).toEqual([`unarchive:${targetId}`, `open:${targetId}`])
+
+    // Case 2: ctx.get('workspaces') returns undefined -> opens cleanly without throwing.
+    calls.length = 0
+    const ctxWithoutWorkspaces = makeCordisProxy(undefined)
+    await expect(openWorkspaceSession(ctxWithoutWorkspaces as never, targetId)).resolves.toBeUndefined()
+    expect(calls).toEqual([`open:${targetId}`])
+  })
 })
