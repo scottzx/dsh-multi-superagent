@@ -32,6 +32,7 @@ function navigableResults(result: SearchView | undefined): number {
 export interface AppProps {
   t: T; openSession: (sessionId: string) => Promise<void>
   openGroupChat?: (teamId: string) => void
+  openOffice?: () => void
   deploymentForm: DeploymentForm
 }
 
@@ -203,7 +204,7 @@ export function SearchBox() {
   </form>
 }
 
-function Header({ masterId }: { masterId: string | undefined }) {
+function Header({ masterId, openOffice }: { masterId: string | undefined; openOffice?: () => void }) {
   const { t, openSession, notify } = usePanel()
   const [glossary, setGlossary] = useState(false)
   return <header className="dt-head">
@@ -212,6 +213,8 @@ function Header({ masterId }: { masterId: string | undefined }) {
       <SearchBox />
       <Button variant="ghost" size="sm" icon={<Icon name="question" />} aria-label={t('glossary')} title={t('glossary')} aria-haspopup="dialog"
         onClick={() => setGlossary(true)} />
+      {openOffice && <Button variant="outline" size="sm" icon={<Icon name="office" size={14} />} data-open-office="true"
+        onClick={openOffice}>{t('officeSwitchToUnattended')}</Button>}
       <Button variant="outline" size="sm" icon={<Icon name="session" size={14} />} disabled={!masterId} title={t('bobSessionHint')}
         onClick={() => { if (masterId) openSession(masterId).catch(failure => notify(errorText(failure))) }}>{t('openMaster')}</Button>
     </div>
@@ -267,8 +270,8 @@ function MobileTabs({ route, openTab }: { route: Route; openTab: (tab: Tab) => v
   </div>
 }
 
-function Pages({ route, openTab, deploymentForm, openGroupChat }: {
-  route: Route; openTab: (tab: Tab) => void; deploymentForm: DeploymentForm; openGroupChat?: (teamId: string) => void
+function Pages({ route, openTab, deploymentForm, openGroupChat, openOffice }: {
+  route: Route; openTab: (tab: Tab) => void; deploymentForm: DeploymentForm; openGroupChat?: (teamId: string) => void; openOffice?: () => void
 }) {
   const { t } = usePanel()
   const { state, error, reload } = usePanelData()
@@ -294,7 +297,7 @@ function Pages({ route, openTab, deploymentForm, openGroupChat }: {
   })()
   return <div className="dt-page">
     <div className="dt-column">
-      <Header masterId={state?.masterId} />
+      <Header masterId={state?.masterId} openOffice={openOffice} />
       {error && state && <p className="dt-error" role="status">{error.message}</p>}
       {narrow ? <MobileTabs route={route} openTab={openTab} />
         : <SegmentedTabs className="dt-tabs" label={t('pagesLabel')} value={route.page} onChange={openTab}
@@ -305,7 +308,7 @@ function Pages({ route, openTab, deploymentForm, openGroupChat }: {
 }
 
 /** Root panel component managing route history and shared panel state. */
-export function App({ t, openSession, openGroupChat, deploymentForm }: AppProps) {
+export function App({ t, openSession, openGroupChat, openOffice, deploymentForm }: AppProps) {
   const [location, setLocation] = useState(initialLocation)
   useEffect(() => { remember(location) }, [location])
   // Preserve the last opened settings group across navigation so the Settings tab reopens at it.
@@ -340,6 +343,6 @@ export function App({ t, openSession, openGroupChat, deploymentForm }: AppProps)
     return () => window.removeEventListener(ROUTE_OPEN, onRoute)
   }, [navigate])
   return <PanelProvider t={t} openSession={openSession} navigate={navigate} back={back} backLabel={routeLabel(t, location.stack.at(-1) ?? HOME)}>
-    <Pages route={location.route} openTab={openTab} deploymentForm={deploymentForm} openGroupChat={openGroupChat} />
+    <Pages route={location.route} openTab={openTab} deploymentForm={deploymentForm} openGroupChat={openGroupChat} openOffice={openOffice} />
   </PanelProvider>
 }

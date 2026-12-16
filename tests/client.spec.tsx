@@ -3,7 +3,7 @@ import { act, useState, type ComponentType } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { ApiError, caller, usePoll } from '../src/client/api.ts'
-import { DESKTOP_SWITCHER_ID, GROUP_PANEL_ID, apply } from '../src/client/index.tsx'
+import { DESKTOP_SWITCHER_ID, GROUP_PANEL_ID, OFFICE_PANEL_ID, apply } from '../src/client/index.tsx'
 import { zh } from '../src/client/locales.ts'
 import { OverviewPage } from '../src/client/overview.tsx'
 import { keepMark, presenceOf, presenceStore } from '../src/client/presence.ts'
@@ -32,8 +32,9 @@ function fixture(listed: string[]) {
   apply(ctx as never)
   const entry = (name: string, key?: string) => entries.find(item => item.options.name === name && (key === undefined || item.options.key === key))!
   const nav = entries.find(item => item.options.name === 'sidebar.panellist' && item.options.id === 'dsh-superagent')!
+  const officeNav = entries.find(item => item.options.name === 'sidebar.panellist' && item.options.id === OFFICE_PANEL_ID)!
   const desktopNav = entries.find(item => item.options.name === 'sidebar.panellist' && item.options.id === DESKTOP_SWITCHER_ID)!
-  return { ctx, layout, entries, dictionaries, main: entry('main', 'dsh-superagent'), groupMain: entry('main', GROUP_PANEL_ID), nav, desktopNav }
+  return { ctx, layout, entries, dictionaries, main: entry('main', 'dsh-superagent'), groupMain: entry('main', GROUP_PANEL_ID), officeMain: entry('main', OFFICE_PANEL_ID), nav, officeNav, desktopNav }
 }
 async function render(entry: Entry, props: Record<string, unknown>) {
   const container = document.createElement('div'); document.body.append(container)
@@ -69,9 +70,9 @@ it('keeps done until the conversation is opened, and a request outranks work', (
 })
 
 it('registers the management panel, dedicated group chat panel, sidebar entry and Plugin Manager row page, and no settings section', () => {
-  const { entries, dictionaries, main, groupMain, nav, desktopNav } = fixture([])
+  const { entries, dictionaries, main, groupMain, officeMain, nav, officeNav, desktopNav } = fixture([])
   expect(entries.map(entry => entry.options.name)).toEqual([
-    'main', 'main', 'sidebar.workspaces', 'sidebar.panellist', 'sidebar.panellist.trailing', 'sidebar.panellist',
+    'main', 'main', 'main', 'sidebar.workspaces', 'sidebar.panellist', 'sidebar.panellist.trailing', 'sidebar.panellist', 'sidebar.panellist',
     'plugins.row.config', 'rightbar.session', 'sidebar.right.tab.guide', 'shell.bottom',
   ])
   expect(entries.find(entry => entry.options.name === 'shell.bottom')!.options).toMatchObject({ name: 'shell.bottom', locale: 'dshSuperagent' })
@@ -83,11 +84,14 @@ it('registers the management panel, dedicated group chat panel, sidebar entry an
   expect(Object.keys(dictionaries)).toEqual(['dshSuperagent'])
   expect(main.options).toMatchObject({ key: 'dsh-superagent', locale: 'dshSuperagent' })
   expect(groupMain.options).toMatchObject({ key: GROUP_PANEL_ID, locale: 'dshSuperagent' })
+  expect(officeMain.options).toMatchObject({ key: OFFICE_PANEL_ID, locale: 'dshSuperagent' })
   expect(entries.some(entry => entry.options.name === 'main' && entry.options.key === DESKTOP_SWITCHER_ID)).toBe(false)
   expect(desktopNav.options).toMatchObject({ id: DESKTOP_SWITCHER_ID, order: -10, locale: 'dshSuperagent' })
   expect(desktopNav.options.label?.()).toBe(zh.openDesktopSession)
   expect(nav.options).toMatchObject({ id: 'dsh-superagent', order: 10, locale: 'dshSuperagent' })
   expect(nav.options.label?.()).toBe('Superagent')
+  expect(officeNav.options).toMatchObject({ id: OFFICE_PANEL_ID, order: 15, locale: 'dshSuperagent' })
+  expect(officeNav.options.label?.()).toBe(zh.officePanel)
 })
 
 it('opens a listed Session through the workspace from the main panel', async () => {

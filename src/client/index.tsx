@@ -20,6 +20,7 @@ import { PluginConfig, usePageForm } from './deployment.tsx'
 import { GroupChatPage } from './group-chat.tsx'
 import { en, zh } from './locales.ts'
 import { MobileCommandBar } from './mobile-bar.tsx'
+import { OfficePage } from './office-page.tsx'
 import { Roster } from './roster.tsx'
 import { useAction, useEnclosingPanel, usePanel, usePanelData, PanelProvider } from './provider.tsx'
 import { usePoll, type Call, type StateView } from './api.ts'
@@ -62,6 +63,7 @@ interface ClientDiagnosticPayload {
 const NS = 'dshSuperagent'
 const PANEL_ID = 'dsh-superagent' as MainPanelId
 export const GROUP_PANEL_ID = 'dsh-superagent-group' as MainPanelId
+export const OFFICE_PANEL_ID = 'dsh-superagent-office' as MainPanelId
 export const DESKTOP_SWITCHER_ID = 'dsh-desktop-session' as MainPanelId
 const ENTRY = 'dsh-superagent'
 const WORKSPACES_SLOT = 'sidebar.workspaces'
@@ -74,6 +76,12 @@ export function desktopSessionUrl(loc: Pick<Location, 'protocol' | 'hostname'> =
 function HammerIcon({ size }: SidebarPanelIconOwnerProps) {
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
     <path d="M6 3.5h9l3.5 1.75v2.5L15 9.5H6a1 1 0 0 1-1-1v-4a1 1 0 0 1 1-1z" /><path d="M10 9.5v10.25a1.75 1.75 0 0 0 3.5 0V9.5" /><path d="M10 15.5h3.5" />
+  </svg>
+}
+
+function OfficeIcon({ size }: SidebarPanelIconOwnerProps) {
+  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
+    <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z" /><path d="M12 12l8-4.5" /><path d="M12 12v9" /><path d="M12 12L4 7.5" />
   </svg>
 }
 
@@ -700,8 +708,22 @@ function Mounted({ ctx, t }: { ctx: ClientContext; t: T }) {
     requestGroupChat(teamId)
     selectPanel(ctx, GROUP_PANEL_ID)
   }, [ctx])
+  const openOffice = useCallback(() => { selectPanel(ctx, OFFICE_PANEL_ID) }, [ctx])
   const form = usePageForm(ctx.get?.('configForms')?.get<Record<string, unknown>>(ENTRY))
-  return <App t={t} openSession={openSession} openGroupChat={openGroupChat} deploymentForm={form} />
+  return <App t={t} openSession={openSession} openGroupChat={openGroupChat} openOffice={openOffice} deploymentForm={form} />
+}
+
+/** Mounted 2.5D Unattended Command Office panel; mounts only when the user selects OFFICE_PANEL_ID. */
+function MountedOffice({ ctx, t }: { ctx: ClientContext; t: T }) {
+  const openSession = useOpenSession(ctx, t)
+  const navigate = usePanelNavigate(ctx)
+  const openGroupChat = useCallback((teamId: string) => {
+    requestGroupChat(teamId)
+    selectPanel(ctx, GROUP_PANEL_ID)
+  }, [ctx])
+  return <PanelProvider t={t} openSession={openSession} navigate={navigate}>
+    <OfficePage sessions={ctx.sessions} onSwitchAttended={() => selectPanel(ctx, PANEL_ID)} openGroupChat={openGroupChat} />
+  </PanelProvider>
 }
 
 /** Mounted dedicated Group Chat panel, completely separate from the settings/management tabs. */
@@ -755,7 +777,7 @@ function MountedMobileBar({ ctx, t }: { ctx: ClientContext; t: T }) {
     try {
       const layout = ctx.get?.('layout') as LayoutLike | undefined
       layout?.selectPanel?.(id)
-      if (id === PANEL_ID || id === GROUP_PANEL_ID) layout?.closeRightbar?.()
+      if (id === PANEL_ID || id === GROUP_PANEL_ID || id === OFFICE_PANEL_ID) layout?.closeRightbar?.()
     } catch {}
   }, [ctx])
   const toggleSidebar = useCallback(() => {
@@ -883,6 +905,8 @@ export function apply(ctx: ClientContext): void {
     (props: { t: T }) => <Mounted ctx={ctx} t={props.t} />))
   ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: GROUP_PANEL_ID, locale: NS, inject: () => ({}) },
     (props: { t: T }) => <MountedGroupChat ctx={ctx} t={props.t} />))
+  ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: OFFICE_PANEL_ID, locale: NS, inject: () => ({}) },
+    (props: { t: T }) => <OfficeBoundary t={props.t}><MountedOffice ctx={ctx} t={props.t} /></OfficeBoundary>))
   // The shipped session browser registers first at the default priority and keeps the seat.
   // A lower priority sorts first and replaces it. RosterBoundary stays outermost so failures
   // never bubble to DSH's SlotErrorBoundary and abdicate back to WorkspaceBrowser.
@@ -900,6 +924,7 @@ export function apply(ctx: ClientContext): void {
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: DESKTOP_SWITCHER_ID, order: -10, label: () => t('openDesktopSession'), locale: NS }, DesktopSessionIcon))
   ctx.slots.inject('sidebar.panellist.trailing', () => ctx.slots.register({ name: 'sidebar.panellist.trailing', id: DESKTOP_SWITCHER_ID, locale: NS }, DesktopSessionTrailing))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: 10, label: () => t('panel'), locale: NS }, HammerIcon))
+  ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: OFFICE_PANEL_ID, order: 15, label: () => t('officePanel'), locale: NS }, OfficeIcon))
   try {
     if (typeof ctx.inject === 'function') {
       ctx.inject(['layout'], child => {
@@ -946,8 +971,26 @@ function selectPanel(ctx: ClientContext, id: MainPanelId = PANEL_ID): void {
   try {
     const layout = ctx.get?.('layout') as LayoutLike | undefined
     layout?.selectPanel?.(id)
-    if (id === PANEL_ID || id === GROUP_PANEL_ID) layout?.closeRightbar?.()
+    if (id === PANEL_ID || id === GROUP_PANEL_ID || id === OFFICE_PANEL_ID) layout?.closeRightbar?.()
   } catch {}
+}
+
+/** Isolates rendering failures inside the 2.5D Command Office panel so the host shell stays intact. */
+class OfficeBoundary extends Component<{ children: ReactNode; t?: T }, { error?: string }> {
+  state: { error?: string } = {}
+  static getDerivedStateFromError(error: unknown) { return { error: error instanceof Error ? error.message : String(error) } }
+  override componentDidCatch(error: Error, info: ErrorInfo): void {
+    console.error('[dsh-superagent] office panel error:', error, info)
+  }
+  render() {
+    if (!this.state.error) return this.props.children
+    let retryText = 'Retry'
+    try { retryText = this.props.t?.('retry') || 'Retry' } catch {}
+    return <div className="dt-page" role="alert">
+      <p className="dt-error">{this.state.error}</p>
+      <Button variant="outline" size="sm" onClick={() => this.setState({ error: undefined })}>{retryText}</Button>
+    </div>
+  }
 }
 
 /** Isolates shell.bottom rendering errors so a failure never disrupts the host shell. */
