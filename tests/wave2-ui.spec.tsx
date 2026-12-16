@@ -34,26 +34,28 @@ const translator = (dictionary: Record<string, string>) => ((key: string, params
   return params ? template.replace(/\{(\w+)\}/g, (_match, name: string) => name in params ? String(params[name]) : _match) : template
 }) as never
 
-it('opens an A2A worker ticket through the detail route and Workbench, never the local Session catalog', async () => {
+it('omits A2A subtasks and local worker rows from the left sidebar so only resident chats and groups appear', async () => {
   server.superagents = { superagents: [
     { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
-    { id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'superagent-pm', workers: [{ ticketId: 't-a2a', title: 'Please rewrite the whole remote pipeline',
-      summary: 'Remote brief', sessionId: 'session-remote-uuid', stage: 'working', executor: 'a2a', jobId: 'job-1',
-      workbenchUrl: 'http://gw.local/workbench?job=job-1', archived: false, updatedAt: '2026-12-01T00:00:00Z' }] },
+    { id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'superagent-pm', workers: [
+      { ticketId: 't-a2a', title: 'Please rewrite the whole remote pipeline',
+        summary: 'Remote brief', sessionId: 'session-remote-uuid', stage: 'working', executor: 'a2a', jobId: 'job-1',
+        workbenchUrl: 'http://gw.local/workbench?job=job-1', archived: false, updatedAt: '2026-12-01T00:00:00Z' },
+      { ticketId: 't-dsh', title: 'Local temp fix', summary: 'Local temp fix', sessionId: 'worker-t-dsh',
+        stage: 'working', executor: 'dsh', archived: false, updatedAt: '2026-12-01T00:00:00Z' },
+    ] },
   ] }
   const opened: string[] = []
-  const routes: unknown[] = []
   const view = await render(<Roster wide sessions={{ list: { getSnapshot: () => ({ byId: {} }), subscribe: () => () => {} } } as never} />,
-    { openSession: async id => { opened.push(id) }, navigate: route => routes.push(route) })
-  await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-node-id="pm"] .dt-roster-twist')!.click() })
-  const button = [...view.host.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent?.includes('Remote brief'))!
-  await act(async () => { button.click() })
-  expect(opened).toEqual([])
-  expect(routes).toMatchObject([{ page: 'execution', id: 't-a2a' }])
-  expect(view.host.querySelector<HTMLAnchorElement>('a.dt-roster-workbench')?.href).toBe('http://gw.local/workbench?job=job-1')
-  const title = view.host.querySelector<HTMLElement>('.dt-roster-worker .dt-roster-name')?.getAttribute('title')
-  expect(title).toBe('Please rewrite the whole remote pipeline')
-  expect(view.host.querySelector('.dt-roster-lamp')?.getAttribute('data-shape')).toBe('ring')
+    { openSession: async id => { opened.push(id) } })
+  expect(view.host.textContent).toContain('Mina')
+  expect(view.host.querySelector('[data-node-id="pm"] .dt-roster-twist')).toBeNull()
+  expect(view.host.querySelector('.dt-roster-worker')).toBeNull()
+  expect(view.host.querySelector('.dt-ws-leaf-count')).toBeNull()
+  expect(view.host.textContent).not.toContain('Remote brief')
+  expect(view.host.textContent).not.toContain('Local temp fix')
+  await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-node-id="pm"] .dt-ws-node-row')!.click() })
+  expect(opened).toEqual(['superagent-pm'])
   view.dispose()
 })
 
@@ -69,20 +71,26 @@ it('does not call openSession for a released local specialist Session', async ()
   view.dispose()
 })
 
-it('filters the roster by ticket title and encodes a failed state with a cross', async () => {
+it('filters the roster by resident name and group name without matching hidden worker tickets', async () => {
   server.superagents = { superagents: [
     { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
     { id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'superagent-pm', workers: [
       { ticketId: 't1', title: 'Alpha task', summary: 'Alpha task', stage: 'working', executor: 'dsh', archived: false, updatedAt: '2026-12-01T00:00:00Z' },
       { ticketId: 't2', title: 'Beta task', summary: 'Beta task', stage: 'failed', executor: 'dsh', archived: false, updatedAt: '2026-12-01T00:00:00Z' },
     ] },
+    { id: 'nova', name: 'Nova', role: 'specialist', sessionId: 'superagent-nova' },
   ] }
   const view = await render(<Roster wide />)
   const input = view.host.querySelector<HTMLInputElement>(`input[aria-label="${zh.rosterFilterLabel}"]`)!
-  await type(input, 'Beta')
-  expect(view.host.textContent).toContain('Beta task')
-  expect(view.host.textContent).not.toContain('Alpha task')
-  expect(view.host.querySelector('.dt-roster-lamp')?.getAttribute('data-shape')).toBe('cross')
+  await type(input, 'Mina')
+  expect(view.host.textContent).toContain('Mina')
+  expect(view.host.textContent).not.toContain('Nova')
+  await type(input, '文案团队')
+  expect(view.host.textContent).toContain('文案团队')
+  expect(view.host.textContent).not.toContain('Mina')
+  await type(input, 'Beta task')
+  expect(view.host.textContent).not.toContain('Mina')
+  expect(view.host.textContent).not.toContain('Beta task')
   view.dispose()
 })
 

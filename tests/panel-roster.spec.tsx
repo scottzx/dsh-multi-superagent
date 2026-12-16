@@ -35,52 +35,55 @@ async function render(wide: boolean, opened: string[]) {
   return { host, dispose: () => { act(() => { root.unmount() }); host.remove() } }
 }
 
-it('collapses worker leaves by default, expands the live worker on toggle, and opens its session', async () => {
-  pm()
+it('hides temporary DSH workers and A2A subtasks from the left sidebar while expanding/collapsing resident child nodes', async () => {
+  server.superagents = { superagents: [
+    { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+    { id: 'pm', name: 'Mina', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 'superagent-pm',
+      workers: [
+        { ticketId: 't-live', title: 'Fix the sidebar', summary: 'Fix the sidebar', sessionId: 'worker-t-live', stage: 'working', executor: 'dsh', archived: false, updatedAt: '2026-09-23T00:00:00.000Z' },
+        { ticketId: 't-a2a', title: 'Remote A2A job', summary: 'Remote A2A job', sessionId: 'session-remote', stage: 'working', executor: 'a2a', jobId: 'job-1', archived: false, updatedAt: '2026-09-23T00:00:00.000Z' },
+        { ticketId: 't-old', title: 'Old draft', summary: 'Old draft', sessionId: 'worker-t-old', stage: 'ended', executor: 'a2a', archived: true, updatedAt: '2026-09-22T00:00:00.000Z' },
+      ] },
+    { id: 'sub-dev', name: 'Dev Sub', role: 'specialist', layer: 'specialist', roleKind: 'developer', parentSessionId: 'superagent-pm', sessionId: 'session-sub-dev' },
+    { id: 'solo', name: 'Solo PM', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 'superagent-solo',
+      workers: [
+        { ticketId: 't-solo', title: 'Solo temp task', summary: 'Solo temp task', sessionId: 'worker-t-solo', stage: 'working', executor: 'dsh', archived: false, updatedAt: '2026-09-23T00:00:00.000Z' },
+      ] },
+  ] }
+  server.workspaceRoster = {
+    tree: {
+      nodes: [
+        { id: 'alice', name: 'Alice', cwd: '/state', level: 0, status: 'active', updatedAt: '', compressed: false, depth: 0, sessionId: 'superagent-alice' },
+        { id: 'pm', name: 'Mina', cwd: '/srv/app', layer: 'pm', roleKind: 'pm', level: 1, status: 'active', updatedAt: '', parentId: 'alice', parentSource: 'path', compressed: false, depth: 1, superagentId: 'pm', sessionId: 'superagent-pm' },
+        { id: 'sub-dev', name: 'Dev Sub', cwd: '/srv/app', layer: 'specialist', roleKind: 'developer', level: 1, status: 'active', updatedAt: '', parentId: 'pm', parentSource: 'explicit', compressed: false, depth: 2, superagentId: 'sub-dev', sessionId: 'session-sub-dev' },
+        { id: 'solo', name: 'Solo PM', cwd: '/srv/solo', layer: 'pm', roleKind: 'pm', level: 1, status: 'active', updatedAt: '', parentId: 'alice', parentSource: 'path', compressed: false, depth: 1, superagentId: 'solo', sessionId: 'superagent-solo' },
+      ],
+    },
+    active: [],
+    archived: [],
+  }
   const opened: string[] = []
   const view = await render(true, opened)
-  const twist = () => view.host.querySelector<HTMLButtonElement>('[data-node-id="pm"] .dt-roster-twist')!
-  expect(twist().getAttribute('aria-expanded')).toBe('false')
-  expect(view.host.querySelector('[data-node-id="pm"] .dt-ws-leaf-count')?.textContent).toBe('1')
+  // Temporary DSH workers & A2A subtasks are never rendered in the left sidebar.
+  expect(view.host.querySelector('.dt-roster-worker')).toBeNull()
+  expect(view.host.querySelector('.dt-ws-leaf-count')).toBeNull()
   expect(view.host.textContent).not.toContain('Fix the sidebar')
-  await act(async () => { twist().click() })
-  expect(twist().getAttribute('aria-expanded')).toBe('true')
-  expect(view.host.textContent).toContain('Fix the sidebar')
-  expect(view.host.textContent).toContain(zh['stage.working'])
-  expect(view.host.textContent).not.toContain('working · dsh')
+  expect(view.host.textContent).not.toContain('Remote A2A job')
   expect(view.host.textContent).not.toContain('Old draft')
-  expect(view.host.textContent).toContain('已归档 1 条')
-  const worker = [...view.host.querySelectorAll('button')].find(button => button.textContent?.includes('Fix the sidebar'))!
-  await act(async () => { worker.click() })
-  expect(opened).toEqual(['worker-t-live'])
-  await act(async () => { twist().click() })
-  expect(twist().getAttribute('aria-expanded')).toBe('false')
-  expect(view.host.textContent).not.toContain('Fix the sidebar')
-  view.dispose()
-})
-
-it('archives a worker and restores it from the archived list', async () => {
-  pm()
-  const view = await render(true, [])
-  await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-node-id="pm"] .dt-roster-twist')!.click() })
-  const archive = [...view.host.querySelectorAll('button')].find(button => button.textContent === zh.rosterArchive)!
-  await act(async () => { archive.click() })
-  await settle()
-  expect(view.host.textContent).not.toContain('Fix the sidebar')
-  expect(view.host.textContent).toContain('已归档 2 条')
-  const reveal = [...view.host.querySelectorAll('button')].find(button => button.textContent?.includes('已归档 2 条'))!
-  await act(async () => { reveal.click() })
-  expect(view.host.textContent).toContain('Fix the sidebar')
-  expect(view.host.textContent).toContain('Old draft')
-  const restore = [...view.host.querySelectorAll('button')].find(button => button.getAttribute('aria-label') === zh.rosterUnarchive && button.closest('li')?.textContent?.includes('Fix the sidebar'))!
-  await act(async () => { restore.click() })
-  await settle()
-  expect(server.requests.filter(request => request.method === 'POST' && request.path.startsWith('tickets/'))
-    .map(request => [request.path, request.body])).toEqual([
-    ['tickets/t-live/archive', { archived: true }],
-    ['tickets/t-live/archive', { archived: false }],
-  ])
-  expect(view.host.textContent).toContain('Fix the sidebar')
+  expect(view.host.textContent).not.toContain('Solo temp task')
+  // Leaf resident node with only workers has no expand twistie.
+  expect(view.host.querySelector('[data-node-id="solo"] .dt-roster-twist')).toBeNull()
+  // Resident parent -> resident child hierarchy expands/collapses and opens resident sessions.
+  const pmTwist = view.host.querySelector<HTMLButtonElement>('[data-node-id="pm"] .dt-roster-twist')!
+  expect(pmTwist.getAttribute('aria-expanded')).toBe('true')
+  expect(view.host.querySelector('[data-node-id="pm"] [data-node-id="sub-dev"]')).not.toBeNull()
+  await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-node-id="sub-dev"] .dt-ws-node-row')!.click() })
+  expect(opened).toEqual(['session-sub-dev'])
+  await act(async () => { pmTwist.click() })
+  expect(pmTwist.getAttribute('aria-expanded')).toBe('false')
+  expect(view.host.querySelector('[data-node-id="sub-dev"]')).toBeNull()
+  // Standing group chats remain visible.
+  expect(view.host.textContent).toContain('文案团队')
   view.dispose()
 })
 
@@ -250,16 +253,10 @@ it('shows every specialist in the narrow rail even when a stale wide-mode filter
   }
 })
 
-it('clamps every worker title to two lines and keeps the full text on hover', async () => {
+it('keeps full resident and group names on hover tooltips and never renders worker rows', async () => {
   pm()
   const view = await render(true, [])
-  await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-node-id="pm"] .dt-roster-twist')!.click() })
-  const worker = [...view.host.querySelectorAll('.dt-roster-worker')].find(item => item.textContent?.includes('Fix the sidebar'))!
-  const title = worker.querySelector<HTMLElement>('.dt-roster-name')!
-  expect(title.classList.contains('dt-roster-name-clamp')).toBe(true)
-  expect(title.getAttribute('title')).toBe('Fix the sidebar')
-  expect(worker.querySelector('.dt-roster-role')?.getAttribute('title'))
-    .toBe(`${zh['stage.working']} · ${zh['rosterExecutor.dsh']}`)
+  expect(view.host.querySelector('.dt-roster-worker')).toBeNull()
   const member = [...view.host.querySelectorAll('.dt-roster-name')].find(item => item.textContent?.includes('Mina'))!
   expect(member.querySelector('span')?.getAttribute('title')).toBe('Mina')
   const group = [...view.host.querySelectorAll('.dt-roster-name')].find(item => item.textContent === '文案团队')!
@@ -291,8 +288,8 @@ it('shows a loading skeleton until the roster reads settle, instead of zero coun
     await settle()
     expect(host.querySelector('.dt-roster-skeleton')).toBeNull()
     expect(host.textContent).toContain('Mina')
-    await act(async () => { host.querySelector<HTMLButtonElement>('[data-node-id="pm"] .dt-roster-twist')!.click() })
-    expect(host.textContent).toContain('Fix the sidebar')
+    expect(host.querySelector('.dt-roster-worker')).toBeNull()
+    expect(host.textContent).not.toContain('Fix the sidebar')
   } finally {
     act(() => { root.unmount() })
     host.remove()

@@ -198,16 +198,32 @@ describe('2. Org tree unbound specialists, presence/avatar, and collapse UX', ()
       superagents: [
         { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
         {
-          id: 'pm', name: 'Mina', role: 'specialist', sessionId: 'superagent-pm',
+          id: 'pm', name: 'Mina', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 'superagent-pm',
           workers: [
             { ticketId: 't-1', title: 'Alpha work', summary: 'Alpha work', sessionId: 'worker-t-1', stage: 'working', executor: 'dsh', archived: false, updatedAt: '2026-12-01T00:00:00Z' },
           ],
         },
         {
-          id: 'solo', name: 'Solo', role: 'specialist', sessionId: 'superagent-solo',
+          id: 'sub-dev', name: 'Dev Sub', role: 'specialist', layer: 'specialist', roleKind: 'developer',
+          parentSessionId: 'superagent-pm', sessionId: 'session-sub-dev',
+        },
+        {
+          id: 'solo', name: 'Solo', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 'superagent-solo',
           workers: [],
         },
       ],
+    }
+    server.workspaceRoster = {
+      tree: {
+        nodes: [
+          { id: 'alice', name: 'Alice', cwd: '/state', level: 0, status: 'active', updatedAt: '', compressed: false, depth: 0, sessionId: 'superagent-alice' },
+          { id: 'pm', name: 'Mina', cwd: '/srv/app', layer: 'pm', roleKind: 'pm', level: 1, status: 'active', updatedAt: '', parentId: 'alice', parentSource: 'path', compressed: false, depth: 1, superagentId: 'pm', sessionId: 'superagent-pm' },
+          { id: 'sub-dev', name: 'Dev Sub', cwd: '/srv/app', layer: 'specialist', roleKind: 'developer', level: 1, status: 'active', updatedAt: '', parentId: 'pm', parentSource: 'explicit', compressed: false, depth: 2, superagentId: 'sub-dev', sessionId: 'session-sub-dev' },
+          { id: 'solo', name: 'Solo', cwd: '/srv/solo', layer: 'pm', roleKind: 'pm', level: 1, status: 'active', updatedAt: '', parentId: 'alice', parentSource: 'path', compressed: false, depth: 1, superagentId: 'solo', sessionId: 'superagent-solo' },
+        ],
+      },
+      active: [],
+      archived: [],
     }
     const sessions = { list: { getSnapshot: () => ({ byId: {} }), subscribe: () => () => {} } }
     const mountRoster = async () => {
@@ -221,17 +237,19 @@ describe('2. Org tree unbound specialists, presence/avatar, and collapse UX', ()
 
     const first = await mountRoster()
     try {
-      // No empty twistie for specialist with empty workers.
-      expect(first.host.querySelector('[data-node-id="solo"] .dt-roster-twist')).toBeNull()
-      // Worker leaves start collapsed with count badge.
-      const pmTwist = first.host.querySelector<HTMLButtonElement>('[data-node-id="pm"] .dt-roster-twist')!
-      expect(pmTwist.getAttribute('aria-expanded')).toBe('false')
-      expect(first.host.querySelector('[data-node-id="pm"] .dt-ws-leaf-count')?.textContent).toBe('1')
+      // No worker leaves or leaf-count pills appear in the left sidebar; leaf resident node has no twistie.
+      expect(first.host.querySelector('.dt-roster-worker')).toBeNull()
+      expect(first.host.querySelector('.dt-ws-leaf-count')).toBeNull()
       expect(first.host.textContent).not.toContain('Alpha work')
+      expect(first.host.querySelector('[data-node-id="solo"] .dt-roster-twist')).toBeNull()
 
-      // Expand pm, collapse Alice root, collapse Groups.
+      // PM with resident specialist child starts expanded; collapse pm, Alice root, and Groups.
+      const pmTwist = first.host.querySelector<HTMLButtonElement>('[data-node-id="pm"] .dt-roster-twist')!
+      expect(pmTwist.getAttribute('aria-expanded')).toBe('true')
+      expect(first.host.querySelector('[data-node-id="sub-dev"]')).not.toBeNull()
       await act(async () => { pmTwist.click() })
-      expect(first.host.textContent).toContain('Alpha work')
+      expect(pmTwist.getAttribute('aria-expanded')).toBe('false')
+      expect(first.host.querySelector('[data-node-id="sub-dev"]')).toBeNull()
 
       const aliceTwist = first.host.querySelector<HTMLButtonElement>('.dt-ws-root-twist')!
       expect(aliceTwist.getAttribute('aria-expanded')).toBe('true')
@@ -248,18 +266,20 @@ describe('2. Org tree unbound specialists, presence/avatar, and collapse UX', ()
       first.dispose()
     }
 
-    // Remounting restores persisted choices from localStorage, and search still reveals matching workers.
+    // Remounting restores persisted Alice / PM / Groups collapse choices from localStorage.
     const second = await mountRoster()
     try {
       expect(second.host.querySelector<HTMLButtonElement>('.dt-ws-root-twist')?.getAttribute('aria-expanded')).toBe('false')
       expect(second.host.querySelector<HTMLButtonElement>('.dt-roster-section-toggle')?.getAttribute('aria-expanded')).toBe('false')
-      // Expanding Alice restores pm's expanded worker state.
+      // Expanding Alice restores pm's persisted collapsed state (sub-dev stays hidden until pm is expanded).
       await act(async () => { second.host.querySelector<HTMLButtonElement>('.dt-ws-root-twist')!.click() })
-      expect(second.host.textContent).toContain('Alpha work')
+      expect(second.host.querySelector<HTMLButtonElement>('[data-node-id="pm"] .dt-roster-twist')?.getAttribute('aria-expanded')).toBe('false')
+      expect(second.host.querySelector('[data-node-id="sub-dev"]')).toBeNull()
 
-      // Filter matching a specialist name when its workers do not match must not show an empty twistie if no leaves match.
+      // Filtering by a resident name shows it cleanly without any empty twistie or worker rows.
       await type(second.host.querySelector<HTMLInputElement>('.dt-roster-filter input')!, 'Solo')
       expect(second.host.querySelector('[data-node-id="solo"] .dt-roster-twist')).toBeNull()
+      expect(second.host.querySelector('.dt-roster-worker')).toBeNull()
     } finally {
       second.dispose()
     }

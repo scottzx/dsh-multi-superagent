@@ -70,11 +70,10 @@ it('renders Alice plus active nodes, and pulls a compressed node up on a -1 line
     expect(view.host.textContent).toContain(zh.workspaceAlice)
     expect(view.host.textContent).toContain(zh.workspaceAliceRole)
     expect(view.host.querySelector('[data-node-id="alice"]')).toBeNull()
-    // Specialist worker leaves start collapsed with a count badge and reveal on toggle.
-    expect(view.host.querySelector('[data-node-id="app"] .dt-ws-leaf-count')?.textContent).toBe('1')
+    // Temporary worker leaves stay out of the left sidebar; only resident nodes appear in the tree.
+    expect(view.host.querySelector('[data-node-id="app"] .dt-ws-leaf-count')).toBeNull()
+    expect(view.host.querySelector('.dt-roster-worker')).toBeNull()
     expect(view.host.textContent).not.toContain('Fix the sidebar')
-    await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-node-id="app"] .dt-roster-twist')!.click() })
-    expect(view.host.textContent).toContain('Fix the sidebar')
     await act(async () => { view.host.querySelector<HTMLButtonElement>('.dt-ws-root-row')!.click() })
     expect(opened).toEqual(['superagent-alice'])
     await act(async () => { view.host.querySelector<HTMLButtonElement>('.dt-roster-bob')!.click() })

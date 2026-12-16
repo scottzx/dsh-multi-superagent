@@ -252,9 +252,9 @@ it('gives narrow-rail icon buttons accessible names containing the member, group
 })
 
 it('maps blocked to the waiting square and keeps the failure cross glyph high contrast', () => {
-  const roster = read('roster.tsx')
-  expect(roster).toContain("if (state === 'failed') return 'cross'")
-  expect(roster).toContain("if (state === 'blocked' || state === 'request') return 'square'")
+  expect(DOT_SHAPES.error).toBe('cross')
+  expect(DOT_SHAPES.warning).toBe('square')
+  expect(PRESENCE_SHAPES.request).toBe('square')
   expect(zh['legend.warning']).toContain('方形')
   expect(zh['legend.warning']).toContain('受阻')
   expect(en['legend.warning']).toContain('Square')
