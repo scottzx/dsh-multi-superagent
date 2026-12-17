@@ -16,8 +16,8 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import { existsSync } from 'node:fs'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import {
-  checkedSessionId, isRootSuperagent, sessionIdOfSuperagent, sessionWorkingDirectory, superagentActive,
-  superagentResident, superagentSessionCapabilities, UserError,
+  checkedSessionId, checkedSuperagentHost, isRootSuperagent, sessionIdOfSuperagent, sessionWorkingDirectory,
+  superagentActive, superagentResident, superagentSessionCapabilities, UserError, WorkspaceBindingError,
   type EngineForTeamPanel, type ResidentRoleKind, type ResidentToolPolicy, type ResidentTriggerRule,
   type SessionCapabilities, type Superagent, type SuperagentLayer,
 } from '../core/index.ts'
@@ -27,6 +27,7 @@ import {
   type HandoffMetadata, type SessionHandoff,
 } from './session-handoff.ts'
 import type { Store } from './store.ts'
+import { resolveLocalWorkspaceBinding, type WorkspaceBinding, type WorkspaceRegistryLike } from './workspaces.ts'
 
 /** Canonical promotion mode: deterministic memory inheritance into a superagent Session. */
 export type PromoteMode = 'inherit'
@@ -75,6 +76,10 @@ export interface PromoteRequest {
   atSeq?: number
   /** The project directory to record, ahead of the superagent's own and of the inherited one. */
   directory?: string
+  /** Local DSH workspace id to bind, resolving `directory` from `ctx.workspaceRegistry`. */
+  workspaceId?: string
+  /** Reserved extension slot for 1ACP `host:<remote>` target (omitted defaults to local). */
+  host?: string
 }
 
 /** The response the route returns: which superagent owns which Session, whether it merged, and whether the source was archived. */
@@ -86,6 +91,8 @@ export interface PromoteResult {
   merged?: boolean
   archived: boolean
   directory?: string
+  workspaceId?: string
+  host?: string
 }
 
 /** How a host gives a Session up: cancel its running turn (keeping pending input unless told otherwise), then release it. */
@@ -121,6 +128,8 @@ export interface PromoteHost {
   releaseSession?: ReleaseSession
   /** Optional clock override for deterministic timestamps. */
   now?: () => string
+  /** Resolve `{ workspaceId, directory }` against local `ctx.workspaceRegistry`. */
+  resolveWorkspaceBinding?(input: { workspaceId?: string; directory?: string }): WorkspaceBinding
 }
 
 /** The Session namespaces a source Session may not come from: a companion's, and a historical worker's. */
@@ -209,12 +218,15 @@ export function resolveTarget(host: Pick<PromoteHost, 'store'>, request: Promote
  * - For a new superagent: registers it with the freshly minted `sessionId`, `resident: true`, and `promotedFromSessionId`.
  */
 export function commitPromotion(host: Pick<PromoteHost, 'engine'>, request: PromoteRequest,
-  target: Superagent | PromoteNewSuperagent, sessionId: string, directory: string | undefined): Superagent {
+  target: Superagent | PromoteNewSuperagent, sessionId: string, directory: string | undefined,
+  workspaceId?: string, hostTarget?: string): Superagent {
   if ('createdAt' in target) {
     const isAlice = isRootSuperagent(target)
     return host.engine.updateSuperagent(target.id, {
       resident: true,
       ...(!isAlice && directory && directory !== target.directory ? { directory } : {}),
+      ...(!isAlice && workspaceId && workspaceId !== target.workspaceId ? { workspaceId } : {}),
+      ...(hostTarget && hostTarget !== target.host ? { host: hostTarget } : {}),
     })
   }
   const created = target as PromoteNewSuperagent
@@ -238,6 +250,8 @@ export function commitPromotion(host: Pick<PromoteHost, 'engine'>, request: Prom
     ...(created.skills?.length ? { skills: created.skills } : {}),
     ...(created.sessionCapabilities !== undefined ? { sessionCapabilities: created.sessionCapabilities } : {}),
     ...(directory ? { directory } : {}),
+    ...(workspaceId ? { workspaceId } : {}),
+    ...(hostTarget ? { host: hostTarget } : {}),
     ...created.capabilities?.length ? { capabilities: created.capabilities } : {},
     ...created.persona ? { persona: created.persona } : {},
     ...created.repository ? { repository: created.repository } : {},
@@ -394,9 +408,32 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
   const target = resolveTarget(host, request)
   const existing = 'createdAt' in target ? target : undefined
   const isAlice = existing ? isRootSuperagent(existing) : false
-  if (isAlice && request.directory?.trim()) {
+  const resolveBinding = (input: { workspaceId?: string; directory?: string }): WorkspaceBinding => {
+    try {
+      return host.resolveWorkspaceBinding
+        ? host.resolveWorkspaceBinding(input)
+        : resolveLocalWorkspaceBinding(host.context.workspaceRegistry as WorkspaceRegistryLike | undefined, host.machine.stateDir, input)
+    } catch (error) {
+      if (error instanceof WorkspaceBindingError) throw new PromoteError(error.status, error.message)
+      throw error
+    }
+  }
+  const hostTarget = request.host !== undefined ? (() => {
+    try { return checkedSuperagentHost(request.host) }
+    catch (error) {
+      if (error instanceof WorkspaceBindingError) throw new PromoteError(error.status, error.message)
+      throw error
+    }
+  })() : undefined
+  if (isAlice && (request.directory?.trim() || request.workspaceId?.trim())) {
     throw new PromoteError(400, 'Alice is the level-0 business root and cannot be bound to a project directory')
   }
+  const explicitBinding = !isAlice && (request.workspaceId?.trim() || request.directory?.trim())
+    ? resolveBinding({
+      ...request.workspaceId?.trim() ? { workspaceId: request.workspaceId } : {},
+      ...request.directory?.trim() ? { directory: request.directory } : {},
+    })
+    : {}
   if (existing) {
     assertNoForwardCycle(host, sourceSessionId, sessionIdOfSuperagent(existing))
   }
@@ -407,7 +444,7 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
   // memory from another Session; only an explicit `request.directory` is validated against the frozen `homeCwd`.
   const canInheritDirectory = !isAlice && !existing?.sessionCapabilities
   const inheritedLive = canInheritDirectory ? liveDirectory(host, sourceSessionId) : undefined
-  const intendedDirectory = isAlice ? undefined : effectiveDirectory(request.directory, existing, inheritedLive)
+  const intendedDirectory = isAlice ? undefined : effectiveDirectory(explicitBinding.directory, existing, inheritedLive)
   assertPromotionCapabilities(target, existing, intendedDirectory)
 
   // 4. Extract deterministic memory handoff (`1session trajectory --view handoff`, with deterministic fallback).
@@ -416,8 +453,13 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
     : await extractSessionHandoff(host.context, sourceSessionId)
 
   const inheritedFromHandoff = canInheritDirectory ? inheritedProjectDirectory(handoff.cwd, host.machine.stateDir) : undefined
-  const directory = isAlice ? undefined : effectiveDirectory(request.directory, existing, inheritedLive ?? inheritedFromHandoff)
+  const directory = isAlice ? undefined : effectiveDirectory(explicitBinding.directory, existing, inheritedLive ?? inheritedFromHandoff)
   assertPromotionCapabilities(target, existing, directory)
+  const resolvedWorkspaceId = isAlice
+    ? undefined
+    : explicitBinding.workspaceId
+      ?? (directory ? resolveBinding({ directory }).workspaceId : undefined)
+      ?? existing?.workspaceId
 
   const promotedAt = (host.now ?? (() => new Date().toISOString()))()
   const writeMemory = host.writeInheritedMemory ?? writeInheritedMemoryFile
@@ -425,7 +467,7 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
   // Case 2: Merge into an EXISTING superagent while preserving its current Session untouched.
   if (existing) {
     const existingSessionId = sessionIdOfSuperagent(existing)
-    const updated = commitPromotion(host, request, existing, existingSessionId, directory)
+    const updated = commitPromotion(host, request, existing, existingSessionId, directory, resolvedWorkspaceId, hostTarget)
     await host.ensureSuperagentSession(updated)
     const roleDir = sessionWorkingDirectory(updated, host.machine.stateDir, existsSync)
     const memoryFilePath = writeMemory(roleDir, handoff, {
@@ -455,6 +497,8 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
       merged: true,
       archived,
       ...(updated.directory ? { directory: updated.directory } : {}),
+      ...(updated.workspaceId ? { workspaceId: updated.workspaceId } : {}),
+      ...(updated.host ? { host: updated.host } : {}),
     }
   }
 
@@ -467,7 +511,7 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
   }
   let updated: Superagent
   try {
-    updated = commitPromotion(host, request, created, newSessionId, directory)
+    updated = commitPromotion(host, request, created, newSessionId, directory, resolvedWorkspaceId, hostTarget)
   } catch (error) {
     releasePromotedSession(host, newSessionId, false)
     throw error
@@ -500,5 +544,7 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
     mode,
     archived,
     ...(updated.directory ? { directory: updated.directory } : {}),
+    ...(updated.workspaceId ? { workspaceId: updated.workspaceId } : {}),
+    ...(updated.host ? { host: updated.host } : {}),
   }
 }

@@ -16,6 +16,7 @@ import type { Store } from '../store.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 import { leadTeamTools } from './superagent.ts'
 import type { WorkspaceRosterService } from '../workspace-roster.ts'
+import type { WorkspaceBinding } from '../workspaces.ts'
 
 const RoutingNoteSchema = z.string().trim()
   .refine(text => wordCount(text) <= NOTE_WORDS, `Routing note must not exceed ${NOTE_WORDS} words (Chinese uses word segmentation). Shorten it; do not split it across deliveries.`)
@@ -43,6 +44,8 @@ export interface MainToolsHost {
   ensureSuperagentSession?(superagent: Superagent): Promise<void>
   /** Release a live Session when a role is demoted or rolled back. */
   releaseSession?(sessionId: string, options?: { keepInbox?: boolean }): void
+  /** Resolve `{ workspaceId, directory }` against local `ctx.workspaceRegistry`. */
+  resolveWorkspaceBinding?(input: { workspaceId?: string; directory?: string }): WorkspaceBinding
   /** Runs an Engine command initiated by the main Session without emitting self-notifications. */
   quietly<T>(run: () => T): T
 }
@@ -427,6 +430,7 @@ export function bobOrganizationTools(host: MainToolsHost, agent: Agent): Tool[] 
       ...host.createNativeSession ? { createNativeSession: host.createNativeSession } : {},
       ...host.ensureSuperagentSession ? { ensureSuperagentSession: host.ensureSuperagentSession } : {},
       ...host.releaseSession ? { releaseSession: host.releaseSession } : {},
+      ...host.resolveWorkspaceBinding ? { resolveWorkspaceBinding: host.resolveWorkspaceBinding } : {},
       ...host.sessions.refreshRestrictionsFor ? { refreshRestrictionsFor: id => { host.sessions.refreshRestrictionsFor?.(id) } } : {} }),
   ]
 }

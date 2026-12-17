@@ -23,6 +23,7 @@ import type { Settings } from './settings.ts'
 import { KV } from '../kv.ts'
 import type { Store } from './store.ts'
 import type { TextCache } from './cache.ts'
+import type { LocalWorkspaceRow } from './workspaces.ts'
 
 /** Resource descriptors exposed via orchestrator_read, marking which resources worker sessions may also read for their own ticket. */
 export const RESOURCES: readonly { name: string; holds: string; executor?: true }[] = [
@@ -32,7 +33,8 @@ export const RESOURCES: readonly { name: string; holds: string; executor?: true 
   { name: 'thread/<key>', holds: 'one thread: its label and link, its tickets and latest decisions, and its triggers, newest first', executor: true },
   { name: 'decisions', holds: 'decisions, newest first' },
   { name: 'decision/<id>', holds: 'one decision with its audit' },
-  { name: 'superagents', holds: 'every superagent: its id, name, role, resident flag, isRoot, layer, roleKind, level, parent hierarchy, toolPolicy, triggers, directory and the Session it answers on' },
+  { name: 'superagents', holds: 'every superagent: id, name, role, resident, isRoot, layer, roleKind, level, hierarchy, toolPolicy, triggers, directory, workspaceId, host and Session' },
+  { name: 'workspaces', holds: 'local DSH project workspaces (id, title, path, resident_pm_id, resident_pm_name)' },
   { name: 'teams', holds: 'every team: its id, name, kind, the room it talks in, its owner and its members' },
   { name: 'ticket/<id>', holds: 'a ticket\'s card, the trigger, decision and threads it is tied to, its latest assignments with the start of each '
     + 'report, and its inputs, newest first', executor: true },
@@ -72,6 +74,8 @@ export interface ResourceHost {
   mayRead(sessionId: string, revision: number): boolean
   feishuPageSize(): number
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
+  /** List local DSH project workspaces outside `stateDir`, annotated with resident PM occupancy. */
+  listLocalWorkspaces?(): LocalWorkspaceRow[]
 }
 export interface MainResourceHost extends ResourceHost {
   readonly sessions: Pick<Sessions, 'status' | 'modelRetry'>
@@ -244,10 +248,23 @@ const ROUTES: readonly Route[] = [
         ...member.toolPolicy ? { toolPolicy: member.toolPolicy } : {},
         ...member.triggers?.length ? { triggers: member.triggers } : {},
         ...member.directory ? { directory: member.directory } : {},
+        ...member.workspaceId ? { workspaceId: member.workspaceId } : {},
+        ...member.host ? { host: member.host } : {},
         ...member.disabled ? { disabled: member.disabled } : {},
         ...member.capabilities?.length ? { capabilities: member.capabilities } : {},
       }
     })
+    return list(read, (offset, count) => rows.slice(offset, offset + count))
+  }],
+  ['workspaces', read => {
+    const host = main(read)
+    const rows = (host.listLocalWorkspaces?.() ?? []).map(workspace => ({
+      id: workspace.id,
+      title: workspace.title,
+      path: workspace.path,
+      ...workspace.residentPmId ? { resident_pm_id: workspace.residentPmId } : {},
+      ...workspace.residentPmName ? { resident_pm_name: workspace.residentPmName } : {},
+    }))
     return list(read, (offset, count) => rows.slice(offset, offset + count))
   }],
   ['teams', read => {

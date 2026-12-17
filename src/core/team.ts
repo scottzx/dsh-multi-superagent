@@ -2,8 +2,8 @@
 import { isAbsolute } from 'node:path'
 import { canonicalWorkspacePath } from '../infra/workspace-path.ts'
 import { UserError } from './errors.ts'
-import { ALICE_ID, ALL_HANDS_ID, TEAM_BOT_LIMIT, checkedSuperagentId, isRootSuperagent, openTeam, sessionIdOfSuperagent,
-  superagentActive, superagentLayerOf, superagentResident } from './model.ts'
+import { ALICE_ID, ALL_HANDS_ID, SUPERAGENT_HOST_PATTERN, TEAM_BOT_LIMIT, checkedSuperagentId, isRootSuperagent, openTeam,
+  sessionIdOfSuperagent, superagentActive, superagentLayerOf, superagentResident } from './model.ts'
 import type { ResidentRoleKind, ResidentToolPolicy, ResidentTriggerRule, SessionCapabilities, Superagent, SuperagentLayer,
   Team, TeamTask } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
@@ -50,6 +50,8 @@ export class Teams extends EnginePart {
       delete value.joinAllHands
       delete value.triggers
       delete value.promotedFromSessionId
+      delete value.workspaceId
+      delete value.host
     } else {
       const root = value.isRoot === true || value.id === ALICE_ID || value.legacyId === ALICE_ID
       const layer = root ? 'pm' : (value.layer ?? 'pm')
@@ -64,6 +66,14 @@ export class Teams extends EnginePart {
       if (value.toolPolicy !== undefined) value.toolPolicy = normalizeToolPolicy(value.toolPolicy)
       if (value.parentSessionId !== undefined) {
         value.parentSessionId = checkedParentSessionId(value.parentSessionId, value.id, existingList, value)
+      }
+      if (root) {
+        delete value.workspaceId
+      } else if (value.workspaceId !== undefined) {
+        value.workspaceId = checkedWorkspaceId(value.workspaceId)
+      }
+      if (value.host !== undefined) {
+        value.host = checkedSuperagentHost(value.host)
       }
       assertUniqueWorkspacePm(value, existingList)
     }
@@ -94,6 +104,7 @@ export class Teams extends EnginePart {
         sessionCapabilities: capabilities,
       }
       delete next.directory
+      delete next.workspaceId
       delete next.parentSessionId
       this.repo.team.superagents.save(next)
       this.ensureAllHands()
@@ -164,6 +175,7 @@ export class Teams extends EnginePart {
       const homeCwd = this.options.stateDir ?? current.sessionCapabilities?.homeCwd
       if (homeCwd) next.sessionCapabilities = { pm: true, resident: true, homeCwd }
       delete next.directory
+      delete next.workspaceId
     } else if (next.role === 'human') {
       // Updating the person's display fields must not introduce or retain organization-level metadata.
       delete next.layer
@@ -176,6 +188,8 @@ export class Teams extends EnginePart {
       delete next.parentSessionId
       delete next.joinAllHands
       delete next.triggers
+      delete next.workspaceId
+      delete next.host
     } else {
       next.layer = current.layer ?? 'pm'
       next.level = checkedSuperagentLevel(current.level ?? 1)
@@ -206,6 +220,16 @@ export class Teams extends EnginePart {
     else if (change.skills) next.skills = [...change.skills]
     if (change.directory === null) delete next.directory
     else if (change.directory !== undefined && !aliceRoot) next.directory = change.directory
+    if (change.workspaceId === null) delete next.workspaceId
+    else if (change.workspaceId !== undefined && !aliceRoot && next.role !== 'human') {
+      next.workspaceId = checkedWorkspaceId(change.workspaceId)
+    } else if (change.directory === null && change.workspaceId === undefined) {
+      delete next.workspaceId
+    }
+    if (change.host === null) delete next.host
+    else if (change.host !== undefined && next.role !== 'human') {
+      next.host = checkedSuperagentHost(change.host)
+    }
     if (change.repository === null) delete next.repository
     else if (change.repository !== undefined) next.repository = change.repository
     if (change.feishuCli === null) delete next.feishuCli
@@ -350,6 +374,8 @@ export class Teams extends EnginePart {
       ...(spec.capabilities?.length ? { capabilities: [...spec.capabilities] } : {}),
       ...(spec.skills?.length ? { skills: [...spec.skills] } : {}),
       ...(spec.directory ? { directory: spec.directory } : {}),
+      ...(spec.workspaceId ? { workspaceId: spec.workspaceId } : {}),
+      ...(spec.host ? { host: spec.host } : {}),
       ...(spec.repository ? { repository: spec.repository } : {}),
       ...(spec.feishuCli ? { feishuCli: spec.feishuCli } : {}),
       spawnedBy: { superagentId: by, teamId: team.id },
@@ -601,9 +627,28 @@ function normalizeToolPolicy(policy: ResidentToolPolicy): ResidentToolPolicy {
     ...(policy.writeFenceToWorkspace !== undefined ? { writeFenceToWorkspace: policy.writeFenceToWorkspace } : {}),
   }
 }
+/** Validation error raised when a superagent workspace binding or reserved host target is invalid. */
+export class WorkspaceBindingError extends Error {
+  constructor(message: string, readonly status: 400 | 404 = 400) { super(message) }
+}
+/** Validate and normalize a local DSH `workspaceId` at the write boundary. */
+export function checkedWorkspaceId(value: string): string {
+  const trimmed = typeof value === 'string' ? value.trim() : ''
+  if (!trimmed) throw new WorkspaceBindingError('workspaceId must be a non-empty string')
+  return trimmed
+}
+/** Validate and normalize a reserved 1ACP `host:<remote>` target at the write boundary. */
+export function checkedSuperagentHost(value: string): string {
+  const trimmed = typeof value === 'string' ? value.trim() : ''
+  if (!trimmed || !SUPERAGENT_HOST_PATTERN.test(trimmed)) {
+    throw new WorkspaceBindingError(`Invalid host target "${String(value)}": expected host:<remote> matching ${SUPERAGENT_HOST_PATTERN.source}`)
+  }
+  return trimmed
+}
 /** A change to a superagent: a field left out is kept, and `null` clears an optional one. */
 export interface SuperagentChange { name?: string; capabilities?: string[] | null; persona?: string | null;
-  skills?: string[] | null; directory?: string | null; repository?: string | null; feishuCli?: string | null;
+  skills?: string[] | null; directory?: string | null; workspaceId?: string | null; host?: string | null;
+  repository?: string | null; feishuCli?: string | null;
   disabled?: { at: string; by: string } | null; acpRoleId?: string | null; companionRoleId?: string | null;
   layer?: SuperagentLayer; level?: number; sessionCapabilities?: SessionCapabilities | null;
   /** The Session this superagent addresses; `null` goes back to `superagent-<id>`. */
@@ -628,6 +673,8 @@ export interface SubagentSpawnSpec {
   capabilities?: string[]
   skills?: string[]
   directory?: string
+  workspaceId?: string
+  host?: string
   repository?: string
   feishuCli?: string
 }

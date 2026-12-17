@@ -18,8 +18,9 @@ import type { ResidentRoleKind, ResidentToolPolicy, ResidentTriggerAction, Resid
 import type { WorkspaceDecisionResult, WorkspaceRosterView } from './workspace-roster.ts'
 import type { WorkspaceDecisionsView } from './workbench-client.ts'
 import type { CapabilityPack, CapabilityPackId, CapabilityPackRole, OneAgentsToolCatalog, ToolCatalogSnapshot } from './tool-catalog.ts'
+import type { LocalWorkspaceRow } from './workspaces.ts'
 
-export type { CapabilityPack, CapabilityPackId, CapabilityPackRole, OneAgentsToolCatalog, ToolCatalogSnapshot }
+export type { CapabilityPack, CapabilityPackId, CapabilityPackRole, LocalWorkspaceRow, OneAgentsToolCatalog, ToolCatalogSnapshot }
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
@@ -207,6 +208,7 @@ export interface Api {
       woke: string[]
     }
   }
+  'GET workspaces': { response: { workspaces: LocalWorkspaceRow[] } }
   'GET superagents': { response: { superagents: TeamListView['teams'][number]['members'] } }
   'GET superagents/:id/messages': { query?: { after?: string; limit?: number }; response: DirectMessagesView }
   'GET superagents/:id/profile': { response: ProfileView }
@@ -216,7 +218,8 @@ export interface Api {
     body: { id?: string; name: string; layer?: SuperagentLayer; level?: number; roleKind?: ResidentRoleKind;
       toolPolicy?: ResidentToolPolicy; parentSessionId?: string; triggers?: ResidentTriggerRule[]; joinAllHands?: boolean;
       sessionCapabilities?: SessionCapabilities;
-      capabilities?: string[]; persona?: string; skills?: string[]; directory?: string; repository?: string; feishuCli?: string;
+      capabilities?: string[]; persona?: string; skills?: string[]; directory?: string; workspaceId?: string; host?: string;
+      repository?: string; feishuCli?: string;
       acpRoleId?: string; companionRoleId?: string }
     response: { id: string; sessionId?: string }
   }
@@ -240,19 +243,22 @@ export interface Api {
       capabilities?: string[]
       persona?: string
       directory?: string
+      workspaceId?: string
+      host?: string
       repository?: string
       feishuCli?: string
       acpRoleId?: string
       companionRoleId?: string
       atSeq?: number
     }
-    response: { id: string; sessionId: string; sourceSessionId: string; mode: 'inherit'; merged?: boolean; archived?: boolean; directory?: string }
+    response: { id: string; sessionId: string; sourceSessionId: string; mode: 'inherit'; merged?: boolean; archived?: boolean; directory?: string; workspaceId?: string; host?: string }
   }
   'POST superagents/:id': {
     body: { name?: string; resident?: boolean; layer?: SuperagentLayer; level?: number; roleKind?: ResidentRoleKind | null;
       toolPolicy?: ResidentToolPolicy | null; parentSessionId?: string | null; triggers?: ResidentTriggerRule[] | null;
       joinAllHands?: boolean; sessionCapabilities?: SessionCapabilities | null;
-      capabilities?: string[] | null; persona?: string | null; skills?: string[] | null; directory?: string | null; repository?: string | null;
+      capabilities?: string[] | null; persona?: string | null; skills?: string[] | null; directory?: string | null;
+      workspaceId?: string | null; host?: string | null; repository?: string | null;
       feishuCli?: string | null; acpRoleId?: string | null; companionRoleId?: string | null; sessionId?: string | null; disabled?: boolean }
     response: { id: string }
   }
@@ -266,6 +272,8 @@ export interface Api {
       level?: number
       roleKind?: ResidentRoleKind
       directory?: string | null
+      workspaceId?: string | null
+      host?: string | null
       parentSessionId?: string | null
       toolPolicy?: ResidentToolPolicy | null
       triggers?: ResidentTriggerRule[] | null
@@ -278,7 +286,7 @@ export interface Api {
       acpRoleId?: string | null
       sessionCapabilities?: SessionCapabilities
     }
-    response: { id: string; sessionId: string; sourceSessionId: string; mode: 'inherit'; resident: true; merged?: boolean; archived?: boolean; directory?: string }
+    response: { id: string; sessionId: string; sourceSessionId: string; mode: 'inherit'; resident: true; merged?: boolean; archived?: boolean; directory?: string; workspaceId?: string; host?: string }
   }
   'DELETE sessions/:sessionId/resident': {
     response: { id: string; sessionId: string; resident: false }

@@ -18,8 +18,9 @@ import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, b
 import { policyVersion } from '../policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
-import { ALL_HANDS_ID, UserError, isRootSuperagent, key, openTeam, sessionIdOfSuperagent, superagentActive,
-  superagentResident, type EngineForPeople, type EngineForTeamPanel, type Superagent, type Team, type Ticket } from '../core/index.ts'
+import { ALL_HANDS_ID, SUPERAGENT_HOST_PATTERN, UserError, WorkspaceBindingError, isRootSuperagent, key, openTeam,
+  sessionIdOfSuperagent, superagentActive, superagentResident, type EngineForPeople, type EngineForTeamPanel,
+  type Superagent, type Team, type Ticket } from '../core/index.ts'
 import { KV } from '../kv.ts'
 import { clashesWithCompanion } from './companion.ts'
 import type { ResidentTriggerDispatcher } from './resident-triggers.ts'
@@ -49,6 +50,7 @@ import { roomTeamMessages, superagentList, teamDetail, teamList, teamRoomRoster 
 import { TeamMessageDelivery, type TeamDeliveryRequest } from './delivery.ts'
 import { BIND_UNSUPPORTED_MESSAGE, PromoteError, checkSourceSession, type PromoteRequest, type PromoteResult, type ReleaseSession } from './promote.ts'
 import { WorkspaceRosterError, type WorkspaceRosterService } from './workspace-roster.ts'
+import { resolveWorkspaceUpdate, type LocalWorkspaceRow, type WorkspaceBinding } from './workspaces.ts'
 
 export interface HttpHost {
   readonly store: Store
@@ -111,6 +113,10 @@ export interface HttpHost {
    */
   acpMcp?(req: IncomingMessage, res: ServerResponse): Promise<void>
   toolCatalog?(): ToolCatalogSnapshot
+  /** List local DSH project workspaces outside `stateDir`, annotated with resident PM occupancy. */
+  listLocalWorkspaces?(): LocalWorkspaceRow[]
+  /** Resolve `{ workspaceId, directory }` against local `ctx.workspaceRegistry`. */
+  resolveWorkspaceBinding?(input: { workspaceId?: string; directory?: string }): WorkspaceBinding
   models(): Promise<ModelCatalog>
 }
 /**
@@ -236,6 +242,7 @@ function failure(error: unknown): [number, Record<string, unknown>] {
   if (error instanceof SetupError) return [400, { error: error.message, setup: error.problem }]
   if (error instanceof RouteError) return [error.status, { error: error.message }]
   if (error instanceof UserError) return [error.missing ? 404 : 400, { error: error.message, code: error.code, values: error.values }]
+  if (error instanceof WorkspaceBindingError) return [error.status, { error: error.message }]
   if (error instanceof WorkspaceRosterError) return [error.status, { error: error.message }]
   if (error instanceof WorkbenchHttpError) return [error.status === 404 ? 404 : error.status === 409 ? 409 : error.status === 400 ? 400 : 502, { error: error.message }]
   if (error instanceof WorkbenchUnavailableError) return [502, { error: error.message }]
@@ -334,6 +341,8 @@ const SessionCapabilitiesSchema = z.object({
   resident: z.boolean(),
   homeCwd: z.string().trim().min(1).max(1000).refine(isAbsolute, 'homeCwd must be an absolute path'),
 }).strict()
+const WorkspaceIdSchema = z.string().trim().min(1).max(200)
+const SuperagentHostSchema = z.string().trim().regex(SUPERAGENT_HOST_PATTERN, 'host must match host:<remote> (e.g. host:macbook)')
 
 /** Look up a superagent by primary `id` first, falling back to `legacyId` for migrated bookmark/prompt compatibility. */
 function resolveSuperagent(store: Pick<Store, 'team'>, ref: string): Superagent | undefined {
@@ -912,6 +921,7 @@ function routes(runtime: HttpHost): Routes {
       await runtime.rooms.ensure(team)
       return { team_id: team.id }
     },
+    'GET workspaces': () => ({ workspaces: runtime.listLocalWorkspaces?.() ?? [] }),
     'GET superagents': () => superagentList(store, workbenchOrigin()),
     'GET superagents/:id/messages': async ({ params, query }) => {
       const superagent = resolveSuperagent(store, params.id)
@@ -958,12 +968,23 @@ function routes(runtime: HttpHost): Routes {
         sessionCapabilities: SessionCapabilitiesSchema.optional(),
         capabilities: z.array(z.string().trim().min(1).max(200)).max(16).optional(), persona: z.string().trim().min(1).max(4000).optional(),
         skills: z.array(z.string().trim().min(1).max(80)).max(16).optional(),
-        directory: z.string().trim().min(1).max(1000).optional(), repository: z.string().trim().max(200).optional(),
+        directory: z.string().trim().min(1).max(1000).optional(),
+        workspaceId: WorkspaceIdSchema.optional(),
+        host: SuperagentHostSchema.optional(),
+        repository: z.string().trim().max(200).optional(),
         feishuCli: z.string().trim().max(1000).optional(),
         acpRoleId: z.string().trim().min(1).max(200).optional(), companionRoleId: z.string().trim().min(1).max(200).optional() }).parse(await body())
       if (args.id && clashesWithCompanion(args.id)) throw new UserError('companionIdReserved', { id: args.id })
+      const resolvedWorkspace = runtime.resolveWorkspaceBinding
+        ? runtime.resolveWorkspaceBinding({
+          ...args.workspaceId ? { workspaceId: args.workspaceId } : {},
+          ...args.directory ? { directory: args.directory } : {},
+        })
+        : args.workspaceId
+          ? (() => { throw new WorkspaceBindingError(`Unknown local DSH workspace: ${args.workspaceId}`, 400) })()
+          : { ...args.directory ? { directory: args.directory } : {} }
       const nativeSessionId = runtime.createNativeSession
-        ? await runtime.createNativeSession(args.directory, args.name)
+        ? await runtime.createNativeSession(resolvedWorkspace.directory, args.name)
         : undefined
       const resolvedId = nativeSessionId ?? args.id
       if (!resolvedId) throw new UserError('invalidSuperagentId')
@@ -982,7 +1003,10 @@ function routes(runtime: HttpHost): Routes {
           ...args.sessionCapabilities ? { sessionCapabilities: args.sessionCapabilities } : {},
           ...args.capabilities ? { capabilities: args.capabilities } : {}, ...args.persona ? { persona: args.persona } : {},
           ...args.skills ? { skills: args.skills } : {},
-          ...args.directory ? { directory: args.directory } : {}, ...args.repository ? { repository: args.repository } : {},
+          ...resolvedWorkspace.directory ? { directory: resolvedWorkspace.directory } : {},
+          ...resolvedWorkspace.workspaceId ? { workspaceId: resolvedWorkspace.workspaceId } : {},
+          ...args.host ? { host: args.host } : {},
+          ...args.repository ? { repository: args.repository } : {},
           ...args.feishuCli ? { feishuCli: args.feishuCli } : {},
           ...args.acpRoleId ? { acpRoleId: args.acpRoleId } : {}, ...args.companionRoleId ? { companionRoleId: args.companionRoleId } : {} })
       } catch (error) {
@@ -1011,6 +1035,8 @@ function routes(runtime: HttpHost): Routes {
         capabilities: z.array(z.string().trim().min(1).max(200)).max(16).optional(),
         persona: z.string().trim().min(1).max(4000).optional(),
         directory: z.string().trim().min(1).max(1000).optional(),
+        workspaceId: WorkspaceIdSchema.optional(),
+        host: SuperagentHostSchema.optional(),
         repository: z.string().trim().max(200).optional(),
         feishuCli: z.string().trim().max(1000).optional(),
         acpRoleId: z.string().trim().min(1).max(200).optional(),
@@ -1038,7 +1064,10 @@ function routes(runtime: HttpHost): Routes {
             ...args.capabilities ? { capabilities: args.capabilities } : {}, ...args.persona ? { persona: args.persona } : {},
             ...args.repository ? { repository: args.repository } : {}, ...args.feishuCli ? { feishuCli: args.feishuCli } : {},
             ...args.acpRoleId ? { acpRoleId: args.acpRoleId } : {}, ...args.companionRoleId ? { companionRoleId: args.companionRoleId } : {} } },
-          ...args.atSeq !== undefined ? { atSeq: args.atSeq } : {}, ...args.directory ? { directory: args.directory } : {} })
+          ...args.atSeq !== undefined ? { atSeq: args.atSeq } : {},
+          ...args.directory ? { directory: args.directory } : {},
+          ...args.workspaceId ? { workspaceId: args.workspaceId } : {},
+          ...args.host ? { host: args.host } : {} })
       } catch (error) {
         // A promotion failure carries its own status.
         if (error instanceof PromoteError) throw new RouteError(error.status, error.message)
@@ -1059,12 +1088,23 @@ function routes(runtime: HttpHost): Routes {
         persona: z.string().trim().min(1).max(4000).nullable().optional(),
         skills: z.array(z.string().trim().min(1).max(80)).max(16).nullable().optional(),
         directory: z.string().trim().min(1).max(1000).nullable().optional(),
+        workspaceId: WorkspaceIdSchema.nullable().optional(),
+        host: SuperagentHostSchema.nullable().optional(),
         repository: z.string().trim().max(200).nullable().optional(), feishuCli: z.string().trim().max(1000).nullable().optional(),
         acpRoleId: z.string().trim().min(1).max(200).nullable().optional(), companionRoleId: z.string().trim().min(1).max(200).nullable().optional(),
         sessionId: z.string().trim().min(1).max(400).nullable().optional(), disabled: z.boolean().optional() }).parse(await body())
       const previous = resolveSuperagent(store, params.id)
       const targetId = previous?.id ?? params.id
       const before = previous?.feishuCli
+      const resolveBinding = (input: { workspaceId?: string; directory?: string }): WorkspaceBinding => runtime.resolveWorkspaceBinding
+        ? runtime.resolveWorkspaceBinding(input)
+        : input.workspaceId
+          ? (() => { throw new WorkspaceBindingError(`Unknown local DSH workspace: ${input.workspaceId}`, 400) })()
+          : { ...input.directory ? { directory: input.directory } : {} }
+      const workspaceChange = resolveWorkspaceUpdate(resolveBinding, {
+        ...args.workspaceId !== undefined ? { workspaceId: args.workspaceId } : {},
+        ...args.directory !== undefined ? { directory: args.directory } : {},
+      }, previous)
       // The Session this superagent addressed before the change, when it already had one.
       const previousSessionId = previous && previous.role !== 'human' ? sessionIdOfSuperagent(previous) : undefined
       const superagent = runtime.engine.updateSuperagent(targetId, { ...args.name !== undefined ? { name: args.name } : {},
@@ -1079,7 +1119,9 @@ function routes(runtime: HttpHost): Routes {
         ...args.capabilities !== undefined ? { capabilities: args.capabilities } : {},
         ...args.persona !== undefined ? { persona: args.persona } : {},
         ...args.skills !== undefined ? { skills: args.skills } : {},
-        ...args.directory !== undefined ? { directory: args.directory ?? null } : {},
+        ...workspaceChange.directory !== undefined ? { directory: workspaceChange.directory } : {},
+        ...workspaceChange.workspaceId !== undefined ? { workspaceId: workspaceChange.workspaceId } : {},
+        ...args.host !== undefined ? { host: args.host } : {},
         ...args.repository !== undefined ? { repository: args.repository || null } : {},
         ...args.feishuCli !== undefined ? { feishuCli: args.feishuCli || null } : {},
         ...args.acpRoleId !== undefined ? { acpRoleId: args.acpRoleId } : {},
@@ -1113,6 +1155,8 @@ function routes(runtime: HttpHost): Routes {
         level: SuperagentLevelSchema.optional(),
         roleKind: ResidentRoleKindSchema.optional(),
         directory: z.string().trim().min(1).max(1000).nullable().optional(),
+        workspaceId: WorkspaceIdSchema.nullable().optional(),
+        host: SuperagentHostSchema.nullable().optional(),
         parentSessionId: z.string().trim().min(1).max(400).nullable().optional(),
         toolPolicy: ResidentToolPolicySchema.nullable().optional(),
         triggers: z.array(ResidentTriggerRuleSchema).max(32).nullable().optional(),
@@ -1132,13 +1176,24 @@ function routes(runtime: HttpHost): Routes {
       const existing = resolveSuperagentBySession(store, sourceSessionId)
       if (existing) {
         if (existing.role === 'human') throw new RouteError(400, 'Human seat cannot be bound as a resident session')
+        const resolveBinding = (input: { workspaceId?: string; directory?: string }): WorkspaceBinding => runtime.resolveWorkspaceBinding
+          ? runtime.resolveWorkspaceBinding(input)
+          : input.workspaceId
+            ? (() => { throw new WorkspaceBindingError(`Unknown local DSH workspace: ${input.workspaceId}`, 400) })()
+            : { ...input.directory ? { directory: input.directory } : {} }
+        const workspaceChange = resolveWorkspaceUpdate(resolveBinding, {
+          ...args.workspaceId !== undefined ? { workspaceId: args.workspaceId } : {},
+          ...args.directory !== undefined ? { directory: args.directory } : {},
+        }, existing)
         const updated = runtime.engine.updateSuperagent(existing.id, {
           resident: true,
           ...args.name !== undefined ? { name: args.name } : {},
           ...args.layer !== undefined ? { layer: args.layer } : {},
           ...args.level !== undefined ? { level: args.level } : {},
           ...args.roleKind !== undefined ? { roleKind: args.roleKind } : {},
-          ...args.directory !== undefined ? { directory: args.directory } : {},
+          ...workspaceChange.directory !== undefined ? { directory: workspaceChange.directory } : {},
+          ...workspaceChange.workspaceId !== undefined ? { workspaceId: workspaceChange.workspaceId } : {},
+          ...args.host !== undefined ? { host: args.host } : {},
           ...args.parentSessionId !== undefined ? { parentSessionId: args.parentSessionId } : {},
           ...args.toolPolicy !== undefined ? { toolPolicy: args.toolPolicy } : {},
           ...args.triggers !== undefined ? { triggers: args.triggers } : {},
@@ -1155,7 +1210,9 @@ function routes(runtime: HttpHost): Routes {
         runtime.sessions?.refreshRestrictionsFor?.(sid)
         if (superagentActive(updated)) await runtime.ensureSuperagentSession?.(updated)
         return { id: updated.id, sessionId: sid, sourceSessionId, mode: 'inherit' as const, resident: true as const,
-          ...updated.directory ? { directory: updated.directory } : {} }
+          ...updated.directory ? { directory: updated.directory } : {},
+          ...updated.workspaceId ? { workspaceId: updated.workspaceId } : {},
+          ...updated.host ? { host: updated.host } : {} }
       }
       if (!runtime.promote) throw new RouteError(501, 'This deployment cannot designate a Session as resident')
       try {
@@ -1164,6 +1221,8 @@ function routes(runtime: HttpHost): Routes {
           mode: 'inherit',
           ...args.atSeq !== undefined ? { atSeq: args.atSeq } : {},
           ...typeof args.directory === 'string' && args.directory ? { directory: args.directory } : {},
+          ...typeof args.workspaceId === 'string' && args.workspaceId ? { workspaceId: args.workspaceId } : {},
+          ...typeof args.host === 'string' && args.host ? { host: args.host } : {},
           newSuperagent: {
             name: args.name ?? sourceSessionId,
             ...args.layer !== undefined ? { layer: args.layer } : {},

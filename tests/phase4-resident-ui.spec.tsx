@@ -559,3 +559,161 @@ describe('capability packs UI: catalog loading, PM/Specialist mounting, and Comp
     } finally { inspectorView.dispose() }
   })
 })
+
+describe('local DSH workspace selector in ResidentFormFields', () => {
+  const localWorkspaces = [
+    { id: 'ws-alpha', title: 'Alpha App', path: '/srv/alpha', residentPmId: 'session-pm-a', residentPmName: 'Alpha PM' },
+    { id: 'ws-beta', title: 'Beta Service', path: '/srv/beta' },
+  ]
+  const baseMembers: SuperagentRow[] = [
+    { id: 'session-root', name: 'Alice', role: 'specialist', isRoot: true, level: 0, layer: 'pm', roleKind: 'pm', sessionId: 'session-root' },
+    { id: 'session-pm-a', name: 'Alpha PM', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 'session-pm-a', directory: '/srv/alpha', workspaceId: 'ws-alpha' },
+  ]
+
+  it('loads GET workspaces, binds workspaceId + directory across create, edit, and PUT resident, and hides selector for root', async () => {
+    server.workspaces = localWorkspaces
+    server.superagents = { superagents: baseMembers }
+
+    // 1) Create modal: shows workspaces with occupied PM hint, triggers PM conflict on occupied workspace, submits workspaceId + directory on free workspace.
+    const createView = await renderNode(
+      <ResidentCreateModal open onClose={() => {}} members={baseMembers} onCreated={() => {}} />,
+    )
+    try {
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+      expect(server.requests.some(r => r.method === 'GET' && r.path === 'workspaces')).toBe(true)
+      const wsSelect = dialog.querySelector<HTMLSelectElement>('select[data-workspace-select="true"]')!
+      expect(wsSelect).not.toBeNull()
+      expect(wsSelect.getAttribute('aria-label')).toBe(zh.residentWorkspaceLabel)
+      const options = [...wsSelect.options].map(opt => ({ value: opt.value, text: opt.textContent }))
+      expect(options).toEqual([
+        { value: '', text: zh.residentWorkspaceUnbound },
+        { value: 'ws-alpha', text: `Alpha App — /srv/alpha (${t('residentWorkspaceOccupiedBy', { name: 'Alpha PM' })})` },
+        { value: 'ws-beta', text: 'Beta Service — /srv/beta' },
+      ])
+
+      const nameInput = dialog.querySelector<HTMLInputElement>(`input[aria-label="${zh.superagentName}"]`)!
+      const dirInput = dialog.querySelector<HTMLInputElement>(`input[aria-label="${zh.superagentProject}"]`)!
+      await type(nameInput, 'Beta PM')
+
+      // Selecting occupied workspace sets directory and immediately triggers PM conflict alert.
+      await type(wsSelect, 'ws-alpha')
+      expect(dirInput.value).toBe('/srv/alpha')
+      expect(dialog.querySelector('.dt-rf-conflict')?.textContent).toContain('Alpha PM')
+
+      // Switching to unoccupied workspace clears conflict and sets both workspaceId + directory.
+      await type(wsSelect, 'ws-beta')
+      expect(dirInput.value).toBe('/srv/beta')
+      expect(dialog.querySelector('.dt-rf-conflict')).toBeNull()
+
+      const saveBtn = [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === zh.superagentSave)!
+      await act(async () => { saveBtn.click() })
+      await settle()
+
+      const postReq = server.requests.find(r => r.method === 'POST' && r.path === 'superagents')
+      expect(postReq?.body).toMatchObject({
+        name: 'Beta PM',
+        layer: 'pm',
+        directory: '/srv/beta',
+        workspaceId: 'ws-beta',
+      })
+      expect(postReq?.body).not.toHaveProperty('host')
+    } finally { createView.dispose() }
+
+    // 2) Edit modal for an existing PM: pre-selects its workspaceId, omits occupied hint for self, and updates to another workspace cleanly.
+    server.requests.length = 0
+    const editView = await renderNode(
+      <ResidentEditModal member={baseMembers[1]!} members={baseMembers} onClose={() => {}} onSaved={() => {}} />,
+    )
+    try {
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+      const wsSelect = dialog.querySelector<HTMLSelectElement>('select[data-workspace-select="true"]')!
+      expect(wsSelect.value).toBe('ws-alpha')
+      // Editing Alpha PM itself should not show the "occupied by Alpha PM" hint on its own workspace.
+      const alphaOpt = [...wsSelect.options].find(opt => opt.value === 'ws-alpha')!
+      expect(alphaOpt.textContent).toBe('Alpha App — /srv/alpha')
+
+      await type(wsSelect, 'ws-beta')
+      const dirInput = dialog.querySelector<HTMLInputElement>(`input[aria-label="${zh.superagentProject}"]`)!
+      expect(dirInput.value).toBe('/srv/beta')
+
+      const saveBtn = [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === zh.superagentSave)!
+      await act(async () => { saveBtn.click() })
+      await settle()
+
+      const updateReq = server.requests.find(r => r.method === 'POST' && r.path === 'superagents/session-pm-a')
+      expect(updateReq?.body).toMatchObject({
+        directory: '/srv/beta',
+        workspaceId: 'ws-beta',
+      })
+      expect(updateReq?.body).not.toHaveProperty('host')
+    } finally { editView.dispose() }
+
+    // 3) Root (Alice L0) Edit modal never renders the workspace selector.
+    server.requests.length = 0
+    const rootEditView = await renderNode(
+      <ResidentEditModal member={baseMembers[0]!} members={baseMembers} onClose={() => {}} onSaved={() => {}} />,
+    )
+    try {
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+      expect(dialog.querySelector('select[data-workspace-select="true"]')).toBeNull()
+    } finally { rootEditView.dispose() }
+
+    // 4) Ordinary session bind panel (`PUT sessions/:sessionId/resident`): selecting a workspace sends workspaceId + directory.
+    server.requests.length = 0
+    server.superagents = { superagents: baseMembers }
+    const opened: string[] = []
+    const bindView = await renderNode(<GuideInspector t={t} sessionId="session-plain-ws" />, opened)
+    try {
+      const nameInput = bindView.host.querySelector<HTMLInputElement>(`input[aria-label="${zh.superagentName}"]`)!
+      const wsSelect = bindView.host.querySelector<HTMLSelectElement>('select[data-workspace-select="true"]')!
+      expect(wsSelect).not.toBeNull()
+      await type(nameInput, 'Bound Beta PM')
+      await type(wsSelect, 'ws-beta')
+      const submit = [...bindView.host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === zh.residentBindSubmit)!
+      await act(async () => { submit.click() })
+      await settle()
+
+      const putReq = server.requests.find(r => r.method === 'PUT' && r.path === 'sessions/session-plain-ws/resident')
+      expect(putReq?.body).toMatchObject({
+        mode: 'inherit',
+        name: 'Bound Beta PM',
+        directory: '/srv/beta',
+        workspaceId: 'ws-beta',
+      })
+      expect(putReq?.body).not.toHaveProperty('host')
+    } finally { bindView.dispose() }
+  })
+
+  it('clears stale workspaceId on manual directory edit (sending workspaceId: null on update) and auto-matches known paths', async () => {
+    server.workspaces = localWorkspaces
+    server.superagents = { superagents: baseMembers }
+
+    const editView = await renderNode(
+      <ResidentEditModal member={baseMembers[1]!} members={baseMembers} onClose={() => {}} onSaved={() => {}} />,
+    )
+    try {
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+      const wsSelect = dialog.querySelector<HTMLSelectElement>('select[data-workspace-select="true"]')!
+      const dirInput = dialog.querySelector<HTMLInputElement>(`input[aria-label="${zh.superagentProject}"]`)!
+      expect(wsSelect.value).toBe('ws-alpha')
+
+      // Typing another known workspace's path auto-matches its workspaceId.
+      await type(dirInput, '/srv/beta/')
+      expect(wsSelect.value).toBe('ws-beta')
+
+      // Typing an unbound custom path clears workspaceId so update sends workspaceId: null cleanly without mismatch.
+      await type(dirInput, '/srv/custom-path')
+      expect(wsSelect.value).toBe('')
+
+      const saveBtn = [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === zh.superagentSave)!
+      await act(async () => { saveBtn.click() })
+      await settle()
+
+      const updateReq = server.requests.find(r => r.method === 'POST' && r.path === 'superagents/session-pm-a')
+      expect(updateReq?.body).toMatchObject({
+        directory: '/srv/custom-path',
+        workspaceId: null,
+      })
+    } finally { editView.dispose() }
+  })
+})

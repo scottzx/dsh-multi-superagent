@@ -1,6 +1,6 @@
 /** Compact shared form & modals for creating, editing, and binding resident superagents. */
 import { useEffect, useState } from 'react'
-import type { CapabilityPack, CapabilityPackRole, OneAgentsToolCatalog, ToolCatalogSnapshot } from '../app/api.ts'
+import type { CapabilityPack, CapabilityPackRole, LocalWorkspaceRow, OneAgentsToolCatalog, ToolCatalogSnapshot } from '../app/api.ts'
 import type { SuperagentRow } from '../app/views/teams.ts'
 import { ROLE_TOOL_PRESETS, type ResidentRoleKind, type ResidentToolPolicy, type ResidentTriggerAction,
   type ResidentTriggerEvent, type ResidentTriggerRule, type SuperagentLayer, type ToolAccessMode } from '../core/model.ts'
@@ -57,6 +57,7 @@ export interface ResidentDraft {
   layer: SuperagentLayer
   roleKind: ResidentRoleKind
   directory: string
+  workspaceId: string
   parentSessionId: string
   toolPolicy: ResidentToolPolicy
   packs: string[]
@@ -184,7 +185,7 @@ function presetPolicyFor(roleKind: ResidentRoleKind): ResidentToolPolicy {
   }
 }
 
-export function createEmptyResidentDraft(initial?: Partial<Pick<ResidentDraft, 'name' | 'layer' | 'roleKind' | 'directory'>>): ResidentDraft {
+export function createEmptyResidentDraft(initial?: Partial<Pick<ResidentDraft, 'name' | 'layer' | 'roleKind' | 'directory' | 'workspaceId'>>): ResidentDraft {
   const layer: SuperagentLayer = initial?.layer ?? 'pm'
   const roleKind: ResidentRoleKind = layer === 'pm' ? 'pm' : (initial?.roleKind && initial.roleKind !== 'pm' ? initial.roleKind : 'developer')
   const policy = presetPolicyFor(roleKind)
@@ -193,6 +194,7 @@ export function createEmptyResidentDraft(initial?: Partial<Pick<ResidentDraft, '
     layer,
     roleKind,
     directory: initial?.directory ?? '',
+    workspaceId: initial?.workspaceId ?? '',
     parentSessionId: '',
     toolPolicy: policy,
     packs: uniqueStrings(policy.packs),
@@ -230,6 +232,7 @@ export function draftFromMember(member: SuperagentRow): ResidentDraft {
     layer,
     roleKind,
     directory: member.directory ?? '',
+    workspaceId: member.workspaceId ?? '',
     parentSessionId: member.parentSessionId ?? '',
     toolPolicy: policy,
     packs,
@@ -293,6 +296,7 @@ export function buildCreateResidentBody(draft: ResidentDraft) {
   const isSpecialist = draft.layer === 'specialist'
   const packs = uniqueStrings(draft.packs)
   const toolPolicy = isSpecialist ? normalizedToolPolicy(draft) : (packs.length ? pmToolPolicy(packs) : undefined)
+  const workspaceId = draft.workspaceId.trim()
   return {
     name: draft.name.trim(),
     layer: draft.layer,
@@ -300,6 +304,7 @@ export function buildCreateResidentBody(draft: ResidentDraft) {
     joinAllHands: draft.joinAllHands,
     ...toolPolicy ? { toolPolicy } : {},
     ...draft.directory.trim() ? { directory: draft.directory.trim() } : {},
+    ...workspaceId ? { workspaceId } : {},
     ...draft.parentSessionId.trim() ? { parentSessionId: draft.parentSessionId.trim() } : {},
     ...triggers.length ? { triggers } : {},
     ...caps.length ? { capabilities: caps } : {},
@@ -318,6 +323,13 @@ export function buildUpdateResidentBody(draft: ResidentDraft, member: Superagent
   const packs = uniqueStrings(draft.packs)
   const pmNeedsPolicy = packs.length > 0 || Boolean(member.toolPolicy?.packs?.length) || Boolean(member.toolPolicy?.deniedTools?.length)
   const pmPolicy = pmNeedsPolicy ? pmToolPolicy(packs, member.toolPolicy?.deniedTools) : null
+  const workspaceId = root ? '' : draft.workspaceId.trim()
+  const hadWorkspaceId = !root && Boolean(member.workspaceId?.trim())
+  const workspaceIdField = workspaceId
+    ? { workspaceId }
+    : hadWorkspaceId
+      ? { workspaceId: null }
+      : {}
   return {
     name: draft.name.trim() || member.name,
     ...root ? (pmPolicy ? { toolPolicy: pmPolicy } : {}) : {
@@ -328,7 +340,8 @@ export function buildUpdateResidentBody(draft: ResidentDraft, member: Superagent
     },
     joinAllHands: draft.joinAllHands,
     triggers: triggers.length ? triggers : null,
-    directory: draft.directory.trim() || null,
+    ...(!workspaceId || draft.directory.trim()) ? { directory: draft.directory.trim() || null } : {},
+    ...workspaceIdField,
     capabilities: caps.length ? caps : null,
     repository: draft.repository.trim() || null,
     feishuCli: draft.feishuCli.trim() || null,
@@ -343,6 +356,7 @@ export function buildBindResidentBody(draft: ResidentDraft) {
   const isSpecialist = draft.layer === 'specialist'
   const packs = uniqueStrings(draft.packs)
   const toolPolicy = isSpecialist ? normalizedToolPolicy(draft) : (packs.length ? pmToolPolicy(packs) : undefined)
+  const workspaceId = draft.workspaceId.trim()
   return {
     mode: 'inherit' as const,
     name: draft.name.trim(),
@@ -351,6 +365,7 @@ export function buildBindResidentBody(draft: ResidentDraft) {
     joinAllHands: draft.joinAllHands,
     ...toolPolicy ? { toolPolicy } : {},
     ...draft.directory.trim() ? { directory: draft.directory.trim() } : {},
+    ...workspaceId ? { workspaceId } : {},
     ...draft.parentSessionId.trim() ? { parentSessionId: draft.parentSessionId.trim() } : {},
     ...triggers.length ? { triggers } : {},
     ...caps.length ? { capabilities: caps } : {},
@@ -415,6 +430,38 @@ export function useToolCatalog(override?: OneAgentsToolCatalog): {
   }, [call, override])
 
   return { catalog: override ?? snapshot?.catalog, source: snapshot?.source, loading }
+}
+
+/** Load local DSH workspaces from `GET workspaces`, falling back to `[]` if unavailable. */
+export function useLocalWorkspaces(enabled = true): {
+  workspaces: LocalWorkspaceRow[]
+  loading: boolean
+} {
+  const { call } = usePanel()
+  const [workspaces, setWorkspaces] = useState<LocalWorkspaceRow[]>([])
+  const [loading, setLoading] = useState(enabled)
+
+  useEffect(() => {
+    if (!enabled) {
+      setWorkspaces([])
+      setLoading(false)
+      return
+    }
+    let active = true
+    setLoading(true)
+    void call('GET workspaces', {}).then(result => {
+      if (!active) return
+      setWorkspaces(Array.isArray(result?.workspaces) ? result.workspaces : [])
+      setLoading(false)
+    }).catch(() => {
+      if (!active) return
+      setWorkspaces([])
+      setLoading(false)
+    })
+    return () => { active = false }
+  }, [call, enabled])
+
+  return { workspaces, loading }
 }
 
 function collectRequiredPackIds(
@@ -595,8 +642,31 @@ export function ResidentFormFields({
 }) {
   const { t } = usePanel()
   const { catalog, loading: catalogLoading } = useToolCatalog(catalogOverride)
+  const { workspaces } = useLocalWorkspaces(!isRoot)
   const pmConflict = findWorkspacePmConflict(draft.directory, draft.layer, members, self?.id)
   const parentOptions = eligibleParentOptions(members, self)
+  const selectedWorkspaceId = workspaces.some(ws => ws.id === draft.workspaceId) ? draft.workspaceId : ''
+
+  const handleWorkspaceSelect = (nextWorkspaceId: string) => {
+    if (!nextWorkspaceId) {
+      onChange({ ...draft, workspaceId: '' })
+      return
+    }
+    const ws = workspaces.find(item => item.id === nextWorkspaceId)
+    if (!ws) {
+      onChange({ ...draft, workspaceId: '' })
+      return
+    }
+    onChange({ ...draft, workspaceId: ws.id, directory: ws.path })
+  }
+
+  const handleDirectoryChange = (nextDirectory: string) => {
+    const nextNorm = normalizeComparePath(nextDirectory)
+    const matched = nextNorm
+      ? workspaces.find(ws => normalizeComparePath(ws.path) === nextNorm)
+      : undefined
+    onChange({ ...draft, directory: nextDirectory, workspaceId: matched ? matched.id : '' })
+  }
 
   const switchLayer = (nextLayer: SuperagentLayer) => {
     if (nextLayer === draft.layer) return
@@ -733,9 +803,31 @@ export function ResidentFormFields({
       </select>
     </label>}
 
+    {!isRoot && workspaces.length > 0 && <label className="dt-field">{t('residentWorkspaceLabel')}
+      <select
+        className="dt-select"
+        data-workspace-select="true"
+        aria-label={t('residentWorkspaceLabel')}
+        value={selectedWorkspaceId}
+        onChange={event => handleWorkspaceSelect(event.target.value)}
+      >
+        <option value="">{t('residentWorkspaceUnbound')}</option>
+        {workspaces.map(ws => {
+          const occupiedByOtherPm = Boolean(
+            ws.residentPmName
+            && (!self || (ws.residentPmId !== self.id && ws.residentPmId !== self.sessionId)),
+          )
+          const label = occupiedByOtherPm
+            ? `${ws.title} — ${ws.path} (${t('residentWorkspaceOccupiedBy', { name: ws.residentPmName! })})`
+            : `${ws.title} — ${ws.path}`
+          return <option key={ws.id} value={ws.id}>{label}</option>
+        })}
+      </select>
+    </label>}
+
     <Field label={t('superagentProject')} hint={t('superagentProjectHint')}>
       <Input aria-label={t('superagentProject')} value={draft.directory}
-        onChange={event => onChange({ ...draft, directory: event.target.value })} />
+        onChange={event => handleDirectoryChange(event.target.value)} />
     </Field>
     {pmConflict && <p className="dt-error dt-rf-conflict" role="alert">
       {t('residentPmConflict', {

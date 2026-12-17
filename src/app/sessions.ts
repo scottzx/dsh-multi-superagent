@@ -1117,6 +1117,8 @@ export class Sessions {
     const repository = superagent.repository ? `\nGitHub repository you watch: ${superagent.repository}` : ''
     const feishu = superagent.feishuCli ? `\nYour Feishu bot CLI: ${superagent.feishuCli}` : ''
     const directory = superagent.directory ? `\nProject directory you are responsible for: ${superagent.directory}` : ''
+    const workspaceId = superagent.workspaceId ? `\nBound local DSH workspace ID: ${superagent.workspaceId}` : ''
+    const host = superagent.host ? `\nTarget host: ${superagent.host}` : ''
     // The removed-tool warning is not repeated here: `runtime/superagent` (prompts/superagent.md) states it verbatim.
     const acpRole = superagent.acpRoleId ? `\nDefault ACP execution target/role: ${superagent.acpRoleId}` : ''
     const boundary = specialistBoundarySummary(superagent, this.catalogSnapshot)
@@ -1127,7 +1129,7 @@ export class Sessions {
       if (surface.packs.length) pmPackSummary += `\nCapability packs: ${surface.packs.join(', ')}`
       if (surface.skillIds.length) pmPackSummary += `\nPack skills: ${surface.skillIds.join(', ')}`
     }
-    return `\n\nYou are ${superagent.name} (${superagent.role}).${capabilities}${skills}${repository}${feishu}${directory}${acpRole}${pmPackSummary}${specialistSection}`
+    return `\n\nYou are ${superagent.name} (${superagent.role}).${capabilities}${skills}${repository}${feishu}${directory}${workspaceId}${host}${acpRole}${pmPackSummary}${specialistSection}`
   }
   /**
    * The superagent identity of `agent`'s Session, or undefined when it is not a superagent Session. Looked up by the

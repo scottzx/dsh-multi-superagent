@@ -62,6 +62,8 @@ import { RoomManager } from './rooms.ts'
 import { promoteSuperagent, type PromoteRequest, type PromoteResult } from './promote.ts'
 import { extractSessionHandoff, type SessionHandoff } from './session-handoff.ts'
 import { AcpMcpServer, registerAcpMcpProvider } from './acp-mcp.ts'
+import { listLocalWorkspaces, resolveLocalWorkspaceBinding, type LocalWorkspaceRow, type WorkspaceBinding,
+  type WorkspaceRegistryLike } from './workspaces.ts'
 import type { Tool } from './tools/tool.ts'
 
 /**
@@ -239,7 +241,8 @@ export class Runtime extends Service implements SourceHost {
       this.linkTrigger = link
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
-        feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link }
+        feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link,
+        listLocalWorkspaces: () => this.listLocalWorkspaces() }
       this.resources = resources
       // A2A execution and the Workbench read the same origin: `DSH_A2A_GATEWAY_URL`, else the loopback gateway. The Workbench
       // client reads its bearer token and page-relay secret from the gateway config file, best effort, and never exposes one.
@@ -364,6 +367,7 @@ export class Runtime extends Service implements SourceHost {
         createNativeSession: (cwd, title) => this.createNativeResidentSession(cwd, title),
         ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
         releaseSession: (sessionId, options) => this.releaseSession(sessionId, options),
+        resolveWorkspaceBinding: input => this.resolveWorkspaceBinding(input),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.acpMcp = new AcpMcpServer({
         superagents: () => this.store.team.superagents.list(),
@@ -389,6 +393,22 @@ export class Runtime extends Service implements SourceHost {
   get health(): Readonly<Record<string, Health>> { return this.board.all }
   /** Current live capability-pack tool catalog snapshot (`service` vs `fallback`). */
   toolCatalog(): ToolCatalogSnapshot { return this.sessions.toolCatalog() }
+  /** List local DSH project workspaces outside `stateDir`, annotated with resident PM occupancy. */
+  listLocalWorkspaces(): LocalWorkspaceRow[] {
+    return listLocalWorkspaces(
+      this.ctx.workspaceRegistry as WorkspaceRegistryLike | undefined,
+      this.machine.stateDir,
+      this.store.team.superagents.list(),
+    )
+  }
+  /** Resolve `{ workspaceId, directory }` against local `ctx.workspaceRegistry`. */
+  resolveWorkspaceBinding(input: { workspaceId?: string; directory?: string }): WorkspaceBinding {
+    return resolveLocalWorkspaceBinding(
+      this.ctx.workspaceRegistry as WorkspaceRegistryLike | undefined,
+      this.machine.stateDir,
+      input,
+    )
+  }
   /** Alice's live Session id. Business relays and origin fallback follow a native, migrated, or promoted Alice. */
   businessSessionId(): string {
     const alice = this.store.team.superagents.list().find(member => isRootSuperagent(member))
@@ -521,6 +541,7 @@ export class Runtime extends Service implements SourceHost {
       // A promoted Session is bound in the Workbench as soon as it addresses a superagent, so `:36814` can route to it.
       bindSession: (sessionId, capabilities) => this.bindSession(sessionId, capabilities),
       releaseSession: (sessionId, options) => this.releaseSession(sessionId, options),
+      resolveWorkspaceBinding: input => this.resolveWorkspaceBinding(input),
     }, request)
   }
   /**
@@ -680,6 +701,8 @@ export class Runtime extends Service implements SourceHost {
       get lifetime() { return runtime.lifetime },
       acpMcp: (req, res) => runtime.acpMcp.handle(req, res),
       toolCatalog: () => runtime.toolCatalog(),
+      listLocalWorkspaces: () => runtime.listLocalWorkspaces(),
+      resolveWorkspaceBinding: input => runtime.resolveWorkspaceBinding(input),
       models: () => readModelCatalog(this.ctx) }
   }
   private webServerPort(): number {

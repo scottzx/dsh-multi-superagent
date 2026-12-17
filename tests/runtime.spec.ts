@@ -1426,7 +1426,8 @@ it('gives Bob memory plus Layer A and bounded organization file tools, and refus
   expect(main({ name: 'edit', arguments: { path: '/project/.1agents/roles/pm/../../../src/index.ts' } })).toMatch(/organization files/)
   for (const name of ONEAGENTS_LAYER_B_TOOLS) expect(main({ name, arguments: {} }), name).toMatch(/Bob only builds the organization/)
   expect(masterPrompt).toContain('You are Bob, the organization builder')
-  expect(masterPrompt).toContain('no Layer B')
+  expect(masterPrompt).toContain('`communication` pack only')
+  expect(masterPrompt).not.toMatch(/Layer [AB]|task_\*/)
   const { ticket } = await acceptedTicket()
   expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.executor).toBe('a2a')
 })
@@ -1599,9 +1600,10 @@ it('eagerly provisions specialist Sessions on startup and on creation, and falls
   // Creating a specialist via Bob's tool immediately provisions its Session, even if the configured executor model is retired.
   runtime.store.saveSettings({ ...runtime.store.settings(), executor: { ...runtime.store.settings().executor, model: { provider: 'retired-provider', model: 'gone' } } })
   vi.mocked(services.llm as { resolveCallConfig: ReturnType<typeof vi.fn> }).resolveCallConfig.mockRejectedValueOnce(new Error('unknown provider retired-provider'))
-  await runTool(runtime.masterId, 'lead_team_create_superagent', { id: 'qa', name: 'QA' })
-  expect(agents.has('superagent-qa')).toBe(true)
-  expect(controller.rename).toHaveBeenCalledWith({ sessionId: 'superagent-qa', title: 'QA' })
+  const qaCreated = await runTool(runtime.masterId, 'lead_team_create_superagent', { name: 'QA' }) as { superagent: { id: string; sessionId?: string } }
+  const qaSessionId = qaCreated.superagent.sessionId ?? `superagent-${qaCreated.superagent.id}`
+  expect(agents.has(qaSessionId)).toBe(true)
+  expect(controller.rename).toHaveBeenCalledWith({ sessionId: qaSessionId, title: 'QA' })
 })
 
 it('runs a specialist in its own role directory, and moves a live Session that still runs elsewhere', async () => {

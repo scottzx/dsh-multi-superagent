@@ -599,6 +599,8 @@ export const checkedSuperagentId = (value: string): string => {
   }
   return id
 }
+/** Pattern for the reserved 1ACP cross-device host target (`host:<remote>`). */
+export const SUPERAGENT_HOST_PATTERN = /^host:[A-Za-z0-9_.-]+$/
 /**
  * Whether a workspace resident is in the live tree or kept only as history. Absent on a roster entry means active, so
  * residents stored before this field existed stay in the tree.
@@ -653,6 +655,13 @@ export interface Superagent {
    * superagent delegates to. Historical relative values are not treated as project roots by the pure helpers.
    */
   directory?: string
+  /** Local DSH `WorkspaceRegistry` workspace id bound to this superagent, when resolved locally. */
+  workspaceId?: string
+  /**
+   * Reserved extension slot for 1ACP `host:<remote>` cross-device targeting. Absent means local host;
+   * cross-device workspace binding is not yet enabled (tracked in `docs/open-issues/cross-device-workspace-host.md`).
+   */
+  host?: string
   /**
    * The GitHub repository this superagent watches, `owner/name`. Optional: a specialist with none is not part of GitHub
    * monitoring. The deployment's own repository, when set, is watched as well.

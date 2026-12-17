@@ -1,10 +1,13 @@
 /** Organization tools: Bob manages the roster and rooms; a group's owner manages only its membership. */
+import { randomUUID } from 'node:crypto'
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
-import { ALICE_ID, ALL_HANDS_ID, UserError, isRootSuperagent, key, sessionIdOfSuperagent, superagentActive,
-  superagentLayerOf, superagentResident, type EngineForLead, type EngineForSpecialist, type Superagent } from '../../core/index.ts'
+import { ALL_HANDS_ID, SUPERAGENT_HOST_PATTERN, UserError, WorkspaceBindingError, isRootSuperagent, key,
+  sessionIdOfSuperagent, superagentActive, superagentLayerOf, superagentResident, type EngineForLead,
+  type EngineForSpecialist, type Superagent } from '../../core/index.ts'
 import type { RoomManager } from '../rooms.ts'
 import type { Store } from '../store.ts'
+import { resolveWorkspaceUpdate, type WorkspaceBinding } from '../workspaces.ts'
 import { tool, type Tool } from './tool.ts'
 
 /** The lead's organization tools read local metadata and provision the Workbench room behind each team. */
@@ -22,6 +25,8 @@ export interface LeadTeamToolsHost {
   releaseSession?(sessionId: string, options?: { keepInbox?: boolean }): void
   /** Refresh a live Session's inherited tool mask immediately after policy/layer changes. */
   refreshRestrictionsFor?(sessionId: string): void
+  /** Resolve `{ workspaceId, directory }` against local `ctx.workspaceRegistry`. */
+  resolveWorkspaceBinding?(input: { workspaceId?: string; directory?: string }): WorkspaceBinding
 }
 /** A specialist's own tools manage organization metadata only; conversation and task traffic stays inherited from 1ACP. */
 export interface SuperagentToolsHost {
@@ -48,6 +53,8 @@ const TeamNameSchema = z.string().trim().min(1).max(160)
  */
 const DirectorySchema = z.string().trim().min(1).max(1000).optional()
   .describe('The absolute path of the project this specialist is responsible for. It does not change where its Session works.')
+const WorkspaceIdSchema = z.string().trim().min(1).max(200)
+const SuperagentHostSchema = z.string().trim().regex(SUPERAGENT_HOST_PATTERN, 'host must match host:<remote> (e.g. host:macbook)')
 const RepoSchema = z.string().trim().regex(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?$/)
 const PersonaSchema = z.string().trim().min(1).max(4000)
 const SkillSchema = z.string().trim().min(1).max(80)
@@ -91,25 +98,36 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
   return [
     tool({
       name: 'lead_team_create_superagent',
-      description: 'Hire a business superagent. It joins the all-hands group unless join_all_hands=false. Alice already exists; do not hire her again. Its directory names the project it is responsible for; its Session works in `<project-root>/.1agents/roles/<id>`, or `<stateDir>/.1agents/roles/<id>` when no project is bound.',
-      schema: z.object({ id: MemberSchema.optional(), name: z.string().trim().min(1).max(160),
+      description: 'Hire a business superagent (ID auto-generated; never ask for id). Read orchestrator_read workspaces first to bind workspace_id. PMs (layer pm) never edit files or run commands; they use capability packs (communication, planning, delegation, observability, optional tool_policy.packs). Joins all-hands unless join_all_hands=false. Never hire Alice.',
+      schema: z.object({ name: z.string().trim().min(1).max(160),
         layer: LayerSchema.optional(), level: LevelSchema.optional(), role_kind: RoleKindSchema.optional(),
         tool_policy: ToolPolicyInputSchema.optional(), parent_session_id: MemberSchema.optional(),
         triggers: TriggersInputSchema.optional(), join_all_hands: z.boolean().optional(),
         session_capabilities: SessionCapabilitiesSchema.optional(),
         capabilities: z.array(CapabilitySchema).max(16).optional(), persona: PersonaSchema.optional(),
-        skills: z.array(SkillSchema).max(16).optional(), directory: DirectorySchema,
+        skills: z.array(SkillSchema).max(16).optional(),
+        workspace_id: WorkspaceIdSchema.optional()
+          .describe('Local DSH workspace ID from orchestrator_read workspaces; binds its directory.'),
+        host: SuperagentHostSchema.optional()
+          .describe('Reserved 1ACP host:<remote> slot; omit for local host.'),
+        directory: DirectorySchema,
         repository: RepoSchema.optional(), feishu_cli: z.string().trim().max(1000).optional(),
         acp_role_id: MemberSchema.optional(), companion_role_id: MemberSchema.optional() }).strict(),
       execute: async args => {
-        if (args.id === ALICE_ID) throw new UserError('builtinProtected')
         const toolPolicy = args.tool_policy !== undefined ? ToolPolicySchema.parse(args.tool_policy) : undefined
         const triggers = args.triggers !== undefined ? z.array(TriggerRuleSchema).max(32).parse(args.triggers) : undefined
+        const resolvedWorkspace = host.resolveWorkspaceBinding
+          ? host.resolveWorkspaceBinding({
+            ...args.workspace_id ? { workspaceId: args.workspace_id } : {},
+            ...args.directory ? { directory: args.directory } : {},
+          })
+          : args.workspace_id
+            ? (() => { throw new WorkspaceBindingError(`Unknown local DSH workspace: ${args.workspace_id}`, 400) })()
+            : { ...args.directory ? { directory: args.directory } : {} }
         const nativeSessionId = host.createNativeSession
-          ? await host.createNativeSession(args.directory, args.name)
+          ? await host.createNativeSession(resolvedWorkspace.directory, args.name)
           : undefined
-        const resolvedId = nativeSessionId ?? args.id?.trim() ?? ''
-        if (!resolvedId) throw new UserError('invalidSuperagentId')
+        const resolvedId = nativeSessionId ?? randomUUID()
         let superagent: Superagent
         try {
           superagent = engine.addSuperagent({ id: resolvedId,
@@ -125,7 +143,10 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
             ...args.session_capabilities ? { sessionCapabilities: args.session_capabilities } : {},
             ...args.capabilities ? { capabilities: args.capabilities } : {},
             ...args.persona ? { persona: args.persona } : {}, ...args.skills ? { skills: args.skills } : {},
-            ...args.directory ? { directory: args.directory } : {}, ...args.repository ? { repository: args.repository } : {},
+            ...resolvedWorkspace.directory ? { directory: resolvedWorkspace.directory } : {},
+            ...resolvedWorkspace.workspaceId ? { workspaceId: resolvedWorkspace.workspaceId } : {},
+            ...args.host ? { host: args.host } : {},
+            ...args.repository ? { repository: args.repository } : {},
             ...args.feishu_cli ? { feishuCli: args.feishu_cli } : {},
             ...args.acp_role_id ? { acpRoleId: args.acp_role_id } : {}, ...args.companion_role_id ? { companionRoleId: args.companion_role_id } : {},
             createdAt: '' })
@@ -146,7 +167,7 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
     }),
     tool({
       name: 'lead_team_update_superagent',
-      description: 'Change a superagent. A field left out is kept; null clears an optional one. Its directory names the project it is responsible for; its Session works in `<project-root>/.1agents/roles/<id>`, or `<stateDir>/.1agents/roles/<id>` when no project is bound.',
+      description: 'Update a superagent (omitted fields kept; null clears optional fields).',
       schema: z.object({ id: MemberSchema, name: z.string().trim().min(1).max(160).optional(),
         resident: z.boolean().optional(),
         layer: LayerSchema.optional(), level: LevelSchema.optional(), role_kind: RoleKindSchema.nullable().optional(),
@@ -154,7 +175,10 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
         triggers: TriggersInputSchema.nullable().optional(), join_all_hands: z.boolean().optional(),
         session_capabilities: SessionCapabilitiesSchema.nullable().optional(),
         capabilities: z.array(CapabilitySchema).max(16).nullable().optional(), persona: PersonaSchema.nullable().optional(),
-        skills: z.array(SkillSchema).max(16).nullable().optional(), directory: z.string().trim().min(1).max(1000).nullable().optional(),
+        skills: z.array(SkillSchema).max(16).nullable().optional(),
+        workspace_id: WorkspaceIdSchema.nullable().optional().describe('Local DSH workspace ID, or null to clear.'),
+        host: SuperagentHostSchema.nullable().optional().describe('Reserved 1ACP host:<remote> slot, or null for local.'),
+        directory: z.string().trim().min(1).max(1000).nullable().optional(),
         repository: RepoSchema.nullable().optional(), feishu_cli: z.string().trim().max(1000).nullable().optional(),
         acp_role_id: MemberSchema.nullable().optional(), companion_role_id: MemberSchema.nullable().optional(),
         disabled: z.boolean().optional() }).strict(),
@@ -166,6 +190,15 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
           : args.tool_policy === null ? null : ToolPolicySchema.parse(args.tool_policy)
         const triggers = args.triggers === undefined ? undefined
           : args.triggers === null ? null : z.array(TriggerRuleSchema).max(32).parse(args.triggers)
+        const resolveBinding = (input: { workspaceId?: string; directory?: string }): WorkspaceBinding => host.resolveWorkspaceBinding
+          ? host.resolveWorkspaceBinding(input)
+          : input.workspaceId
+            ? (() => { throw new WorkspaceBindingError(`Unknown local DSH workspace: ${input.workspaceId}`, 400) })()
+            : { ...input.directory ? { directory: input.directory } : {} }
+        const workspaceChange = resolveWorkspaceUpdate(resolveBinding, {
+          ...args.workspace_id !== undefined ? { workspaceId: args.workspace_id } : {},
+          ...args.directory !== undefined ? { directory: args.directory } : {},
+        }, target)
         const superagent = engine.updateSuperagent(targetId, { ...args.name !== undefined ? { name: args.name } : {},
           ...args.resident !== undefined ? { resident: args.resident } : {},
           ...args.layer !== undefined ? { layer: args.layer } : {}, ...args.level !== undefined ? { level: args.level } : {},
@@ -178,7 +211,9 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
           ...args.capabilities !== undefined ? { capabilities: args.capabilities } : {},
           ...args.persona !== undefined ? { persona: args.persona } : {},
           ...args.skills !== undefined ? { skills: args.skills } : {},
-          ...args.directory !== undefined ? { directory: args.directory ?? null } : {},
+          ...workspaceChange.directory !== undefined ? { directory: workspaceChange.directory } : {},
+          ...workspaceChange.workspaceId !== undefined ? { workspaceId: workspaceChange.workspaceId } : {},
+          ...args.host !== undefined ? { host: args.host } : {},
           ...args.repository !== undefined ? { repository: args.repository || null } : {},
           ...args.feishu_cli !== undefined ? { feishuCli: args.feishu_cli || null } : {},
           ...args.acp_role_id !== undefined ? { acpRoleId: args.acp_role_id } : {},

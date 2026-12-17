@@ -266,10 +266,12 @@ describe('stage 1 role fields at API and tool boundaries', () => {
       return await found.execute(found.schema.parse(args), new AbortController().signal) as { superagent: Superagent }
     }
     const capabilities: SessionCapabilities = { pm: false, resident: true, homeCwd: '/srv/project' }
-    const created = await run(lead, 'lead_team_create_superagent', { id: 'dev', name: 'Dev', layer: 'specialist', level: 2,
+    const created = await run(lead, 'lead_team_create_superagent', { name: 'Dev', layer: 'specialist', level: 2,
       session_capabilities: capabilities })
+    const devId = created.superagent.id
+    expect(devId).toBeTruthy()
     expect(created.superagent).toMatchObject({ layer: 'specialist', level: 2, sessionCapabilities: capabilities })
-    const updated = await run(lead, 'lead_team_update_superagent', { id: 'dev', level: 3,
+    const updated = await run(lead, 'lead_team_update_superagent', { id: devId, level: 3,
       session_capabilities: { ...capabilities } })
     expect(updated.superagent.level).toBe(3)
     engine.addSuperagent({ id: 'owner', name: 'Owner', role: 'specialist', createdAt: '' })
@@ -279,7 +281,7 @@ describe('stage 1 role fields at API and tool boundaries', () => {
       layer: 'specialist', level: 4, session_capabilities: { ...capabilities, resident: false } })
     expect(spawned.superagent).toMatchObject({ layer: 'specialist', level: 4,
       sessionCapabilities: { ...capabilities, resident: false } })
-    const nonPm = superagentTools({ engine, rooms: { sync: async team => team, removeMember: async () => { throw new Error('unused') } }, superagent: engine.superagent('dev')! })
+    const nonPm = superagentTools({ engine, rooms: { sync: async team => team, removeMember: async () => { throw new Error('unused') } }, superagent: engine.superagent(devId)! })
     expect(nonPm.map(item => item.name).sort()).toEqual([])
   })
 })

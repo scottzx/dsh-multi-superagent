@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, expect, vi } from 'vitest'
 import { z } from 'zod'
 import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
-import type { Api, ApiResponse, RoomMessageView, RoomSnapshotView, RouteParams, ToolCatalogSnapshot } from '../../src/app/api.ts'
+import type { Api, ApiResponse, LocalWorkspaceRow, RoomMessageView, RoomSnapshotView, RouteParams, ToolCatalogSnapshot } from '../../src/app/api.ts'
 import { DEFAULT_ONEAGENTS_TOOL_CATALOG } from '../../src/app/tool-catalog.ts'
 import type { WorkbenchApprovalItem, WorkbenchTaskDetail, WorkbenchTaskSummary } from '../../src/app/workbench-client.ts'
 import { SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInPart, builtInParts, composePrompt, composeSkill, defaultPrompts,
@@ -160,6 +160,8 @@ export interface PanelServer {
   workspaceDecisions?: { decisions: (Record<string, unknown> & { id: string })[] }
   /** Optional capability-pack tool catalog override for `GET tool-catalog`. */
   toolCatalog?: ToolCatalogSnapshot
+  /** Optional local DSH workspaces override for `GET workspaces`. */
+  workspaces?: LocalWorkspaceRow[]
   dropped: DroppedReply[]
   failing: Extract<Problem, { kind: 'outgoing' }>['outgoing'][]
 }
@@ -478,6 +480,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     message_id: `m-${body.event_id}`,
     woke: body.at ?? [],
   }) },
+  'GET workspaces': { answer: () => ({ workspaces: server.workspaces ?? [] }) },
   'GET superagents': { answer: () => server.superagents },
   'GET superagents/:id/messages': { query: ['after', 'limit'], answer: ({ params }) => {
     const member = server.superagents.superagents.find(row => row.id === params.id)
@@ -512,7 +515,10 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
       ...body.triggers ? { triggers: body.triggers } : {},
       ...body.joinAllHands !== undefined ? { joinAllHands: body.joinAllHands } : {},
       ...body.capabilities ? { capabilities: body.capabilities } : {}, ...body.persona ? { persona: body.persona } : {},
-      ...body.directory ? { directory: body.directory } : {}, ...body.repository ? { repository: body.repository } : {},
+      ...body.directory ? { directory: body.directory } : {},
+      ...body.workspaceId ? { workspaceId: body.workspaceId } : {},
+      ...body.host ? { host: body.host } : {},
+      ...body.repository ? { repository: body.repository } : {},
       ...body.feishuCli ? { feishuCli: body.feishuCli } : {},
       ...body.acpRoleId ? { acpRoleId: body.acpRoleId } : {},
       ...body.companionRoleId ? { companionRoleId: body.companionRoleId } : {} }] }
@@ -559,6 +565,8 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
         ...body.capabilities !== undefined ? { capabilities: body.capabilities ?? undefined } : {},
         ...body.persona !== undefined ? { persona: body.persona ?? undefined } : {},
         ...body.directory !== undefined ? { directory: body.directory ?? undefined } : {},
+        ...body.workspaceId !== undefined ? { workspaceId: body.workspaceId ?? undefined } : {},
+        ...body.host !== undefined ? { host: body.host ?? undefined } : {},
         ...body.repository !== undefined ? { repository: body.repository ?? undefined } : {},
         ...body.feishuCli !== undefined ? { feishuCli: body.feishuCli ?? undefined } : {},
         ...body.acpRoleId !== undefined ? { acpRoleId: body.acpRoleId ?? undefined } : {},
@@ -586,9 +594,13 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
       id: sessionId, name: body.name ?? sessionId, role: 'specialist', resident: true, sessionId,
       ...body.layer ? { layer: body.layer } : {}, ...body.roleKind ? { roleKind: body.roleKind } : {},
       ...typeof body.directory === 'string' ? { directory: body.directory } : {},
+      ...typeof body.workspaceId === 'string' ? { workspaceId: body.workspaceId } : {},
+      ...typeof body.host === 'string' ? { host: body.host } : {},
     }] }
     return { id: sessionId, sessionId, sourceSessionId: params.sessionId, mode: 'inherit' as const, resident: true as const, archived: true,
-      ...typeof body.directory === 'string' ? { directory: body.directory } : {} }
+      ...typeof body.directory === 'string' ? { directory: body.directory } : {},
+      ...typeof body.workspaceId === 'string' ? { workspaceId: body.workspaceId } : {},
+      ...typeof body.host === 'string' ? { host: body.host } : {} }
   } },
   'DELETE sessions/:sessionId/resident': { answer: ({ params }) => {
     const target = server.superagents.superagents.find(row => row.id === params.sessionId || row.sessionId === params.sessionId)

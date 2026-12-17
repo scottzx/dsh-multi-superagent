@@ -71,6 +71,8 @@ export interface SuperagentRow { id: string; name: string; role: string;
   /** The DSH Session this superagent addresses: its own `sessionId` when one was set, `superagent-<id>` otherwise. */
   sessionId: string
   builtin?: boolean; /** The project path it is responsible for, when one was set. */ directory?: string;
+  /** Bound local DSH `WorkspaceRegistry` workspace id, when resolved locally. */ workspaceId?: string;
+  /** Reserved extension slot for 1ACP `host:<remote>` target (omitted defaults to local). */ host?: string;
   capabilities?: string[]; persona?: string; skills?: string[]; repository?: string; feishuCli?: string; disabled?: { at: string; by: string };
   /** ACP role bound to this superagent, when one was set. */ acpRoleId?: string;
   /** @deprecated Legacy optional field retained read-only for historical rows; no longer creates sidecar sessions. */
@@ -191,6 +193,8 @@ function superagentRow(store: Store, id: string, a2aWorkbenchUrl?: string,
     ...superagent?.sessionCapabilities ? { sessionCapabilities: superagent.sessionCapabilities } : {},
     sessionId: superagent ? sessionIdOfSuperagent(superagent) : `superagent-${id}`, ...superagent?.builtin ? { builtin: true } : {},
     ...superagent?.directory ? { directory: superagent.directory } : {},
+    ...superagent?.workspaceId ? { workspaceId: superagent.workspaceId } : {},
+    ...superagent?.host ? { host: superagent.host } : {},
     ...superagent?.capabilities?.length ? { capabilities: superagent.capabilities } : {}, ...superagent?.persona ? { persona: superagent.persona } : {},
     ...superagent?.skills?.length ? { skills: superagent.skills } : {}, ...superagent?.repository ? { repository: superagent.repository } : {},
     ...superagent?.feishuCli ? { feishuCli: superagent.feishuCli } : {}, ...superagent?.disabled ? { disabled: superagent.disabled } : {},
@@ -215,6 +219,8 @@ function teamMemberRow(store: Store, id: string): SuperagentRow {
     ...superagent?.joinAllHands !== undefined ? { joinAllHands: superagent.joinAllHands } : {},
     sessionId: superagent ? sessionIdOfSuperagent(superagent) : `superagent-${id}`, ...superagent?.builtin ? { builtin: true } : {},
     ...superagent?.directory ? { directory: superagent.directory } : {},
+    ...superagent?.workspaceId ? { workspaceId: superagent.workspaceId } : {},
+    ...superagent?.host ? { host: superagent.host } : {},
     ...superagent?.disabled ? { disabled: superagent.disabled } : {} }
 }
 /** Every superagent identity, oldest first. `a2aWorkbenchUrl` is optional so existing callers compile unchanged. */
