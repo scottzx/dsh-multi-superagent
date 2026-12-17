@@ -304,7 +304,7 @@ export async function startRuntime(seed?: (store: Store) => void, options: Runti
   const resolveDefault = async (id: string) => agents.has(id) ? { agent: agents.get(id) } : { error: { code: 'session/not-found' } }
   /** Each Session's `restrict` allow-list, its guard, and the text of its policy prompt section. */
   const sections = new Map<string, (context: { signal?: AbortSignal }) => string>()
-  const allows = new Map<string, string[]>(), guards = new Map<string, (execution: { name: string }) => string | undefined>()
+  const allows = new Map<string, string[]>(), guards = new Map<string, (execution: { name: string; arguments?: unknown; callId?: string }) => string | undefined>()
   const agentPresets = new Map<string, string>()
   const sessionEvents = new Map<string, unknown[]>()
   /** Create one live Session in `cwd`, as DSH does for a new or forked Session. */
@@ -327,7 +327,7 @@ export async function startRuntime(seed?: (store: Store) => void, options: Runti
           ctx.emit('tools/change')
           return () => {}
         }),
-        guard: vi.fn((check: (execution: { name: string }) => string | undefined) => { guards.set(sessionId, check); return () => {} }) })
+        guard: vi.fn((check: (execution: { name: string; arguments?: unknown; callId?: string }) => string | undefined) => { guards.set(sessionId, check); return () => {} }) })
       agentCtx.reflect.provide('skills', { register: () => () => {} })
       agentCtx.reflect.provide('systemPrompt', { section: (spec: { name?: string; text?: (context: { signal?: AbortSignal }) => string }) => {
         if (spec.name === 'dsh-superagent-policy' && spec.text) sections.set(sessionId, spec.text)

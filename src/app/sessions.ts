@@ -4,6 +4,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { MessageId, UserMessage } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
+import type { PromptPresentation } from '@deepseek-ai/dsh-system-prompt'
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path'
 import { z } from 'zod'
@@ -17,6 +18,7 @@ import type { HealthEntry } from '../infra/health.ts'
 import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
 import { MissingToolRecovery, type RecoveryRole } from './missing-tool-recovery.ts'
+import { PmAntiPollGuard } from './pm-anti-poll.ts'
 import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
 import { companionSection, type PromptVersion, type Prompts } from './prompts.ts'
@@ -166,6 +168,54 @@ const SYNTHETIC_FORWARD_SKIP_KINDS = new Set([
   'tdai-memory',
   'compaction',
 ])
+
+/** Host prompt sections stripped from resident PM sessions so disabled local/orchestration guidance cannot mislead them. */
+export const PM_STRIPPED_PROMPT_SECTIONS = [
+  'deployment:persona-prefix',
+  'timeline:planning',
+  'tool:bash',
+  'tool:pwsh',
+  'tool:read',
+  'tool:write',
+  'tool:edit',
+  'tool:apply_patch',
+  'tool:glob',
+  'tool:grep',
+  'tool:jobs',
+  'tool:pty',
+  'tool:pty-panel',
+  'tool:web_search',
+  'tool:web_fetch',
+  'tool:skill',
+  'tool:subagent',
+  'tool:workflow',
+  'tool:schedule',
+  'tool:goal',
+] as const
+
+/** Host prompt section name prefixes stripped from resident PM sessions. */
+export const PM_STRIPPED_PROMPT_SECTION_PREFIXES = ['computer-use:'] as const
+
+const PM_STRIPPED_PROMPT_SECTION_SET = new Set<string>(PM_STRIPPED_PROMPT_SECTIONS)
+
+/** Whether `member` is currently a resident PM (excluding specialists and companions). */
+function isResidentPm(member: Pick<Superagent, 'role' | 'resident' | 'layer' | 'roleKind'> | undefined): boolean {
+  return Boolean(member && superagentResident(member) && superagentLayerOf(member) === 'pm' && member.roleKind !== 'companion')
+}
+
+/** Whether a host system-prompt section should be stripped for resident PM sessions. */
+export function isPmStrippedPromptSection(name: string): boolean {
+  if (PM_STRIPPED_PROMPT_SECTION_SET.has(name)) return true
+  return PM_STRIPPED_PROMPT_SECTION_PREFIXES.some(prefix => name.startsWith(prefix))
+}
+
+/** Remove disallowed host sections from a resident PM's assembled prompt presentation while preserving plugin sections. */
+export function filterPmPromptPresentation(assembly: PromptPresentation): PromptPresentation {
+  if (!Array.isArray(assembly.sections)) return assembly
+  const sections = assembly.sections.filter(section => !isPmStrippedPromptSection(section.name))
+  if (sections.length === assembly.sections.length) return assembly
+  return { ...assembly, sections }
+}
 
 /** Resolved tool surface for a resident superagent, shared by native DSH masks/guards and `/orchestrator/mcp`. */
 export interface ResidentToolSurface {
@@ -525,6 +575,8 @@ export class Sessions {
   private readonly retryHealth = new RetryHealth()
   /** Corrections for gateway stops that never become a tool call, so `tools.guard` cannot answer them. */
   private readonly missingTools = new MissingToolRecovery(requestId => String(this.promptedId(requestId)))
+  /** Same-turn anti-poll circuit breaker for resident PM sessions. */
+  private readonly pmAntiPoll = new PmAntiPollGuard()
   private readonly ctx: Context
   private acpInjection?: ReturnType<Context['inject']>
   private catalogInjection?: ReturnType<Context['inject']>
@@ -558,6 +610,7 @@ export class Sessions {
       this.release(agent)
       this.retryHealth.clear(agent.id); this.updateModelHealth()
       this.missingTools.clear(agent.id)
+      this.pmAntiPoll.clear(agent.id)
     })
     ctx.on('session/event', (session, event) => {
       const agent = ctx.agents.get(session.id)
@@ -566,6 +619,11 @@ export class Sessions {
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
       this.recoverMissingTool(agent.id, event)
+      if (this.isResidentPmBinding(binding)) {
+        this.pmAntiPoll.observe(agent.id, event)
+      } else {
+        this.pmAntiPoll.clear(agent.id)
+      }
     })
     ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
     // Opening a Session in DSH's Web UI before its first turn may select the default preset for it: select ours again. After
@@ -1218,16 +1276,57 @@ export class Sessions {
     if (!superagent || !superagentResident(superagent)) return []
     return this.inheritedTools(agent, resolveResidentToolSurface(superagent, this.catalogSnapshot).inherited)
   }
-  /** Apply the resolved resident mask and the same shared guard the ACP MCP endpoint runs. */
+  /** Whether `binding` currently corresponds to a resident PM (never Bob, specialists, or companions). */
+  private isResidentPmBinding(binding: SessionBinding): boolean {
+    if (binding.role !== 'superagent' || !binding.superagentId) return false
+    return isResidentPm(this.host.store.team.superagents.get(binding.superagentId))
+  }
+  /** Apply the resolved resident mask, PM prompt de-pollution filter, and shared + anti-poll guards. */
   private superagentOnly(agent: Agent, binding: SessionBinding, superagentId: string): void {
     this.restrictInherited(agent, binding, this.inheritedSuperagentTools(agent, this.host.store.team.superagents.get(superagentId)))
-    binding.disposers.push(agent.ctx.tools.guard(execution =>
-      superagentToolRefusal(this.host.store, superagentId, execution.name, {
+    if (typeof agent.ctx.on === 'function') {
+      // Prepend so this filter runs outside downstream waterfall listeners (such as tdai-memory, which returns a fresh
+      // presentation without calling `next()`), keeping `tdai:profile` / `dsh-superagent-policy` intact while stripping
+      // unrelated host sections for resident PMs.
+      binding.disposers.push(agent.ctx.on('system-prompt/assemble', async (assembly, _context, next) => {
+        const presented = typeof next === 'function' ? await next() : assembly
+        const current = this.host.store.team.superagents.get(superagentId)
+        if (!isResidentPm(current)) return presented
+        return filterPmPromptPresentation(presented)
+      }, { prepend: true }))
+    }
+    binding.disposers.push(agent.ctx.tools.guard(execution => {
+      const refusal = superagentToolRefusal(this.host.store, superagentId, execution.name, {
         args: execution.arguments,
         baseCwd: this.host.workingDirectory.get(agent.session) || this.host.stateDir,
         stateDir: this.host.stateDir,
         catalog: () => this.catalogSnapshot,
-      })))
+      })
+      if (refusal) return refusal
+      const current = this.host.store.team.superagents.get(superagentId)
+      if (!isResidentPm(current)) return undefined
+      const callId = typeof execution.callId === 'string' && execution.callId.trim() ? execution.callId : undefined
+      if (!this.pmAntiPoll.isTurnActive(agent.id) && callId === undefined && agent.status !== 'running') {
+        return undefined
+      }
+      const decision = this.pmAntiPoll.check({
+        sessionId: agent.id,
+        tool: execution.name,
+        args: execution.arguments,
+        callId,
+      })
+      if (!decision.blocked) return undefined
+      if (decision.blockedCount >= 2) {
+        this.ctx.logger.warn(
+          'dsh-superagent: PM anti-poll repeated refusal for %s (tool=%s, reason=%s, blocked=%d)',
+          agent.id,
+          execution.name,
+          decision.reason,
+          decision.blockedCount,
+        )
+      }
+      return decision.message
+    }))
   }
   /**
    * Immediately refresh the inherited tool mask for a single live Session after `updateSuperagent` mutates its
@@ -1340,6 +1439,7 @@ export class Sessions {
   /** Releases registrations for `agent` in reverse order (LIFO); disposing its skill scope releases its skills as well. */
   private release(agent: Agent): void {
     this.missingTools.clear(agent.id)
+    this.pmAntiPoll.clear(agent.id)
     const binding = this.bindings.get(agent)
     if (!binding) return
     this.bindings.delete(agent)
@@ -1376,5 +1476,6 @@ export class Sessions {
     this.catalogSnapshot = DEFAULT_ONEAGENTS_TOOL_CATALOG
     this.catalogSource = 'fallback'
     this.missingTools.dispose()
+    this.pmAntiPoll.dispose()
   }
 }
