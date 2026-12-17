@@ -4,6 +4,6 @@ Use `room_history` first when you need the room's latest context. Keep the hando
 
 - State `done` only when the deliverables are actually produced and verified.
 - State the concrete blocker or missing prerequisite when the work is incomplete.
-- Keep a delegated task's formal state in `task_get`, `task_list`, and `task_review`; the room message is the concise team-facing handoff, not a duplicate task record.
+- Keep a delegated task's formal state and review in your mounted delegation tools per their live schemas; the room message is the concise team-facing handoff, not a duplicate task record.
 
 Do not repeat a handoff that is already recorded. If only the lead can answer a question, name that question and the concrete reason in the room; the lead decides.

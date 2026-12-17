@@ -94,6 +94,10 @@ it('keeps a pure-orchestrator superagent to role and team sections, and maps bui
   expect(builtInPart('runtime/admission')?.roles).toEqual(['alice'])
   expect(builtInPart('runtime/handoff/orchestrator')?.roles).toEqual(['alice'])
   expect(builtInPart('runtime/handoff/superagent')?.roles).toEqual(['superagent'])
+  for (const legacyTool of ['task_get', 'task_list', 'task_review']) {
+    expect(handoffPolicy('superagent')).not.toContain(legacyTool)
+  }
+  expect(handoffPolicy('superagent')).toContain('mounted delegation tools')
   expect(builtInPart('runtime/policy')?.roles).toEqual(['alice'])
   expect(builtInPart('runtime/policy/none')?.roles).toEqual(['alice'])
   expect(builtInPart('runtime/work')?.roles).toEqual(['worker'])

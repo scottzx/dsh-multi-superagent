@@ -156,6 +156,16 @@ const BOB_WRITE_TOOLS = new Set<string>(['write', 'edit'])
 const BOB_ORGANIZATION_PATH_ONLY = 'Bob may only write or edit organization files inside the deployment state directory or a .1agents/roles/ directory, never ordinary project source files.'
 /** How many times one refresh may follow itself, so a tool set that keeps changing cannot spin forever. */
 const MAX_REFRESH_ROUNDS = 5
+/** DSH internal synthetic context message kinds injected into a Session inbox that must never be forwarded. */
+const SYNTHETIC_FORWARD_SKIP_KINDS = new Set([
+  'time-context',
+  'agent-instructions',
+  'working-directory',
+  'runtime-context',
+  'skill-catalog',
+  'tdai-memory',
+  'compaction',
+])
 
 /** Resolved tool surface for a resident superagent, shared by native DSH masks/guards and `/orchestrator/mcp`. */
 export interface ResidentToolSurface {
@@ -701,7 +711,8 @@ export class Sessions {
       ? message.source as Record<string, unknown>
       : undefined
     const sourceKind = typeof source?.kind === 'string' ? source.kind : undefined
-    if (sourceKind === 'time-context') return
+    if (sourceKind && SYNTHETIC_FORWARD_SKIP_KINDS.has(sourceKind)) return
+    if (source?.form === 'instructions' || source?.form === 'context') return
     if (sourceKind === 'dsh-superagent' && source?.form === 'notice') return
     if (typeof message.id === 'string' && message.id.startsWith('dsh-superagent:forward:')) return
     const targetSessionId = this.resolveForwardTarget(sourceSessionId)
@@ -726,7 +737,7 @@ export class Sessions {
     this.inFlightForwards.add(requestId)
     const meta: string[] = []
     if (sourceKind) meta.push(`source=${sourceKind}`)
-    for (const field of ['sender', 'from', 'originSessionId', 'agentId', 'rpcId'] as const) {
+    for (const field of ['sender', 'from', 'fromSessionId', 'fromHost', 'originSessionId', 'agentId', 'logicalMessageId', 'rpcId'] as const) {
       const value = source?.[field]
       if (typeof value === 'string' && value.trim()) meta.push(`${field}=${value.trim()}`)
     }

@@ -753,16 +753,78 @@ describe('promotion and always-on conversation forwarding on a running Runtime',
       expect(forwardedCalls[0]![0].text).toContain('Please follow up on PR #42')
       expect(forwardedCalls[0]![0].text).toContain('[image attachment]')
 
-      // 2. Internal notices on sourceA are ignored and NOT forwarded.
-      const noticeMsg: UserMessage = {
-        id: 'msg-notice-1' as never,
-        role: 'user',
-        content: [{ type: 'text', text: 'Internal notice' }],
-        source: { kind: 'dsh-superagent', form: 'notice', summary: 'internal' } as never,
+      // 2. Internal notices and DSH synthetic context reminders on sourceA are ignored and NOT forwarded.
+      const ignoredMessages: UserMessage[] = [
+        {
+          id: 'msg-notice-1' as never,
+          role: 'user',
+          content: [{ type: 'text', text: 'Internal notice' }],
+          source: { kind: 'dsh-superagent', form: 'notice', summary: 'internal' } as never,
+        },
+        {
+          id: 'msg-agent-instructions' as never,
+          role: 'user',
+          content: [{ type: 'text', text: 'Synthetic agent instructions' }],
+          source: { kind: 'agent-instructions', form: 'instructions' } as never,
+        },
+        {
+          id: 'msg-working-directory' as never,
+          role: 'user',
+          content: [{ type: 'text', text: 'Synthetic working directory' }],
+          source: { kind: 'working-directory' } as never,
+        },
+        {
+          id: 'msg-runtime-context' as never,
+          role: 'user',
+          content: [{ type: 'text', text: 'Synthetic runtime context' }],
+          source: { kind: 'runtime-context' } as never,
+        },
+        {
+          id: 'msg-skill-catalog' as never,
+          role: 'user',
+          content: [{ type: 'text', text: 'Synthetic skill catalog' }],
+          source: { kind: 'skill-catalog' } as never,
+        },
+        {
+          id: 'msg-generic-context' as never,
+          role: 'user',
+          content: [{ type: 'text', text: 'Synthetic generic context' }],
+          source: { kind: 'custom-reminder', form: 'context' } as never,
+        },
+      ]
+      for (const ignored of ignoredMessages) {
+        ctx.emit('agent/inbox/inserted', { agent: agents.get(sourceA)!, message: ignored } as never)
       }
-      ctx.emit('agent/inbox/inserted', { agent: agents.get(sourceA)!, message: noticeMsg } as never)
       await new Promise(resolve => setTimeout(resolve, 20))
       expect(deliveries.mock.calls.filter(([d]) => d.sessionId === targetB)).toHaveLength(1)
+
+      // 2b. Real `1agents-acp` cross-session messages (`form: 'notice'`) ARE forwarded and preserve sender identity fields.
+      const acpNotice: UserMessage = {
+        id: 'msg-1acp-1' as never,
+        role: 'user',
+        content: [{ type: 'text', text: 'Cross-session ping from 1ACP' }],
+        source: {
+          kind: '1agents-acp',
+          form: 'notice',
+          fromSessionId: 'session-sender-42',
+          fromHost: 'host-devbox-1',
+          logicalMessageId: 'lmsg-abc-123',
+          threadId: 'thread-9',
+          rpcId: 'rpc-77',
+        } as never,
+      }
+      ctx.emit('agent/inbox/inserted', { agent: agents.get(sourceA)!, message: acpNotice } as never)
+      await vi.waitFor(() => {
+        expect(deliveries.mock.calls.filter(([d]) => d.sessionId === targetB)).toHaveLength(2)
+      })
+      const acpForwardedText = deliveries.mock.calls.filter(([d]) => d.sessionId === targetB)[1]![0].text
+      expect(acpForwardedText).toContain(`[Forwarded from archived session ${sourceA}`)
+      expect(acpForwardedText).toContain('source=1agents-acp')
+      expect(acpForwardedText).toContain('fromSessionId=session-sender-42')
+      expect(acpForwardedText).toContain('fromHost=host-devbox-1')
+      expect(acpForwardedText).toContain('logicalMessageId=lmsg-abc-123')
+      expect(acpForwardedText).toContain('rpcId=rpc-77')
+      expect(acpForwardedText).toContain('Cross-session ping from 1ACP')
 
       // 3. Even if a user MANUALLY UNARCHIVES sourceA, `agent/pre-step` STILL rejects running a model step on sourceA,
       //    and deduplicates `incoming` so targetB never receives a duplicate.
@@ -771,13 +833,13 @@ describe('promotion and always-on conversation forwarding on a running Runtime',
       const decision = await proposeStep(sourceA, [incoming])
       expect(decision).toEqual({ kind: 'reject' })
       await new Promise(resolve => setTimeout(resolve, 20))
-      expect(deliveries.mock.calls.filter(([d]) => d.sessionId === targetB)).toHaveLength(1)
+      expect(deliveries.mock.calls.filter(([d]) => d.sessionId === targetB)).toHaveLength(2)
 
       // 4. Internal `Sessions.prompt(sourceA, ...)` pre-routes directly to targetB.
       await runtime.sessions.prompt(sourceA, 'direct-internal-1', 'Internal message to old id', 'queue')
       const afterInternal = deliveries.mock.calls.filter(([d]) => d.sessionId === targetB)
-      expect(afterInternal).toHaveLength(2)
-      expect(afterInternal[1]![0].text).toBe('Internal message to old id')
+      expect(afterInternal).toHaveLength(3)
+      expect(afterInternal[2]![0].text).toBe('Internal message to old id')
 
       // 5. Chain forwarding A -> B -> C and cycle refusal (C -> A rejected with 409, A -> A rejected with 409).
       const targetC = 'session-target-c'
