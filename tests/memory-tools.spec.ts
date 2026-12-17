@@ -90,7 +90,7 @@ describe('cross-store memory search tools', () => {
     expect(allows.get('superagent-pm')).toEqual(MEMORY_TOOLS)
     const guard = guards.get('superagent-pm')!
     for (const name of MEMORY_TOOLS) expect(guard({ name }), name).toBeUndefined()
-    for (const name of ['bash', 'read', 'write', 'edit', 'web_search', 'web_fetch']) expect(guard({ name }), name).toMatch(/task_dispatch/)
+    for (const name of ['bash', 'read', 'write', 'edit', 'web_search', 'web_fetch']) expect(guard({ name }), name).toMatch(/capability-pack/)
     sessions.dispose()
   })
 

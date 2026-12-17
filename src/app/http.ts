@@ -28,6 +28,7 @@ import type { A2AExecutor } from '../executor/a2a.ts'
 import type { Health } from '../sources/host.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { Sessions } from './sessions.ts'
+import { DEFAULT_ONEAGENTS_TOOL_CATALOG, type ToolCatalogSnapshot } from './tool-catalog.ts'
 import type { RoomManager } from './rooms.ts'
 import { roomBotSessionIds, roomMessageView, roomSnapshotView } from './views/rooms.ts'
 import type { Store } from './store.ts'
@@ -46,7 +47,7 @@ import type { Profiles } from './profiles.ts'
 import { AgentsMdConflict } from './profiles.ts'
 import { roomTeamMessages, superagentList, teamDetail, teamList, teamRoomRoster } from './views/teams.ts'
 import { TeamMessageDelivery, type TeamDeliveryRequest } from './delivery.ts'
-import { PromoteError, checkSourceSession, type PromoteRequest, type PromoteResult, type ReleaseSession } from './promote.ts'
+import { BIND_UNSUPPORTED_MESSAGE, PromoteError, checkSourceSession, type PromoteRequest, type PromoteResult, type ReleaseSession } from './promote.ts'
 import { WorkspaceRosterError, type WorkspaceRosterService } from './workspace-roster.ts'
 
 export interface HttpHost {
@@ -109,6 +110,7 @@ export interface HttpHost {
    * authentication, so it is routed before the same-origin management check.
    */
   acpMcp?(req: IncomingMessage, res: ServerResponse): Promise<void>
+  toolCatalog?(): ToolCatalogSnapshot
   models(): Promise<ModelCatalog>
 }
 /**
@@ -312,6 +314,7 @@ const ResidentToolPolicySchema = z.object({
   shell: z.boolean(),
   web: z.boolean(),
   dispatch: z.boolean(),
+  packs: z.array(z.string().trim().min(1).max(120)).max(32).optional(),
   specificTools: z.array(z.string().trim().min(1).max(120)).max(32).optional(),
   deniedTools: z.array(z.string().trim().min(1).max(120)).max(32).optional(),
   writeFenceToWorkspace: z.boolean().optional(),
@@ -992,7 +995,7 @@ function routes(runtime: HttpHost): Routes {
     'POST superagents/promote': async ({ body }) => {
       const args = z.object({
         sourceSessionId: z.string().trim().min(1).max(400),
-        mode: z.enum(['fork', 'bind']).optional(),
+        mode: z.enum(['inherit', 'fork', 'bind']).optional(),
         targetSuperagentId: z.string().trim().min(1).max(200).optional(),
         id: z.string().trim().min(1).max(200).optional(),
         name: z.string().trim().min(1).max(160).optional(),
@@ -1014,13 +1017,14 @@ function routes(runtime: HttpHost): Routes {
         companionRoleId: z.string().trim().min(1).max(200).optional(),
         atSeq: z.number().int().nonnegative().optional(),
       }).strict().parse(await body())
+      if (args.mode === 'bind') throw new RouteError(400, BIND_UNSUPPORTED_MESSAGE)
       if (!runtime.promote) throw new RouteError(501, 'This deployment cannot promote a Session')
       // The two target forms are exclusive; `resolveTarget` refuses them together too, so refuse here instead of dropping one.
       if (args.targetSuperagentId && (args.id !== undefined || args.name !== undefined)) {
         throw new RouteError(400, 'Name either targetSuperagentId, or id and name for a new superagent, not both')
       }
       try {
-        return await runtime.promote({ sourceSessionId: args.sourceSessionId, ...args.mode ? { mode: args.mode } : {},
+        return await runtime.promote({ sourceSessionId: args.sourceSessionId, mode: 'inherit',
           ...args.targetSuperagentId ? { targetSuperagentId: args.targetSuperagentId } : {},
           ...args.targetSuperagentId ? {} : { newSuperagent: { ...args.id ? { id: args.id } : {}, name: args.name ?? '',
             ...args.layer !== undefined ? { layer: args.layer } : {}, ...args.level !== undefined ? { level: args.level } : {},
@@ -1036,7 +1040,7 @@ function routes(runtime: HttpHost): Routes {
             ...args.acpRoleId ? { acpRoleId: args.acpRoleId } : {}, ...args.companionRoleId ? { companionRoleId: args.companionRoleId } : {} } },
           ...args.atSeq !== undefined ? { atSeq: args.atSeq } : {}, ...args.directory ? { directory: args.directory } : {} })
       } catch (error) {
-        // A promotion failure carries its own status; DSH's own fork codes were already mapped by `promoteSuperagent`.
+        // A promotion failure carries its own status.
         if (error instanceof PromoteError) throw new RouteError(error.status, error.message)
         throw error
       }
@@ -1102,7 +1106,7 @@ function routes(runtime: HttpHost): Routes {
     },
     'PUT sessions/:sessionId/resident': async ({ params, body }) => {
       const args = z.object({
-        mode: z.enum(['bind', 'fork']).optional(),
+        mode: z.enum(['inherit', 'fork', 'bind']).optional(),
         atSeq: z.number().int().nonnegative().optional(),
         name: z.string().trim().min(1).max(160).optional(),
         layer: SuperagentLayerSchema.optional(),
@@ -1121,9 +1125,11 @@ function routes(runtime: HttpHost): Routes {
         acpRoleId: z.string().trim().min(1).max(200).nullable().optional(),
         sessionCapabilities: SessionCapabilitiesSchema.optional(),
       }).strict().parse(await body())
-      const mode = args.mode ?? 'bind'
+      if (args.mode === 'bind') throw new RouteError(400, BIND_UNSUPPORTED_MESSAGE)
       const sourceSessionId = checkSourceSession(params.sessionId, runtime.masterId)
-      const existing = mode === 'bind' ? resolveSuperagentBySession(store, sourceSessionId) : undefined
+      // Re-activating or updating a Session that is ALREADY owned by a roster superagent (e.g., after `DELETE` demotion)
+      // keeps that superagent's own Session. Ordinary sessions are never bound in-place and always go through promotion.
+      const existing = resolveSuperagentBySession(store, sourceSessionId)
       if (existing) {
         if (existing.role === 'human') throw new RouteError(400, 'Human seat cannot be bound as a resident session')
         const updated = runtime.engine.updateSuperagent(existing.id, {
@@ -1148,14 +1154,14 @@ function routes(runtime: HttpHost): Routes {
         const sid = sessionIdOfSuperagent(updated)
         runtime.sessions?.refreshRestrictionsFor?.(sid)
         if (superagentActive(updated)) await runtime.ensureSuperagentSession?.(updated)
-        return { id: updated.id, sessionId: sid, sourceSessionId, mode: 'bind' as const, resident: true as const,
+        return { id: updated.id, sessionId: sid, sourceSessionId, mode: 'inherit' as const, resident: true as const,
           ...updated.directory ? { directory: updated.directory } : {} }
       }
       if (!runtime.promote) throw new RouteError(501, 'This deployment cannot designate a Session as resident')
       try {
         const result = await runtime.promote({
           sourceSessionId,
-          mode,
+          mode: 'inherit',
           ...args.atSeq !== undefined ? { atSeq: args.atSeq } : {},
           ...typeof args.directory === 'string' && args.directory ? { directory: args.directory } : {},
           newSuperagent: {
@@ -1217,6 +1223,7 @@ function routes(runtime: HttpHost): Routes {
     'POST policy-sync/:id': async ({ params }) => ({ policy: await runtime.settings.sync(params.id) }),
     'POST setup/check': () => { runtime.checkSetup(); return { restarting: true } },
     'GET models': () => runtime.models(),
+    'GET tool-catalog': () => runtime.toolCatalog?.() ?? { source: 'fallback' as const, catalog: DEFAULT_ONEAGENTS_TOOL_CATALOG },
     'GET prompts': ({ query }) => { const { revision, offset } = PromptsQuery.parse(query); return promptsView(runtime, revision, offset) },
     'PUT prompts': async input => {
       const request = z.object({ config: z.unknown(), baseRevision: z.number().int().nonnegative() }).parse(await promptBody(input))

@@ -59,6 +59,7 @@ const ToolPolicySchema = z.object({
   shell: z.boolean(),
   web: z.boolean(),
   dispatch: z.boolean(),
+  packs: z.array(z.string().trim().min(1).max(120)).max(32).optional(),
   specificTools: z.array(z.string().trim().min(1).max(120)).max(32).optional(),
   deniedTools: z.array(z.string().trim().min(1).max(120)).max(32).optional(),
   writeFenceToWorkspace: z.boolean().optional(),

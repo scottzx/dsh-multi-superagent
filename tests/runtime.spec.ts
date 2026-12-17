@@ -1447,8 +1447,10 @@ it('gives Alice the business tools and PM Layer B guard, but no hiring, role cre
 
 it('keeps Bob\'s 1ACP inheritance to memory and Layer A, never Layer B', async () => {
   const { ticket } = await acceptedTicket()
-  expect(restricts.get(runtime.masterId)).toEqual([{ allow: ['tdai_memory_search', 'tdai_conversation_search',
-    ...ONEAGENTS_LAYER_A_TOOLS, 'read', 'write', 'edit', 'glob', 'grep'] }])
+  const masterRestricts = restricts.get(runtime.masterId) as { allow?: string[] }[] | undefined
+  expect(masterRestricts).toHaveLength(1)
+  expect(new Set(masterRestricts?.[0]?.allow)).toEqual(new Set(['tdai_memory_search', 'tdai_conversation_search',
+    ...ONEAGENTS_LAYER_A_TOOLS, 'read', 'write', 'edit', 'glob', 'grep']))
   expect(runtime.store.tickets.get(ticket.id)!.assignments.at(-1)!.executor).toBe('a2a')
   expect(agents.has(`worker-${ticket.id}`)).toBe(false)
 })

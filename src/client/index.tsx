@@ -576,9 +576,10 @@ function GuideQuickButtons({ openTab, closeTab, t, compact, getGuideEntries }: {
   </>
 }
 /**
- * Right-column resident flag panel for an ordinary native DSH Session: mark it as a resident superagent via
- * `PUT sessions/:sessionId/resident` (in-place `bind` by default, or `fork` copy), or optionally bind into an existing
- * resident superagent via `POST superagents/promote`.
+ * Right-column promotion panel for an ordinary native DSH Session: create a clean `dsh-superagent` Session that
+ * inherits context and memory from this conversation (`PUT sessions/:sessionId/resident`), or merge inherited memory
+ * into an existing resident superagent's Session (`POST superagents/promote`). In both flows the source Session is
+ * archived and future messages are forwarded automatically.
  */
 function ResidentBindPanel({ sessionId, members, onDone }: {
   sessionId: string
@@ -587,7 +588,6 @@ function ResidentBindPanel({ sessionId, members, onDone }: {
 }) {
   const { t, call, openSession, notify } = usePanel()
   const [target, setTarget] = useState<'new' | 'existing'>('new')
-  const [bindMode, setBindMode] = useState<'bind' | 'fork'>('bind')
   const [existingId, setExistingId] = useState('')
   const [draft, setDraft] = useState<ResidentDraft>(() => createEmptyResidentDraft())
   const [busy, setBusy] = useState(false)
@@ -605,7 +605,7 @@ function ResidentBindPanel({ sessionId, members, onDone }: {
       let result: { id: string; sessionId: string }
       try {
         result = await call('POST superagents/promote', {
-          body: { sourceSessionId: sessionId, mode: bindMode, targetSuperagentId: chosen },
+          body: { sourceSessionId: sessionId, mode: 'inherit', targetSuperagentId: chosen },
         })
       } catch (failure) {
         setError(textOfError(failure))
@@ -630,7 +630,7 @@ function ResidentBindPanel({ sessionId, members, onDone }: {
     try {
       result = await call('PUT sessions/:sessionId/resident', {
         sessionId,
-        body: buildBindResidentBody(draft, bindMode),
+        body: buildBindResidentBody(draft),
       })
     } catch (failure) {
       setError(textOfError(failure))
@@ -641,7 +641,7 @@ function ResidentBindPanel({ sessionId, members, onDone }: {
     notify(t('residentBindSucceeded', { name: label }))
     notifyWorkspaceChanged()
     await onDone()
-    if (bindMode === 'fork' && result.sessionId && result.sessionId !== sessionId) {
+    if (result.sessionId && result.sessionId !== sessionId) {
       try { await openSession(result.sessionId) } catch { notify(t('promoteOpenFailed', { name: label })) }
     }
     setBusy(false)
@@ -649,16 +649,11 @@ function ResidentBindPanel({ sessionId, members, onDone }: {
 
   return <section className="dt-si-promote" aria-label={t('residentBindTitle')}>
     <h2 className="dt-si-promote-title">{t('residentBindTitle')}</h2>
-    <p className="dt-si-promote-hint">{t('residentBindHint')}</p>
+    <p className="dt-si-promote-hint">{target === 'existing' ? t('residentBindHintExisting') : t('residentBindHint')}</p>
     <div className="dt-si-promote-modes" role="radiogroup" aria-label={t('residentBindTitle')}>
       {(['new', 'existing'] as const).map(mode => <button key={mode} type="button" role="radio" aria-checked={target === mode}
         className="dt-si-promote-mode" data-active={target === mode ? 'true' : undefined} data-bind-target={mode}
         onClick={() => setTarget(mode)}>{mode === 'new' ? t('residentBindTargetNew') : t('residentBindTargetExisting')}</button>)}
-    </div>
-    <div className="dt-si-promote-modes" role="radiogroup" aria-label={t('residentBindModeLabel')}>
-      {(['bind', 'fork'] as const).map(mode => <button key={mode} type="button" role="radio" aria-checked={bindMode === mode}
-        className="dt-si-promote-mode" data-active={bindMode === mode ? 'true' : undefined} data-bind-mode={mode}
-        onClick={() => setBindMode(mode)}>{mode === 'bind' ? t('residentBindModeInPlace') : t('residentBindModeFork')}</button>)}
     </div>
     {target === 'existing' ? (choices.length
       ? <label className="dt-si-promote-field">{t('promoteSelectSuperagent')}

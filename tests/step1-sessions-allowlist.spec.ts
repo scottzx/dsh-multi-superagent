@@ -175,7 +175,7 @@ describe('Bob, Alice, PM, and non-PM Session surfaces', () => {
   it('gives Bob memory plus Layer A and bounded file tools, never Layer B, while allowing own organization tools', async () => {
     const { sessions, host, stateDir, allows, guards, registered, bindSession } = harness()
     await sessions.ensure(host.masterId, stateDir, 'Bob', 'orchestrator')
-    expect(allows.get(host.masterId)).toEqual([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, 'read', 'write', 'edit', 'glob', 'grep'])
+    expect(new Set(allows.get(host.masterId))).toEqual(new Set([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, 'read', 'write', 'edit', 'glob', 'grep']))
     const bobOwn = ['orchestrator_read', 'orchestrator_settings_save', 'orchestrator_prompts_save',
       'organization_promote_workspace', 'organization_refresh_card', 'organization_consolidate', 'lead_team_create']
     expect(registered.get(host.masterId)).toEqual(bobOwn)
@@ -212,14 +212,14 @@ describe('Bob, Alice, PM, and non-PM Session surfaces', () => {
   it('gives Alice PM coordination and business tools, but no spawn/hiring or local execution', async () => {
     const { sessions, stateDir, allows, guards, registered, bindSession } = harness()
     await sessions.ensure('superagent-alice', sessionWorkingDirectory(alice, stateDir), 'Alice', 'superagent')
-    expect(allows.get('superagent-alice')).toEqual([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS])
+    expect(new Set(allows.get('superagent-alice'))).toEqual(new Set([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]))
     expect(registered.get('superagent-alice')).toEqual([...ALICE_GROUP_TOOLS, 'orchestrator_route'])
     const guard = guards.get('superagent-alice')!
     for (const name of [...ALICE_GROUP_TOOLS, 'orchestrator_route', ...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
       expect(guard({ name }), name).toBeUndefined()
     }
     expect(guard({ name: 'superagent_team_spawn_subagent' })).toMatch(/Bob handles hiring/)
-    for (const name of LOCAL_TOOLS) expect(guard({ name }), name).toContain('task_dispatch')
+    for (const name of LOCAL_TOOLS) expect(guard({ name }), name).toContain('capability-pack')
     expect(bindSession).toHaveBeenCalledWith('superagent-alice', superagentSessionCapabilities(alice, stateDir))
     sessions.dispose()
   })
@@ -227,7 +227,7 @@ describe('Bob, Alice, PM, and non-PM Session surfaces', () => {
   it('gives an ordinary PM memory plus both coordinator layers and the spawning organization tool, with no local execution', async () => {
     const { sessions, stateDir, allows, guards, registered } = harness({ roster: [{ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' }] })
     await sessions.ensure('superagent-pm', sessionWorkingDirectory({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' }, stateDir), 'PM', 'superagent')
-    expect(allows.get('superagent-pm')).toEqual([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS])
+    expect(new Set(allows.get('superagent-pm'))).toEqual(new Set([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]))
     expect(registered.get('superagent-pm')).toEqual(['superagent_team_add_member', 'superagent_team_spawn_subagent', 'superagent_team_remove_member'])
     const guard = guards.get('superagent-pm')!
     for (const name of [...GROUP_TOOLS, ...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
@@ -242,7 +242,7 @@ describe('Bob, Alice, PM, and non-PM Session surfaces', () => {
     const member = worker(root)
     const { sessions, allows, guards, registered, bindSession } = harness({ roster: [member] })
     await sessions.ensure('superagent-worker', sessionWorkingDirectory(member, root), 'Worker', 'superagent')
-    expect(allows.get('superagent-worker')).toEqual([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS])
+    expect(new Set(allows.get('superagent-worker'))).toEqual(new Set([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS]))
     expect(registered.get('superagent-worker')).toBeUndefined()
     const guard = guards.get('superagent-worker')!
     for (const name of [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS]) {
@@ -266,7 +266,7 @@ describe('Bob, Alice, PM, and non-PM Session surfaces', () => {
       expect(superagentToolRefusal(store, 'alice', name), name).toBeUndefined()
     }
     expect(superagentToolRefusal(store, 'alice', 'superagent_team_spawn_subagent')).toMatch(/Bob handles hiring/)
-    expect(superagentToolRefusal(store, 'alice', 'bash')).toContain('task_dispatch')
+    expect(superagentToolRefusal(store, 'alice', 'bash')).toContain('capability-pack')
     for (const name of [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS]) {
       expect(superagentToolRefusal(store, 'worker', name), name).toBeUndefined()
     }
@@ -414,9 +414,9 @@ describe('late oneagents-acp registration', () => {
     expect(allows.get('superagent-alice')).toEqual([...MEMORY_TOOLS])
     pool.push(...ONEAGENTS_LAYER_A_TOOLS, 'task_dispatch', 'todo_list')
     ctx.reflect.provide('oneagentsAcpMcp', {})
-    await vi.waitFor(() => expect(allows.get('superagent-alice')).toEqual([
+    await vi.waitFor(() => expect(new Set(allows.get('superagent-alice'))).toEqual(new Set([
       ...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, 'task_dispatch', 'todo_list',
-    ]))
+    ])))
     // The old restriction was disposed before tools.get() was called again; unknown Layer B names were not stuffed into it.
     expect(restrictionReleases.get('superagent-alice')).toBe(1)
     expect(allows.get('superagent-alice')).not.toContain('task_review')

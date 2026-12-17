@@ -49,6 +49,7 @@ export class Teams extends EnginePart {
       delete value.parentSessionId
       delete value.joinAllHands
       delete value.triggers
+      delete value.promotedFromSessionId
     } else {
       const root = value.isRoot === true || value.id === ALICE_ID || value.legacyId === ALICE_ID
       const layer = root ? 'pm' : (value.layer ?? 'pm')
@@ -60,6 +61,7 @@ export class Teams extends EnginePart {
       value.level = level
       if (sessionCapabilities) value.sessionCapabilities = sessionCapabilities
       if (value.roleKind === 'companion' && value.joinAllHands === undefined) value.joinAllHands = false
+      if (value.toolPolicy !== undefined) value.toolPolicy = normalizeToolPolicy(value.toolPolicy)
       if (value.parentSessionId !== undefined) {
         value.parentSessionId = checkedParentSessionId(value.parentSessionId, value.id, existingList, value)
       }
@@ -217,11 +219,7 @@ export class Teams extends EnginePart {
     else if (change.roleKind !== undefined && next.role !== 'human') next.roleKind = change.roleKind
     if (change.toolPolicy === null) delete next.toolPolicy
     else if (change.toolPolicy !== undefined && next.role !== 'human') {
-      next.toolPolicy = {
-        ...change.toolPolicy,
-        ...change.toolPolicy.specificTools ? { specificTools: [...change.toolPolicy.specificTools] } : {},
-        ...change.toolPolicy.deniedTools ? { deniedTools: [...change.toolPolicy.deniedTools] } : {},
-      }
+      next.toolPolicy = normalizeToolPolicy(change.toolPolicy)
     }
     if (change.triggers === null) delete next.triggers
     else if (change.triggers !== undefined && next.role !== 'human') {
@@ -574,6 +572,34 @@ export function checkedParentSessionId(
     cursor = findByRef(nextRef)
   }
   return targetId
+}
+/** Normalize and copy a resident tool policy, trimming and deduplicating `packs`, `specificTools`, and `deniedTools`. */
+function normalizeToolPolicy(policy: ResidentToolPolicy): ResidentToolPolicy {
+  const uniqueList = (items?: readonly string[]): string[] | undefined => {
+    if (!items) return undefined
+    const seen = new Set<string>()
+    const result: string[] = []
+    for (const raw of items) {
+      const value = raw.trim()
+      if (!value || seen.has(value)) continue
+      seen.add(value)
+      result.push(value)
+    }
+    return result.length ? result : undefined
+  }
+  const packs = uniqueList(policy.packs)
+  const specificTools = uniqueList(policy.specificTools)
+  const deniedTools = uniqueList(policy.deniedTools)
+  return {
+    filesystem: policy.filesystem,
+    shell: policy.shell,
+    web: policy.web,
+    dispatch: policy.dispatch,
+    ...(packs ? { packs } : {}),
+    ...(specificTools ? { specificTools } : {}),
+    ...(deniedTools ? { deniedTools } : {}),
+    ...(policy.writeFenceToWorkspace !== undefined ? { writeFenceToWorkspace: policy.writeFenceToWorkspace } : {}),
+  }
 }
 /** A change to a superagent: a field left out is kept, and `null` clears an optional one. */
 export interface SuperagentChange { name?: string; capabilities?: string[] | null; persona?: string | null;

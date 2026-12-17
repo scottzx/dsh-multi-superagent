@@ -1,5 +1,6 @@
 /** Compact shared form & modals for creating, editing, and binding resident superagents. */
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
+import type { CapabilityPack, CapabilityPackRole, OneAgentsToolCatalog, ToolCatalogSnapshot } from '../app/api.ts'
 import type { SuperagentRow } from '../app/views/teams.ts'
 import { ROLE_TOOL_PRESETS, type ResidentRoleKind, type ResidentToolPolicy, type ResidentTriggerAction,
   type ResidentTriggerEvent, type ResidentTriggerRule, type SuperagentLayer, type ToolAccessMode } from '../core/model.ts'
@@ -58,6 +59,7 @@ export interface ResidentDraft {
   directory: string
   parentSessionId: string
   toolPolicy: ResidentToolPolicy
+  packs: string[]
   specificToolsText: string
   deniedToolsText: string
   joinAllHands: boolean
@@ -155,6 +157,19 @@ function splitCsv(value: string): string[] {
   return value.split(',').map(item => item.trim()).filter(Boolean)
 }
 
+function uniqueStrings(values: readonly string[] | undefined): string[] {
+  if (!values?.length) return []
+  const seen = new Set<string>()
+  const result: string[] = []
+  for (const raw of values) {
+    const trimmed = raw.trim()
+    if (!trimmed || seen.has(trimmed)) continue
+    seen.add(trimmed)
+    result.push(trimmed)
+  }
+  return result
+}
+
 function presetPolicyFor(roleKind: ResidentRoleKind): ResidentToolPolicy {
   const preset = ROLE_TOOL_PRESETS[roleKind] ?? ROLE_TOOL_PRESETS.custom
   return {
@@ -163,6 +178,7 @@ function presetPolicyFor(roleKind: ResidentRoleKind): ResidentToolPolicy {
     web: preset.web,
     dispatch: preset.dispatch,
     writeFenceToWorkspace: preset.writeFenceToWorkspace ?? true,
+    ...preset.packs?.length ? { packs: [...preset.packs] } : {},
     ...preset.specificTools?.length ? { specificTools: [...preset.specificTools] } : {},
     ...preset.deniedTools?.length ? { deniedTools: [...preset.deniedTools] } : {},
   }
@@ -179,6 +195,7 @@ export function createEmptyResidentDraft(initial?: Partial<Pick<ResidentDraft, '
     directory: initial?.directory ?? '',
     parentSessionId: '',
     toolPolicy: policy,
+    packs: uniqueStrings(policy.packs),
     specificToolsText: policy.specificTools?.join(', ') ?? '',
     deniedToolsText: policy.deniedTools?.join(', ') ?? '',
     joinAllHands: roleKind !== 'companion',
@@ -195,6 +212,7 @@ export function draftFromMember(member: SuperagentRow): ResidentDraft {
   const layer: SuperagentLayer = member.layer ?? 'pm'
   const roleKind: ResidentRoleKind = layer === 'pm' ? 'pm' : (member.roleKind && member.roleKind !== 'pm' ? member.roleKind : 'custom')
   const preset = presetPolicyFor(roleKind)
+  const packs = uniqueStrings(member.toolPolicy ? member.toolPolicy.packs : preset.packs)
   const policy: ResidentToolPolicy = member.toolPolicy
     ? {
         filesystem: member.toolPolicy.filesystem,
@@ -202,6 +220,7 @@ export function draftFromMember(member: SuperagentRow): ResidentDraft {
         web: member.toolPolicy.web,
         dispatch: member.toolPolicy.dispatch,
         writeFenceToWorkspace: member.toolPolicy.writeFenceToWorkspace ?? true,
+        ...packs.length ? { packs } : {},
         ...member.toolPolicy.specificTools?.length ? { specificTools: [...member.toolPolicy.specificTools] } : {},
         ...member.toolPolicy.deniedTools?.length ? { deniedTools: [...member.toolPolicy.deniedTools] } : {},
       }
@@ -213,6 +232,7 @@ export function draftFromMember(member: SuperagentRow): ResidentDraft {
     directory: member.directory ?? '',
     parentSessionId: member.parentSessionId ?? '',
     toolPolicy: policy,
+    packs,
     specificToolsText: policy.specificTools?.join(', ') ?? '',
     deniedToolsText: policy.deniedTools?.join(', ') ?? '',
     joinAllHands: member.joinAllHands ?? (roleKind !== 'companion'),
@@ -226,6 +246,7 @@ export function draftFromMember(member: SuperagentRow): ResidentDraft {
 }
 
 function normalizedToolPolicy(draft: ResidentDraft): ResidentToolPolicy {
+  const packs = uniqueStrings(draft.packs)
   const specificTools = splitCsv(draft.specificToolsText)
   const deniedTools = splitCsv(draft.deniedToolsText)
   return {
@@ -234,8 +255,22 @@ function normalizedToolPolicy(draft: ResidentDraft): ResidentToolPolicy {
     web: draft.toolPolicy.web,
     dispatch: draft.toolPolicy.dispatch,
     writeFenceToWorkspace: draft.toolPolicy.writeFenceToWorkspace ?? true,
+    ...packs.length ? { packs } : {},
     ...specificTools.length ? { specificTools } : {},
     ...deniedTools.length ? { deniedTools } : {},
+  }
+}
+
+function pmToolPolicy(packs: string[], deniedTools?: readonly string[]): ResidentToolPolicy {
+  const cleanDenied = uniqueStrings(deniedTools)
+  return {
+    filesystem: 'none',
+    shell: false,
+    web: false,
+    dispatch: true,
+    writeFenceToWorkspace: true,
+    packs,
+    ...cleanDenied.length ? { deniedTools: cleanDenied } : {},
   }
 }
 
@@ -256,12 +291,14 @@ export function buildCreateResidentBody(draft: ResidentDraft) {
   const caps = splitCsv(draft.capabilities)
   const triggers = normalizedTriggers(draft.triggers)
   const isSpecialist = draft.layer === 'specialist'
+  const packs = uniqueStrings(draft.packs)
+  const toolPolicy = isSpecialist ? normalizedToolPolicy(draft) : (packs.length ? pmToolPolicy(packs) : undefined)
   return {
     name: draft.name.trim(),
     layer: draft.layer,
     roleKind: isSpecialist ? draft.roleKind : ('pm' as const),
     joinAllHands: draft.joinAllHands,
-    ...isSpecialist ? { toolPolicy: normalizedToolPolicy(draft) } : {},
+    ...toolPolicy ? { toolPolicy } : {},
     ...draft.directory.trim() ? { directory: draft.directory.trim() } : {},
     ...draft.parentSessionId.trim() ? { parentSessionId: draft.parentSessionId.trim() } : {},
     ...triggers.length ? { triggers } : {},
@@ -278,13 +315,16 @@ export function buildUpdateResidentBody(draft: ResidentDraft, member: Superagent
   const caps = splitCsv(draft.capabilities)
   const triggers = normalizedTriggers(draft.triggers)
   const isSpecialist = !root && draft.layer === 'specialist'
+  const packs = uniqueStrings(draft.packs)
+  const pmNeedsPolicy = packs.length > 0 || Boolean(member.toolPolicy?.packs?.length) || Boolean(member.toolPolicy?.deniedTools?.length)
+  const pmPolicy = pmNeedsPolicy ? pmToolPolicy(packs, member.toolPolicy?.deniedTools) : null
   return {
     name: draft.name.trim() || member.name,
-    ...root ? {} : {
+    ...root ? (pmPolicy ? { toolPolicy: pmPolicy } : {}) : {
       layer: draft.layer,
       roleKind: isSpecialist ? draft.roleKind : ('pm' as const),
       parentSessionId: draft.parentSessionId.trim() || null,
-      toolPolicy: isSpecialist ? normalizedToolPolicy(draft) : null,
+      toolPolicy: isSpecialist ? normalizedToolPolicy(draft) : pmPolicy,
     },
     joinAllHands: draft.joinAllHands,
     triggers: triggers.length ? triggers : null,
@@ -297,17 +337,19 @@ export function buildUpdateResidentBody(draft: ResidentDraft, member: Superagent
   }
 }
 
-export function buildBindResidentBody(draft: ResidentDraft, mode: 'bind' | 'fork') {
+export function buildBindResidentBody(draft: ResidentDraft) {
   const caps = splitCsv(draft.capabilities)
   const triggers = normalizedTriggers(draft.triggers)
   const isSpecialist = draft.layer === 'specialist'
+  const packs = uniqueStrings(draft.packs)
+  const toolPolicy = isSpecialist ? normalizedToolPolicy(draft) : (packs.length ? pmToolPolicy(packs) : undefined)
   return {
-    mode,
+    mode: 'inherit' as const,
     name: draft.name.trim(),
     layer: draft.layer,
     roleKind: isSpecialist ? draft.roleKind : ('pm' as const),
     joinAllHands: draft.joinAllHands,
-    ...isSpecialist ? { toolPolicy: normalizedToolPolicy(draft) } : {},
+    ...toolPolicy ? { toolPolicy } : {},
     ...draft.directory.trim() ? { directory: draft.directory.trim() } : {},
     ...draft.parentSessionId.trim() ? { parentSessionId: draft.parentSessionId.trim() } : {},
     ...triggers.length ? { triggers } : {},
@@ -321,17 +363,217 @@ export function buildBindResidentBody(draft: ResidentDraft, mode: 'bind' | 'fork
 
 /** Concise one-line summary of a resident's tool boundary for status sidebars. */
 export function summarizeToolPolicy(t: T, member: Pick<SuperagentRow, 'layer' | 'roleKind' | 'toolPolicy'>): string {
-  if ((member.layer ?? 'pm') === 'pm') return t('residentPmToolsSummary')
+  if ((member.layer ?? 'pm') === 'pm') {
+    const packs = uniqueStrings(member.toolPolicy?.packs)
+    return packs.length
+      ? `${t('residentPmToolsSummary')} · ${t('residentPacksSummary', { packs: packs.join(', ') })}`
+      : t('residentPmToolsSummary')
+  }
   const policy = member.toolPolicy ?? presetPolicyFor(member.roleKind ?? 'custom')
+  const packs = uniqueStrings(policy.packs)
   const parts: string[] = [
     `${t('residentFsLabel')}: ${t(`residentFs.${policy.filesystem}`)}`,
     ...policy.shell ? [t('residentToolShell')] : [],
     ...policy.web ? [t('residentToolWeb')] : [],
     ...policy.dispatch ? [t('residentToolDispatch')] : [],
+    ...packs.length ? [t('residentPacksSummary', { packs: packs.join(', ') })] : [],
     ...policy.specificTools?.length ? [`+${policy.specificTools.join(',')}`] : [],
     ...policy.deniedTools?.length ? [`-${policy.deniedTools.join(',')}`] : [],
   ]
   return parts.join(' · ')
+}
+
+/** Load the live capability-pack catalog from `GET tool-catalog` (or accept a caller-supplied catalog override). */
+export function useToolCatalog(override?: OneAgentsToolCatalog): {
+  catalog: OneAgentsToolCatalog | undefined
+  source: ToolCatalogSnapshot['source'] | undefined
+  loading: boolean
+} {
+  const { call } = usePanel()
+  const [snapshot, setSnapshot] = useState<ToolCatalogSnapshot | undefined>(
+    override ? { source: 'service', catalog: override } : undefined,
+  )
+  const [loading, setLoading] = useState(!override)
+
+  useEffect(() => {
+    if (override) {
+      setSnapshot({ source: 'service', catalog: override })
+      setLoading(false)
+      return
+    }
+    let active = true
+    setLoading(true)
+    void call('GET tool-catalog').then(result => {
+      if (!active) return
+      setSnapshot(result)
+      setLoading(false)
+    }).catch(() => {
+      if (!active) return
+      setLoading(false)
+    })
+    return () => { active = false }
+  }, [call, override])
+
+  return { catalog: override ?? snapshot?.catalog, source: snapshot?.source, loading }
+}
+
+function collectRequiredPackIds(
+  catalogPacks: readonly CapabilityPack[],
+  seeds: readonly string[],
+): Set<string> {
+  const byId = new Map<string, CapabilityPack>()
+  for (const pack of catalogPacks) {
+    const id = pack.id.trim()
+    if (id && !byId.has(id)) byId.set(id, pack)
+  }
+  const visited = new Set<string>()
+  const required = new Set<string>()
+  const visitDeps = (packId: string) => {
+    const pack = byId.get(packId)
+    if (!pack) return
+    for (const rawDep of pack.requires ?? []) {
+      const dep = rawDep.trim()
+      if (!dep || dep === packId) continue
+      required.add(dep)
+      if (!visited.has(dep)) {
+        visited.add(dep)
+        visitDeps(dep)
+      }
+    }
+  }
+  for (const seed of seeds) {
+    const id = seed.trim()
+    if (!id || visited.has(id)) continue
+    visited.add(id)
+    visitDeps(id)
+  }
+  return required
+}
+
+function CapabilityPacksSection({
+  catalog,
+  loading,
+  draft,
+  isRoot,
+  compact,
+  onTogglePack,
+}: {
+  catalog?: OneAgentsToolCatalog
+  loading: boolean
+  draft: ResidentDraft
+  isRoot: boolean
+  compact: boolean
+  onTogglePack: (packId: string, enabled: boolean) => void
+}) {
+  const { t } = usePanel()
+  const effectiveRole: CapabilityPackRole = (isRoot || draft.layer === 'pm')
+    ? 'pm'
+    : (draft.roleKind === 'companion' ? 'companion' : 'specialist')
+  const catalogPacks = catalog?.packs ?? []
+  const knownIds = new Set(catalogPacks.map(pack => pack.id))
+  const selectedSet = new Set(uniqueStrings(draft.packs))
+
+  // Match backend `resolveResidentToolSurface`: non-PM specialists never inherit `delegation` by default.
+  const defaultIncluded = new Set<string>()
+  for (const pack of catalogPacks) {
+    if (pack.defaultFor?.includes(effectiveRole) || pack.defaultFor?.includes('all')) {
+      if (effectiveRole !== 'pm' && pack.id === 'delegation') continue
+      defaultIncluded.add(pack.id)
+    }
+  }
+
+  const implicitDispatchDelegation = effectiveRole !== 'pm' && draft.toolPolicy.dispatch
+  const activeSeeds = [
+    ...defaultIncluded,
+    ...selectedSet,
+    ...implicitDispatchDelegation ? ['delegation'] : [],
+  ]
+  const requiredSet = collectRequiredPackIds(catalogPacks, activeSeeds)
+  if (implicitDispatchDelegation) requiredSet.add('delegation')
+
+  const extraUnknownPacks: CapabilityPack[] = [...selectedSet]
+    .filter(id => !knownIds.has(id))
+    .map(id => ({ id, title: id, description: t('residentPackUnknown'), tools: [] }))
+  const displayPacks = [...catalogPacks, ...extraUnknownPacks]
+
+  return <div className="dt-rf-packs" data-capability-packs="true">
+    <div className="dt-rf-packs-head">
+      <span className="dt-rf-packs-title">{t('residentPacksTitle')}</span>
+      {!compact && <span className="dt-rf-packs-hint">{t('residentPacksHint')}</span>}
+    </div>
+    {loading && displayPacks.length === 0 ? (
+      <p className="dt-hint dt-rf-note">{t('loading')}</p>
+    ) : displayPacks.length === 0 ? (
+      <p className="dt-hint dt-rf-note">{t('residentPacksEmpty')}</p>
+    ) : (
+      <div className="dt-rf-pack-list">
+        {displayPacks.map(pack => {
+          const isDefault = defaultIncluded.has(pack.id)
+          const isSelected = selectedSet.has(pack.id)
+          const isRequired = !isDefault && !isSelected && requiredSet.has(pack.id)
+          const locked = isDefault || isRequired
+          const checked = isDefault || isRequired || isSelected
+          const state = isDefault ? 'default' : isRequired ? 'required' : isSelected ? 'mounted' : 'available'
+          const badgeText = isDefault
+            ? t('residentPackDefault')
+            : isRequired
+              ? t('residentPackRequired')
+              : isSelected
+                ? t('residentPackMounted')
+                : t('residentPackOptIn')
+          const toolList = pack.tools.length ? pack.tools.join(', ') : ''
+          const tooltip = [pack.description, toolList].filter(Boolean).join(' — ') || undefined
+
+          return (
+            <label
+              key={pack.id}
+              className="dt-rf-pack"
+              data-pack-item={pack.id}
+              data-pack-state={state}
+              data-locked={locked ? 'true' : undefined}
+              title={tooltip}
+            >
+              <input
+                type="checkbox"
+                data-pack-id={pack.id}
+                checked={checked}
+                disabled={locked}
+                onChange={event => onTogglePack(pack.id, event.target.checked)}
+              />
+              <span className="dt-rf-pack-body">
+                <span className="dt-rf-pack-top">
+                  <span className="dt-rf-pack-title">{pack.title}</span>
+                  <span className="dt-rf-pack-badge" data-tone={state}>{badgeText}</span>
+                  {pack.tools.length > 0 && (
+                    <span className="dt-rf-pack-meta" title={toolList}>
+                      {t('residentPackToolsCount', { count: pack.tools.length })}
+                    </span>
+                  )}
+                </span>
+                {!compact && pack.description && (
+                  <span className="dt-rf-pack-desc">{pack.description}</span>
+                )}
+                {(pack.requires?.length || pack.skillIds?.length) ? (
+                  <span className="dt-rf-pack-tags">
+                    {pack.requires?.map(dep => (
+                      <span key={`req:${dep}`} className="dt-rf-pack-tag" data-pack-requires={dep}>
+                        {t('residentPackRequires', { pack: dep })}
+                      </span>
+                    ))}
+                    {pack.skillIds?.map(skill => (
+                      <span key={`skill:${skill}`} className="dt-rf-pack-tag dt-rf-pack-skill" data-pack-skill={skill}>
+                        {t('residentPackSkill', { skill })}
+                      </span>
+                    ))}
+                  </span>
+                ) : null}
+              </span>
+            </label>
+          )
+        })}
+      </div>
+    )}
+  </div>
 }
 
 export function ResidentFormFields({
@@ -341,6 +583,7 @@ export function ResidentFormFields({
   self,
   isRoot = false,
   compact = false,
+  catalog: catalogOverride,
 }: {
   draft: ResidentDraft
   onChange: (next: ResidentDraft) => void
@@ -348,8 +591,10 @@ export function ResidentFormFields({
   self?: Pick<SuperagentRow, 'id' | 'sessionId'>
   isRoot?: boolean
   compact?: boolean
+  catalog?: OneAgentsToolCatalog
 }) {
   const { t } = usePanel()
+  const { catalog, loading: catalogLoading } = useToolCatalog(catalogOverride)
   const pmConflict = findWorkspacePmConflict(draft.directory, draft.layer, members, self?.id)
   const parentOptions = eligibleParentOptions(members, self)
 
@@ -362,6 +607,7 @@ export function ResidentFormFields({
         layer: 'pm',
         roleKind: 'pm',
         toolPolicy: policy,
+        packs: uniqueStrings(policy.packs),
         specificToolsText: '',
         deniedToolsText: '',
         joinAllHands: true,
@@ -374,6 +620,7 @@ export function ResidentFormFields({
         layer: 'specialist',
         roleKind: nextKind,
         toolPolicy: policy,
+        packs: uniqueStrings(policy.packs),
         specificToolsText: policy.specificTools?.join(', ') ?? '',
         deniedToolsText: policy.deniedTools?.join(', ') ?? '',
         joinAllHands: nextKind !== 'companion',
@@ -387,6 +634,7 @@ export function ResidentFormFields({
       ...draft,
       roleKind: nextKind,
       toolPolicy: policy,
+      packs: uniqueStrings(policy.packs),
       specificToolsText: policy.specificTools?.join(', ') ?? '',
       deniedToolsText: policy.deniedTools?.join(', ') ?? '',
       joinAllHands: nextKind !== 'companion',
@@ -398,9 +646,18 @@ export function ResidentFormFields({
     onChange({
       ...draft,
       toolPolicy: policy,
+      packs: uniqueStrings(policy.packs),
       specificToolsText: policy.specificTools?.join(', ') ?? '',
       deniedToolsText: policy.deniedTools?.join(', ') ?? '',
     })
+  }
+
+  const togglePack = (packId: string, enabled: boolean) => {
+    const current = uniqueStrings(draft.packs)
+    const next = enabled
+      ? uniqueStrings([...current, packId])
+      : current.filter(id => id !== packId)
+    onChange({ ...draft, packs: next })
   }
 
   const addTrigger = () => {
@@ -554,6 +811,14 @@ export function ResidentFormFields({
             onChange={event => onChange({ ...draft, deniedToolsText: event.target.value })} />
         </label>
       </>}
+      <CapabilityPacksSection
+        catalog={catalog}
+        loading={catalogLoading}
+        draft={draft}
+        isRoot={isRoot}
+        compact={compact}
+        onTogglePack={togglePack}
+      />
       <label className="dt-rf-check">
         <input type="checkbox" checked={draft.joinAllHands}
           onChange={event => onChange({ ...draft, joinAllHands: event.target.checked })} />

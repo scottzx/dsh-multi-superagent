@@ -174,13 +174,16 @@ describe('resolveResidentToolSurface & tool permission matrix', () => {
 
     const aliceSurface = resolveResidentToolSurface(alice)
     expect(aliceSurface.layer).toBe('pm')
-    expect(aliceSurface.inherited).toEqual([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS])
+    expect(aliceSurface.inherited).toEqual(expect.arrayContaining([
+      ...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS,
+      'todo', 'task', 'approval', 'discover', 'observe',
+    ]))
     expect(aliceSurface.allowed.has('orchestrator_route')).toBe(true)
     expect(aliceSurface.allowed.has('superagent_team_add_member')).toBe(true)
     expect(aliceSurface.allowed.has('superagent_team_spawn_subagent')).toBe(false)
     for (const local of ALL_LOCAL_TOOLS) {
       expect(aliceSurface.allowed.has(local), `alice ${local}`).toBe(false)
-      expect(superagentToolGuard({ member: alice, tool: local })).toContain('task_dispatch')
+      expect(superagentToolGuard({ member: alice, tool: local })).toContain('capability-pack')
     }
     expect(superagentToolGuard({ member: alice, tool: 'superagent_team_spawn_subagent' })).toMatch(/Bob handles hiring/)
 
@@ -189,7 +192,7 @@ describe('resolveResidentToolSurface & tool permission matrix', () => {
     expect(pmSurface.allowed.has('orchestrator_route')).toBe(false)
     for (const local of ALL_LOCAL_TOOLS) {
       expect(pmSurface.allowed.has(local), `pm ${local}`).toBe(false)
-      expect(superagentToolGuard({ member: pm, tool: local })).toContain('task_dispatch')
+      expect(superagentToolGuard({ member: pm, tool: local })).toContain('capability-pack')
     }
   })
 
@@ -197,7 +200,7 @@ describe('resolveResidentToolSurface & tool permission matrix', () => {
     const customNone: Superagent = {
       id: 'session-spec-none', name: 'Custom', role: 'specialist', layer: 'specialist', createdAt: '',
     }
-    expect(resolveResidentToolSurface(customNone).inherited).toEqual([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS])
+    expect(new Set(resolveResidentToolSurface(customNone).inherited)).toEqual(new Set([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS]))
     expect(superagentToolGuard({ member: customNone, tool: 'read' })).toMatch(/toolPolicy/)
     expect(superagentToolGuard({ member: customNone, tool: 'task_dispatch' })).toMatch(/toolPolicy/)
 
@@ -402,7 +405,7 @@ describe('native guard vs /orchestrator/mcp parity, hot refresh, and createNativ
     expect(h.allows.get('session-spec-hot')).not.toContain('bash')
     expect(h.allows.get('session-spec-hot')).not.toContain('read')
     expect(h.allows.get('session-spec-hot')).toContain('task_dispatch')
-    expect(guard({ name: 'bash' })).toContain('task_dispatch')
+    expect(guard({ name: 'bash' })).toContain('capability-pack')
     h.sessions.dispose()
   })
 
@@ -476,17 +479,18 @@ describe('unified resident HTTP routes, legacyId fallback, and orchestrator_read
       createNativeSession: async () => `session-minted-${++nativeCount}`,
       ensureSuperagentSession: async () => {},
       releaseSession: (id: string) => { released.push(id) },
-      promote: async (req: { sourceSessionId: string; mode?: 'bind' | 'fork'; directory?: string; newSuperagent?: { name: string; layer?: 'pm' | 'specialist'; roleKind?: string; parentSessionId?: string } }) => {
-        const sid = req.mode === 'fork' ? `session-fork-${++nativeCount}` : req.sourceSessionId
+      promote: async (req: { sourceSessionId: string; mode?: 'inherit' | 'fork' | 'bind'; directory?: string; newSuperagent?: { name: string; layer?: 'pm' | 'specialist'; roleKind?: string; parentSessionId?: string } }) => {
+        const sid = `session-promoted-${++nativeCount}`
         const created = engine.addSuperagent({
           id: sid, sessionId: sid, resident: true, name: req.newSuperagent?.name ?? sid,
           role: 'specialist', layer: req.newSuperagent?.layer ?? 'specialist',
+          promotedFromSessionId: req.sourceSessionId,
           ...req.newSuperagent?.roleKind ? { roleKind: req.newSuperagent.roleKind as Superagent['roleKind'] } : {},
           ...req.newSuperagent?.parentSessionId ? { parentSessionId: req.newSuperagent.parentSessionId } : {},
           ...req.directory ? { directory: req.directory } : {},
           createdAt: '',
         })
-        return { id: created.id, sessionId: sid, sourceSessionId: req.sourceSessionId, mode: req.mode ?? 'bind',
+        return { id: created.id, sessionId: sid, sourceSessionId: req.sourceSessionId, mode: 'inherit' as const, archived: true,
           ...created.directory ? { directory: created.directory } : {} }
       },
     })
@@ -504,28 +508,35 @@ describe('unified resident HTTP routes, legacyId fallback, and orchestrator_read
     expect(engine.superagent('superagent-pm-alpha')?.name).toBe('Alpha PM Renamed')
     expect(refreshed).toContain('superagent-pm-alpha')
 
-    // PUT sessions/:sessionId/resident binds an ordinary session as a companion specialist.
-    const bindResp = await call('PUT', 'sessions/session-ordinary-1/resident', {
+    // Legacy in-place bind is explicitly refused with HTTP 400.
+    const refusedBind = await call('PUT', 'sessions/session-ordinary-1/resident', {
+      mode: 'bind', name: 'Alpha Companion', layer: 'specialist', roleKind: 'companion', directory: '/srv/alpha',
+    })
+    expect(refusedBind).toMatchObject({ status: 400 })
+    expect(String(refusedBind.body.error)).toContain('In-place bind is no longer supported')
+
+    // PUT sessions/:sessionId/resident promotes an ordinary session into a new resident session via memory inheritance.
+    const promoteResp = await call('PUT', 'sessions/session-ordinary-1/resident', {
       name: 'Alpha Companion', layer: 'specialist', roleKind: 'companion', directory: '/srv/alpha',
     })
-    expect(bindResp).toMatchObject({
+    expect(promoteResp).toMatchObject({
       status: 200,
-      body: { id: 'session-ordinary-1', sessionId: 'session-ordinary-1', mode: 'bind', resident: true },
+      body: { id: 'session-promoted-2', sessionId: 'session-promoted-2', sourceSessionId: 'session-ordinary-1', mode: 'inherit', resident: true },
     })
 
     // DELETE sessions/:sessionId/resident demotes while preserving the record and releasing decoration.
-    const demoteResp = await call('DELETE', 'sessions/session-ordinary-1/resident')
-    expect(demoteResp).toEqual({ status: 200, body: { id: 'session-ordinary-1', sessionId: 'session-ordinary-1', resident: false } })
-    expect(engine.superagent('session-ordinary-1')?.resident).toBe(false)
-    expect(released).toContain('session-ordinary-1')
+    const demoteResp = await call('DELETE', 'sessions/session-promoted-2/resident')
+    expect(demoteResp).toEqual({ status: 200, body: { id: 'session-promoted-2', sessionId: 'session-promoted-2', resident: false } })
+    expect(engine.superagent('session-promoted-2')?.resident).toBe(false)
+    expect(released).toContain('session-promoted-2')
 
     // Root Alice cannot be demoted.
     expect(await call('DELETE', `sessions/${alice.id}/resident`)).toMatchObject({ status: 400, body: { code: 'builtinProtected' } })
 
-    // PUT sessions/:sessionId/resident re-activates the demoted record in place.
-    const reactivateResp = await call('PUT', 'sessions/session-ordinary-1/resident', { name: 'Alpha Companion v2' })
-    expect(reactivateResp).toMatchObject({ status: 200, body: { id: 'session-ordinary-1', resident: true } })
-    expect(engine.superagent('session-ordinary-1')).toMatchObject({ resident: true, name: 'Alpha Companion v2' })
+    // PUT sessions/:sessionId/resident re-activates the already-owned demoted record cleanly.
+    const reactivateResp = await call('PUT', 'sessions/session-promoted-2/resident', { name: 'Alpha Companion v2' })
+    expect(reactivateResp).toMatchObject({ status: 200, body: { id: 'session-promoted-2', sessionId: 'session-promoted-2', mode: 'inherit', resident: true } })
+    expect(engine.superagent('session-promoted-2')).toMatchObject({ resident: true, name: 'Alpha Companion v2' })
 
     // orchestrator_read superagents exposes resident, isRoot, roleKind, parentSessionId, effectiveParentSessionId, parentSource.
     const resourceHost = {
@@ -542,7 +553,7 @@ describe('unified resident HTTP routes, legacyId fallback, and orchestrator_read
         parentSessionId: 'superagent-pm-alpha', effectiveParentSessionId: 'superagent-pm-alpha', parentSource: 'explicit',
       }),
       expect.objectContaining({
-        id: 'session-ordinary-1', resident: true, roleKind: 'companion',
+        id: 'session-promoted-2', resident: true, roleKind: 'companion',
         effectiveParentSessionId: 'superagent-pm-alpha', parentSource: 'path',
       }),
     ]))

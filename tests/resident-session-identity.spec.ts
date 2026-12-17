@@ -591,13 +591,14 @@ describe('ensureAllHands, role presets, ensureAlice, and identity helpers', () =
     expect(engine.team(ALL_HANDS_ID)?.memberIds).not.toContain(pm.id)
     expect(errorCode(() => engine.updateSuperagent(alice.id, { resident: false }))).toBe('builtinProtected')
 
-    // Companion tool preset matches the Phase 1 specification.
+    // Companion tool preset uses the `observability` capability pack + `skill`.
     expect(ROLE_TOOL_PRESETS.companion).toEqual({
       filesystem: 'read',
       shell: false,
       web: true,
       dispatch: false,
-      specificTools: ['skill', 'telemetry_read', 'task_get', 'task_list', 'exemplar_capture'],
+      packs: ['observability'],
+      specificTools: ['skill'],
       writeFenceToWorkspace: true,
     })
   })

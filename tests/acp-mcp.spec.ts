@@ -412,7 +412,7 @@ describe('the ACP MCP server as a tool runner', () => {
       host.runtime.engine.addSuperagent({ id: 'acp-pm', name: 'ACP PM', role: 'specialist', sessionId: FORKED, createdAt: '' })
       // An active superagent may call its orchestration tools and is steered to delegate anything else.
       expect(superagentToolRefusal(host.runtime.store, 'acp-pm', 'superagent_team_add_member')).toBeUndefined()
-      expect(superagentToolRefusal(host.runtime.store, 'acp-pm', 'bash')).toMatch(/task_dispatch/)
+      expect(superagentToolRefusal(host.runtime.store, 'acp-pm', 'bash')).toMatch(/capability-pack/)
       // Disabling it refuses everything, which is the same answer its native Session's `tools.guard` gives.
       host.runtime.engine.updateSuperagent('acp-pm', { disabled: { at: '2026-12-01T00:00:00Z', by: 'panel' } })
       expect(superagentToolRefusal(host.runtime.store, 'acp-pm', 'superagent_team_add_member')).toMatch(/disabled/)

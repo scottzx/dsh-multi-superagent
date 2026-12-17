@@ -17,6 +17,9 @@ import type { ResidentRoleKind, ResidentToolPolicy, ResidentTriggerAction, Resid
   SuperagentLayer } from '../core/model.ts'
 import type { WorkspaceDecisionResult, WorkspaceRosterView } from './workspace-roster.ts'
 import type { WorkspaceDecisionsView } from './workbench-client.ts'
+import type { CapabilityPack, CapabilityPackId, CapabilityPackRole, OneAgentsToolCatalog, ToolCatalogSnapshot } from './tool-catalog.ts'
+
+export type { CapabilityPack, CapabilityPackId, CapabilityPackRole, OneAgentsToolCatalog, ToolCatalogSnapshot }
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
@@ -220,7 +223,8 @@ export interface Api {
   'POST superagents/promote': {
     body: {
       sourceSessionId: string
-      mode?: 'fork' | 'bind'
+      /** Promotion mode: deterministic memory inheritance (defaults to `'inherit'`). */
+      mode?: 'inherit'
       targetSuperagentId?: string
       id?: string
       name?: string
@@ -242,7 +246,7 @@ export interface Api {
       companionRoleId?: string
       atSeq?: number
     }
-    response: { id: string; sessionId: string; sourceSessionId: string; mode: 'fork' | 'bind'; directory?: string }
+    response: { id: string; sessionId: string; sourceSessionId: string; mode: 'inherit'; merged?: boolean; archived?: boolean; directory?: string }
   }
   'POST superagents/:id': {
     body: { name?: string; resident?: boolean; layer?: SuperagentLayer; level?: number; roleKind?: ResidentRoleKind | null;
@@ -254,7 +258,8 @@ export interface Api {
   }
   'PUT sessions/:sessionId/resident': {
     body: {
-      mode?: 'bind' | 'fork'
+      /** Promotion mode: deterministic memory inheritance (defaults to `'inherit'`). */
+      mode?: 'inherit'
       atSeq?: number
       name?: string
       layer?: SuperagentLayer
@@ -273,7 +278,7 @@ export interface Api {
       acpRoleId?: string | null
       sessionCapabilities?: SessionCapabilities
     }
-    response: { id: string; sessionId: string; sourceSessionId: string; mode: 'bind' | 'fork'; resident: true; directory?: string }
+    response: { id: string; sessionId: string; sourceSessionId: string; mode: 'inherit'; resident: true; merged?: boolean; archived?: boolean; directory?: string }
   }
   'DELETE sessions/:sessionId/resident': {
     response: { id: string; sessionId: string; resident: false }
@@ -292,6 +297,7 @@ export interface Api {
   'POST policy-sync/:id': { response: { policy: unknown } }
   'POST setup/check': { response: { restarting: true } }
   'GET models': { response: ModelCatalog }
+  'GET tool-catalog': { response: ToolCatalogSnapshot }
   'GET prompts': { query?: { revision?: number; offset?: number }; response: PromptsView }
   'PUT prompts': { body: { config: PromptConfig; baseRevision: number }; response: { revision: number; context_delivery: Delivery } }
   'POST prompts/preview': { body: PromptConfig; response: ReturnType<Prompts['preview']> }

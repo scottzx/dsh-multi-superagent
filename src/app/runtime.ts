@@ -47,6 +47,7 @@ import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
 import { Sessions, superagentToolRefusal } from './sessions.ts'
+import type { ToolCatalogSnapshot } from './tool-catalog.ts'
 import { TeamMessageDelivery } from './delivery.ts'
 import { Settings } from './settings.ts'
 import { sourceContextOf, type SourceContextDeps } from './source-context.ts'
@@ -59,6 +60,7 @@ import { WorkbenchClient } from './workbench-client.ts'
 import { WorkspaceRosterService } from './workspace-roster.ts'
 import { RoomManager } from './rooms.ts'
 import { promoteSuperagent, type PromoteRequest, type PromoteResult } from './promote.ts'
+import { extractSessionHandoff, type SessionHandoff } from './session-handoff.ts'
 import { AcpMcpServer, registerAcpMcpProvider } from './acp-mcp.ts'
 import type { Tool } from './tools/tool.ts'
 
@@ -129,6 +131,8 @@ export interface RuntimeOptions {
   workbench?: WorkbenchClient
   /** Host name `session_bind` records in the Workbench. Defaults to `DSH_A2A_SESSION_HOST`, then `dsh-superagent`. */
   workbenchSessionHost?: string
+  /** Optional deterministic handoff extractor override for tests (defaults to `1session` with fallback). */
+  extractHandoff?: (sourceSessionId: string) => Promise<SessionHandoff>
 }
 
 /**
@@ -180,6 +184,8 @@ export class Runtime extends Service implements SourceHost {
   readonly residentTriggers: ResidentTriggerDispatcher
   /** The host name every automatic `session_bind` records. */
   private readonly workbenchSessionHost: string
+  /** Optional handoff extractor override supplied by test fixtures. */
+  private readonly customExtractHandoff?: (sourceSessionId: string) => Promise<SessionHandoff>
   /** The A2A client the executor launches, reads and cancels jobs with. */
   readonly a2aGateway: A2AGatewayClient
   /**
@@ -242,6 +248,7 @@ export class Runtime extends Service implements SourceHost {
         ?? new WorkbenchClient({ ...configuredGateway ? { baseUrl: configuredGateway } : {} })
       const sessionHost = this.workbenchSessionHost = options.workbenchSessionHost?.trim()
         || process.env.DSH_A2A_SESSION_HOST?.trim() || 'dsh-superagent'
+      this.customExtractHandoff = options.extractHandoff
       const sessions = this.sessions = new Sessions({ context: ctx, workingDirectory: ctx.workingDirectory, stateDir: machine.stateDir,
         store, prompts, effects, health: board.claim('models'), masterId,
         businessSessionId: () => this.businessSessionId(),
@@ -362,11 +369,12 @@ export class Runtime extends Service implements SourceHost {
         superagents: () => this.store.team.superagents.list(),
         port: () => this.webServerPort(),
         toolsFor: superagent => this.specialistTools(superagent),
-        // The same guard call the native Session's `tools.guard` runs, including write-fence arguments.
+        // The same guard call the native Session's `tools.guard` runs, including write-fence arguments and live catalog.
         refusal: (superagent, name, args) => superagentToolRefusal(this.store, superagent.id, name, {
           args,
           baseCwd: superagent.directory?.trim() || sessionWorkingDirectory(superagent, this.machine.stateDir, existsSync),
           stateDir: this.machine.stateDir,
+          catalog: () => this.sessions.toolCatalog().catalog,
         }),
         lifetime: this.lifetime,
       })
@@ -379,6 +387,8 @@ export class Runtime extends Service implements SourceHost {
     }
   }
   get health(): Readonly<Record<string, Health>> { return this.board.all }
+  /** Current live capability-pack tool catalog snapshot (`service` vs `fallback`). */
+  toolCatalog(): ToolCatalogSnapshot { return this.sessions.toolCatalog() }
   /** Alice's live Session id. Business relays and origin fallback follow a native, migrated, or promoted Alice. */
   businessSessionId(): string {
     const alice = this.store.team.superagents.list().find(member => isRootSuperagent(member))
@@ -484,16 +494,34 @@ export class Runtime extends Service implements SourceHost {
       host: this.workbenchSessionHost, sessionId, capabilities })
   }
   /**
-   * Promote an ordinary Session into a business superagent: fork it (the default) or bind it, record the Session on the
-   * superagent, and decorate it as a standard one. Validation runs before the fork, so a refused request creates nothing, and
-   * a superagent that moves off an earlier Session releases it.
+   * Promote an ordinary Session into a business superagent via deterministic memory inheritance: extracts a handoff
+   * (`1session` with fallback), creates a new native `dsh-superagent-superagent` Session or merges into an existing
+   * superagent's Session, persists inherited memory and silently injects it, records always-on forwarding, and archives
+   * the source Session.
    */
   promote(request: PromoteRequest): Promise<PromoteResult> {
-    return promoteSuperagent({ context: this.ctx, store: this.store, engine: this.engine, machine: this.machine, masterId: this.masterId,
+    return promoteSuperagent({
+      context: this.ctx,
+      store: this.store,
+      engine: this.engine,
+      machine: this.machine,
+      masterId: this.masterId,
+      createNativeSession: (cwd, title) => {
+        const initialCwd = cwd.trim() && isAbsolute(cwd.trim()) && existsSync(cwd.trim()) ? cwd.trim() : this.machine.stateDir
+        return this.createNativeResidentSession(initialCwd, title)
+      },
       ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
+      injectContext: (sessionId, requestId, text, summary) =>
+        this.sessions.prompt(sessionId, requestId, text, { inject: summary }),
+      forwardRule: sourceSessionId => this.sessions.forwardRule(sourceSessionId),
+      recordForward: (sourceSessionId, targetSessionId, targetSuperagentId, promotedAt) =>
+        this.sessions.recordForward(sourceSessionId, targetSessionId, targetSuperagentId, promotedAt),
+      extractHandoff: this.customExtractHandoff
+        ?? (sourceSessionId => extractSessionHandoff(this.ctx, sourceSessionId, { signal: this.lifetime })),
       // A promoted Session is bound in the Workbench as soon as it addresses a superagent, so `:36814` can route to it.
       bindSession: (sessionId, capabilities) => this.bindSession(sessionId, capabilities),
-      releaseSession: sessionId => this.releaseSession(sessionId) }, request)
+      releaseSession: (sessionId, options) => this.releaseSession(sessionId, options),
+    }, request)
   }
   /**
    * Give up a Session this plugin no longer owns: cancel a turn still running there, then release the prompt section, the
@@ -651,6 +679,7 @@ export class Runtime extends Service implements SourceHost {
       personSeatSessionId: runtime.personSeatSessionId,
       get lifetime() { return runtime.lifetime },
       acpMcp: (req, res) => runtime.acpMcp.handle(req, res),
+      toolCatalog: () => runtime.toolCatalog(),
       models: () => readModelCatalog(this.ctx) }
   }
   private webServerPort(): number {

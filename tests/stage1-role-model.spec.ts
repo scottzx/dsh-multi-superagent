@@ -229,7 +229,7 @@ describe('stage 1 role fields at API and tool boundaries', () => {
       promote: async (request: PromoteRequest) => {
         promotions.push(request)
         return { id: request.newSuperagent?.id ?? request.targetSuperagentId ?? '', sessionId: 'session-target',
-          sourceSessionId: request.sourceSessionId, mode: request.mode ?? 'fork' }
+          sourceSessionId: request.sourceSessionId, mode: 'inherit' as const, archived: true }
       } })
     const capabilities: SessionCapabilities = { pm: false, resident: true, homeCwd: '/srv/project' }
     expect(await call('POST', 'superagents', { id: 'dev', name: 'Dev', layer: 'specialist', level: 2, sessionCapabilities: capabilities }))

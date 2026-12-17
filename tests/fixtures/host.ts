@@ -9,6 +9,7 @@ import { join } from 'node:path'
 import { vi, type Mock } from 'vitest'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { Runtime } from '../../src/app/runtime.ts'
+import type { SessionHandoff } from '../../src/app/session-handoff.ts'
 import type { WorkbenchClient } from '../../src/app/workbench-client.ts'
 import { Store } from '../../src/app/store.ts'
 import { SettingsSchema } from '../../src/policy.ts'
@@ -252,7 +253,14 @@ export function fakeA2AGateway(options: { fixedRole?: boolean } = {}) {
 }
 
 /** What a test may change about the A2A wiring: the gateway target a delegation falls back to. */
-export interface RuntimeOptionsForTests { defaultA2ATargetId?: string; workbench?: WorkbenchClient }
+export interface RuntimeOptionsForTests {
+  defaultA2ATargetId?: string
+  workbench?: WorkbenchClient
+  /** Mint native `session-native-*` ids when `sessionController.create` omits `sessionId`. */
+  nativeSessions?: boolean
+  /** Override deterministic handoff extraction during `Runtime.promote`. */
+  extractHandoff?: (sourceSessionId: string) => Promise<SessionHandoff>
+}
 /**
  * @param seed - writes to the database before the Runtime opens it, such as records an earlier version stored.
  * @param options - the gateway target to use; an empty one leaves the Runtime to the environment alone.
@@ -297,11 +305,15 @@ export async function startRuntime(seed?: (store: Store) => void, options: Runti
   /** Each Session's `restrict` allow-list, its guard, and the text of its policy prompt section. */
   const sections = new Map<string, (context: { signal?: AbortSignal }) => string>()
   const allows = new Map<string, string[]>(), guards = new Map<string, (execution: { name: string }) => string | undefined>()
+  const agentPresets = new Map<string, string>()
+  const sessionEvents = new Map<string, unknown[]>()
   /** Create one live Session in `cwd`, as DSH does for a new or forked Session. */
-  const spawn = (sessionId: string, cwd: string) => {
+  const spawn = (sessionId: string, cwd: string, agentPreset?: string) => {
       if (agents.has(sessionId)) return
       // A Session starts in the workspace it was created for, as DSH does.
       workingDirectory.current.set(sessionId, cwd)
+      if (agentPreset) agentPresets.set(sessionId, agentPreset)
+      if (!sessionEvents.has(sessionId)) sessionEvents.set(sessionId, [])
       const agentCtx = new Context()
       const sessionTools = new Map<string, RegisteredTool>()
       tools.set(sessionId, sessionTools)
@@ -345,16 +357,23 @@ export async function startRuntime(seed?: (store: Store) => void, options: Runti
       claims.set(sessionId, () => { take(false, true) })
       const deliver = (mode: 'queue' | 'steer') => vi.fn((message: UserMessage) => {
         inbox[mode === 'queue' ? 'nextTurn' : 'nextStep'].push(message)
+        const agent = agents.get(sessionId)!
+        ctx.emit('agent/inbox/inserted', { agent, message } as never)
         deliveries({ sessionId, mode, id: message.id, text: message.content.map(block => block.type === 'text' ? block.text : '').join('') })
         // A message wakes an idle agent: its turn starts at once, and DSH says so, and its first step takes what waits.
-        const agent = agents.get(sessionId)!
         if (agent.status !== 'idle') return
         agent.status = 'running'
         ctx.emit('agent/status', { agent, status: 'running' } as never)
         turn++
         take(true)
       })
-      const session = { id: sessionId, snapshotEvents: () => [], requestHeader: () => undefined, append: vi.fn() }
+      const session = {
+        id: sessionId,
+        header: { id: sessionId, cwd, ...agentPreset ? { agentPreset } : {} },
+        snapshotEvents: () => sessionEvents.get(sessionId) ?? [],
+        requestHeader: () => undefined,
+        append: vi.fn(),
+      }
       let status = 'idle'
       const idle: (() => void)[] = []
       // A cancel drops the inbox unless kept, and the turn it stops ends a moment later, which DSH says.
@@ -374,10 +393,20 @@ export async function startRuntime(seed?: (store: Store) => void, options: Runti
         whenIdle: () => status === 'idle' ? Promise.resolve() : new Promise<void>(resolve => { idle.push(resolve) }) } as never)
   }
   let forks = 0
+  let nativeSessions = 0
   /** Every Session title a role set, so a test can see the rename a promotion performs. */
   const renames: { sessionId: string; title: string }[] = []
   const controller = {
-    create: vi.fn(async ({ sessionId, workspaceId }: { sessionId: string; workspaceId: string }) => { spawn(sessionId, workspaceId) }),
+    create: vi.fn(async ({ sessionId, workspaceId, agentPreset }: { sessionId?: string; workspaceId: string; agentPreset?: string }) => {
+      if (sessionId) {
+        spawn(sessionId, workspaceId, agentPreset)
+        return { sessionId, ...agentPreset ? { agentPreset } : {} }
+      }
+      if (!options.nativeSessions) return undefined
+      const minted = `session-native-${++nativeSessions}`
+      spawn(minted, workspaceId, agentPreset)
+      return { sessionId: minted, ...agentPreset ? { agentPreset } : {} }
+    }),
     /**
      * Fork as DSH's Session controller does: a new `session-<uuid>` that starts in the source Session's directory and
      * inherits its history. A source that does not exist answers `session/not-found`, as the real one does.
@@ -395,7 +424,23 @@ export async function startRuntime(seed?: (store: Store) => void, options: Runti
     inspect: vi.fn(async () => ({ events: [] })),
   }
   const reader = { read: async () => ({ events: [] }), [Symbol.asyncDispose]: async () => {} }
-  const persistence = { flush: vi.fn(async () => {}), open: vi.fn(async () => reader) }
+  const persistence = {
+    flush: vi.fn(async () => {}),
+    stat: vi.fn(async (id: string) => agents.has(id) ? { id } : undefined),
+    open: vi.fn(async () => reader),
+  }
+  const archivedSessionIds: string[] = []
+  const workspaceRegistry = {
+    create: async (cwd: string) => ({ id: cwd }),
+    get archivedSessionIds() { return archivedSessionIds },
+    archiveSession: vi.fn(async (id: string, _options?: { stopActivity?: boolean }) => {
+      if (!archivedSessionIds.includes(id)) archivedSessionIds.push(id)
+    }),
+    unarchiveSession: vi.fn(async (id: string) => {
+      const index = archivedSessionIds.indexOf(id)
+      if (index >= 0) archivedSessionIds.splice(index, 1)
+    }),
+  }
   const webServer = { host: '127.0.0.1', port: 3082, register: (route: { handler: HttpHandler }) => { http = route.handler; return () => {} } }
   const jobs = jobRegistry(id => agents.get(id))
   const subagents = subagentRuntime(agents)
@@ -406,7 +451,7 @@ export async function startRuntime(seed?: (store: Store) => void, options: Runti
     resolveModelInfo: vi.fn(async (provider: string, model: string) => ({ provider, id: model, name: model })),
   }
   const services = { agents, llm, sessionController: controller,
-    sessionPersistence: persistence, workspaceRegistry: { create: async (cwd: string) => ({ id: cwd }) }, workingDirectory: workingDirectory,
+    sessionPersistence: persistence, workspaceRegistry, workingDirectory: workingDirectory,
     permissionPresets: { set: () => {} }, subprocess, webServer, jobs: jobs.service, subagents: subagents.service }
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
@@ -419,7 +464,8 @@ export async function startRuntime(seed?: (store: Store) => void, options: Runti
   const gateway = fakeA2AGateway()
   const runtime = new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn(),
     { a2aGateway: gateway.client, defaultA2ATargetId: options.defaultA2ATargetId ?? 'test:a2a-target',
-      ...options.workbench ? { workbench: options.workbench } : {} })
+      ...options.workbench ? { workbench: options.workbench } : {},
+      ...options.extractHandoff ? { extractHandoff: options.extractHandoff } : {} })
   await runtime.ready
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
   const settings = runtime.store.settings()
@@ -493,7 +539,20 @@ export async function startRuntime(seed?: (store: Store) => void, options: Runti
   const step = (sessionId: string) => { steps.get(sessionId)!() }
   /** A step of the worker claims what waits for it, and is cut off before the Session took it. */
   const claim = (sessionId: string) => { claims.get(sessionId)!() }
-  return { runtime, ctx, directory, agents, tools, allows, guards, sections, renames, deliveries, relays, candidates, runTool, route, acceptedTicket, api, httpRequest, controller, subprocess, hooks, resolveDefault, stop,
-    jobs, subagents, step, claim, workingDirectory, a2a: gateway, remote, complete }
+  /** Drive the `agent/pre-step` waterfall for `sessionId` to verify admission/rejection. */
+  const proposeStep = async (sessionId: string, messages: UserMessage[] = []) => {
+    const agent = agents.get(sessionId)
+    if (!agent) throw new Error(`missing agent ${sessionId}`)
+    return await ctx.waterfall('agent/pre-step', {
+      agent: agent as never,
+      messages,
+      turn: 1,
+      step: 1,
+      signal: new AbortController().signal,
+      modelSelection: { provider: 'test', model: 'test' },
+    }, () => Promise.resolve({ kind: 'enter' as const, messages }))
+  }
+  return { runtime, ctx, directory, agents, agentPresets, sessionEvents, tools, allows, guards, sections, renames, deliveries, relays, candidates, runTool, route, acceptedTicket, api, httpRequest, controller, subprocess, hooks, resolveDefault, stop,
+    jobs, subagents, step, claim, workingDirectory, workspaceRegistry, proposeStep, a2a: gateway, remote, complete }
 }
 export type Host = Awaited<ReturnType<typeof startRuntime>>

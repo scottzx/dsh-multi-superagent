@@ -4,7 +4,7 @@
  * - explicit-parent non-flattening in `placeWorkspaceNodes` & `WorkspaceTree`
  * - `workspace-tree` role badge, explicit-parent marker, `parentWarning` badge, and native root sessionId
  * - shared resident form (no slug id, unique PM conflict warning, specialist tool boundary presets, Companion 3-rule preset, parent cycle filter)
- * - ordinary session `PUT sessions/:sessionId/resident` (`bind` default / `fork` optional)
+ * - ordinary session `PUT sessions/:sessionId/resident` (pure memory inheritance into a clean superagent Session)
  * - resident inspector Status tab (summary, edit modal, manual wake `POST sessions/:sessionId/trigger`, demote `DELETE sessions/:sessionId/resident`, root disabled)
  */
 import { act, type ReactNode } from 'react'
@@ -15,7 +15,8 @@ import { GuideInspector, openWorkspaceSession, superagentOfSession } from '../sr
 import { openKnownSession } from '../src/navigation.ts'
 import { zh } from '../src/client/locales.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
-import { eligibleParentOptions, findWorkspacePmConflict, ResidentCreateModal } from '../src/client/resident-form.tsx'
+import { eligibleParentOptions, findWorkspacePmConflict, ResidentCreateModal, ResidentEditModal, summarizeToolPolicy } from '../src/client/resident-form.tsx'
+import { DEFAULT_ONEAGENTS_TOOL_CATALOG } from '../src/app/tool-catalog.ts'
 import { activeTreeNodes, normalizeRoster, placeWorkspaceNodes, workspaceRootNode, type WorkspaceTreeNode } from '../src/client/workspace-model.ts'
 import { WorkspaceTree } from '../src/client/workspace-tree.tsx'
 import { settle, translator, type, usePanel } from './fixtures/panel.tsx'
@@ -163,7 +164,7 @@ describe('resident-form: PM conflict, specialist tool presets, Companion trigger
       const fsSelect = dialog.querySelector<HTMLSelectElement>(`select[aria-label="${zh.residentFsLabel}"]`)!
       expect(fsSelect.value).toBe('read')
       const specificInput = dialog.querySelector<HTMLInputElement>(`input[aria-label="${zh.residentSpecificTools}"]`)!
-      expect(specificInput.value).toContain('exemplar_capture')
+      expect(specificInput.value).toContain('skill')
 
       // Fill 3 Companion trigger presets and select explicit parent.
       await act(async () => { dialog.querySelector<HTMLButtonElement>('[data-fill-companion-triggers="true"]')!.click() })
@@ -190,25 +191,26 @@ describe('resident-form: PM conflict, specialist tool presets, Companion trigger
   })
 })
 
-describe('native session resident flag lifecycle: bind / fork / wake / demote / root protection', () => {
-  it('supports fork mode on PUT sessions/:sessionId/resident and opens the forked session', async () => {
+describe('native session resident flag lifecycle: inherit / wake / demote / root protection', () => {
+  it('promotes an ordinary session via PUT sessions/:sessionId/resident with memory inheritance and opens the new session', async () => {
     server.superagents = { superagents: [
       { id: 'session-root', name: 'Alice', role: 'specialist', isRoot: true, level: 0, layer: 'pm', sessionId: 'session-root' },
     ] }
     const opened: string[] = []
     const view = await renderNode(<GuideInspector t={t} sessionId="session-native-1" />, opened)
     try {
+      expect(view.host.querySelector('[data-bind-mode]')).toBeNull()
       const nameInput = view.host.querySelector<HTMLInputElement>(`input[aria-label="${zh.superagentName}"]`)!
-      await type(nameInput, 'Forked Dev')
-      await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-bind-mode="fork"]')!.click() })
+      await type(nameInput, 'Inherited Dev')
       await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-resident-layer="specialist"]')!.click() })
       const submit = [...view.host.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === zh.residentBindSubmit)!
       await act(async () => { submit.click() })
       await settle()
       const putReq = server.requests.find(r => r.method === 'PUT' && r.path === 'sessions/session-native-1/resident')
-      expect(putReq?.body).toMatchObject({ mode: 'fork', name: 'Forked Dev', layer: 'specialist', roleKind: 'developer' })
+      expect(putReq?.body).toMatchObject({ mode: 'inherit', name: 'Inherited Dev', layer: 'specialist', roleKind: 'developer' })
       expect(opened).toHaveLength(1)
-      expect(opened[0]).toMatch(/^session-fork-/)
+      expect(opened[0]).toMatch(/^session-promoted-/)
+      expect(opened[0]).not.toBe('session-native-1')
     } finally { view.dispose() }
   })
 
@@ -322,5 +324,238 @@ describe('native session resident flag lifecycle: bind / fork / wake / demote / 
     const ctxWithoutWorkspaces = makeCordisProxy(undefined)
     await expect(openWorkspaceSession(ctxWithoutWorkspaces as never, targetId)).resolves.toBeUndefined()
     expect(calls).toEqual([`open:${targetId}`])
+  })
+})
+
+describe('capability packs UI: catalog loading, PM/Specialist mounting, and Companion preset', () => {
+  const customCatalog = {
+    source: 'service' as const,
+    catalog: {
+      version: 1 as const,
+      packs: [
+        ...DEFAULT_ONEAGENTS_TOOL_CATALOG.packs,
+        {
+          id: 'project-management',
+          title: 'Project Management',
+          description: 'Manage project boards, milestones, and sprint backlogs.',
+          tools: ['pm_board', 'pm_milestone'],
+          requires: ['planning'],
+          skillIds: ['pm-playbook'],
+        },
+      ],
+    },
+  }
+
+  it('loads GET tool-catalog, renders default vs opt-in packs with requires/skillIds, and toggles opt-in pack on PM without exposing local execution tools', async () => {
+    server.toolCatalog = customCatalog
+    const pmMember: SuperagentRow = {
+      id: 'session-pm-a',
+      name: 'Alpha PM',
+      role: 'specialist',
+      layer: 'pm',
+      roleKind: 'pm',
+      sessionId: 'session-pm-a',
+      directory: '/srv/alpha',
+    }
+    server.superagents = { superagents: [pmMember] }
+
+    const view = await renderNode(
+      <ResidentEditModal member={pmMember} members={[pmMember]} onClose={() => {}} onSaved={() => {}} />,
+    )
+    try {
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+      expect(server.requests.some(r => r.method === 'GET' && r.path === 'tool-catalog')).toBe(true)
+
+      // PM keeps local fs/shell/web tools strictly locked & hidden.
+      expect(dialog.querySelector('[data-pm-tools-locked="true"]')).not.toBeNull()
+      expect(dialog.querySelector(`select[aria-label="${zh.residentFsLabel}"]`)).toBeNull()
+
+      // Default PM packs are checked & disabled; delegation displays requires + skillIds.
+      const commCheckbox = dialog.querySelector<HTMLInputElement>('input[data-pack-id="communication"]')!
+      const delegCheckbox = dialog.querySelector<HTMLInputElement>('input[data-pack-id="delegation"]')!
+      const delegItem = dialog.querySelector<HTMLElement>('[data-pack-item="delegation"]')!
+      expect(commCheckbox.checked).toBe(true)
+      expect(commCheckbox.disabled).toBe(true)
+      expect(delegCheckbox.checked).toBe(true)
+      expect(delegCheckbox.disabled).toBe(true)
+      expect(delegItem.getAttribute('data-pack-state')).toBe('default')
+      expect(delegItem.querySelector('[data-pack-requires="planning"]')).not.toBeNull()
+      expect(delegItem.querySelector('[data-pack-skill="acp-service"]')).not.toBeNull()
+
+      // Custom opt-in pack is interactive and displays its requires + skillIds.
+      const pmPackCheckbox = dialog.querySelector<HTMLInputElement>('input[data-pack-id="project-management"]')!
+      const pmPackItem = dialog.querySelector<HTMLElement>('[data-pack-item="project-management"]')!
+      expect(pmPackCheckbox.checked).toBe(false)
+      expect(pmPackCheckbox.disabled).toBe(false)
+      expect(pmPackItem.getAttribute('data-pack-state')).toBe('available')
+      expect(pmPackItem.querySelector('[data-pack-requires="planning"]')).not.toBeNull()
+      expect(pmPackItem.querySelector('[data-pack-skill="pm-playbook"]')).not.toBeNull()
+
+      // Toggle opt-in pack on PM and save -> POST superagents/:id receives PM-safe toolPolicy with packs.
+      await act(async () => { pmPackCheckbox.click() })
+      expect(pmPackCheckbox.checked).toBe(true)
+      expect(pmPackItem.getAttribute('data-pack-state')).toBe('mounted')
+
+      const saveBtn = [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === zh.superagentSave)!
+      await act(async () => { saveBtn.click() })
+      await settle()
+
+      const postReq = server.requests.find(r => r.method === 'POST' && r.path === 'superagents/session-pm-a')
+      expect(postReq?.body).toMatchObject({
+        layer: 'pm',
+        roleKind: 'pm',
+        toolPolicy: {
+          filesystem: 'none',
+          shell: false,
+          web: false,
+          dispatch: true,
+          writeFenceToWorkspace: true,
+          packs: ['project-management'],
+        },
+      })
+    } finally { view.dispose() }
+
+    // Unchecking the last mounted opt-in pack on a PM sends packs: [] so the backend clears it immediately.
+    const pmWithPack: SuperagentRow = {
+      ...pmMember,
+      toolPolicy: { filesystem: 'none', shell: false, web: false, dispatch: true, writeFenceToWorkspace: true, packs: ['project-management'] },
+    }
+    expect(summarizeToolPolicy(t, pmWithPack)).toContain('project-management')
+    server.requests.length = 0
+    const unmountView = await renderNode(
+      <ResidentEditModal member={pmWithPack} members={[pmWithPack]} onClose={() => {}} onSaved={() => {}} />,
+    )
+    try {
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+      const pmPackCheckbox = dialog.querySelector<HTMLInputElement>('input[data-pack-id="project-management"]')!
+      expect(pmPackCheckbox.checked).toBe(true)
+      await act(async () => { pmPackCheckbox.click() })
+      expect(pmPackCheckbox.checked).toBe(false)
+      const saveBtn = [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === zh.superagentSave)!
+      await act(async () => { saveBtn.click() })
+      await settle()
+      const postReq = server.requests.find(r => r.method === 'POST' && r.path === 'superagents/session-pm-a')
+      expect(postReq?.body).toMatchObject({
+        toolPolicy: {
+          filesystem: 'none',
+          shell: false,
+          web: false,
+          dispatch: true,
+          writeFenceToWorkspace: true,
+          packs: [],
+        },
+      })
+    } finally { unmountView.dispose() }
+  })
+
+  it('mounts opt-in packs on a Specialist alongside local tool policy and marks transitive requires as required', async () => {
+    server.toolCatalog = customCatalog
+    const devMember: SuperagentRow = {
+      id: 'session-dev-1',
+      name: 'Alpha Dev',
+      role: 'specialist',
+      layer: 'specialist',
+      roleKind: 'developer',
+      sessionId: 'session-dev-1',
+      directory: '/srv/alpha',
+      toolPolicy: { filesystem: 'read-write', shell: true, web: true, dispatch: false, writeFenceToWorkspace: true },
+    }
+    server.superagents = { superagents: [devMember] }
+
+    const view = await renderNode(
+      <ResidentEditModal member={devMember} members={[devMember]} onClose={() => {}} onSaved={() => {}} />,
+    )
+    try {
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+      // Specialist has local tool controls AND capability packs.
+      expect(dialog.querySelector<HTMLSelectElement>(`select[aria-label="${zh.residentFsLabel}"]`)?.value).toBe('read-write')
+
+      // Initially planning is opt-in (unchecked) on a developer specialist.
+      const planningCheckbox = dialog.querySelector<HTMLInputElement>('input[data-pack-id="planning"]')!
+      const planningItem = dialog.querySelector<HTMLElement>('[data-pack-item="planning"]')!
+      expect(planningCheckbox.checked).toBe(false)
+      expect(planningCheckbox.disabled).toBe(false)
+
+      // Checking project-management transitively pulls planning in as required.
+      const pmPackCheckbox = dialog.querySelector<HTMLInputElement>('input[data-pack-id="project-management"]')!
+      await act(async () => { pmPackCheckbox.click() })
+      expect(pmPackCheckbox.checked).toBe(true)
+      expect(planningCheckbox.checked).toBe(true)
+      expect(planningCheckbox.disabled).toBe(true)
+      expect(planningItem.getAttribute('data-pack-state')).toBe('required')
+
+      const saveBtn = [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === zh.superagentSave)!
+      await act(async () => { saveBtn.click() })
+      await settle()
+
+      const postReq = server.requests.find(r => r.method === 'POST' && r.path === 'superagents/session-dev-1')
+      expect(postReq?.body).toMatchObject({
+        layer: 'specialist',
+        roleKind: 'developer',
+        toolPolicy: {
+          filesystem: 'read-write',
+          shell: true,
+          web: true,
+          dispatch: false,
+          writeFenceToWorkspace: true,
+          packs: ['project-management'],
+        },
+      })
+    } finally { view.dispose() }
+  })
+
+  it('selects observability pack by default for Companion preset and displays mounted packs in the right-sidebar Status tab', async () => {
+    server.toolCatalog = customCatalog
+    const pmMember: SuperagentRow = {
+      id: 'session-pm-a',
+      name: 'Alpha PM',
+      role: 'specialist',
+      layer: 'pm',
+      roleKind: 'pm',
+      sessionId: 'session-pm-a',
+      directory: '/srv/alpha',
+      toolPolicy: { filesystem: 'none', shell: false, web: false, dispatch: true, writeFenceToWorkspace: true, packs: ['project-management'] },
+    }
+    server.superagents = { superagents: [pmMember] }
+
+    // 1) Companion preset selects observability by default in ResidentCreateModal.
+    const createView = await renderNode(
+      <ResidentCreateModal open onClose={() => {}} members={[pmMember]} onCreated={() => {}} />,
+    )
+    try {
+      const dialog = document.querySelector<HTMLElement>('[role="dialog"]')!
+      await type(dialog.querySelector<HTMLInputElement>(`input[aria-label="${zh.superagentName}"]`)!, 'Observer Coach')
+      await act(async () => { dialog.querySelector<HTMLButtonElement>('[data-resident-layer="specialist"]')!.click() })
+      await type(dialog.querySelector<HTMLSelectElement>(`select[aria-label="${zh.residentRoleKindLabel}"]`)!, 'companion')
+
+      const obsCheckbox = dialog.querySelector<HTMLInputElement>('input[data-pack-id="observability"]')!
+      expect(obsCheckbox.checked).toBe(true)
+      const saveBtn = [...dialog.querySelectorAll<HTMLButtonElement>('button')].find(b => b.textContent === zh.superagentSave)!
+      await act(async () => { saveBtn.click() })
+      await settle()
+
+      const postReq = server.requests.find(r => r.method === 'POST' && r.path === 'superagents')
+      expect(postReq?.body).toMatchObject({
+        layer: 'specialist',
+        roleKind: 'companion',
+        toolPolicy: {
+          filesystem: 'read',
+          shell: false,
+          web: true,
+          dispatch: false,
+          writeFenceToWorkspace: true,
+          packs: ['observability'],
+          specificTools: ['skill'],
+        },
+      })
+    } finally { createView.dispose() }
+
+    // 2) Right-sidebar Status tab displays mounted packs in the tool boundary summary.
+    const inspectorView = await renderNode(<GuideInspector t={t} sessionId="session-pm-a" />)
+    try {
+      const tabs = [...inspectorView.host.querySelectorAll<HTMLButtonElement>('[role="tab"]')]
+      await act(async () => { tabs[1]!.click() })
+      expect(inspectorView.host.textContent).toContain('project-management')
+    } finally { inspectorView.dispose() }
   })
 })

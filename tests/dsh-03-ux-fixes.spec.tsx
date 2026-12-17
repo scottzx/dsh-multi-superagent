@@ -407,15 +407,15 @@ describe('4. Right sidebar GuideInspector styles, PromotePanel navigation, close
       expect(openTab).toHaveBeenCalledWith('files', { replaceTab: true })
       expect(close).toHaveBeenCalledTimes(1)
 
-      // ResidentBindPanel actually opens the forked Session through ctx.uiWorkspace.openSession!
+      // ResidentBindPanel merges into the existing superagent and opens its preserved Session through ctx.uiWorkspace.openSession!
       const existingBtn = host.querySelector<HTMLButtonElement>('[data-bind-target="existing"]')!
       await act(async () => { existingBtn.click() })
-      const forkBtn = host.querySelector<HTMLButtonElement>('[data-bind-mode="fork"]')!
-      await act(async () => { forkBtn.click() })
+      expect(host.querySelector('[data-bind-mode]')).toBeNull()
       const submit = [...host.querySelectorAll<HTMLButtonElement>('button')].find(btn => btn.textContent === zh.residentBindSubmit)!
       await act(async () => { submit.click() })
       await settle()
       expect(server.promoted).toHaveLength(1)
+      expect(server.promoted[0]).toMatchObject({ mode: 'inherit', targetSuperagentId: 'pm', sessionId: 'superagent-pm' })
       expect(openSession).toHaveBeenCalledWith(server.promoted[0]!.sessionId)
 
       // Resident session inside GuideInspector: single GET state (no nested PanelProvider), docked mode hides internal collapse button.

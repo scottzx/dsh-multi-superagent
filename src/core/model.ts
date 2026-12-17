@@ -530,12 +530,14 @@ export type ResidentRoleKind =
   | 'tester'
   | 'companion'
   | 'custom'
-/** Structured capability boundary for a resident specialist. PMs always ignore local execution permissions. */
+/** Structured capability boundary for a resident. PMs ignore local execution permissions and honor `packs` / `deniedTools`. */
 export interface ResidentToolPolicy {
   filesystem: ToolAccessMode
   shell: boolean
   web: boolean
   dispatch: boolean
+  /** Business capability pack IDs opted into by this resident (e.g. `['observability']`, `['project-management']`). */
+  packs?: string[]
   specificTools?: string[]
   deniedTools?: string[]
   writeFenceToWorkspace?: boolean
@@ -576,7 +578,8 @@ export const ROLE_TOOL_PRESETS: Readonly<Record<ResidentRoleKind, ResidentToolPo
     shell: false,
     web: true,
     dispatch: false,
-    specificTools: ['skill', 'telemetry_read', 'task_get', 'task_list', 'exemplar_capture'],
+    packs: ['observability'],
+    specificTools: ['skill'],
     writeFenceToWorkspace: true,
   },
   custom: { filesystem: 'none', shell: false, web: false, dispatch: false, writeFenceToWorkspace: true },
@@ -617,7 +620,7 @@ export interface Superagent {
   legacyId?: string
   /** Optional resident role archetype (`pm`, `developer`, `companion`, etc.). */
   roleKind?: ResidentRoleKind
-  /** Structured local tool boundary for specialist residents; ignored for `layer === 'pm'`. */
+  /** Structured tool and capability-pack boundary for this resident (PMs ignore local fs/shell/web permissions). */
   toolPolicy?: ResidentToolPolicy
   /** Explicit parent resident session id in the organization tree. */
   parentSessionId?: string
@@ -672,6 +675,8 @@ export interface Superagent {
    * means `superagent-<id>`, which is what every superagent registered before this field existed uses.
    */
   sessionId?: string
+  /** Source ordinary Session id this superagent was promoted from via deterministic memory inheritance. */
+  promotedFromSessionId?: string
   /** Short roster summary. The workspace tree copies it and does not interpret it. */
   summary?: string
   /** What this resident is doing now. The workspace tree copies it and does not interpret it. */

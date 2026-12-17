@@ -131,11 +131,11 @@ describe('companion resident guard and legacy log isolation', () => {
     config = { ...defaultPrompts(), overrides: { 'runtime/companion': { text: '{who} advises without editing.' } } }
     expect(section({})).toContain('PM (session-pm) advises without editing.')
     expect(presets).toEqual([])
-    expect(allows.get('session-comp')).toEqual([
+    expect(new Set(allows.get('session-comp'))).toEqual(new Set([
       'tdai_memory_search', 'tdai_conversation_search', ...ONEAGENTS_LAYER_A_TOOLS,
       'read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch',
       'skill', 'telemetry_read', 'task_get', 'task_list', 'exemplar_capture',
-    ])
+    ]))
     const guard = guards.get('session-comp')!
     for (const name of ['read', 'read_image', 'glob', 'grep', 'web_search', 'web_fetch', 'skill', 'telemetry_read', 'task_get', 'task_list', 'exemplar_capture']) {
       expect(guard({ name }), name).toBeUndefined()
@@ -212,9 +212,9 @@ describe('companion resident guard and legacy log isolation', () => {
     const sessions = new Sessions(host)
     await sessions.ensure('superagent-pm', join(stateDir, '.1agents', 'roles', 'pm'), 'PM', 'superagent')
     expect(presets).toEqual([])
-    expect(allows.get('superagent-pm')).toEqual([...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS])
+    expect(new Set(allows.get('superagent-pm'))).toEqual(new Set([...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]))
     const guard = guards.get('superagent-pm')!
-    for (const name of ['read', 'grep', 'glob', 'bash', 'write', 'edit', 'web_search', 'web_fetch']) expect(guard({ name }), name).toMatch(/task_dispatch/)
+    for (const name of ['read', 'grep', 'glob', 'bash', 'write', 'edit', 'web_search', 'web_fetch']) expect(guard({ name }), name).toMatch(/capability-pack/)
     for (const name of orchestration) expect(guard({ name }), name).toBeUndefined()
     expect(identity).toContain('Skills in your scope (assign to delegated workers as needed): review')
     expect(identity).toContain('GitHub repository you watch: acme/widgets')

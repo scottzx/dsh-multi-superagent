@@ -5,7 +5,8 @@
 import { afterEach, beforeEach, expect, vi } from 'vitest'
 import { z } from 'zod'
 import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
-import type { Api, ApiResponse, RoomMessageView, RoomSnapshotView, RouteParams } from '../../src/app/api.ts'
+import type { Api, ApiResponse, RoomMessageView, RoomSnapshotView, RouteParams, ToolCatalogSnapshot } from '../../src/app/api.ts'
+import { DEFAULT_ONEAGENTS_TOOL_CATALOG } from '../../src/app/tool-catalog.ts'
 import type { WorkbenchApprovalItem, WorkbenchTaskDetail, WorkbenchTaskSummary } from '../../src/app/workbench-client.ts'
 import { SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInPart, builtInParts, composePrompt, composeSkill, defaultPrompts,
   environmentSection, policySection, promptParts } from '../../src/app/prompts.ts'
@@ -157,6 +158,8 @@ export interface PanelServer {
   workspaceRoster?: { tree: { nodes: Record<string, unknown>[] }; active: Record<string, unknown>[]; archived: Record<string, unknown>[]; activity?: Record<string, unknown> }
   /** Stage 2 pending workspace decisions. Absent means the route is not mounted yet. */
   workspaceDecisions?: { decisions: (Record<string, unknown> & { id: string })[] }
+  /** Optional capability-pack tool catalog override for `GET tool-catalog`. */
+  toolCatalog?: ToolCatalogSnapshot
   dropped: DroppedReply[]
   failing: Extract<Problem, { kind: 'outgoing' }>['outgoing'][]
 }
@@ -516,19 +519,31 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     return { id, sessionId }
   } },
   'POST superagents/promote': { body: true, answer: ({ body }) => {
-    // A fork is a new Session; a bind keeps the source. Either way the roster records it and the panel opens it.
-    const sessionId = body.mode === 'bind' ? body.sourceSessionId : `session-fork-${server.superagents.superagents.length + 1}`
+    if ((body.mode as string | undefined) === 'bind') {
+      return refuse(400, 'In-place bind is no longer supported; promotion creates or merges into a superagent Session with memory inheritance.')
+    }
     const target = body.targetSuperagentId
       ? server.superagents.superagents.find(row => row.id === body.targetSuperagentId)
       : undefined
     if (body.targetSuperagentId && !target) return refuse(404, `Unknown superagent ${body.targetSuperagentId}`)
     if (!target && !body.id) return refuse(400, 'A promotion needs targetSuperagentId, or id and name for a new superagent')
     const id = target?.id ?? body.id!
+    // Existing target preserves its own Session and merges inherited memory; new target mints a clean native Session.
+    const sessionId = target
+      ? (target.sessionId || `superagent-${target.id}`)
+      : `session-promoted-${server.superagents.superagents.length + 1}`
     server.promoted.push({ ...body, id, sessionId })
     server.superagents = { superagents: target
-      ? server.superagents.superagents.map(row => row.id === id ? { ...row, sessionId } : row)
-      : [...server.superagents.superagents, { id, name: body.name ?? id, role: 'specialist', sessionId }] }
-    return { id, sessionId, sourceSessionId: body.sourceSessionId, mode: body.mode ?? 'fork' }
+      ? server.superagents.superagents.map(row => row.id === id ? { ...row, resident: true } : row)
+      : [...server.superagents.superagents, { id, name: body.name ?? id, role: 'specialist', resident: true, sessionId }] }
+    return {
+      id,
+      sessionId,
+      sourceSessionId: body.sourceSessionId,
+      mode: 'inherit' as const,
+      ...(target ? { merged: true } : {}),
+      archived: true,
+    }
   } },
   'POST superagents/:id': { body: true, answer: ({ params, body }) => {
     server.superagents = { superagents: server.superagents.superagents.map(member => {
@@ -554,21 +569,25 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     return { id: params.id }
   } },
   'PUT sessions/:sessionId/resident': { body: true, answer: ({ params, body }) => {
-    const mode = body.mode ?? 'bind'
-    const sessionId = mode === 'fork' ? `session-fork-${server.superagents.superagents.length + 1}` : params.sessionId
-    const existing = server.superagents.superagents.find(row => row.id === sessionId || row.sessionId === sessionId)
+    if ((body.mode as string | undefined) === 'bind') {
+      return refuse(400, 'In-place bind is no longer supported; promotion creates or merges into a superagent Session with memory inheritance.')
+    }
+    const existing = server.superagents.superagents.find(row => row.id === params.sessionId || row.sessionId === params.sessionId)
     if (existing) {
+      const sid = existing.sessionId || existing.id
       server.superagents = { superagents: server.superagents.superagents.map(row => row.id === existing.id
         ? { ...row, resident: true, ...body.name ? { name: body.name } : {}, ...body.layer ? { layer: body.layer } : {},
           ...body.roleKind ? { roleKind: body.roleKind } : {} } : row) }
-      return { id: existing.id, sessionId, sourceSessionId: params.sessionId, mode, resident: true as const }
+      return { id: existing.id, sessionId: sid, sourceSessionId: params.sessionId, mode: 'inherit' as const, resident: true as const }
     }
+    // Ordinary session: mints a clean native superagent Session (distinct from sourceSessionId), inherits memory, and archives source.
+    const sessionId = `session-promoted-${server.superagents.superagents.length + 1}`
     server.superagents = { superagents: [...server.superagents.superagents, {
       id: sessionId, name: body.name ?? sessionId, role: 'specialist', resident: true, sessionId,
       ...body.layer ? { layer: body.layer } : {}, ...body.roleKind ? { roleKind: body.roleKind } : {},
       ...typeof body.directory === 'string' ? { directory: body.directory } : {},
     }] }
-    return { id: sessionId, sessionId, sourceSessionId: params.sessionId, mode, resident: true as const,
+    return { id: sessionId, sessionId, sourceSessionId: params.sessionId, mode: 'inherit' as const, resident: true as const, archived: true,
       ...typeof body.directory === 'string' ? { directory: body.directory } : {} }
   } },
   'DELETE sessions/:sessionId/resident': { answer: ({ params }) => {
@@ -620,6 +639,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
   'GET models': { answer: () => ({ default: { provider: 'host', model: 'default' }, routableProviders: [], failures: [],
     groups: [{ id: 'worker-provider', name: 'Worker provider', models: [{ id: 'worker-model', name: 'Worker model',
       reasoning: { efforts: [{ id: 'high', name: 'High' }] } }] }] }) },
+  'GET tool-catalog': { answer: () => server.toolCatalog ?? { source: 'fallback', catalog: DEFAULT_ONEAGENTS_TOOL_CATALOG } },
   'GET prompts': { query: ['revision', 'offset'], answer: () => server.prompts },
   'PUT prompts': { body: true, answer: ({ body }) => {
     const { revision } = server.prompts

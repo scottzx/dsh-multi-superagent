@@ -1,7 +1,7 @@
 /** Lifecycle, prompt/tool/skill decoration, message delivery, and budget retry tracking for the orchestrator, superagent, and companion DSH sessions. */
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
-import type { MessageId } from '@deepseek-ai/dsh-llm'
+import type { MessageId, UserMessage } from '@deepseek-ai/dsh-llm'
 import { scopeParentOf } from '@deepseek-ai/dsh-scope'
 import type { Session, SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
@@ -22,9 +22,22 @@ import { initializeRoleModel } from './role-models.ts'
 import { companionSection, type PromptVersion, type Prompts } from './prompts.ts'
 import { losslessJson } from '../infra/json.ts'
 import type { Store } from './store.ts'
-import { KV } from '../kv.ts'
+import { KV, type SessionForwardRule } from '../kv.ts'
+import { PromoteError } from './promote.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
 import type { DirectMessageRow } from './views/teams.ts'
+import {
+  DEFAULT_ONEAGENTS_TOOL_CATALOG,
+  ONEAGENTS_TOOL_CATALOG_SERVICE,
+  defaultPackIdsForRole,
+  resolveBobCatalogTools,
+  resolvePacks,
+  sanitizeToolCatalog,
+  type CapabilityPackRole,
+  type OneAgentsToolCatalog,
+  type OneAgentsToolCatalogService,
+  type ToolCatalogSnapshot,
+} from './tool-catalog.ts'
 
 /**
  * The part of DSH's working-directory service this plugin uses: the directory a Session runs in, and a durable change of it.
@@ -100,16 +113,16 @@ const BOB_ORGANIZATION_ONLY = 'Bob only builds the organization and consolidates
 const MEMORY_TOOLS = ['tdai_memory_search', 'tdai_conversation_search']
 const MEMORY_TOOL_SET = new Set<string>(MEMORY_TOOLS)
 /**
- * The frozen 1ACP Step 1 Layer A coordinator tools: who this Session is, binding it in the Workbench, talking across
- * Sessions, and the role rules it runs under. `oneagents-acp` registers them on DSH `ctx.tools` (and on `/1agents-acp/mcp`),
- * so a resident specialist calls them directly instead of going through proxy glue that this plugin used to own.
+ * Compatibility export for legacy tests. Internal runtime allow-lists and guards are driven by
+ * business-semantic capability packs from `oneagentsToolCatalog` (`src/app/tool-catalog.ts`).
+ * @deprecated Use `oneagentsToolCatalog` / `DEFAULT_ONEAGENTS_TOOL_CATALOG` capability packs instead.
  */
 export const ONEAGENTS_LAYER_A_TOOLS = ['session_identity', 'session_bind', 'conversation_send', 'conversation_reply',
   'conversation_inbox', 'role_rules_get', 'room_create', 'room_members', 'room_post', 'room_history'] as const
 /**
- * The frozen 1ACP Step 1 Layer B coordinator tools: dispatch and task traffic, approvals, execution templates, exemplars, and
- * telemetry. `oneagents-acp` registers them on DSH `ctx.tools` (and on `/1agents-acp/mcp`) as well, so a resident specialist
- * dispatches, reviews and approves through them instead of a proxy tool of this plugin.
+ * Compatibility export for legacy tests. Internal runtime allow-lists and guards are driven by
+ * business-semantic capability packs from `oneagentsToolCatalog` (`src/app/tool-catalog.ts`).
+ * @deprecated Use `oneagentsToolCatalog` / `DEFAULT_ONEAGENTS_TOOL_CATALOG` capability packs instead.
  */
 export const ONEAGENTS_LAYER_B_TOOLS = ['task_dispatch', 'task_get', 'task_list', 'task_continue', 'task_cancel', 'task_review',
   'approval_list', 'approval_answer', 'target_list', 'exemplar_capture', 'telemetry_read', 'todo_list', 'todo_update'] as const
@@ -125,19 +138,17 @@ const READ_FS_TOOL_SET = new Set<string>(READ_FS_TOOLS)
 const WRITE_FS_TOOL_SET = new Set<string>(WRITE_FS_TOOLS)
 const SHELL_TOOL_SET = new Set<string>(SHELL_TOOLS)
 const WEB_TOOL_SET = new Set<string>(WEB_TOOLS)
-const LAYER_B_TOOL_SET = new Set<string>(ONEAGENTS_LAYER_B_TOOLS)
-/** Bob's router file tools are the only preset execution tools he keeps; 1ACP inheritance is memory plus Layer A, never Layer B. */
+/** Bob's router file tools are the only preset execution tools he keeps; catalog inheritance is strictly `communication`. */
 const BOB_WORKSPACE_TOOLS = ['read', 'write', 'edit', 'glob', 'grep'] as const
-export const BOB_INHERITED_TOOLS = [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...BOB_WORKSPACE_TOOLS] as const
+/** @deprecated Compatibility snapshot of Bob's default inherited tools; live sessions read `communication` from `oneagentsToolCatalog`. */
+export const BOB_INHERITED_TOOLS = [...MEMORY_TOOLS, ...resolveBobCatalogTools(DEFAULT_ONEAGENTS_TOOL_CATALOG), ...BOB_WORKSPACE_TOOLS] as const
 /** The plugin-owned business tools Alice may call in addition to her PM organization surface. */
 const ALICE_BUSINESS_TOOL_SET = new Set<string>(['orchestrator_read', 'orchestrator_route', 'orchestrator_ticket_retry',
   'orchestrator_ticket_request_status', 'orchestrator_ticket_note', 'orchestrator_trigger_requeue', 'orchestrator_eval',
   'orchestrator_eval_read', 'orchestrator_eval_decide', 'orchestrator_reply', 'orchestrator_thread_unsubscribe'])
-const PM_INHERITED_TOOLS = [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]
 /** The plugin-owned organization tools a PM may call. Alice never receives the spawning/recruiting tool. */
 const PM_GROUP_TOOLS = ['superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent',
   'superagent_team_create_group'] as const
-const LAYER_A_TOOL_SET = new Set<string>(ONEAGENTS_LAYER_A_TOOLS)
 /** Bob's router preset exposes bounded filesystem tools for organization files, never a shell or research tools. */
 const BOB_WORKSPACE_TOOL_SET = new Set<string>(BOB_WORKSPACE_TOOLS)
 /** File-mutating workspace tools that Bob may invoke only inside organization directories. */
@@ -150,6 +161,10 @@ const MAX_REFRESH_ROUNDS = 5
 export interface ResidentToolSurface {
   readonly layer: SuperagentLayer
   readonly policy: ResidentToolPolicy
+  /** Expanded capability pack IDs active on this resident. */
+  readonly packs: readonly string[]
+  /** Skill ID pointers surfaced by the active capability packs (SSOT owned by dreammate-skill-manager). */
+  readonly skillIds: readonly string[]
   /** Deduplicated inherited tool names in stable order for `tools.restrict({ allow })`. */
   readonly inherited: readonly string[]
   /** Full set of allowed tool names (inherited + plugin-owned tools for PM/Alice). */
@@ -172,31 +187,48 @@ function uniqueTools(names: readonly string[]): string[] {
 }
 
 /**
- * Resolve the effective tool surface for a resident superagent:
- * - `layer === 'pm'` is strictly locked to Memory + 1ACP Layer A/B + PM group tools (plus Alice business tools for the L0
- *   root, without `superagent_team_spawn_subagent`), never granting local filesystem, shell, or web tools;
- * - `layer === 'specialist'` merges `ROLE_TOOL_PRESETS[member.roleKind ?? 'custom']` with `member.toolPolicy` overrides on top
- *   of Memory + 1ACP Layer A, adding filesystem/shell/web/dispatch/specificTools and subtracting deniedTools.
+ * Resolve the effective tool surface for a resident superagent against `catalog`:
+ * - `layer === 'pm'` is strictly locked to NO local `fs`/`shell`/`web` tools; inherits `MEMORY_TOOLS` + PM default and
+ *   opted-in capability packs (minus `deniedTools`) + PM group tools (Alice adds business tools, without spawn).
+ * - `layer === 'specialist'` merges `ROLE_TOOL_PRESETS[member.roleKind ?? 'custom']` with `member.toolPolicy` overrides on
+ *   top of `MEMORY_TOOLS` + role default/opted-in packs (never granting `delegation` by default; `dispatch: true` adds
+ *   `'delegation'`, transitively pulling `'planning'`), plus local fs/shell/web/specificTools minus `deniedTools`.
  */
 export function resolveResidentToolSurface(
   member: Pick<Superagent, 'id' | 'role' | 'isRoot' | 'level' | 'legacyId' | 'layer' | 'roleKind' | 'toolPolicy'>,
+  catalog: OneAgentsToolCatalog = DEFAULT_ONEAGENTS_TOOL_CATALOG,
 ): ResidentToolSurface {
   const layer = superagentLayerOf(member)
   if (layer === 'pm') {
     const root = isRootSuperagent(member)
-    const inherited = [...PM_INHERITED_TOOLS]
+    const seedPacks = uniqueTools([...defaultPackIdsForRole(catalog, 'pm'), ...(member.toolPolicy?.packs ?? [])])
+    const resolved = resolvePacks(catalog, seedPacks)
+    const deniedTools = uniqueTools(member.toolPolicy?.deniedTools ?? [])
+    const denied = new Set(deniedTools)
+    const inherited = uniqueTools([...MEMORY_TOOLS, ...resolved.tools]).filter(name => !denied.has(name))
     const own = root
       ? [...PM_GROUP_TOOLS.filter(name => name !== 'superagent_team_spawn_subagent'), ...ALICE_BUSINESS_TOOL_SET]
       : [...PM_GROUP_TOOLS]
     return {
       layer: 'pm',
-      policy: { filesystem: 'none', shell: false, web: false, dispatch: true, writeFenceToWorkspace: true },
+      policy: {
+        filesystem: 'none',
+        shell: false,
+        web: false,
+        dispatch: true,
+        ...resolved.packIds.length ? { packs: [...resolved.packIds] } : {},
+        ...deniedTools.length ? { deniedTools } : {},
+        writeFenceToWorkspace: true,
+      },
+      packs: resolved.packIds,
+      skillIds: resolved.skillIds,
       inherited,
       allowed: new Set<string>([...inherited, ...own]),
       writeFenceToWorkspace: true,
     }
   }
-  const preset = ROLE_TOOL_PRESETS[member.roleKind ?? 'custom']
+  const roleKind = member.roleKind ?? 'custom'
+  const preset = ROLE_TOOL_PRESETS[roleKind]
   const override = member.toolPolicy
   const filesystem = override?.filesystem ?? preset.filesystem
   const shell = override?.shell ?? preset.shell
@@ -207,12 +239,22 @@ export function resolveResidentToolSurface(
   const deniedTools = uniqueTools([...(preset.deniedTools ?? []), ...(override?.deniedTools ?? [])])
   const denied = new Set(deniedTools)
 
-  const candidates: string[] = [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS]
+  // Non-PM specialists NEVER inherit `delegation` by default; `dispatch: true` or explicit `packs` must opt in.
+  const packRole: CapabilityPackRole = roleKind === 'companion' ? 'companion' : 'specialist'
+  const basePacks = defaultPackIdsForRole(catalog, packRole).filter(id => id !== 'delegation')
+  const seedPacks = uniqueTools([
+    ...basePacks,
+    ...(preset.packs ?? []),
+    ...(override?.packs ?? []),
+    ...(dispatch ? ['delegation'] : []),
+  ])
+  const resolved = resolvePacks(catalog, seedPacks)
+
+  const candidates: string[] = [...MEMORY_TOOLS, ...resolved.tools]
   if (filesystem === 'read' || filesystem === 'read-write') candidates.push(...READ_FS_TOOLS)
   if (filesystem === 'read-write') candidates.push(...WRITE_FS_TOOLS)
   if (shell) candidates.push(...SHELL_TOOLS)
   if (web) candidates.push(...WEB_TOOLS)
-  if (dispatch) candidates.push(...ONEAGENTS_LAYER_B_TOOLS)
   if (specificTools.length) candidates.push(...specificTools)
 
   const inherited = uniqueTools(candidates).filter(name => !denied.has(name))
@@ -223,10 +265,13 @@ export function resolveResidentToolSurface(
       shell,
       web,
       dispatch,
+      ...resolved.packIds.length ? { packs: [...resolved.packIds] } : {},
       ...specificTools.length ? { specificTools } : {},
       ...deniedTools.length ? { deniedTools } : {},
       writeFenceToWorkspace,
     },
+    packs: resolved.packIds,
+    skillIds: resolved.skillIds,
     inherited,
     allowed: new Set<string>(inherited),
     writeFenceToWorkspace,
@@ -235,13 +280,15 @@ export function resolveResidentToolSurface(
 
 /**
  * Render a concise role & tool boundary summary for a resident specialist (`layer === 'specialist'`),
- * naming its `roleKind`, bound project workspace, and effective tool policy. Returns an empty string for PMs.
+ * naming its `roleKind`, bound project workspace, active capability packs/skills, and effective tool policy.
+ * Returns an empty string for PMs.
  */
 export function specialistBoundarySummary(
   superagent: Pick<Superagent, 'id' | 'role' | 'isRoot' | 'level' | 'legacyId' | 'layer' | 'roleKind' | 'toolPolicy' | 'directory'>,
+  catalog: OneAgentsToolCatalog = DEFAULT_ONEAGENTS_TOOL_CATALOG,
 ): string {
   if (superagentLayerOf(superagent) !== 'specialist') return ''
-  const surface = resolveResidentToolSurface(superagent)
+  const surface = resolveResidentToolSurface(superagent, catalog)
   const { policy } = surface
   const roleKind = superagent.roleKind ?? 'custom'
   const workspace = superagent.directory?.trim() || '(unbound)'
@@ -256,6 +303,8 @@ export function specialistBoundarySummary(
     `Authorized tools: filesystem=${fsLabel}; shell=${policy.shell ? 'enabled' : 'disabled'}; web=${policy.web ? 'enabled' : 'disabled'}; dispatch=${policy.dispatch ? 'enabled' : 'disabled'}`,
     `Write fence: ${surface.writeFenceToWorkspace ? 'enforced (writes restricted to bound workspace / role directory)' : 'disabled'}`,
   ]
+  if (surface.packs.length) lines.push(`Capability packs: ${surface.packs.join(', ')}`)
+  if (surface.skillIds.length) lines.push(`Pack skills: ${surface.skillIds.join(', ')}`)
   if (policy.specificTools?.length) lines.push(`Specific tools: ${policy.specificTools.join(', ')}`)
   if (policy.deniedTools?.length) lines.push(`Denied tools: ${policy.deniedTools.join(', ')}`)
   return lines.join('\n')
@@ -374,14 +423,17 @@ export function residentWritePathAllowed(
 }
 const PERSON_INERT = 'This person seat is inert. It cannot run tools or start a model turn.'
 const SUPERAGENT_DISABLED = 'This superagent is disabled; new work waits until it is enabled'
-const SUPERAGENT_DELEGATE_ONLY = 'A resident PM does not run commands, edit files, or research locally. Use conversation_send, room_post, room_history and room_members for conversation, dispatch implementation and research with task_dispatch to a temporary worker, review its report with task_review, and answer approvals with approval_list or approval_answer; that keeps this context clean.'
+const SUPERAGENT_DELEGATE_ONLY = 'A resident PM does not run commands, edit files, or research locally. Use your mounted communication, planning, delegation, and observability capability-pack tools per their live schemas to collaborate in rooms, track goals and todos, delegate implementation and research to workers, review deliveries, and handle approvals; that keeps this context clean.'
 
-function specialistPermissionCategory(tool: string): string {
+function specialistPermissionCategory(tool: string, catalog: OneAgentsToolCatalog): string {
   if (WRITE_FS_TOOL_SET.has(tool)) return 'filesystem write (filesystem: "read-write")'
   if (READ_FS_TOOL_SET.has(tool)) return 'filesystem read (filesystem: "read" or "read-write")'
   if (SHELL_TOOL_SET.has(tool)) return 'local shell (shell: true)'
   if (WEB_TOOL_SET.has(tool)) return 'web access (web: true)'
-  if (LAYER_B_TOOL_SET.has(tool)) return 'A2A dispatch (dispatch: true)'
+  const delegationTools = resolvePacks(catalog, ['delegation']).tools
+  if (delegationTools.includes(tool)) return 'delegation capability pack (dispatch: true or toolPolicy.packs)'
+  const owningPack = catalog.packs.find(pack => pack.tools.includes(tool))
+  if (owningPack) return `capability pack (toolPolicy.packs: ["${owningPack.id}"])`
   return `specific tool access (specificTools: ["${tool}"])`
 }
 
@@ -393,23 +445,26 @@ export interface SuperagentToolGuardInput {
   args?: unknown
   baseCwd?: string
   stateDir?: string
+  catalog?: OneAgentsToolCatalog
 }
 
 /**
  * Why a superagent tool call is refused, or undefined when it may run.
- * - PMs keep memory, Layer A/B, and PM organization tools (Alice adds business tools, never spawn) and never run local tools.
- * - Specialists are bounded by `resolveResidentToolSurface(member)`, with `WRITE_FS_TOOLS` fenced to their workspace/role
- *   directory unless `writeFenceToWorkspace === false`.
+ * - PMs keep memory, PM/opted-in capability packs, and PM organization tools (Alice adds business tools, never spawn) and
+ *   never run local tools.
+ * - Specialists are bounded by `resolveResidentToolSurface(member, catalog)`, with `WRITE_FS_TOOLS` fenced to their
+ *   workspace/role directory unless `writeFenceToWorkspace === false`.
  */
 export function superagentToolGuard(input: SuperagentToolGuardInput): string | undefined {
   if (!input.member || !superagentActive(input.member) || !superagentResident(input.member)) return SUPERAGENT_DISABLED
   if (isRootSuperagent(input.member) && input.tool === 'superagent_team_spawn_subagent') {
-    return 'Alice is the business root, not the organization builder. Bob handles hiring and role creation; dispatch implementation and research to business PMs with task_dispatch.'
+    return 'Alice is the business root, not the organization builder. Bob handles hiring and role creation; delegate implementation and research to business PMs using your mounted delegation tools.'
   }
-  const surface = resolveResidentToolSurface(input.member)
+  const catalog = input.catalog ?? DEFAULT_ONEAGENTS_TOOL_CATALOG
+  const surface = resolveResidentToolSurface(input.member, catalog)
   if (!surface.allowed.has(input.tool)) {
     if (surface.layer === 'pm') return SUPERAGENT_DELEGATE_ONLY
-    return `This resident specialist is not granted "${input.tool}" (${specialistPermissionCategory(input.tool)}). Enable this permission in the resident's role configuration (toolPolicy) if needed.`
+    return `This resident specialist is not granted "${input.tool}" (${specialistPermissionCategory(input.tool, catalog)}). Enable this permission in the resident's role configuration (toolPolicy) if needed.`
   }
   if (surface.layer === 'specialist' && WRITE_FS_TOOL_SET.has(input.tool) && surface.writeFenceToWorkspace) {
     if (!residentWritePathAllowed(input.member, input.tool, input.args, input.baseCwd, input.stateDir)) {
@@ -420,21 +475,29 @@ export function superagentToolGuard(input: SuperagentToolGuardInput): string | u
   return undefined
 }
 /**
- * The guard call one superagent's tool makes, with the facts it reads fresh from the roster. The native Session's
- * `tools.guard` and the ACP MCP endpoint both go through this, so the two surfaces cannot refuse different calls.
+ * The guard call one superagent's tool makes, with the facts it reads fresh from the roster and live capability-pack catalog.
+ * The native Session's `tools.guard` and the ACP MCP endpoint both go through this, so the two surfaces cannot refuse
+ * different calls.
  */
 export function superagentToolRefusal(
   store: Pick<Store, 'team'>,
   superagentId: string,
   tool: string,
-  options?: { args?: unknown; baseCwd?: string; stateDir?: string },
+  options?: {
+    args?: unknown
+    baseCwd?: string
+    stateDir?: string
+    catalog?: OneAgentsToolCatalog | (() => OneAgentsToolCatalog)
+  },
 ): string | undefined {
+  const catalog = typeof options?.catalog === 'function' ? options.catalog() : options?.catalog
   return superagentToolGuard({
     member: store.team.superagents.get(superagentId),
     tool,
     args: options?.args,
     baseCwd: options?.baseCwd,
     stateDir: options?.stateDir,
+    ...catalog ? { catalog } : {},
   })
 }
 /**
@@ -454,8 +517,16 @@ export class Sessions {
   private readonly missingTools = new MissingToolRecovery(requestId => String(this.promptedId(requestId)))
   private readonly ctx: Context
   private acpInjection?: ReturnType<Context['inject']>
+  private catalogInjection?: ReturnType<Context['inject']>
+  /** Live sanitized capability-pack catalog (from `oneagentsToolCatalog` or built-in defaults). */
+  private catalogSnapshot: OneAgentsToolCatalog = DEFAULT_ONEAGENTS_TOOL_CATALOG
+  private catalogSource: 'service' | 'fallback' = 'fallback'
   /** The listener that refreshes every allow-list when DSH's tool set changes; released with the plugin. */
   private toolsChange?: () => void
+  /** Disposers for always-on conversation forwarding listeners (`agent/inbox/inserted` and `agent/pre-step`). */
+  private readonly forwardDisposers: (() => void)[] = []
+  /** In-flight forward request ids preventing races between `agent/inbox/inserted` and `agent/pre-step`. */
+  private readonly inFlightForwards = new Set<string>()
   /** True while a refresh runs, so the `tools/change` its own `restrict()` emits does not start another one. */
   private refreshingRestrictions = false
   /** A change was announced while a refresh or a decoration was running; the masks are recomputed once it is done. */
@@ -502,11 +573,46 @@ export class Sessions {
         presets.select(agent, ours).catch(() => {})
       })
     })
-    // `oneagents-acp` may load after a Session was decorated. Its arrival makes the frozen Layer A/B names resolvable,
+    // `oneagents-acp` may load after a Session was decorated. Its arrival makes coordinator tools resolvable,
     // so the masks are recomputed; the mask is replaced only after the old one is lifted, because two masks intersect.
     this.acpInjection = ctx.inject(['oneagentsAcpMcp'], () => {
       this.refreshRestrictions()
       return () => {}
+    })
+    // Live business capability-pack catalog published by `oneagents-acp`: sanitize every snapshot through the local-tool
+    // fence, hot-refresh all Session masks on change, and cleanly fall back to built-in defaults if the service unloads.
+    this.catalogInjection = ctx.inject([ONEAGENTS_TOOL_CATALOG_SERVICE], child => {
+      const service = child.get(ONEAGENTS_TOOL_CATALOG_SERVICE) as OneAgentsToolCatalogService | undefined
+      if (!service || typeof service.get !== 'function') return
+      const apply = (raw: OneAgentsToolCatalog): void => {
+        this.catalogSnapshot = sanitizeToolCatalog(raw)
+        this.catalogSource = 'service'
+        this.refreshRestrictions()
+      }
+      try {
+        apply(service.get())
+      } catch (error) {
+        this.ctx.logger.warn('dsh-superagent: could not read %s snapshot: %s', ONEAGENTS_TOOL_CATALOG_SERVICE, String(error))
+      }
+      let off: (() => void) | undefined
+      if (typeof service.onChange === 'function') {
+        try {
+          off = service.onChange(next => { apply(next) })
+        } catch (error) {
+          this.ctx.logger.warn('dsh-superagent: could not subscribe to %s changes: %s', ONEAGENTS_TOOL_CATALOG_SERVICE, String(error))
+        }
+      }
+      let cleaned = false
+      return () => {
+        if (cleaned) return
+        cleaned = true
+        const unsubscribe = off
+        off = undefined
+        try { unsubscribe?.() } catch { /* ignore */ }
+        this.catalogSnapshot = DEFAULT_ONEAGENTS_TOOL_CATALOG
+        this.catalogSource = 'fallback'
+        this.refreshRestrictions()
+      }
     })
     // The 1ACP coordinator tools register after several awaits, long after this plugin decorated the Sessions: the
     // `tools/change` signal is what says the set a Session may call changed, so every allow-list is recomputed then.
@@ -514,6 +620,126 @@ export class Sessions {
     ctx.on('agent/status', ({ agent, status }) => {
       if (status === 'idle' && !this.host.closing()) { this.retryHealth.clear(agent.id); this.updateModelHealth() }
     })
+    // Always-on conversation forwarding for promoted/archived source Sessions:
+    // 1. `agent/inbox/inserted` fires immediately when ANY message enters the source inbox (before `ArchivedSessionGate`),
+    //    so incoming messages are forwarded even while the source Session is archived.
+    // 2. `agent/pre-step` rejects running a model step on a forwarded source Session EVEN IF a user manually unarchives it,
+    //    preventing split-brain conversations.
+    this.forwardDisposers.push(ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+      this.forwardIncomingMessage(agent.id, message)
+    }))
+    this.forwardDisposers.push(ctx.on('agent/pre-step', (payload, next) => {
+      if (!this.forwardRule(payload.agent.id)) return next()
+      for (const message of payload.messages) {
+        this.forwardIncomingMessage(payload.agent.id, message)
+      }
+      return Promise.resolve({ kind: 'reject' as const })
+    }))
+  }
+  /** Current live capability-pack catalog snapshot and its source (`service` vs `fallback`). */
+  toolCatalog(): ToolCatalogSnapshot {
+    return { source: this.catalogSource, catalog: this.catalogSnapshot }
+  }
+  /** Read the durable forwarding rule for `sourceSessionId`, if it was promoted into a superagent Session. */
+  forwardRule(sourceSessionId: string): SessionForwardRule | undefined {
+    const id = sourceSessionId.trim()
+    if (!id) return undefined
+    return this.host.store.get(KV.sessions.forwards)?.[id]
+  }
+  /** Follow durable forwarding rules (`A -> B -> C`) with cycle protection, returning the live destination Session id. */
+  resolveForwardTarget(sessionId: string): string {
+    const forwards = this.host.store.get(KV.sessions.forwards)
+    if (!forwards) return sessionId
+    let current = sessionId
+    const visited = new Set<string>([current])
+    while (true) {
+      const rule = forwards[current]
+      if (!rule) return current
+      const next = rule.targetSessionId.trim()
+      if (!next || visited.has(next)) return current
+      visited.add(next)
+      current = next
+    }
+  }
+  /**
+   * Durably record a forwarding rule `sourceSessionId -> targetSessionId`, refusing self-forwarding and any forwarding cycle.
+   * @throws PromoteError(409) when self-forwarding or a cycle would be introduced.
+   */
+  recordForward(sourceSessionId: string, targetSessionId: string, targetSuperagentId: string,
+    promotedAt = new Date().toISOString()): SessionForwardRule {
+    const source = sourceSessionId.trim()
+    const target = targetSessionId.trim()
+    const superagentId = targetSuperagentId.trim()
+    if (!source || !target || !superagentId) {
+      throw new PromoteError(400, 'Forwarding rule requires non-empty sourceSessionId, targetSessionId, and targetSuperagentId')
+    }
+    if (source === target) {
+      throw new PromoteError(409, `Session ${source} cannot forward to itself`)
+    }
+    const forwards = this.host.store.get(KV.sessions.forwards) ?? {}
+    // Walk from `target` through existing forwards: reaching `source` means adding `source -> target` creates a cycle.
+    let cursor: string | undefined = target
+    const visited = new Set<string>([target])
+    while (cursor) {
+      if (cursor === source) {
+        throw new PromoteError(409, `Forwarding ${source} to ${target} would create a cycle`)
+      }
+      const next: string | undefined = forwards[cursor]?.targetSessionId?.trim()
+      if (!next || visited.has(next)) break
+      visited.add(next)
+      cursor = next
+    }
+    const rule: SessionForwardRule = { targetSessionId: target, targetSuperagentId: superagentId, promotedAt }
+    this.host.store.set(KV.sessions.forwards, { ...forwards, [source]: rule })
+    return rule
+  }
+  /** Idempotently forward an incoming message on a promoted source Session to its resolved target superagent Session. */
+  private forwardIncomingMessage(sourceSessionId: string, message: UserMessage): void {
+    const rule = this.forwardRule(sourceSessionId)
+    if (!rule) return
+    const source = message.source && typeof message.source === 'object'
+      ? message.source as Record<string, unknown>
+      : undefined
+    const sourceKind = typeof source?.kind === 'string' ? source.kind : undefined
+    if (sourceKind === 'time-context') return
+    if (sourceKind === 'dsh-superagent' && source?.form === 'notice') return
+    if (typeof message.id === 'string' && message.id.startsWith('dsh-superagent:forward:')) return
+    const targetSessionId = this.resolveForwardTarget(sourceSessionId)
+    if (!targetSessionId || targetSessionId === sourceSessionId) return
+    const parts: string[] = []
+    for (const block of message.content ?? []) {
+      if (block.type === 'text') {
+        const trimmed = block.text.trim()
+        if (trimmed) parts.push(trimmed)
+      } else if (block.type === 'image') {
+        parts.push('[image attachment]')
+      } else {
+        const record = block as unknown as Record<string, unknown>
+        const label = typeof record.name === 'string' && record.name.trim() ? `: ${record.name.trim()}` : ''
+        parts.push(`[${String(block.type)} attachment${label}]`)
+      }
+    }
+    const body = parts.join('\n').trim()
+    if (!body) return
+    const requestId = `forward:${sourceSessionId}:${String(message.id)}`
+    if (this.inFlightForwards.has(requestId)) return
+    this.inFlightForwards.add(requestId)
+    const meta: string[] = []
+    if (sourceKind) meta.push(`source=${sourceKind}`)
+    for (const field of ['sender', 'from', 'originSessionId', 'agentId', 'rpcId'] as const) {
+      const value = source?.[field]
+      if (typeof value === 'string' && value.trim()) meta.push(`${field}=${value.trim()}`)
+    }
+    const metaSuffix = meta.length ? ` (${meta.join(', ')})` : ''
+    const formatted = `[Forwarded from archived session ${sourceSessionId}${metaSuffix}]\n\n${body}`
+    void Promise.resolve(this.prompt(targetSessionId, requestId, formatted, 'queue'))
+      .catch(error => {
+        this.ctx.logger.warn('dsh-superagent: could not forward message %s from %s to %s: %s',
+          String(message.id), sourceSessionId, targetSessionId, String(error))
+      })
+      .finally(() => {
+        this.inFlightForwards.delete(requestId)
+      })
   }
   /**
    * Resolves or creates session `id`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access`
@@ -637,7 +863,8 @@ export class Sessions {
   }
   /** Returns whether `sessionId` already holds the message delivered under `requestId`, or `false` if the session does not exist. */
   async holds(sessionId: string, requestId: string): Promise<boolean> {
-    const resolved = await this.resolveSessionAgent(sessionId)
+    const targetSessionId = this.resolveForwardTarget(sessionId)
+    const resolved = await this.resolveSessionAgent(targetSessionId)
     return !('error' in resolved) && await this.agentDelivery.holds(resolved.agent, key(requestId))
   }
   /**
@@ -657,8 +884,9 @@ export class Sessions {
   /** Deliver a message once per request id: to the next turn, the current one, or `inject`ed with its label without waking the agent. */
   async prompt(sessionId: string, requestId: string, text: string, mode: 'queue' | 'steer' | { inject: string }, authorize?: () => void,
     accepted?: () => void): Promise<void> {
-    if (this.personSeats.has(sessionId)) throw new Error(PERSON_INERT)
-    const resolved = await this.resolveSessionAgent(sessionId)
+    const targetSessionId = this.resolveForwardTarget(sessionId)
+    if (this.personSeats.has(targetSessionId)) throw new Error(PERSON_INERT)
+    const resolved = await this.resolveSessionAgent(targetSessionId)
     if ('error' in resolved) throw resolved.error
     await this.agentDelivery.send(resolved.agent, key(requestId), text, mode, this.host.lifetime, authorize, accepted)
   }
@@ -843,12 +1071,13 @@ export class Sessions {
       register(tool.name, tool.description, tool.schema, tool.execute)
     }
     if (master) {
-      // Bob inherits memory and Layer A only. His own organization tools and bounded router file tools are admitted by
-      // name; every Layer B, shell, research and other execution tool is refused even if a preset registers it later.
-      // File writes/edits are additionally bounded to organization directories (`stateDir` or `/.1agents/roles/`).
-      this.restrictInherited(agent, binding, BOB_INHERITED_TOOLS)
+      // Bob inherits memory and the catalog's `communication` pack only. His own organization tools and bounded router
+      // file tools are admitted by name; every delegation, planning, shell, research, and other execution tool is refused
+      // even if registered later. File writes/edits stay bounded to organization directories (`stateDir` or `/.1agents/roles/`).
+      this.restrictInherited(agent, binding, this.bobInheritedTools())
       binding.disposers.push(agent.ctx.tools.guard(execution => {
-        if (ownTools.has(execution.name) || MEMORY_TOOL_SET.has(execution.name) || LAYER_A_TOOL_SET.has(execution.name)) {
+        if (ownTools.has(execution.name) || MEMORY_TOOL_SET.has(execution.name)
+          || resolveBobCatalogTools(this.catalogSnapshot).includes(execution.name)) {
           return undefined
         }
         if (!BOB_WORKSPACE_TOOL_SET.has(execution.name)) return BOB_ORGANIZATION_ONLY
@@ -864,8 +1093,9 @@ export class Sessions {
     }
   }
   /**
-   * Who this superagent is, appended to the shared prompt: its name, the capabilities the lead registered, and its persona.
-   * Read at each model request, so a change applies to the next turn without recreating the Session.
+   * Who this superagent is, appended to the shared prompt: its name, the capabilities the lead registered, its active
+   * capability packs/skills, and its persona. Read at each model request, so a change applies to the next turn without
+   * recreating the Session.
    */
   private personaOf(id: string): string {
     const superagent = this.host.store.team.superagents.get(id)
@@ -878,9 +1108,15 @@ export class Sessions {
     const directory = superagent.directory ? `\nProject directory you are responsible for: ${superagent.directory}` : ''
     // The removed-tool warning is not repeated here: `runtime/superagent` (prompts/superagent.md) states it verbatim.
     const acpRole = superagent.acpRoleId ? `\nDefault ACP execution target/role: ${superagent.acpRoleId}` : ''
-    const boundary = specialistBoundarySummary(superagent)
+    const boundary = specialistBoundarySummary(superagent, this.catalogSnapshot)
     const specialistSection = boundary ? `\n\n## Specialist Role & Tool Boundary\n${boundary}` : ''
-    return `\n\nYou are ${superagent.name} (${superagent.role}).${capabilities}${skills}${repository}${feishu}${directory}${acpRole}${specialistSection}`
+    let pmPackSummary = ''
+    if (!boundary) {
+      const surface = resolveResidentToolSurface(superagent, this.catalogSnapshot)
+      if (surface.packs.length) pmPackSummary += `\nCapability packs: ${surface.packs.join(', ')}`
+      if (surface.skillIds.length) pmPackSummary += `\nPack skills: ${surface.skillIds.join(', ')}`
+    }
+    return `\n\nYou are ${superagent.name} (${superagent.role}).${capabilities}${skills}${repository}${feishu}${directory}${acpRole}${pmPackSummary}${specialistSection}`
   }
   /**
    * The superagent identity of `agent`'s Session, or undefined when it is not a superagent Session. Looked up by the
@@ -960,10 +1196,14 @@ export class Sessions {
     }
     return undefined
   }
+  /** Bob's live inherited tools: memory, the catalog's `communication` pack only, and bounded workspace file tools. */
+  private bobInheritedTools(): string[] {
+    return uniqueTools([...MEMORY_TOOLS, ...resolveBobCatalogTools(this.catalogSnapshot), ...BOB_WORKSPACE_TOOLS])
+  }
   /** The inherited surface selected by `resolveResidentToolSurface`, with unknown names filtered out. */
   private inheritedSuperagentTools(agent: Agent, superagent: Superagent | undefined): string[] {
     if (!superagent || !superagentResident(superagent)) return []
-    return this.inheritedTools(agent, resolveResidentToolSurface(superagent).inherited)
+    return this.inheritedTools(agent, resolveResidentToolSurface(superagent, this.catalogSnapshot).inherited)
   }
   /** Apply the resolved resident mask and the same shared guard the ACP MCP endpoint runs. */
   private superagentOnly(agent: Agent, binding: SessionBinding, superagentId: string): void {
@@ -973,6 +1213,7 @@ export class Sessions {
         args: execution.arguments,
         baseCwd: this.host.workingDirectory.get(agent.session) || this.host.stateDir,
         stateDir: this.host.stateDir,
+        catalog: () => this.catalogSnapshot,
       })))
   }
   /**
@@ -987,7 +1228,7 @@ export class Sessions {
     this.refreshingRestrictions = true
     try {
       if (binding.role === 'orchestrator') {
-        this.restrictInherited(agent, binding, BOB_INHERITED_TOOLS)
+        this.restrictInherited(agent, binding, this.bobInheritedTools())
       } else if (binding.superagentId) {
         const superagent = this.host.store.team.superagents.get(binding.superagentId)
         this.restrictInherited(agent, binding, this.inheritedSuperagentTools(agent, superagent))
@@ -1001,7 +1242,7 @@ export class Sessions {
     }
   }
   /**
-   * Recompute existing masks after late 1ACP registration.
+   * Recompute existing masks after late 1ACP registration or capability-pack catalog updates.
    * A change announced while this runs, or while a Session is being decorated, is taken up by the next round, so a tool
    * that registered during the refresh is not swallowed. The rounds are bounded, so a tool set that keeps changing
    * cannot spin forever.
@@ -1024,7 +1265,7 @@ export class Sessions {
     for (const [agent, binding] of this.bindings) {
       if (binding.role === 'person') continue
       try {
-        if (binding.role === 'orchestrator') this.restrictInherited(agent, binding, BOB_INHERITED_TOOLS)
+        if (binding.role === 'orchestrator') this.restrictInherited(agent, binding, this.bobInheritedTools())
         else if (binding.superagentId) {
           const superagent = this.host.store.team.superagents.get(binding.superagentId)
           this.restrictInherited(agent, binding, this.inheritedSuperagentTools(agent, superagent))
@@ -1112,9 +1353,15 @@ export class Sessions {
     // The listeners go first: releasing a Session's mask announces a change, and nothing must answer it any more.
     this.toolsChange?.()
     this.toolsChange = undefined
+    for (const dispose of this.forwardDisposers.splice(0)) dispose()
+    this.inFlightForwards.clear()
     this.acpInjection?.dispose()
     this.acpInjection = undefined
     for (const agent of [...this.bindings.keys()]) this.release(agent)
+    this.catalogInjection?.dispose()
+    this.catalogInjection = undefined
+    this.catalogSnapshot = DEFAULT_ONEAGENTS_TOOL_CATALOG
+    this.catalogSource = 'fallback'
     this.missingTools.dispose()
   }
 }

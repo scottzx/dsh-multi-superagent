@@ -129,6 +129,7 @@ function SpecialistsSection({ members, onReload }: { members: SuperagentRow[]; o
             {member.disabled && <Tag tone="quiet">{t('superagentDisabled')}</Tag>}
             {member.parentSessionId && <Tag tone="quiet">{t('superagentParentTag', { name: parentNameOf(member.parentSessionId) })}</Tag>}
             {member.triggers?.length ? <Tag tone="quiet">{t('superagentTriggersTag', { count: member.triggers.length })}</Tag> : null}
+            {member.toolPolicy?.packs?.length ? <Tag tone="quiet">{t('superagentPacksTag', { packs: member.toolPolicy.packs.join(', ') })}</Tag> : null}
             {member.feishuCli && <Tag tone="quiet">{t('superagentFeishuTag')}</Tag>}
             {member.acpRoleId && <Tag tone="quiet">{t('superagentAcpTag', { role: member.acpRoleId })}</Tag>}
           </div>
