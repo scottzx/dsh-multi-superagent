@@ -224,17 +224,33 @@ it('injects a native header button that returns to the roster and survives heade
   const addHeader = () => {
     const header = document.createElement('div')
     header.setAttribute('data-sidebar-workspace-header', '')
+    const search = document.createElement('button')
+    search.setAttribute('data-session-search', '')
+    search.textContent = 'search'
     const actions = document.createElement('div')
-    header.append(actions)
+    const view = document.createElement('button')
+    view.setAttribute('data-view-options', '')
+    view.textContent = 'view'
+    const add = document.createElement('button')
+    add.setAttribute('data-add-workspace', '')
+    add.textContent = 'add'
+    actions.append(view, add)
+    header.append(search, actions)
     document.body.append(header)
-    return { header, actions }
+    return { header, actions, search, view, add }
   }
   const first = addHeader()
   controller.switchToNative()
   let button = first.header.querySelector<HTMLButtonElement>(`button[${NATIVE_SWITCH_ATTR}]`)!
   expect(button).not.toBeNull()
-  expect(button.parentElement).toBe(first.actions)
+  expect(button.parentElement).toBe(first.header)
+  expect(first.actions.contains(button)).toBe(false)
+  expect(first.actions.childElementCount).toBe(2)
+  expect(first.view.isConnected).toBe(true)
+  expect(first.add.isConnected).toBe(true)
+  expect(first.search.isConnected).toBe(true)
   expect(button.type).toBe('button')
+  expect(button.className).toBe('dt-roster-native-return')
   expect(button.title).toBe(zh.sidebarSwitchToRoster)
   expect(button.textContent).toBe(zh.sidebarSwitchToRosterShort)
 

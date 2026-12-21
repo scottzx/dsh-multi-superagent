@@ -192,7 +192,8 @@ it('renders unified folder+kitten icons for expandable rows and pure square kitt
     expect(devAvatar.dataset.kittenAvatar).toBe('assistant')
     expect(devAvatar.dataset.folderState).toBeUndefined()
     expect(devAvatar.dataset.state).toBe('request')
-    expect(devAvatar.querySelector('.dt-roster-corner-dot')).toBeNull()
+    expect(devAvatar.querySelector('.dt-roster-corner-dot, .dt-roster-dual-lamps')).toBeNull()
+    expect(devLine.querySelectorAll('.dt-statedot, .dt-statedot-spinner')).toHaveLength(1)
     expect(devLine.querySelector('.dt-roster-state [data-native-state]')?.getAttribute('data-native-state')).toBe('warning')
     expect(devLine.querySelector('.dt-roster-state-text')?.textContent).toBe(zh['nativeStatus.compactApproval'])
 
@@ -412,8 +413,8 @@ it('renders DSH 0.3 native SessionStatusDots across all states, priorities, suba
     const approvalRow = host.querySelector<HTMLElement>('[data-node-id="n-approval"] .dt-ws-node-row')!
     expect(approvalRow.querySelector('.dt-roster-state .dt-statedot[data-native-state="warning"]')?.getAttribute('aria-label')).toBe(zh['nativeStatus.waitingApproval'])
     expect(approvalRow.querySelector('.dt-roster-state-text')?.textContent).toBe(zh['nativeStatus.compactApproval'])
-    // Wide mode removes tiny corner dots on kitten avatars.
-    expect(approvalRow.querySelector('.dt-roster-corner-dot')).toBeNull()
+    expect(approvalRow.querySelectorAll('.dt-statedot, .dt-statedot-spinner')).toHaveLength(1)
+    expect(approvalRow.querySelector('.dt-roster-corner-dot, [data-lamp]')).toBeNull()
 
     // 2. plan-review
     const planRow = host.querySelector<HTMLElement>('[data-node-id="n-plan"] .dt-ws-node-row')!
@@ -463,12 +464,99 @@ it('renders DSH 0.3 native SessionStatusDots across all states, priorities, suba
     })
     await settle()
     const railMarks = [...host.querySelectorAll<HTMLButtonElement>('.dt-roster-mark')]
-    const markByTitle = (title: string) => railMarks.find(item => item.title === title)!
+    const markByTitle = (title: string) => railMarks.find(item => item.title === title || item.title?.startsWith(`${title} ·`))!
     expect(markByTitle('Approval PM').querySelector('.dt-roster-corner-dot .dt-statedot[data-native-state="warning"]')).not.toBeNull()
     expect(markByTitle('Running PM').querySelector('.dt-roster-corner-dot .dt-statedot-spinner[data-native-state="ongoing"]')).not.toBeNull()
     expect(markByTitle('Error PM').querySelector('.dt-roster-corner-dot .dt-statedot[data-native-state="error"]')).not.toBeNull()
     expect(markByTitle('Done PM').querySelector('.dt-roster-corner-dot .dt-statedot[data-native-state="done"]')).not.toBeNull()
     expect(markByTitle('Idle PM').querySelector('.dt-roster-corner-dot')).toBeNull()
+  } finally {
+    act(() => { root.unmount() })
+    host.remove()
+  }
+})
+
+it('reflects the parent session and the A2A subtask on one lamp', async () => {
+  server.superagents = { superagents: [
+    { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+    { id: 'alice', name: 'Alice', role: 'specialist', sessionId: 'superagent-alice', builtin: true },
+    { id: 'n-running', name: 'Running PM', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 's-running',
+      workers: [{ ticketId: 't-a2a', title: 'Remote', summary: 'Remote', stage: 'working', executor: 'a2a', jobId: 'job-local', archived: false, updatedAt: '2026-09-23T00:00:00.000Z' }] },
+    { id: 'n-idle', name: 'Idle PM', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 's-idle' },
+    { id: 'n-attention', name: 'Attention PM', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 's-attention' },
+  ] }
+  server.workspaceRoster = {
+    tree: { nodes: [
+      { id: 'alice', name: 'Alice', cwd: '/state', level: 0, status: 'active', updatedAt: '', compressed: false, depth: 0, sessionId: 'superagent-alice' },
+      { id: 'n-running', name: 'Running PM', cwd: '/w', level: 1, status: 'active', updatedAt: '', parentId: 'alice', compressed: false, depth: 1, superagentId: 'n-running', sessionId: 's-running' },
+      { id: 'n-idle', name: 'Idle PM', cwd: '/w2', level: 1, status: 'active', updatedAt: '', parentId: 'alice', compressed: false, depth: 1, superagentId: 'n-idle', sessionId: 's-idle' },
+      { id: 'n-attention', name: 'Attention PM', cwd: '/w3', level: 1, status: 'active', updatedAt: '', parentId: 'alice', compressed: false, depth: 1, superagentId: 'n-attention', sessionId: 's-attention' },
+    ] },
+    active: [],
+    archived: [],
+  }
+  server.a2aTasks = [
+    { jobId: 'job-live', originSessionId: 's-idle', title: 'Broken child', executionStatus: 'failed' },
+    { jobId: 'job-ask', originSessionId: 's-attention', title: 'Needs a person', executionStatus: 'waiting_for_user' },
+  ]
+  const sessions = { list: { getSnapshot: () => ({ byId: { 's-running': { running: true }, 's-idle': { running: false }, 's-attention': { running: true } } }), subscribe: () => () => {} } }
+  const status = {
+    getSnapshot: () => new Map<string, { running?: boolean; completionUnread?: boolean }>([
+      ['s-running', { running: true }],
+      ['s-idle', { running: false, completionUnread: false }],
+      ['s-attention', { running: true }],
+    ]),
+    subscribe: () => () => {},
+  }
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => {
+      root.render(<PanelProvider t={translator(zh)}>
+        <Roster wide sessions={sessions} status={status} />
+      </PanelProvider>)
+    })
+    await settle()
+    const running = host.querySelector<HTMLElement>('[data-node-id="n-running"]')!
+    const runningRow = running.querySelector<HTMLElement>('.dt-ws-node-row')!
+    const a2aRunning = zh['nativeStatus.a2aRunning'].replace('{n}', '1')
+    expect(running.querySelector('.dt-roster-corner-dot, .dt-roster-dual-lamps, [data-lamp]')).toBeNull()
+    expect(running.querySelectorAll('.dt-statedot, .dt-statedot-spinner')).toHaveLength(1)
+    expect(runningRow.querySelector('.dt-roster-state .dt-statedot-spinner')?.getAttribute('aria-label')).toBe(zh['nativeStatus.running'])
+    expect(runningRow.querySelector('.dt-roster-sr')?.textContent).toBe(a2aRunning)
+    expect(runningRow.getAttribute('aria-label')).toContain(a2aRunning)
+    const idle = host.querySelector<HTMLElement>('[data-node-id="n-idle"]')!
+    const idleRow = idle.querySelector<HTMLElement>('.dt-ws-node-row')!
+    const a2aFailed = zh['nativeStatus.a2aFailed'].replace('{n}', '1')
+    expect(idle.querySelector('.dt-roster-corner-dot, [data-lamp]')).toBeNull()
+    expect(idle.querySelectorAll('.dt-statedot, .dt-statedot-spinner')).toHaveLength(1)
+    expect(idleRow.querySelector('.dt-roster-state .dt-statedot')?.getAttribute('aria-label')).toBe(a2aFailed)
+    expect(idleRow.getAttribute('aria-label')).toContain(zh['nativeStatus.idle'])
+    const attention = host.querySelector<HTMLElement>('[data-node-id="n-attention"]')!
+    const attentionRow = attention.querySelector<HTMLElement>('.dt-ws-node-row')!
+    const a2aAttention = zh['nativeStatus.a2aAttention'].replace('{n}', '1')
+    expect(attention.querySelector('.dt-roster-corner-dot, [data-lamp]')).toBeNull()
+    expect(attention.querySelectorAll('.dt-statedot, .dt-statedot-spinner')).toHaveLength(1)
+    expect(attentionRow.querySelector('.dt-roster-state .dt-statedot')?.getAttribute('data-native-state')).toBe('warning')
+    expect(attentionRow.querySelector('.dt-roster-state .dt-statedot')?.getAttribute('aria-label')).toBe(a2aAttention)
+    expect(attentionRow.querySelector('.dt-roster-sr')?.textContent).toBe(zh['nativeStatus.running'])
+    await act(async () => {
+      root.render(<PanelProvider t={translator(zh)}>
+        <Roster wide={false} sessions={sessions} status={status} />
+      </PanelProvider>)
+    })
+    await settle()
+    const railMarks = [...host.querySelectorAll<HTMLButtonElement>('.dt-roster-mark')]
+    const markByTitle = (title: string) => railMarks.find(item => item.title === title || item.title?.startsWith(`${title} ·`))!
+    for (const title of ['Running PM', 'Idle PM', 'Attention PM']) {
+      const mark = markByTitle(title)
+      expect(mark.querySelectorAll('.dt-statedot, .dt-statedot-spinner')).toHaveLength(1)
+      expect(mark.querySelector('.dt-roster-state, .dt-roster-dual-lamps, [data-lamp]')).toBeNull()
+    }
+    expect(markByTitle('Running PM').querySelector('.dt-roster-corner-dot .dt-statedot-spinner')?.getAttribute('aria-label')).toBe(zh['nativeStatus.running'])
+    expect(markByTitle('Idle PM').querySelector('.dt-roster-corner-dot .dt-statedot')?.getAttribute('aria-label')).toBe(a2aFailed)
+    expect(markByTitle('Attention PM').querySelector('.dt-roster-corner-dot .dt-statedot')?.getAttribute('aria-label')).toBe(a2aAttention)
   } finally {
     act(() => { root.unmount() })
     host.remove()
@@ -509,8 +597,8 @@ it('shows every specialist in the narrow rail even when a stale wide-mode filter
     await settle()
     expect(host.querySelector('.dt-roster-rail')).not.toBeNull()
     const marks = [...host.querySelectorAll('.dt-roster-mark')]
-    expect(marks.some(mark => mark.getAttribute('title') === 'Mina')).toBe(true)
-    expect(marks.some(mark => mark.getAttribute('title') === 'Nova')).toBe(true)
+    expect(marks.some(mark => mark.getAttribute('title')?.startsWith('Mina'))).toBe(true)
+    expect(marks.some(mark => mark.getAttribute('title')?.startsWith('Nova'))).toBe(true)
   } finally {
     act(() => { root.unmount() })
     host.remove()

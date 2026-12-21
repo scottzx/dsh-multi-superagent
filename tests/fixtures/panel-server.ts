@@ -77,6 +77,10 @@ export const roomSnapshotView = (roomId = 'room-team1'): RoomSnapshotView => ({
   ],
   viewer: { kind: 'person', name: 'You' }, processRequests: [],
 })
+/** A gateway-only room with no local Team: the panel shells it from `GET rooms` and reads its live state from room routes. */
+export const gatewayRoomSnapshotView = (roomId = 'room-gw', title = 'Gateway 群'): RoomSnapshotView => ({
+  ...roomSnapshotView(roomId), title, createdBySessionId: 'superagent-lead',
+})
 type TriggerFields = Partial<Omit<TriggerRow, 'disposition' | 'actions'>> & { disposition?: Partial<TriggerRow['disposition']> }
 /** Build a trigger row on the default thread and compute `actions.requeue` using the host's eligibility rules. */
 export function trigger(id: string, at: string, { disposition, ...fields }: TriggerFields = {}): TriggerRow {
@@ -120,6 +124,8 @@ export interface PanelServer {
   tickets: { open: TicketRow[]; ended: TicketRow[] }; ticketDetails: Record<string, TicketPageView>
   threads: ThreadRow[]
   teams: ApiResponse<'GET teams'>; teamDetails: Record<string, ApiResponse<'GET teams/:id'>>
+  /** Membership-scoped room index served by `GET rooms`, including gateway-only rooms. */
+  roomList: ApiResponse<'GET rooms'>
   /** Durable room snapshots and history read by the room-live hook and POST route. */
   rooms: Record<string, RoomSnapshotView>
   superagents: ApiResponse<'GET superagents'>
@@ -318,7 +324,12 @@ function initial(): PanelServer {
       defaultChanged: [], revisions: [{ ...defaults, changed: [] }], sessions: [], notificationPending: false, next_offset: null },
     tickets: { open: [ticketSummary()], ended: [ended] }, ticketDetails: { t1: ticketDetail() },
     threads: [threadSummary()], threadPages: threadPage,
-    teams: teamListView(), teamDetails: { team1: teamDetailView() }, rooms: { 'room-team1': roomSnapshotView() },
+    teams: teamListView(), teamDetails: { team1: teamDetailView() },
+    roomList: { rooms: [
+      { roomId: 'room-team1', title: TEAM_SUMMARY.name, teamId: TEAM_SUMMARY.id, teamName: TEAM_SUMMARY.name, source: 'local' },
+      { roomId: 'room-gw', title: 'Gateway 群', createdBySessionId: 'superagent-lead', source: 'gateway' },
+    ] },
+    rooms: { 'room-team1': roomSnapshotView(), 'room-gw': gatewayRoomSnapshotView() },
     superagents: { superagents: TEAM_SUMMARY.members },
     person: [ticketSummary({ attention: { id: 'q1', question: '需要确认按钮颜色' }, note: { text: '需要确认按钮颜色', error: false }, reply },
       { stage: 'person', action: 'answer' }),
@@ -430,6 +441,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     return { ok: true as const, requestId: params.requestId, alreadyDecided: server.alreadyDecided }
   } },
   'GET teams': { answer: () => server.teams },
+  'GET rooms': { answer: () => server.roomList },
   'GET teams/:id': { answer: ({ params }) => server.teamDetails[params.id] ?? refuse(404, 'Team not found') },
   'POST teams/:id/close': { body: true, answer: ({ params, body }) => {
     const detail = server.teamDetails[params.id]

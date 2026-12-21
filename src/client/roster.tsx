@@ -14,14 +14,15 @@ import { usePanel, usePanelData } from './provider.tsx'
 import { isRootRow, ResidentCreateModal, residentSessionId } from './resident-form.tsx'
 import { requestGroupChat, requestTeam } from './route.ts'
 import {
-  NativeStatusSlot, nativeStateToAvatarPresence, resolveNativeSessionStatus, runningSubagentCountFor,
+  NativeStatusSlot, nativeStateToAvatarPresence, resolveA2ASubtaskStatus, resolveNativeSessionStatus, runningSubagentCountFor,
+  secondaryRosterLabel, visibleRosterStatus,
   type ResolvedNativeStatus, type SessionCatalogLike, type SessionListRowLike, type SessionStatusEntry,
 } from './session-status-dot.tsx'
 import { errorText, teamName } from './text.ts'
 import type { T } from './text.ts'
 import { WorkspaceTree } from './workspace-tree.tsx'
 import { activateWorkspace, activeTreeNodes, fetchWorkspaceRoster, useWorkspaceQuery, WORKSPACE_ROOT_ID, workspaceRootNode, type WorkspaceTreeNode } from './workspace-model.ts'
-import { notifyWorkspaceChanged } from './a2a-live.ts'
+import { notifyWorkspaceChanged, useA2ALive } from './a2a-live.ts'
 
 const REQUESTS = new Set(['approval', 'plan-review', 'question'])
 const ROLE_KIND_ACCENT: Partial<Record<ResidentRoleKind, string>> = {
@@ -120,7 +121,7 @@ function kittenRoleForNode(node: WorkspaceTreeNode, member?: SuperagentRow): { r
   return { role: 'pm' }
 }
 
-function Avatar({ role, presence, label, active, size = 22, accent, shape, folderState, nativeStatus, showCornerDot = false }: {
+function Avatar({ role, presence, label, active, size = 22, accent, shape, folderState, nativeStatus, a2aStatus, showCornerDot = false }: {
   role: KittenAvatarRole
   presence: Presence
   label: string
@@ -130,12 +131,24 @@ function Avatar({ role, presence, label, active, size = 22, accent, shape, folde
   shape?: string
   folderState?: KittenFolderState
   nativeStatus?: ResolvedNativeStatus
+  a2aStatus?: ResolvedNativeStatus
   showCornerDot?: boolean
 }) {
-  const avatarPresence = nativeStatus ? nativeStateToAvatarPresence(nativeStatus.state) : presence
+  const signaled = visibleRosterStatus(nativeStatus, a2aStatus)
+  const avatarPresence = signaled ? nativeStateToAvatarPresence(signaled.state) : presence
   return <KittenSquareAvatar role={role} presence={avatarPresence} dotState={presence} nativeStatus={nativeStatus}
-    showCornerDot={showCornerDot} folderState={folderState} size={size} label={nativeStatus?.label ?? label}
+    a2aStatus={a2aStatus} showCornerDot={showCornerDot} folderState={folderState} size={size} label={nativeStatus?.label ?? label}
     shape={shape ?? presenceShape(presence)} accentColor={accent} active={active} />
+}
+
+function statusPhrase(parent: ResolvedNativeStatus, a2a?: ResolvedNativeStatus): string {
+  return a2a && a2a.state !== 'idle' ? `${parent.label} · ${a2a.label}` : parent.label
+}
+
+/** One trailing lamp. The painted state is the more urgent of parent and A2A; the other stays in the accessible name. */
+function rosterSlot(parent: ResolvedNativeStatus, a2a?: ResolvedNativeStatus): { status: ResolvedNativeStatus; detail?: string } {
+  const status = visibleRosterStatus(parent, a2a) ?? parent
+  return { status, detail: secondaryRosterLabel(status, parent, a2a) }
 }
 
 function rowOf(catalog: SessionCatalogLike | undefined, id: string | undefined): SessionListRowLike | undefined {
@@ -212,6 +225,9 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
   const ranked = members
     .filter(member => member.role !== 'human' && member.resident !== false)
     .sort((a, b) => Number(isRootRow(b)) - Number(isRootRow(a)) || Number(!!a.disabled) - Number(!!b.disabled))
+  const a2aOrigins = [...new Set([masterId, state?.businessSessionId, ...ranked.map(member => residentSessionId(member))]
+    .map(id => id?.trim()).filter((id): id is string => !!id))].sort()
+  const liveA2A = useA2ALive({ originSessionIds: a2aOrigins, enabled: a2aOrigins.length > 0 })
   const rosterView = workspace.unavailable ? undefined : workspace.data
   const aliceRoot = workspaceRootNode(rosterView)
   const aliceMember = ranked.find(member =>
@@ -292,10 +308,24 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       ? { state: 'idle', label: t('nativeStatus.idle') }
       : { state: 'done', label: t('nativeStatus.unread') }
   )
+  const memberFor = (id: string | undefined) => id
+    ? ranked.find(member => member.id === id || residentSessionId(member) === id)
+    : undefined
+  const a2aOf = (id: string | undefined, member?: SuperagentRow): ResolvedNativeStatus => resolveA2ASubtaskStatus({
+    workers: (member ?? memberFor(id))?.workers,
+    tasks: id ? liveA2A.tasks.filter(task => task.originSessionId === id) : [],
+    t,
+  })
   const bobPresence = presence[bobKey] ?? 'idle'
   const alicePresence = presence[aliceSessionId] ?? 'idle'
   const bobNative = nativeOf(masterId, bobPresence)
   const aliceNative = nativeOf(aliceSessionId, alicePresence)
+  const bobA2A = a2aOf(masterId)
+  const aliceA2A = a2aOf(aliceSessionId, aliceMember)
+  const bobSlot = rosterSlot(bobNative, bobA2A)
+  const aliceSlot = rosterSlot(aliceNative, aliceA2A)
+  const bobPhrase = statusPhrase(bobNative, bobA2A)
+  const alicePhrase = statusPhrase(aliceNative, aliceA2A)
   const openBob = () => {
     if (!masterId) return
     void openSession(masterId).catch((error: unknown) => {
@@ -355,27 +385,29 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
   if (!wide) return <div className="dt-roster dt-roster-rail" aria-label={t('superagentsTitle')}>
     <ViewSwitchButton wide={false} t={t} onSwitch={onSwitchToNative} />
     <button type="button" className="dt-roster-mark dt-roster-mark-bob" title={`${t('bobName')} · ${t('bobRole')}`}
-      aria-label={`${t('bobName')} · ${bobNative.label}`}
+      aria-label={`${t('bobName')} · ${bobPhrase}`}
       data-active={bobActive ? 'true' : undefined} disabled={!masterId} onClick={openBob}>
-      <Avatar role="bob" presence={bobPresence} nativeStatus={bobNative} showCornerDot label={bobNative.label} active={bobActive} size={26} />
+      <Avatar role="bob" presence={bobPresence} nativeStatus={bobNative} a2aStatus={bobA2A} showCornerDot label={bobPhrase} active={bobActive} size={26} />
     </button>
     <span className="dt-roster-rail-sep" aria-hidden />
     <button type="button" className="dt-roster-mark dt-roster-mark-alice" title={`${aliceName} · ${t('workspaceAliceRole')}`}
-      aria-label={`${aliceName} · ${aliceNative.label}`}
+      aria-label={`${aliceName} · ${alicePhrase}`}
       data-active={aliceActive ? 'true' : undefined} onClick={openRoot}>
-      <Avatar role="alice" presence={alicePresence} nativeStatus={aliceNative} showCornerDot label={aliceNative.label} active={aliceActive} size={26} />
+      <Avatar role="alice" presence={alicePresence} nativeStatus={aliceNative} a2aStatus={aliceA2A} showCornerDot label={alicePhrase} active={aliceActive} size={26} />
     </button>
     {sourceNodes.map(node => {
       const id = nodeSession(node)
       const member = memberOf(node)
       const nodePresence = id ? presence[id] ?? 'idle' : 'idle'
       const nodeNative = nativeOf(id, nodePresence)
+      const nodeA2A = a2aOf(id, member)
+      const nodePhrase = statusPhrase(nodeNative, nodeA2A)
       const active = !!id && inConversation && (rowOf(catalog, id)?.retainedBy?.mainView ?? 0) > 0
       const kitten = kittenRoleForNode(node, member)
       return <button key={node.id} type="button" className="dt-roster-mark" title={node.name}
-        aria-label={`${node.name} · ${nodeNative.label}`}
+        aria-label={`${node.name} · ${nodePhrase}`}
         data-active={active ? 'true' : undefined} disabled={!!member?.disabled || node.status === 'archived'} onClick={() => openNode(node)}>
-        <Avatar role={kitten.role} accent={kitten.accent} presence={nodePresence} nativeStatus={nodeNative} showCornerDot label={nodeNative.label} active={active} size={26} />
+        <Avatar role={kitten.role} accent={kitten.accent} presence={nodePresence} nativeStatus={nodeNative} a2aStatus={nodeA2A} showCornerDot label={nodePhrase} active={active} size={26} />
       </button>
     })}
     {primaryGroups.length > 0 && <span className="dt-roster-rail-sep" aria-hidden />}
@@ -402,7 +434,8 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       <p className="dt-roster-loading">{t('rosterLoading')}</p>
     </div>
   </div>
-  const bobStatusText = bobNative.state === 'idle' ? t('bobRole') : `${t('bobRole')} · ${bobNative.label}`
+  const bobStatusText = [bobNative.state === 'idle' ? t('bobRole') : `${t('bobRole')} · ${bobNative.label}`,
+    bobA2A.state === 'idle' ? undefined : bobA2A.label].filter(Boolean).join(' · ')
   return <div className="dt-roster">
     <div className="dt-roster-top">
       <ViewSwitchButton wide t={t} onSwitch={onSwitchToNative} />
@@ -415,15 +448,15 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
     </div>
     <div ref={bindScrollerRef} className="dt-roster-scroll">
       <button type="button" className="dt-roster-row dt-roster-bob" data-active={bobActive ? 'true' : undefined}
-        aria-label={`${t('bobName')} · ${bobNative.label}`}
+        aria-label={`${t('bobName')} · ${bobPhrase}`}
         disabled={!masterId} title={`${t('bobName')} · ${bobStatusText}\n${t('bobSessionHint')}`} onClick={openBob}>
-        <Avatar role="bob" presence={bobPresence} nativeStatus={bobNative} showCornerDot={false} label={bobNative.label} active={bobActive} />
+        <Avatar role="bob" presence={bobPresence} nativeStatus={bobNative} a2aStatus={bobA2A} showCornerDot={false} label={bobPhrase} active={bobActive} />
         <span className="dt-roster-name">
           <span title={t('bobName')}>{t('bobName')}</span>
           <span className="dt-roster-badge" title={t('bobBadge')}>{t('bobBadge')}</span>
         </span>
         <span className="dt-roster-status dt-roster-sr">{bobStatusText}</span>
-        <NativeStatusSlot status={bobNative} />
+        <NativeStatusSlot status={bobSlot.status} detail={bobSlot.detail} />
       </button>
       <div className="dt-roster-sep" aria-hidden />
       <div className="dt-roster-head">
@@ -432,10 +465,10 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       </div>
       {visibleNodes.length === 0 && <p className="dt-roster-empty">{normalized ? t('rosterNoMatch') : t('rosterEmpty')}</p>}
       <WorkspaceTree root={{ id: rootId, name: aliceName }} rootActive={aliceActive} rootPresence={alicePresence}
-        rootPresenceLabel={aliceNative.label}
-        rootAvatar={<Avatar role="alice" presence={alicePresence} nativeStatus={aliceNative} showCornerDot={false} label={aliceNative.label} active={aliceActive} />}
-        renderRootAvatar={open => <Avatar role="alice" folderState={open ? 'open' : 'closed'} presence={alicePresence} nativeStatus={aliceNative} showCornerDot={false} label={aliceNative.label} active={aliceActive} />}
-        rootTrailing={<NativeStatusSlot status={aliceNative} />}
+        rootPresenceLabel={alicePhrase}
+        rootAvatar={<Avatar role="alice" presence={alicePresence} nativeStatus={aliceNative} a2aStatus={aliceA2A} showCornerDot={false} label={alicePhrase} active={aliceActive} />}
+        renderRootAvatar={open => <Avatar role="alice" folderState={open ? 'open' : 'closed'} presence={alicePresence} nativeStatus={aliceNative} a2aStatus={aliceA2A} showCornerDot={false} label={alicePhrase} active={aliceActive} />}
+        rootTrailing={<NativeStatusSlot status={aliceSlot.status} detail={aliceSlot.detail} />}
         rootOpen={collapse.aliceOpen}
         onToggleRoot={() => updateCollapse(prev => ({ ...prev, aliceOpen: !prev.aliceOpen }))}
         forceExpandTree={!!effectiveFilter}
@@ -447,15 +480,18 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
           const id = nodeSession(node)
           const nodePresence = id ? presence[id] ?? 'idle' : 'idle'
           const nodeNative = nativeOf(id, nodePresence)
+          const nodeA2A = a2aOf(id, member)
+          const nodePhrase = statusPhrase(nodeNative, nodeA2A)
+          const nodeSlot = rosterSlot(nodeNative, nodeA2A)
           const active = !!id && inConversation && (rowOf(catalog, id)?.retainedBy?.mainView ?? 0) > 0
           const kitten = kittenRoleForNode(node, member)
           return {
-            avatar: <Avatar role={kitten.role} accent={kitten.accent} presence={nodePresence} nativeStatus={nodeNative} showCornerDot={false} label={nodeNative.label} active={active} />,
-            renderAvatar: open => <Avatar role={kitten.role} accent={kitten.accent} folderState={open ? 'open' : 'closed'} presence={nodePresence} nativeStatus={nodeNative} showCornerDot={false} label={nodeNative.label} active={active} />,
-            trailing: <NativeStatusSlot status={nodeNative} />,
+            avatar: <Avatar role={kitten.role} accent={kitten.accent} presence={nodePresence} nativeStatus={nodeNative} a2aStatus={nodeA2A} showCornerDot={false} label={nodePhrase} active={active} />,
+            renderAvatar: open => <Avatar role={kitten.role} accent={kitten.accent} folderState={open ? 'open' : 'closed'} presence={nodePresence} nativeStatus={nodeNative} a2aStatus={nodeA2A} showCornerDot={false} label={nodePhrase} active={active} />,
+            trailing: <NativeStatusSlot status={nodeSlot.status} detail={nodeSlot.detail} />,
             active,
             presence: nodePresence,
-            presenceLabel: nodeNative.label,
+            presenceLabel: nodePhrase,
             disabled: !!member?.disabled || node.status === 'archived',
           }
         }} />

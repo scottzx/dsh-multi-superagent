@@ -7,13 +7,26 @@ export const ROOM_MEMBER_CAP = 16
 
 /** The Workbench room surface and local domain state RoomManager needs. */
 export interface RoomManagerHost {
-  readonly workbench: Pick<WorkbenchClient, 'roomCreate' | 'roomMembers' | 'roomPost' | 'roomHistory' | 'getRoom' | 'postRoomPerson'>
+  readonly workbench: Pick<WorkbenchClient, 'listRooms' | 'roomCreate' | 'roomMembers' | 'roomPost' | 'roomHistory' | 'getRoom' | 'postRoomPerson'>
   readonly engine: Pick<Engine, 'team' | 'setTeamRoom' | 'superagent' | 'removeTeamMember'>
   readonly sessionHost: string
   readonly personSeatSessionId: string
 }
 
 const identityKey = (member: RoomMemberRef): string => `${member.host}\0${member.sessionId}`
+
+/** One room a local viewer may actually open, with the identity chosen for its upstream reads and writes. */
+export interface RoomAccess {
+  roomId: string
+  title: string
+  members: RoomMemberRef[]
+  viewer: RoomMemberRef
+  createdBySessionId?: string
+  /** Set when the room is also backed by a local Team, so the panel can show its organization name. */
+  teamId?: string
+  teamName?: string
+  source: 'gateway' | 'local'
+}
 
 /**
  * Maps local team rosters to Workbench room identities and keeps the durable room id on the Team.
@@ -23,6 +36,70 @@ const identityKey = (member: RoomMemberRef): string => `${member.host}\0${member
  */
 export class RoomManager {
   constructor(private readonly host: RoomManagerHost) {}
+
+  /**
+   * All rooms visible to this deployment's local Sessions: gateway rooms whose `rooms.json` lists at least one local
+   * viewer, plus local Teams that already carry a room id. A room present in both sources keeps the gateway title but
+   * gains the local Team identity, which is what keeps all-hands recognizable in the group switcher.
+   */
+  visibleRooms(sessionIds: readonly string[], fallbackTeams: readonly Team[]): RoomAccess[] {
+    const viewerIds = new Set(sessionIds.filter(id => typeof id === 'string' && id.length > 0))
+    const localTeams = new Map(fallbackTeams.filter(team => team.roomId).map(team => [team.roomId!, team]))
+    const accesses = new Map<string, RoomAccess>()
+    for (const room of this.host.workbench.listRooms()) {
+      const localMembers = room.members.filter(member =>
+        member.host === this.host.sessionHost && viewerIds.has(member.sessionId))
+      if (!localMembers.length) continue
+      const team = localTeams.get(room.roomId)
+      accesses.set(room.roomId, {
+        roomId: room.roomId,
+        title: room.title ?? team?.name ?? room.roomId,
+        members: room.members,
+        viewer: this.viewerOf(localMembers, sessionIds),
+        ...room.createdBySessionId ? { createdBySessionId: room.createdBySessionId } : {},
+        ...team ? { teamId: team.id, teamName: team.name } : {},
+        source: 'gateway',
+      })
+    }
+    for (const team of fallbackTeams) {
+      if (!team.roomId || accesses.has(team.roomId)) continue
+      let members: RoomMemberRef[]
+      try { members = this.members(team) } catch { continue }
+      const localMembers = members.filter(member =>
+        member.host === this.host.sessionHost && viewerIds.has(member.sessionId))
+      if (!localMembers.length) continue
+      accesses.set(team.roomId, {
+        roomId: team.roomId,
+        title: team.name,
+        members,
+        viewer: this.viewerOf(localMembers, sessionIds),
+        teamId: team.id,
+        teamName: team.name,
+        source: 'local',
+      })
+    }
+    return [...accesses.values()]
+  }
+
+  /** The membership gate every room route shares. `undefined` is a 404 to the caller, never a partial view. */
+  requireVisible(roomId: string, sessionIds: readonly string[], fallbackTeams: readonly Team[]): RoomAccess | undefined {
+    return this.visibleRooms(sessionIds, fallbackTeams).find(room => room.roomId === roomId)
+  }
+
+  /** Read history as the selected viewer of a gateway-only room. */
+  historyRoom(access: RoomAccess, limit?: number, before?: number): Promise<RoomHistoryPage> {
+    return this.host.workbench.roomHistory({ ...access.viewer, roomId: access.roomId,
+      ...limit !== undefined ? { limit } : {}, ...before !== undefined ? { before } : {} })
+  }
+
+  /** Post as the selected viewer: a person seat uses the page relay, while a bot Session uses the private agent RPC. */
+  postRoom(access: RoomAccess, text: string, messageId?: string): Promise<RoomPostResult> {
+    const person: RoomMemberRef = { sessionId: this.host.personSeatSessionId, host: this.host.sessionHost }
+    const request = { roomId: access.roomId, text, ...messageId !== undefined ? { messageId } : {} }
+    return identityKey(access.viewer) === identityKey(person)
+      ? this.host.workbench.postRoomPerson({ ...person, ...request })
+      : this.host.workbench.roomPost({ ...access.viewer, ...request })
+  }
 
   /** Ensure the team has its durable room, creating it once and recording it only after Workbench success. */
   async ensure(team: Team): Promise<Team> {
@@ -138,6 +215,18 @@ export class RoomManager {
     const team = this.host.engine.team(teamId)
     if (!team) throw new Error(`Unknown team ${teamId}`)
     return team
+  }
+
+  /** Person seat first, then the caller's ordered local identities, then any remaining local member. */
+  private viewerOf(members: readonly RoomMemberRef[], sessionIds: readonly string[]): RoomMemberRef {
+    const person: RoomMemberRef = { sessionId: this.host.personSeatSessionId, host: this.host.sessionHost }
+    const personMember = members.find(member => identityKey(member) === identityKey(person))
+    if (personMember) return personMember
+    for (const sessionId of sessionIds) {
+      const member = members.find(item => item.sessionId === sessionId && item.host === this.host.sessionHost)
+      if (member) return member
+    }
+    return members[0]!
   }
 
   /** The current roster's room identities, de-duplicated because every human row maps to the same person seat. */

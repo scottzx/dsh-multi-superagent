@@ -1,6 +1,6 @@
 /** Parameterized 6-role 2.5D Kitten Crew SVG actors & focus previews (zero external CDN/runtime, dual-theme CSS variables, 7-layer SPEC DOM). */
 import type { CSSProperties } from 'react'
-import { NativeStateDot, type ResolvedNativeStatus } from '../session-status-dot.tsx'
+import { NativeStateDot, secondaryRosterLabel, visibleRosterStatus, type ResolvedNativeStatus } from '../session-status-dot.tsx'
 
 export type KittenRole = 'bob' | 'alice' | 'pm' | 'assistant' | 'worker-dsh' | 'worker-a2a'
 export type KittenState = 'idle' | 'working' | 'chat' | 'done' | 'attention'
@@ -274,9 +274,11 @@ export interface KittenSquareAvatarProps {
   presence?: KittenAvatarPresence
   /** Raw presence state passed to `.dt-roster-presence[data-state]` for accessibility & status dots. */
   dotState?: 'idle' | 'working' | 'request' | 'done'
-  /** Native DSH 0.3 resolved status for corner dot rendering in narrow rail mode. */
+  /** Parent session status. Combined with `a2aStatus` into at most one corner lamp. */
   nativeStatus?: ResolvedNativeStatus
-  /** Controls whether the bottom-right corner status dot is shown (false in wide mode where trailing slot owns status). */
+  /** A2A subtask status. Combined with `nativeStatus` into at most one corner lamp. */
+  a2aStatus?: ResolvedNativeStatus
+  /** Wide rows leave this off: the trailing slot owns the single lamp. Rail rows turn it on. */
   showCornerDot?: boolean
   /** When set, merges the folder toggle and kitten into a single unified icon (`open` peeks kitten out; `closed` hides kitten). */
   folderState?: KittenFolderState
@@ -423,6 +425,7 @@ export function KittenSquareAvatar({
   presence = 'idle',
   dotState,
   nativeStatus,
+  a2aStatus,
   showCornerDot = true,
   folderState,
   size = 22,
@@ -434,6 +437,8 @@ export function KittenSquareAvatar({
 }: KittenSquareAvatarProps) {
   const badgeState: KittenAvatarPresence = presence === 'idle' && active ? 'open' : presence
   const markerState = dotState ?? (presence === 'open' || presence === 'error' ? 'idle' : presence)
+  const visibleLamp = visibleRosterStatus(nativeStatus, a2aStatus)
+  const lampDetail = secondaryRosterLabel(visibleLamp, nativeStatus, a2aStatus)
   const baseClass = folderState ? 'dt-roster-avatar dt-kitten-folder' : 'dt-roster-avatar dt-kitten-sq'
   const sqClass = className ? `${baseClass} ${className}` : baseClass
   return (
@@ -458,16 +463,17 @@ export function KittenSquareAvatar({
             : <g data-kitten-head="true"><KittenHeadGlyph role={role} accentColor={accentColor} /></g>}
         </svg>
       </span>
-      {showCornerDot && nativeStatus && nativeStatus.state !== 'idle' && (
-        <span className="dt-roster-corner-dot" data-native-state={nativeStatus.state}>
+      {showCornerDot && visibleLamp && visibleLamp.state !== 'idle' && (
+        <span className="dt-roster-corner-dot" data-native-state={visibleLamp.state}>
           <NativeStateDot
-            state={nativeStatus.state}
-            label={nativeStatus.label}
-            size={nativeStatus.state === 'ongoing' ? 12 : 10}
+            state={visibleLamp.state}
+            label={visibleLamp.label}
+            size={visibleLamp.state === 'ongoing' ? 12 : 10}
           />
+          {lampDetail && <span className="dt-roster-sr">{lampDetail}</span>}
         </span>
       )}
-      {showCornerDot && !nativeStatus && label !== undefined && (
+      {showCornerDot && !nativeStatus && !a2aStatus && label !== undefined && (
         <span
           className="dt-roster-presence"
           data-state={markerState}

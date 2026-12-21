@@ -845,6 +845,9 @@ describe('7. 2026-12-15 Desktop + H5 QA audit fixes (P1/P2 + ETag sharing)', () 
       if (path === 'superagents') return json({ superagents: [{ id: 'lead', name: 'Lead', role: 'specialist', sessionId: 'superagent-lead' }] })
       if (path === 'teams') return json({ teams: [{ id: 'g1', name: 'All', kind: 'group', leadId: 'lead', roomId: 'r1', members: [], counts: { proposed: 0, waiting: 0, working: 0, done: 0, failed: 0 } }] })
       if (path === 'teams/g1') return json({ team: { id: 'g1', name: 'All', kind: 'group', leadId: 'lead', roomId: 'r1', members: [], counts: { proposed: 0, waiting: 0, working: 0, done: 0, failed: 0 } }, tasks: [], messages: [], statuses: [] })
+      if (path === 'rooms') return json({ rooms: [
+        { roomId: 'r1', title: 'All', teamId: 'g1', teamName: 'All', source: 'local' },
+      ] })
       if (path === 'rooms/r1') return json({
         roomId: 'r1', title: 'All', createdAt: '', createdBySessionId: 'superagent-lead', maxAutoHops: 3, autoHops: 0, memberCount: 2,
         viewer: { kind: 'person', name: 'You' },

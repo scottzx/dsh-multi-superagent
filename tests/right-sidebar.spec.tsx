@@ -282,6 +282,9 @@ function stubLiveBackend() {
     if (path === 'teams/g1') return json({ team: liveTeam, tasks: [{ id: 'local-only', assigneeId: 'writer',
       assigneeName: 'Writer', text: 'Local team task must not enter the room sidebar', state: 'working', after: [], outputs: [],
       createdAt: '2026-12-01T00:00:00Z' }], messages: [], statuses: [] })
+    if (path === 'rooms') return json({ rooms: [
+      { roomId: 'room-g1', title: 'Copy group', teamId: 'g1', teamName: 'Copy group', source: 'local' },
+    ] })
     if (path === 'rooms/room-g1') return json({ roomId: 'room-g1', title: 'Copy group', createdAt: '', createdBySessionId: 'superagent-writer',
       maxAutoHops: 3, autoHops: 0, memberCount: 2, viewer: { kind: 'person', name: 'You' },
       members: [{ kind: 'person', name: 'You' }, { kind: 'session', sessionId: 'superagent-writer', superagentId: 'writer', name: 'Writer' }],

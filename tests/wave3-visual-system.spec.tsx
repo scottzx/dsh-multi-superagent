@@ -238,7 +238,7 @@ it('gives narrow-rail icon buttons accessible names containing the member, group
   await act(async () => { root.render(<PanelProvider t={translator(zh)}><Roster wide={false} /></PanelProvider>) })
   await settle()
   const marks = [...host.querySelectorAll<HTMLButtonElement>('.dt-roster-mark')]
-  const mina = marks.find(mark => mark.title === 'Mina')!
+  const mina = marks.find(mark => mark.title === 'Mina' || mark.title.startsWith('Mina ·'))!
   expect(mina.getAttribute('aria-label')).toContain('Mina')
   expect(mina.getAttribute('aria-label')).not.toBe(zh['rosterStatus.idle'])
   const group = marks.find(mark => mark.title === '文案团队')!

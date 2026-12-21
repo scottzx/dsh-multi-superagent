@@ -15,7 +15,7 @@
 import { randomUUID } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, isAbsolute, join, resolve } from 'node:path'
 import type { ProcessQuestionItem, ProcessQuestionOption, ProcessRequestKind } from '../core/model.ts'
 
 /** The loopback Workbench origin 1ACP serves when nothing configures another one. */
@@ -200,6 +200,16 @@ export interface WorkbenchSessionCapabilityDeclareRequest {
 
 /** The identity of a Session that belongs to a room. */
 export interface RoomMemberRef { sessionId: string; host: string }
+/**
+ * One gateway room index row, read from the gateway's local `rooms.json` because the Workbench HTTP surface has no
+ * room-list route. Membership is the only authorization fact this client trusts; the UI never reads this file itself.
+ */
+export interface WorkbenchRoomIndexEntry {
+  roomId: string
+  title?: string
+  createdBySessionId?: string
+  members: RoomMemberRef[]
+}
 /** One room member as the gateway reports it. Presence is descriptive only; the gateway does not track it yet. */
 export interface RoomMember extends RoomMemberRef {
   joinedAt?: string
@@ -370,6 +380,10 @@ export interface WorkbenchClientOptions {
   fetch?: typeof fetch
   /** `DSH_A2A_GATEWAY_CONFIG_FILE`, else `~/.config/1agents/a2a-gateway.json`. */
   configFile?: string
+  /** Gateway state directory, usually read from the config file; only used to locate `rooms.json`. */
+  stateDirectory?: string
+  /** Direct path to the gateway's `rooms.json`, overriding `stateDirectory` and the environment. */
+  roomsFile?: string
   /** Environment overrides, for tests. Defaults to `process.env`. */
   env?: Record<string, string | undefined>
   /** Read the config file at all. Tests that never touch secrets turn this off. */
@@ -385,6 +399,7 @@ export interface WorkbenchClientOptions {
 }
 
 interface Credentials { token?: string; pageRelaySecret?: string }
+interface WorkbenchConfig extends Credentials { stateDirectory?: string }
 
 /** A trimmed non-empty string, or undefined. */
 function text(value: unknown): string | undefined {
@@ -401,10 +416,11 @@ function pick(row: Record<string, unknown> | undefined, ...keys: string[]): stri
   return undefined
 }
 /**
- * Read `workbench.token` and `workbench.pageRelaySecret` from the gateway config file, best effort: a missing, unreadable or
- * malformed file leaves both unset and never fails a call. Only a regular file is read, and only strings are accepted.
+ * Read the gateway config file, best effort: a missing, unreadable or malformed file leaves every field unset and never
+ * fails a call. Only a regular file is read, and only strings are accepted. `stateDirectory` is read from the top level
+ * (the gateway's own shape) and from `workbench` for deployments that nested all gateway settings.
  */
-export function readWorkbenchCredentials(file: string): Credentials {
+export function readWorkbenchConfig(file: string): WorkbenchConfig {
   try {
     if (!statSync(file).isFile()) return {}
     const parsed = record(JSON.parse(readFileSync(file, 'utf8')) as unknown)
@@ -412,8 +428,61 @@ export function readWorkbenchCredentials(file: string): Credentials {
     return {
       ...text(workbench?.token) ? { token: text(workbench?.token) } : {},
       ...text(workbench?.pageRelaySecret) ? { pageRelaySecret: text(workbench?.pageRelaySecret) } : {},
+      ...text(parsed?.stateDirectory) ? { stateDirectory: text(parsed?.stateDirectory) } : {},
+      ...text(workbench?.stateDirectory) ? { stateDirectory: text(workbench?.stateDirectory) } : {},
     }
   } catch { return {} }
+}
+/** The credentials-only projection kept for callers that predate the local room index. */
+export function readWorkbenchCredentials(file: string): Credentials {
+  const { token, pageRelaySecret } = readWorkbenchConfig(file)
+  return { ...token ? { token } : {}, ...pageRelaySecret ? { pageRelaySecret } : {} }
+}
+
+const ROOM_INDEX_LIMITS = { rooms: 200, members: 16, roomId: 240, title: 120, sessionId: 400, host: 400 } as const
+/** Resolve a configured state directory against the config file, accepting `~/` and ordinary relative paths. */
+function resolveStateDirectory(value: string, configFile: string): string {
+  const trimmed = value.trim()
+  if (!trimmed) return ''
+  if (trimmed.startsWith('~/') && homedir()) return join(homedir(), trimmed.slice(2))
+  return isAbsolute(trimmed) ? resolve(trimmed) : resolve(dirname(configFile), trimmed)
+}
+/**
+ * Strictly bounded parse of `rooms.json` (`{ version: 1, rooms: [...] }`). Anything else is treated as an empty index:
+ * a corrupt or hostile local file must never break the panel. Rows with no usable room id are dropped; a member must
+ * carry both a string host and a string Session id to count as a local viewer.
+ */
+export function parseRoomIndex(value: unknown): WorkbenchRoomIndexEntry[] {
+  const row = record(value)
+  if (!row || row.version !== 1 || !Array.isArray(row.rooms)) return []
+  const seenRooms = new Set<string>()
+  return row.rooms.slice(0, ROOM_INDEX_LIMITS.rooms).flatMap((item): WorkbenchRoomIndexEntry[] => {
+    const room = record(item)
+    const rawRoomId = pick(room, 'roomId', 'room_id')
+    if (!room || !rawRoomId) return []
+    const roomId = clip(rawRoomId, ROOM_INDEX_LIMITS.roomId)
+    if (seenRooms.has(roomId)) return []
+    seenRooms.add(roomId)
+    const title = pick(room, 'title')
+    const createdBySessionId = pick(room, 'createdBySessionId', 'created_by_session_id')
+    const seenMembers = new Set<string>()
+    const members = (Array.isArray(room.members) ? room.members : []).slice(0, ROOM_INDEX_LIMITS.members)
+      .flatMap((item): RoomMemberRef[] => {
+        const member = record(item)
+        const rawSessionId = pick(member, 'sessionId', 'session_id')
+        const rawHost = pick(member, 'host')
+        if (!member || !rawSessionId || !rawHost) return []
+        const sessionId = clip(rawSessionId, ROOM_INDEX_LIMITS.sessionId)
+        const host = clip(rawHost, ROOM_INDEX_LIMITS.host)
+        const key = `${host}\0${sessionId}`
+        if (seenMembers.has(key)) return []
+        seenMembers.add(key)
+        return [{ sessionId, host }]
+      })
+    return [{ roomId, ...title ? { title: clip(title, ROOM_INDEX_LIMITS.title) } : {},
+      ...createdBySessionId ? { createdBySessionId: clip(createdBySessionId, ROOM_INDEX_LIMITS.sessionId) } : {},
+      members }]
+  })
 }
 
 /** A JSON body, or `{}` for an empty or unreadable one. */
@@ -968,6 +1037,8 @@ export class WorkbenchClient {
   readonly #token?: string
   readonly #pageRelaySecret?: string
   readonly #superAgentToken?: string
+  /** The gateway's local room index, when its state directory or `rooms.json` is configured. */
+  readonly #roomsFile?: string
   /**
    * Sessions already accepted by `session_bind`, so a repeated `ensure` is a no-op. A session is added only after a `2xx`,
    * so a transient failure is retried by the next call instead of being remembered as bound.
@@ -982,13 +1053,18 @@ export class WorkbenchClient {
     this.timeoutMs = typeof options.timeoutMs === 'number' && options.timeoutMs > 0 ? options.timeoutMs : WORKBENCH_CALL_TIMEOUT_MS
     const home = env.HOME?.trim() || homedir()
     const file = options.configFile ?? (env.DSH_A2A_GATEWAY_CONFIG_FILE?.trim() || (home ? join(home, WORKBENCH_CONFIG_FILE) : ''))
-    const fromFile = options.readConfig === false || !file ? {} : readWorkbenchCredentials(file)
+    const fromFile = options.readConfig === false || !file ? {} : readWorkbenchConfig(file)
     const token = options.token?.trim() || env.A2A_WORKBENCH_TOKEN?.trim() || fromFile.token
     const pageRelaySecret = options.pageRelaySecret?.trim() || env.A2A_WORKBENCH_PAGE_RELAY_SECRET?.trim() || fromFile.pageRelaySecret
     const superAgentToken = options.superAgentToken?.trim() || env.ONEAGENTS_SUPERAGENT_TOKEN?.trim()
     this.#token = token || undefined
     this.#pageRelaySecret = pageRelaySecret || undefined
     this.#superAgentToken = superAgentToken || undefined
+    const stateDirectory = options.stateDirectory?.trim() || env.DSH_A2A_GATEWAY_STATE_DIR?.trim() || fromFile.stateDirectory
+    const roomsFile = options.roomsFile?.trim()
+      ? resolve(options.roomsFile.trim())
+      : stateDirectory ? join(resolveStateDirectory(stateDirectory, file), 'rooms.json') : undefined
+    this.#roomsFile = roomsFile || undefined
   }
   /** Whether a Workbench bearer token is configured. The token itself is never exposed. */
   get hasToken(): boolean { return this.#token !== undefined }
@@ -996,6 +1072,18 @@ export class WorkbenchClient {
   get hasPageRelaySecret(): boolean { return this.#pageRelaySecret !== undefined }
   /** Whether the 1ACP SuperAgent token is configured. The token itself is never exposed. */
   get hasSuperAgentToken(): boolean { return this.#superAgentToken !== undefined }
+  /**
+   * Read the gateway's local room index. This is a synchronous best-effort read of a bounded JSON file: a missing,
+   * unreadable or malformed file is simply no rooms, so a panel can never be taken down by gateway state on disk.
+   * Member filtering is deliberately left to `RoomManager`, which knows the local Session identities.
+   */
+  listRooms(): WorkbenchRoomIndexEntry[] {
+    if (!this.#roomsFile) return []
+    try {
+      if (!statSync(this.#roomsFile).isFile()) return []
+      return parseRoomIndex(JSON.parse(readFileSync(this.#roomsFile, 'utf8')) as unknown)
+    } catch { return [] }
+  }
   /**
    * One transport call, under the caller's signal and this client's per-call timeout, with `read` resolving the part of the
    * answer the caller actually needs.

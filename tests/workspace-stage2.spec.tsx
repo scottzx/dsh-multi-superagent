@@ -324,20 +324,20 @@ it('refreshes workspace views and A2A live state when workspace_decision arrives
     const reads = (path: string) => server.requests.filter(request => request.path === path || request.path.startsWith(`${path}?`)).length
     expect(reads('workspace-roster')).toBe(1)
     expect(reads('workspace-decisions')).toBe(1)
-    expect(reads('a2a/tasks')).toBe(1)
+    expect(reads('a2a/tasks')).toBe(2)
     const shared = FakeSource.all.find(source => source.url.includes('originSessionId=&'))!
-    const live = FakeSource.all.find(source => source.url.includes('superagent-lead'))!
+    const live = FakeSource.all.find(source => /[?&]originSessionId=superagent-lead(?:&|$)/.test(source.url))!
     await act(async () => { shared.emit('workspace_decision') })
     await act(async () => { await vi.advanceTimersByTimeAsync(20) })
     await settle()
     expect(reads('workspace-roster')).toBe(2)
     expect(reads('workspace-decisions')).toBe(2)
-    expect(reads('a2a/tasks')).toBe(1)
+    expect(reads('a2a/tasks')).toBe(2)
     await act(async () => { live.emit('workspace_decision') })
     await act(async () => { await vi.advanceTimersByTimeAsync(250) })
     await settle()
-    expect(reads('a2a/tasks')).toBe(2)
-    expect(reads('a2a/approvals')).toBe(2)
+    expect(reads('a2a/tasks')).toBe(3)
+    expect(reads('a2a/approvals')).toBe(3)
     const frozen = [reads('workspace-roster'), reads('workspace-decisions'), reads('a2a/tasks'), reads('a2a/approvals')]
     await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
     await settle()

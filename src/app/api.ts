@@ -61,6 +61,15 @@ export interface RoomTranscriptRow {
 }
 /** Legacy transcript response envelope; the authoritative history remains the room history route. */
 export interface RoomTranscriptView { messages: RoomTranscriptRow[] }
+/** One membership-scoped room the panel may show in its switcher. Gateway-only rooms carry no local team identity. */
+export interface RoomSummaryView {
+  roomId: string
+  title: string
+  teamId?: string
+  teamName?: string
+  createdBySessionId?: string
+  source: 'gateway' | 'local'
+}
 /** A process request shown inline in a room, keyed by the Workbench request id. */
 export interface RoomProcessRequestView {
   requestId: string
@@ -176,6 +185,8 @@ export interface Api {
   'POST tickets/:id/retry': { response: { retried: true } }
   'POST tickets/:id/stop': { response: { stopped: true } }
   'POST tickets/:id/archive': { body: { archived: boolean }; response: { ticketId: string; archived: boolean } }
+  /** Every durable room the current Session may see, including gateway-only rooms without a local Team. */
+  'GET rooms': { response: { rooms: RoomSummaryView[] } }
   'GET teams': { response: TeamListView }
   'GET teams/:id': { response: TeamDetailView }
   'POST teams/:id/close': { body: { summary: string }; response: { closed: boolean } }

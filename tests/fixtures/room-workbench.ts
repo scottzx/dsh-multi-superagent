@@ -1,7 +1,7 @@
 /** In-memory Workbench room transport for Runtime and tool-surface tests. */
 import { vi } from 'vitest'
 import type { RoomCreateRequest, RoomHistoryPage, RoomHistoryRequest, RoomMember, RoomMembersRequest, RoomMessage,
-  RoomPostRequest, RoomPostResult, RoomSnapshot, RoomView } from '../../src/app/workbench-client.ts'
+  RoomPostRequest, RoomPostResult, RoomSnapshot, RoomView, WorkbenchRoomIndexEntry } from '../../src/app/workbench-client.ts'
 
 const at = '2026-12-12T11:00:00.000Z'
 
@@ -35,6 +35,10 @@ export function fakeRoomWorkbench() {
     return result
   }
   const workbench = {
+    listRooms: (): WorkbenchRoomIndexEntry[] => [...rooms.values()].map(room => ({ roomId: room.roomId,
+      ...room.title ? { title: room.title } : {},
+      ...room.createdBySessionId ? { createdBySessionId: room.createdBySessionId } : {},
+      members: room.members.map(member => ({ sessionId: member.sessionId, host: member.host })) })),
     roomCreate: vi.fn(async (input: RoomCreateRequest): Promise<RoomView> => {
       if (input.clientRequestId) {
         const existing = requestIds.get(input.clientRequestId)

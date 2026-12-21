@@ -1051,27 +1051,41 @@ export function installWorkspaceViewController(ctx: ClientContext, t: T): Sideba
       // Another controller in this page may already own the marker; reuse it instead of adding a twin.
       nativeButton = document.querySelector<HTMLButtonElement>(`button[${NATIVE_SWITCH_ATTR}]`) ?? undefined
     }
-    if (!nativeButton) {
-      const header = document.querySelector<HTMLElement>('[data-sidebar-workspace-header]')
-      if (header) {
-        ensureNativeStyle()
-        const button = document.createElement('button')
-        button.type = 'button'
-        button.className = 'dt-roster-view-switch dt-roster-native-view-switch'
-        button.setAttribute(NATIVE_SWITCH_ATTR, '')
-        button.title = t('sidebarSwitchToRoster')
-        button.setAttribute('aria-label', t('sidebarSwitchToRoster'))
-        button.textContent = t('sidebarSwitchToRosterShort')
-        button.addEventListener('click', () => setMode('roster'))
-        // DSH's stable data attribute marks the header; its last direct div is the headerActions row.
-        const actions = header.querySelector<HTMLElement>(':scope > div:last-of-type')
-        ;(actions ?? header).append(button)
-        nativeButton = button
-      }
-    }
+    const header = nativeButton?.closest<HTMLElement>('[data-sidebar-workspace-header]')
+      ?? document.querySelector<HTMLElement>('[data-sidebar-workspace-header]')
     if (!observer && typeof MutationObserver === 'function' && document.body) {
       observer = new MutationObserver(() => syncNativeButton())
       observer.observe(document.body, { childList: true, subtree: true })
+    }
+    if (!header) return
+    ensureNativeStyle()
+    if (!nativeButton) {
+      const button = document.createElement('button')
+      button.type = 'button'
+      button.setAttribute(NATIVE_SWITCH_ATTR, '')
+      button.addEventListener('click', () => setMode('roster'))
+      nativeButton = button
+    }
+    // headerActions is a 60px overflow-hidden cluster that already holds view options and add-workspace.
+    // A full-width switch inside it clips those controls, so the return control stays a 28px sibling.
+    const actions = header.querySelector(':scope > div:last-of-type')
+    nativeButton.className = 'dt-roster-native-return'
+    nativeButton.title = t('sidebarSwitchToRoster')
+    nativeButton.setAttribute('aria-label', t('sidebarSwitchToRoster'))
+    if (!nativeButton.querySelector('svg')) {
+      const icon = document.createElementNS('http://www.w3.org/2000/svg', 'svg')
+      icon.setAttribute('width', '16')
+      icon.setAttribute('height', '16')
+      icon.setAttribute('viewBox', '0 0 16 16')
+      icon.setAttribute('aria-hidden', 'true')
+      icon.innerHTML = '<circle cx="5" cy="5.5" r="1.6" fill="currentColor"/><circle cx="11" cy="5.5" r="1.6" fill="currentColor"/><path d="M2.5 12.2c.4-1.8 1.8-2.7 3.5-2.7s3.1.9 3.5 2.7M8.2 12.2c.3-1.4 1.4-2.2 2.8-2.2 1.3 0 2.3.7 2.7 2.2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>'
+      const caption = document.createElement('span')
+      caption.className = 'dt-roster-sr'
+      caption.textContent = t('sidebarSwitchToRosterShort')
+      nativeButton.replaceChildren(icon, caption)
+    }
+    if (actions?.contains(nativeButton) || nativeButton.parentElement !== header) {
+      header.insertBefore(nativeButton, header.firstChild)
     }
   }
 

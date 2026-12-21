@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from 'vitest'
 import { Engine, MemoryRepositories, type Assessor, type Executor, type OutboundMessage, type Policy } from '../src/core/index.ts'
 import { RoomManager, ROOM_MEMBER_CAP } from '../src/app/rooms.ts'
 import type { RoomCreateRequest, RoomHistoryPage, RoomHistoryRequest, RoomMember, RoomMemberRef, RoomMembersRequest,
-  RoomMessage, RoomPostRequest, RoomPostResult, RoomSnapshot, RoomView } from '../src/app/workbench-client.ts'
+  RoomMessage, RoomPostRequest, RoomPostResult, RoomSnapshot, RoomView, WorkbenchRoomIndexEntry } from '../src/app/workbench-client.ts'
 
 const HOST = 'dsh-superagent'
 const PERSON = 'person-seat'
@@ -24,6 +24,7 @@ function harness() {
     text: input.text, mentions: [], createdAt: at, authorKind, wake: 'none', roomId: input.roomId, replayed: false,
   })
   const workbench = {
+    listRooms: vi.fn((): WorkbenchRoomIndexEntry[] => []),
     roomCreate: vi.fn(async (input: RoomCreateRequest): Promise<RoomView> => ({
       roomId: 'room-1', title: input.title, createdAt: at, createdBySessionId: input.sessionId, createdByHost: input.host,
       clientRequestId: input.clientRequestId, memberCount: 1 + (input.members?.length ?? 0),
@@ -185,5 +186,45 @@ describe('RoomManager', () => {
     expect(team.memberIds).toHaveLength(ROOM_MEMBER_CAP + 1)
     await expect(rooms.ensure(team)).rejects.toThrow(new RegExp(`limit is ${ROOM_MEMBER_CAP}`))
     expect(workbench.roomCreate).not.toHaveBeenCalled()
+  })
+
+  it('shows only rooms with a local member, prefers the person viewer, and reads/writes gateway rooms as that viewer', async () => {
+    const { engine, workbench, rooms } = harness()
+    engine.addSuperagent(bot('bob'))
+    const local = engine.addTeam({ id: 'local', name: 'Local room', kind: 'group', memberIds: ['alice', 'bob'],
+      leadId: 'alice', roomId: 'room-local', createdAt: '' })
+    const fallback = engine.addTeam({ id: 'fallback', name: 'Fallback room', kind: 'group', memberIds: ['alice'],
+      leadId: 'alice', roomId: 'room-fallback', createdAt: '' })
+    workbench.listRooms.mockReturnValue([
+      { roomId: 'room-gw', title: 'Gateway 群', createdBySessionId: 'superagent-bob',
+        members: [{ sessionId: 'superagent-outsider', host: HOST }, { sessionId: 'superagent-bob', host: HOST }] },
+      { roomId: 'room-person', title: 'Person 群',
+        members: [{ sessionId: PERSON, host: HOST }, { sessionId: 'superagent-bob', host: HOST }] },
+      { roomId: 'room-local', title: 'Gateway local title', members: [{ sessionId: PERSON, host: HOST }] },
+      { roomId: 'room-foreign', title: 'Foreign', members: [{ sessionId: 'superagent-bob', host: 'host:other' }] },
+    ])
+    const viewers = [PERSON, 'superagent-business', 'orchestrator-master', 'superagent-bob']
+    const visible = rooms.visibleRooms(viewers, [local, fallback])
+    expect(visible.map(room => room.roomId)).toEqual(['room-gw', 'room-person', 'room-local', 'room-fallback'])
+    expect(visible.find(room => room.roomId === 'room-gw')?.viewer).toEqual({ sessionId: 'superagent-bob', host: HOST })
+    expect(visible.find(room => room.roomId === 'room-person')?.viewer).toEqual({ sessionId: PERSON, host: HOST })
+    expect(visible.find(room => room.roomId === 'room-local')).toMatchObject({ teamId: 'local', teamName: 'Local room' })
+    expect(rooms.requireVisible('room-foreign', viewers, [local, fallback])).toBeUndefined()
+
+    const gateway = rooms.requireVisible('room-gw', viewers, [local, fallback])!
+    const person = rooms.requireVisible('room-person', viewers, [local, fallback])!
+    workbench.roomHistory.mockClear()
+    await rooms.historyRoom(gateway, 25)
+    expect(workbench.roomHistory).toHaveBeenCalledExactlyOnceWith({
+      sessionId: 'superagent-bob', host: HOST, roomId: 'room-gw', limit: 25,
+    })
+    await rooms.postRoom(gateway, 'hello', 'm-1')
+    expect(workbench.roomPost).toHaveBeenCalledExactlyOnceWith({
+      sessionId: 'superagent-bob', host: HOST, roomId: 'room-gw', text: 'hello', messageId: 'm-1',
+    })
+    await rooms.postRoom(person, 'hi')
+    expect(workbench.postRoomPerson).toHaveBeenCalledExactlyOnceWith({
+      sessionId: PERSON, host: HOST, roomId: 'room-person', text: 'hi',
+    })
   })
 })

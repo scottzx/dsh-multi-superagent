@@ -1,7 +1,7 @@
 /** Dedicated full-height Group Chat workspace backed by one room snapshot and its SSE stream. */
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { RoomMessageView, RoomProcessRequestView } from '../app/api.ts'
+import type { ApiResponse, RoomMessageView, RoomProcessRequestView, RoomSummaryView } from '../app/api.ts'
 import type { RosterWorkerRow, SuperagentRow, TeamDetailView, TeamListView, TeamSummary } from '../app/views/teams.ts'
 import type { WorkbenchApprovalItem, WorkbenchTaskSummary } from '../app/workbench-client.ts'
 import { ALL_HANDS_ID } from '../core/model.ts'
@@ -10,6 +10,7 @@ import { useA2ALive } from './a2a-live.ts'
 import { ProfileForm } from './chat.tsx'
 import { Button, Icon, Tag } from './controls.tsx'
 import { clearViewing, viewing } from './presence.ts'
+import { requestGroupChat } from './route.ts'
 import { PendingRequestList } from './pending-request-card.tsx'
 import { useAction, usePanel, usePanelData } from './provider.tsx'
 import { useRoomLive } from './room-live.ts'
@@ -26,6 +27,22 @@ const AVATAR_COLORS = ['#3b6ea5', '#2f7d6d', '#8a5a2b', '#7a4e8a', '#3f6f4e', '#
 const HUMAN = 'me'
 const isBotMember = (member: SuperagentRow): boolean =>
   member.role !== 'human' && member.id !== HUMAN && !member.id.startsWith('person-') && !member.sessionId?.startsWith('person-')
+
+/** Resolve a prop id that may be a local Team id or a gateway room id against the membership-scoped room list. */
+function roomForId(rooms: readonly RoomSummaryView[], teams: readonly TeamSummary[], id: string | undefined): RoomSummaryView | undefined {
+  if (!id) return undefined
+  const team = teams.find(item => item.id === id || item.roomId === id)
+  if (team) return rooms.find(room => room.roomId === team.roomId || room.teamId === team.id)
+  return rooms.find(room => room.roomId === id || room.teamId === id)
+}
+
+/** The standing all-hands group is preferred when nothing else was requested; otherwise the first visible room wins. */
+function fallbackRoom(rooms: readonly RoomSummaryView[], teams: readonly TeamSummary[]): RoomSummaryView | undefined {
+  const allHands = teams.find(team => team.id === ALL_HANDS_ID)
+  return roomForId(rooms, teams, allHands?.roomId ?? allHands?.id)
+    ?? rooms.find(room => room.teamId === ALL_HANDS_ID)
+    ?? rooms[0]
+}
 
 /** Re-render when a host Session store emits a change, without introducing any polling interval. */
 function useTick(source: { subscribe(listener: () => void): () => void } | undefined): void {
@@ -514,22 +531,28 @@ export function GroupChatPage({ teamId, sessions, onOpenManage }: {
   const { state, error: stateError } = usePanelData()
   useTick(sessions?.list)
   const list = useOnce<TeamListView>(() => call('GET teams'), [])
+  const rooms = useOnce<ApiResponse<'GET rooms'>>(() => call('GET rooms'), [])
+  const [selectedRoomId, setSelectedRoomId] = useState<string>()
+  useEffect(() => setSelectedRoomId(undefined), [teamId])
   const hasStateSuperagents = (state?.superagents?.length ?? 0) > 0
   const needDirectory = (state !== undefined || stateError !== undefined) && !hasStateSuperagents
   const directory = useOnce(
     () => needDirectory ? call('GET superagents') : Promise.resolve(undefined),
     [needDirectory],
   )
-  const fallbackId = useMemo(() => {
-    const groups = (list.data?.teams ?? []).filter(item => item.kind === 'group')
-    return groups.find(item => item.id === ALL_HANDS_ID)?.id ?? groups.find(item => !item.closed)?.id ?? groups[0]?.id
-  }, [list.data])
-  const activeId = teamId ?? fallbackId
-  const detail = useOnce<TeamDetailView | undefined>(() => activeId ? call('GET teams/:id', { id: activeId }) : Promise.resolve(undefined),
-    [activeId])
-  const activeDetail = detail.data?.team.id === activeId ? detail.data : undefined
-  const activeSummary = list.data?.teams.find(team => team.id === activeId)
-  const roomId = activeDetail?.team.roomId ?? activeSummary?.roomId ?? ''
+  const summaries = rooms.data?.rooms ?? []
+  const teams = list.data?.teams ?? []
+  const requestedRoom = useMemo(() => roomForId(summaries, teams, teamId) ?? fallbackRoom(summaries, teams),
+    [summaries, teams, teamId])
+  const activeRoom = useMemo(() => roomForId(summaries, teams, selectedRoomId) ?? requestedRoom,
+    [summaries, teams, selectedRoomId, requestedRoom])
+  const localTeamId = activeRoom?.teamId ?? teams.find(team => team.roomId === activeRoom?.roomId)?.id
+  const detail = useOnce<TeamDetailView | undefined>(() => localTeamId ? call('GET teams/:id', { id: localTeamId }) : Promise.resolve(undefined),
+    [localTeamId])
+  const activeDetail = detail.data?.team.id === localTeamId ? detail.data : undefined
+  const activeSummary = teams.find(team => team.id === localTeamId)
+  const activeId = activeRoom?.roomId ?? localTeamId
+  const roomId = activeRoom?.roomId ?? ''
   const room = useRoomLive({ roomId, enabled: !!roomId })
   const metadataRoster = useMemo(
     () => [...(activeDetail?.team.members ?? []), ...(hasStateSuperagents ? state!.superagents : directory.data?.superagents ?? [])],
@@ -609,17 +632,17 @@ export function GroupChatPage({ teamId, sessions, onOpenManage }: {
     previousRoomRequestKeys.current = roomRequestKeys
   }, [roomRequestKeys])
 
-  if (!activeId) {
+  if (!activeRoom) {
     return <div className="dt-gc-shell">
       <style>{groupChatStyles}</style>
       <div className="dt-gc-empty-wrap">
         <Icon name="users" size={32} />
-        <p className="dt-gc-empty-hint">{list.data ? t('groupSelectHint') : t('loading')}</p>
+        <p className="dt-gc-empty-hint">{rooms.data ? t('groupSelectHint') : t('loading')}</p>
       </div>
     </div>
   }
 
-  if (!activeDetail) {
+  if (localTeamId && !activeDetail) {
     return <div className="dt-gc-shell">
       <style>{groupChatStyles}</style>
       <div className="dt-gc-empty-wrap">
@@ -648,11 +671,18 @@ export function GroupChatPage({ teamId, sessions, onOpenManage }: {
     </div>
   }
 
-  const { team } = activeDetail
+  const team: TeamSummary = activeDetail?.team ?? activeSummary ?? {
+    id: activeRoom.roomId,
+    name: activeRoom.title,
+    kind: 'group',
+    roomId: activeRoom.roomId,
+    members: [],
+    ...activeRoom.createdBySessionId ? { leadId: activeRoom.createdBySessionId } : {},
+  }
   const bots = members.filter(isBotMember)
   const ownerName = team.leadId ? (members.find(member => member.id === team.leadId)?.name ?? team.leadId) : undefined
-  const title = teamName(t, team)
-  const standing = team.id === ALL_HANDS_ID
+  const title = activeRoom.teamId ? teamName(t, team) : activeRoom.title
+  const standing = localTeamId === ALL_HANDS_ID
   const observer = !!team.observerOnly
   const rosterRows = directory.data?.superagents ?? state?.superagents ?? []
   const memberWorkers = bots.flatMap(member => rosterRows.find(row => row.id === member.id)?.workers ?? [])
@@ -675,6 +705,16 @@ export function GroupChatPage({ teamId, sessions, onOpenManage }: {
           <button type="button" className="dt-textlink" onClick={onOpenManage}>‹ {t('groupBreadcrumbBack')}</button>
           <span aria-hidden="true">/</span><span className="dt-gc-breadcrumb-current">{title}</span>
         </div>
+        {summaries.length > 1 && <select className="dt-gc-room-switch" data-testid="dt-gc-room-switch"
+          aria-label={t('teamName')} value={activeRoom.roomId} onChange={event => {
+            const next = event.target.value
+            setSelectedRoomId(next)
+            requestGroupChat(next)
+          }}>
+          {summaries.map(room => <option key={room.roomId} value={room.roomId}>
+            {room.teamId === ALL_HANDS_ID ? teamName(t, { id: room.teamId, name: room.teamName ?? room.title }) : room.title}
+          </option>)}
+        </select>}
         <div className="dt-gc-header-identity">
           <Avatar id={team.id} name={title} />
           <div className="dt-gc-header-copy">

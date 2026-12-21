@@ -30,8 +30,8 @@ import type { Health } from '../sources/host.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
 import type { Sessions } from './sessions.ts'
 import { DEFAULT_ONEAGENTS_TOOL_CATALOG, type ToolCatalogSnapshot } from './tool-catalog.ts'
-import type { RoomManager } from './rooms.ts'
-import { roomBotSessionIds, roomMessageView, roomSnapshotView } from './views/rooms.ts'
+import type { RoomAccess, RoomManager } from './rooms.ts'
+import { roomBotSessionIds, roomMessageView, roomSnapshotView, type RoomRosterMember } from './views/rooms.ts'
 import type { Store } from './store.ts'
 import type { TextCache } from './cache.ts'
 import type { LinkTarget, ViewHost } from './views/records.ts'
@@ -495,11 +495,40 @@ async function syncMemberRooms(runtime: HttpHost, superagentId: string): Promise
   for (const team of teams) await runtime.rooms.sync(team)
 }
 
-/** The local team that owns a durable room. Room routes never invent an unbacked team identity. */
-function teamForRoom(runtime: HttpHost, roomId: string): Team {
-  const team = runtime.store.team.teams.list().find(item => item.roomId === roomId)
-  if (!team) throw new RouteError(404, 'Room not found')
-  return team
+/** The local identities whose room membership may unlock a gateway-only room. Order is also viewer preference. */
+function viewerSessionIds(runtime: HttpHost): string[] {
+  const superagents = typeof runtime.store.team.superagents.list === 'function'
+    ? runtime.store.team.superagents.list() : []
+  const ids = [
+    runtime.personSeatSessionId,
+    typeof runtime.businessSessionId === 'function' ? runtime.businessSessionId() : undefined,
+    runtime.masterId,
+    ...superagents.map(sessionIdOfSuperagent),
+  ]
+  return [...new Set(ids.filter((id): id is string => typeof id === 'string' && id.length > 0))]
+}
+
+/** Every local Team already backed by a room, used both as a fallback and to label local rooms in the index. */
+function fallbackTeams(runtime: HttpHost): Team[] {
+  return runtime.store.team.teams.list().filter(team => !!team.roomId)
+}
+
+/** The shared 404 gate: a room is served only when at least one local viewer is a member. */
+function requireRoom(runtime: HttpHost, roomId: string): RoomAccess {
+  const access = runtime.rooms.requireVisible(roomId, viewerSessionIds(runtime), fallbackTeams(runtime))
+  if (!access) throw new RouteError(404, 'Room not found')
+  return access
+}
+
+/** A local Team for a room, when one exists; gateway-only rooms keep their own identity. */
+function localTeamForRoom(runtime: HttpHost, roomId: string): Team | undefined {
+  return runtime.store.team.teams.list().find(item => item.roomId === roomId)
+}
+
+/** Name gateway room seats from the local superagents; local Team rooms keep their exact roster behavior. */
+function roomRoster(runtime: HttpHost, roomId: string): RoomRosterMember[] {
+  const team = localTeamForRoom(runtime, roomId)
+  return team ? teamRoomRoster(runtime.store, team) : superagentList(runtime.store, workbenchOrigin()).superagents
 }
 
 /** Mirror Channel 2's group routing without writing a local team message or inbox row. */
@@ -768,10 +797,19 @@ function routes(runtime: HttpHost): Routes {
       }).strict().parse(await body())
       return runtime.workspaceRoster.decide(params.id, request.choice, request.silenceMs, request.note)
     },
+    'GET rooms': () => ({
+      rooms: runtime.rooms.visibleRooms(viewerSessionIds(runtime), fallbackTeams(runtime)).map(access => ({
+        roomId: access.roomId,
+        title: access.title,
+        source: access.source,
+        ...access.teamId ? { teamId: access.teamId, teamName: access.teamName ?? access.title } : {},
+        ...access.createdBySessionId ? { createdBySessionId: access.createdBySessionId } : {},
+      })),
+    }),
     'GET rooms/:roomId': async ({ params }) => {
-      const team = teamForRoom(runtime, params.roomId)
-      const snapshot = await runtime.rooms.snapshot(params.roomId)
-      const roster = teamRoomRoster(store, team)
+      const access = requireRoom(runtime, params.roomId)
+      const snapshot = await runtime.rooms.snapshot(access.roomId)
+      const roster = roomRoster(runtime, access.roomId)
       const originSessionIds = roomBotSessionIds(snapshot, runtime.personSeatSessionId, roster)
       // One Session's approval page failing must not drop the room snapshot. Successful pages are still merged.
       const settled = await Promise.allSettled(originSessionIds.map(async originSessionId =>
@@ -783,19 +821,25 @@ function routes(runtime: HttpHost): Routes {
       return approvalsUnavailable ? { ...view, approvalsUnavailable: true } : view
     },
     'GET rooms/:roomId/messages': async ({ params, query }) => {
-      const team = teamForRoom(runtime, params.roomId)
+      const access = requireRoom(runtime, params.roomId)
       const { after, limit } = RoomHistoryQuery.parse(query)
-      const page = await runtime.rooms.historyForViewer(team.id, limit)
-      const roster = teamRoomRoster(store, team)
+      const team = localTeamForRoom(runtime, access.roomId)
+      const page = team
+        ? await runtime.rooms.historyForViewer(team.id, limit)
+        : await runtime.rooms.historyRoom(access, limit)
+      const roster = roomRoster(runtime, access.roomId)
       const messages = page.messages.filter(message => after === undefined || message.seq > after)
         .map(message => roomMessageView(message, params.roomId, runtime.personSeatSessionId, roster))
       return { messages }
     },
     'POST rooms/:roomId/posts': async ({ params, body }) => {
-      const team = teamForRoom(runtime, params.roomId)
+      const access = requireRoom(runtime, params.roomId)
       const args = RoomPostBody.parse(await body())
-      const posted = await runtime.rooms.postPerson(team.id, args.text, args.messageId)
-      return roomMessageView(posted, params.roomId, runtime.personSeatSessionId, teamRoomRoster(store, team))
+      const team = localTeamForRoom(runtime, access.roomId)
+      const posted = team
+        ? await runtime.rooms.postPerson(team.id, args.text, args.messageId)
+        : await runtime.rooms.postRoom(access, args.text, args.messageId)
+      return roomMessageView(posted, params.roomId, runtime.personSeatSessionId, roomRoster(runtime, access.roomId))
     },
     'GET teams': () => teamList(store),
     'GET teams/:id': async ({ params }) => {
@@ -1440,8 +1484,8 @@ async function roomEvents(runtime: HttpHost, req: IncomingMessage, res: ServerRe
   if (afterEventId !== null && !/^\d+$/.test(afterEventId)) {
     json(res, 400, { error: 'afterEventId must be a non-negative integer' }); return
   }
-  // Never proxy a room this deployment does not own. An unknown id is the same 404 as the JSON room routes.
-  try { teamForRoom(runtime, roomId) }
+  // Never proxy a room no local viewer may see. An unknown or non-member id is the same 404 as the JSON room routes.
+  try { requireRoom(runtime, roomId) }
   catch (error) { json(res, ...failure(error)); return }
   await proxyEventStream(runtime, req, res, aborters, signal => runtime.workbench.openRoomEventStream({
     roomId,

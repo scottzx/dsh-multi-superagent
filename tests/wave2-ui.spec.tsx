@@ -103,6 +103,9 @@ function stubConversationApi() {
     if (path === 'state') return Response.json({ superagents: [], settings: {}, load: { running: 0, queued: 0 } })
     if (path === 'teams') return Response.json({ teams: [TEAM] })
     if (path === 'teams/g1') return Response.json({ team: TEAM })
+    if (path === 'rooms') return Response.json({ rooms: [
+      { roomId: 'room-wave2', title: 'Copy group', teamId: 'g1', teamName: 'Copy group', source: 'local' },
+    ] })
     if (path === 'rooms/room-wave2') return Response.json({ roomId: 'room-wave2', title: 'Copy group', createdAt: '',
       createdBySessionId: 'superagent-alice', maxAutoHops: 3, autoHops: 0, memberCount: 2,
       viewer: { kind: 'person', name: 'You' }, members: [{ kind: 'person', name: 'You' },

@@ -60,6 +60,7 @@ function stubSources() {
   FakeSource.all = []
   return () => FakeSource.all.find(source => source.url.includes('/rooms/'))!
 }
+const sourceFor = (roomId: string) => FakeSource.all.find(source => source.url.includes(`/rooms/${roomId}/events`))
 
 const roomApproval = (overrides: Partial<WorkbenchApprovalItem> = {}): WorkbenchApprovalItem => ({
   requestId: 'room-request', jobId: 'job-room', attemptId: 'attempt-room', kind: 'permission',
@@ -99,6 +100,29 @@ it('loads metadata once, shows no invented presence, and sends through rooms/pos
   expect(host.querySelector('.dt-gc-turn-own')?.textContent).toContain('请看一下')
   expect(server.requests.some(request => request.path === 'teams/team1/message')).toBe(false)
   expect(server.requests.filter(request => request.path === 'teams/team1')).toHaveLength(1)
+})
+
+it('lists membership-scoped rooms and switches live state and posting to a gateway-only room', async () => {
+  stubSources()
+  const { host } = await render()
+  const select = host.querySelector<HTMLSelectElement>('[data-testid="dt-gc-room-switch"]')!
+  expect([...select.options].map(option => option.textContent)).toEqual(['文案团队', 'Gateway 群'])
+  expect(select.value).toBe('room-team1')
+
+  await type(select, 'room-gw')
+  await settle()
+  expect(select.value).toBe('room-gw')
+  expect(host.querySelector('.dt-gc-title')?.textContent).toBe('Gateway 群')
+  expect(server.requests.filter(request => request.path === 'rooms/room-gw')).toHaveLength(1)
+  expect(server.requests.some(request => request.path === 'teams/room-gw')).toBe(false)
+  expect(sourceFor('room-gw')?.url).toBe('/orchestrator/api/rooms/room-gw/events?afterEventId=0')
+
+  await type(host.querySelector<HTMLTextAreaElement>('.dt-gc-textarea')!, 'gateway hello')
+  await act(async () => { host.querySelector<HTMLButtonElement>('.dt-gc-send')!.click() })
+  await settle()
+  const post = server.requests.find(request => request.method === 'POST' && request.path === 'rooms/room-gw/posts')
+  expect(post?.body).toMatchObject({ text: 'gateway hello' })
+  expect(host.querySelector('.dt-gc-turn-own')?.textContent).toContain('gateway hello')
 })
 
 it('keeps mention chips named but inserts session ids into the body and displays names again', async () => {

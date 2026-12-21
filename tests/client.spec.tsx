@@ -235,6 +235,9 @@ it('opens group chats in a dedicated direct-chat-style panel separate from setti
     if (path === 'superagents') return Response.json({ superagents: team.members })
     if (path === 'teams') return Response.json({ teams: [team] })
     if (path === 'teams/all-hands') return Response.json({ team })
+    if (path === 'rooms') return Response.json({ rooms: [
+      { roomId: 'room-all-hands', title: zh.teamAllHands, teamId: 'all-hands', teamName: zh.teamAllHands, source: 'local' },
+    ] })
     if (path === 'rooms/room-all-hands') return Response.json({ roomId: 'room-all-hands', title: 'All-hands', createdAt: '',
       createdBySessionId: 'superagent-alice', maxAutoHops: 3, autoHops: 0, memberCount: 2,
       viewer: { kind: 'person', name: 'You' }, members: [{ kind: 'person', name: 'You' },

@@ -69,6 +69,17 @@ const roster = [
   { id: 'lead', name: 'Lead', role: 'pm', sessionId: 'lead-session' },
   { id: 'writer', name: 'Writer', role: 'specialist', sessionId: 'writer-session' },
 ]
+const roomAccess = (roomId = 'r1') => ({ roomId, title: 'Review', members: snapshot.members,
+  viewer: { sessionId: 'person-seat', host: 'dsh-superagent' }, source: 'local' as const })
+/** Minimal RoomManager surface needed by the JSON and SSE room routes. */
+const roomManager = (overrides: Record<string, unknown> = {}) => ({
+  requireVisible: (roomId: string) => roomId === 'r1' ? roomAccess(roomId) : undefined,
+  visibleRooms: () => [roomAccess()],
+  historyRoom: vi.fn(async (access: { roomId: string }) => ({ roomId: access.roomId, messages: [personMessage, botMessage] })),
+  postRoom: vi.fn(async (access: { roomId: string }, text: string, messageId?: string) =>
+    ({ ...personMessage, seq: 3, messageId: messageId ?? 'm3', text, roomId: access.roomId })),
+  ...overrides,
+})
 
 /** The local team and roster that back room `r1`. */
 function teamHost() {
@@ -85,8 +96,8 @@ function teamHost() {
     superagents: { get: (id: string) => superagents[id], list: () => Object.values(superagents) },
     tasks: { list: () => [] }, messages: { list: () => [] }, inbox: { list: () => [] },
   }, tickets: { list: () => [] }, get: () => undefined }
-  const engine = { team: (id: string) => id === team.id ? team : undefined }
-  return { team, store, engine }
+  const engine = { team: (id: string) => id === team.id ? team : undefined, openTeams: () => [team] }
+  return { team, store, engine, businessSessionId: () => 'superagent-alice', masterId: 'orchestrator-master' }
 }
 
 describe('normalized room views', () => {
@@ -108,16 +119,37 @@ describe('normalized room views', () => {
 })
 
 describe('room JSON routes', () => {
+  it('lists only membership-scoped rooms and keeps local team identity on a shared room', async () => {
+    const { store, engine, businessSessionId, masterId } = teamHost()
+    const visibleRooms = vi.fn(() => [
+      { ...roomAccess(), teamId: 't1', teamName: 'Review', source: 'local' as const },
+      { roomId: 'r2', title: 'Gateway 群', members: [], viewer: { sessionId: 'lead-session', host: 'dsh-superagent' },
+        source: 'gateway' as const },
+    ])
+    const { call } = serve({ store, engine, businessSessionId, masterId, personSeatSessionId: 'person-seat',
+      rooms: roomManager({ visibleRooms }) })
+    const answer = await call('GET', 'rooms')
+    expect(answer.status).toBe(200)
+    expect(answer.body.rooms).toEqual([
+      { roomId: 'r1', title: 'Review', source: 'local', teamId: 't1', teamName: 'Review' },
+      { roomId: 'r2', title: 'Gateway 群', source: 'gateway' },
+    ])
+    expect(visibleRooms).toHaveBeenCalledWith(
+      ['person-seat', 'superagent-alice', 'orchestrator-master', 'superagent-me', 'lead-session', 'writer-session'],
+      [engine.team('t1')],
+    )
+  })
+
   it('aggregates approvals from only the room bot origin Sessions', async () => {
-    const { store, engine } = teamHost()
+    const { store, engine, businessSessionId, masterId } = teamHost()
     const listApprovals = vi.fn(async ({ originSessionId }: { originSessionId?: string }) => ({ total: 1,
       items: originSessionId === 'lead-session'
         ? [{ requestId: 'r2', kind: 'permission' as const, createdAt: '2026-12-12T10:02:00.000Z' },
           { requestId: 'r1', kind: 'question' as const, createdAt: '2026-12-12T10:00:00.000Z' }]
         : [{ requestId: 'r2', kind: 'permission' as const, createdAt: '2026-12-12T10:02:00.000Z' },
           { requestId: 'r3', kind: 'question' as const, createdAt: '2026-12-12T10:03:00.000Z' }] }))
-    const { call } = serve({ store, engine, personSeatSessionId: 'person-seat',
-      rooms: { snapshot: vi.fn(async () => snapshot) }, workbench: { listApprovals } })
+    const { call } = serve({ store, engine, businessSessionId, masterId, personSeatSessionId: 'person-seat',
+      rooms: roomManager({ snapshot: vi.fn(async () => snapshot) }), workbench: { listApprovals } })
     const answer = await call('GET', 'rooms/r1')
     expect(answer.status).toBe(200)
     expect((answer.body.processRequests as Array<{ requestId: string }>).map(item => item.requestId)).toEqual(['r3', 'r2', 'r1'])
@@ -127,13 +159,14 @@ describe('room JSON routes', () => {
   })
 
   it('keeps the room snapshot when an approval page fails and merges the pages that succeeded', async () => {
-    const { store, engine } = teamHost()
+    const { store, engine, businessSessionId, masterId } = teamHost()
     const listApprovals = vi.fn(async ({ originSessionId }: { originSessionId?: string }) => {
       if (originSessionId === 'writer-session') throw new Error('approvals down')
       return { total: 1, items: [{ requestId: 'r1', kind: 'question' as const, createdAt: '2026-12-12T10:00:00.000Z' }] }
     })
-    const { call } = serve({ store, engine, personSeatSessionId: 'person-seat', lifetime: new AbortController().signal,
-      rooms: { snapshot: vi.fn(async () => snapshot) }, workbench: { listApprovals } })
+    const { call } = serve({ store, engine, businessSessionId, masterId, personSeatSessionId: 'person-seat',
+      lifetime: new AbortController().signal,
+      rooms: roomManager({ snapshot: vi.fn(async () => snapshot) }), workbench: { listApprovals } })
     const answer = await call('GET', 'rooms/r1')
     expect(answer.status).toBe(200)
     expect(answer.body.roomId).toBe('r1')
@@ -150,11 +183,12 @@ describe('room JSON routes', () => {
   })
 
   it('reads exclusive-seq history and posts a normalized person message', async () => {
-    const { store, engine, team } = teamHost()
+    const { store, engine, team, businessSessionId, masterId } = teamHost()
     const historyForViewer = vi.fn(async () => ({ roomId: 'r1', messages: [personMessage, botMessage] }))
     const postPerson = vi.fn(async (_teamId: string, text: string, messageId?: string) =>
       ({ ...personMessage, seq: 3, messageId: messageId ?? 'm3', text }))
-    const { call } = serve({ store, engine, personSeatSessionId: 'person-seat', rooms: { historyForViewer, postPerson } })
+    const { call } = serve({ store, engine, businessSessionId, masterId, personSeatSessionId: 'person-seat',
+      rooms: roomManager({ historyForViewer, postPerson }) })
     const page = await call('GET', 'rooms/r1/messages?after=1&limit=10')
     expect(page.status).toBe(200)
     expect((page.body.messages as Array<{ seq: number }>).map(message => message.seq)).toEqual([2])
@@ -168,12 +202,13 @@ describe('room JSON routes', () => {
   })
 
   it('ensures a team room, posts through RoomManager, and rejects pause with 410', async () => {
-    const { store, engine, team } = teamHost()
+    const { store, engine, team, businessSessionId, masterId } = teamHost()
     delete team.roomId
     const ensure = vi.fn(async (value: typeof team) => { value.roomId = 'r1'; return value })
     const postPerson = vi.fn(async (_teamId: string, text: string, messageId?: string) =>
       ({ ...personMessage, seq: 3, messageId: messageId ?? 'm3', text }))
-    const { call } = serve({ store, engine, personSeatSessionId: 'person-seat', rooms: { ensure, postPerson } })
+    const { call } = serve({ store, engine, businessSessionId, masterId, personSeatSessionId: 'person-seat',
+      rooms: roomManager({ ensure, postPerson }) })
     const detail = await call('GET', 'teams/t1')
     expect(detail).toMatchObject({ status: 200, body: { team: { id: 't1', roomId: 'r1' } } })
     expect(ensure).toHaveBeenCalledWith(team)
@@ -197,8 +232,9 @@ describe('room SSE proxy', () => {
         start(controller) { controller.enqueue(new TextEncoder().encode('event: snapshot\ndata: {"roomId":"r1"}\n\n')) },
       }), { status: 200, headers: { 'content-type': 'text/event-stream' } })
     })
-    const { store } = teamHost()
-    const { handler } = serve({ store, workbench: { openRoomEventStream }, lifetime: new AbortController().signal })
+    const { store, businessSessionId, masterId } = teamHost()
+    const { handler } = serve({ store, businessSessionId, masterId, rooms: roomManager(),
+      workbench: { openRoomEventStream }, lifetime: new AbortController().signal })
     const response = streamResponse()
     await handler({ method: 'GET', url: '/orchestrator/api/rooms/r1/events?afterEventId=7',
       headers: { host: '127.0.0.1:3082', 'last-event-id': '42' } }, response)
@@ -214,9 +250,10 @@ describe('room SSE proxy', () => {
   })
 
   it('refuses extra query parameters and cross-origin EventSource requests', async () => {
-    const { store } = teamHost()
+    const { store, businessSessionId, masterId } = teamHost()
     const openRoomEventStream = vi.fn()
-    const { call } = serve({ store, workbench: { openRoomEventStream }, lifetime: new AbortController().signal })
+    const { call } = serve({ store, businessSessionId, masterId, rooms: roomManager(),
+      workbench: { openRoomEventStream }, lifetime: new AbortController().signal })
     expect(await call('GET', 'rooms/r1/events?originSessionId=lead-session', undefined,
       { 'x-orchestrator-request': undefined })).toMatchObject({ status: 400 })
     expect(await call('GET', 'rooms/r1/events', undefined, { 'x-orchestrator-request': undefined,

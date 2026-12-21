@@ -1,3 +1,6 @@
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
   WorkbenchClient, WorkbenchHttpError, WorkbenchUnavailableError,
@@ -263,5 +266,48 @@ describe('WorkbenchClient room REST surface', () => {
     const caller = rejection(timed.getRoom('room-1', { signal: controller.signal }))
     controller.abort()
     expect(await caller).not.toBeInstanceOf(WorkbenchUnavailableError)
+  })
+})
+
+describe('WorkbenchClient local room index', () => {
+  const unusedFetch = (async () => new Response(null, { status: 200 })) as typeof fetch
+  const index = { version: 1, rooms: [
+    { roomId: 'room-1', title: 'Review', createdBySessionId: 'alice',
+      members: [{ sessionId: 'alice', host: 'host:local' }, { sessionId: 'ignored' }] },
+    { roomId: 'room-2', title: 'x'.repeat(200), members: [] },
+    { roomId: 'room-1', title: 'duplicate', members: [] },
+  ] }
+
+  it('reads rooms.json from the config stateDirectory, bounds rows, and accepts env/option overrides', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-room-index-'))
+    try {
+      const configFile = join(dir, 'gateway.json')
+      const roomsFile = join(dir, 'rooms.json')
+      writeFileSync(configFile, JSON.stringify({ stateDirectory: dir }))
+      writeFileSync(roomsFile, JSON.stringify(index))
+      const fromConfig = client(unusedFetch, { configFile, readConfig: true, env: {} })
+      expect(fromConfig.listRooms()).toEqual([
+        { roomId: 'room-1', title: 'Review', createdBySessionId: 'alice',
+          members: [{ sessionId: 'alice', host: 'host:local' }] },
+        { roomId: 'room-2', title: `${'x'.repeat(119)}…`, members: [] },
+      ])
+      const fromEnv = client(unusedFetch, { readConfig: false, env: { DSH_A2A_GATEWAY_STATE_DIR: dir } })
+      expect(fromEnv.listRooms().map(room => room.roomId)).toEqual(['room-1', 'room-2'])
+      const fromOption = client(unusedFetch, { readConfig: false, env: {}, roomsFile })
+      expect(fromOption.listRooms().map(room => room.roomId)).toEqual(['room-1', 'room-2'])
+    } finally { rmSync(dir, { recursive: true, force: true }) }
+  })
+
+  it('returns no rooms for a missing or corrupt index instead of throwing', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dsh-room-index-'))
+    try {
+      const roomsFile = join(dir, 'rooms.json')
+      const workbench = client(unusedFetch, { readConfig: false, env: {}, roomsFile })
+      expect(workbench.listRooms()).toEqual([])
+      writeFileSync(roomsFile, '{not json')
+      expect(workbench.listRooms()).toEqual([])
+      writeFileSync(roomsFile, JSON.stringify({ version: 2, rooms: index.rooms }))
+      expect(workbench.listRooms()).toEqual([])
+    } finally { rmSync(dir, { recursive: true, force: true }) }
   })
 })
