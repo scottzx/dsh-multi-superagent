@@ -12,7 +12,7 @@
 2. **2 Mbps 弱网预算**：
    - 不新增高频轮询接口；所有新状态指示（活跃人数、审批角标、分桶任务、3D 实时工位）统一复用现有 `state` / `teams` / `a2a/tasks` / `workspace-roster` / `sessions` 订阅与 `sharedEtagCache`（`ETag/304` + `br/gzip`）。
    - Wave 1–4 `lib/client.js` 压缩后增量控制在 **+15 KB gzip 以内**；Wave 5 3D 看板必须独立懒加载 chunk（未切入 3D 模式时 **0 B 传输开销**）。
-3. **DSH 0.3 公开槽位契约**：仅使用已验证的 DSH 0.3 槽位（`sidebar.workspaces`、`main`、`sidebar.panellist`、`rightbar.session`、`sidebar.right.tab.guide`、`shell.bottom`）。
+3. **DSH 0.3 公开槽位契约**：仅使用已验证的 DSH 0.3 槽位（`sidebar.workspaces`、`main`、`sidebar.panellist`、`rightbar.session`、`sidebar.right.pane.tab`、`sidebar.right.pane.tab.title`、`shell.bottom`）。早期版本用 `sidebar.right.tab.guide`（chain）接管原生指南页，现已改为并列右栏 tab（`dsh-superagent-inspector`），原生指南页恢复。
 
 ---
 

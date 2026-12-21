@@ -8,6 +8,14 @@ dsh-superagent is a proactive coding agent for one GitHub repository, packaged a
 
 It is also a way of working with an agent: **take as little human attention as possible, and give as much value as possible.** An agent that can act for a whole team can also waste a whole team's attention, so it acts only when asked or when a rule the team wrote allows it, and speaks only when someone must act or can use a result. [docs/000-philosophy.md](docs/000-philosophy.md) explains the principle and what it asks of the operator.
 
+## What it looks like in DeepSeek Harness
+
+The bundle adds its own surfaces to the DeepSeek Harness web client and leaves DSH's own pages in place:
+
+- The left sidebar lists the superagents and the group chats in place of the session list, and the **Superagent** entry opens the management panel.
+- The conversation's right column carries a **Superagent** tab next to DSH's native tabs — the guide, files, terminal and browser. It replaces nothing: the native guide keeps its own page, and the tab's quick buttons open those native pages as siblings. The tab opens first, carries no close button, and comes back by itself when another route closes it.
+- A phone-sized screen gets a bottom command bar for Chat, Todo and Team, and DSH's right panel keeps its own layout and styles on a narrow screen: the bundle no longer overrides its width or its slide-in behaviour.
+
 ## Setup
 
 Setup has many steps, so an agent does it with you. Ask your coding agent:
@@ -29,6 +37,11 @@ Read the numbered documents in order; each builds only on the ones before it.
 - [006 Deployment](docs/006-deployment.md): manual setup, configuration, upgrades and troubleshooting
 - [007 Architecture](docs/007-architecture.md)
 - [008 Cookbook](docs/008-cookbook.md): adding a Source
+
+Two later documents describe the current organization and the interface work:
+
+- [009 Multiple superagents](docs/009-multi-superagent.md): Alice, Bob, the specialists and the remote workers
+- [010 UI/UX v2 plan](docs/010-ui-ux-v2-prd.md): the interface iteration plan and the 3D unattended dashboard roadmap, in Chinese
 
 ## Development
 

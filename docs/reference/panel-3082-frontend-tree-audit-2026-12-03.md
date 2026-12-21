@@ -10,6 +10,8 @@ status: "read_only_audit_archived"
 
 > 调研范围：`/Users/scott/src/dsh-superagent` 下 `src/client/` 全部浏览器端源码、`src/app/api.ts`、`src/app/http.ts`、`src/app/views/*.ts` 及 `src/core/model.ts`、`src/core/stage.ts`（严格只读核查，所有路径与行号均来自当前 `HEAD` 源码）。
 
+> 后续状态（2026-12-18 更新）：本报告记录的 `sidebar.right.tab.guide`（chain 接管原生指南页）现已移除——检查器改为通过 `sidebarRightTabs` 注册的并列右栏 tab（`dsh-superagent-inspector`，展开时位于第一个 tab，关闭按钮隐藏，被其他途径关闭后自动补回），原生指南页恢复渲染自身卡片。报告其余内容仍为 2026-12-03 快照。
+
 ---
 
 ## 一、完整前端结构树（Component & Layout Tree）

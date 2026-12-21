@@ -4,7 +4,7 @@
 
 > **综合文献综述**：[literature-review-google-multi-agent-2026.md](./literature-review-google-multi-agent-2026.md) —— 串联合并本目录全部 14 篇一手资料与 11 篇实证论文，系统梳理演进脉络、量化扩展规律、三层架构栈、方法论审视及对 `dsh-superagent` 的对照与演进建议。
 > **体系架构共识与备选蓝图（已拍板极简共识）**：[joint-architecture-1acp-superagent-2026.md](./joint-architecture-1acp-superagent-2026.md) —— 含 2026-12-03 用户拍板的「极简共识（异步隐形组织 · 单项目一负责人 + 跨项目一席群聊）」与 135 单全量土壤实证，以及此前双边对齐的重型 P0–P2 备选存档蓝图。
-> **`:3082` 前端结构树与工单视图调研**：[panel-3082-frontend-tree-audit-2026-12-03.md](./panel-3082-frontend-tree-audit-2026-12-03.md) —— 只读审计 `:3082` 全部 6 个 UI Slot 结构树、数据流映射、9 处工单入口与 6 项 P0–P2 源码级卡点。
+> **`:3082` 前端结构树与工单视图调研**：[panel-3082-frontend-tree-audit-2026-12-03.md](./panel-3082-frontend-tree-audit-2026-12-03.md) —— 只读审计 `:3082` 全部 6 个 UI Slot 结构树、数据流映射、9 处工单入口与 6 项 P0–P2 源码级卡点。（2026-12-03 快照：文中记录的 `sidebar.right.tab.guide` 接管方式现已废弃，检查器改为并列右栏 tab `dsh-superagent-inspector`，原生指南页恢复。）
 
 ## 目录索引
 
