@@ -363,6 +363,7 @@ export class Runtime extends Service implements SourceHost {
       })
       this.toolHost = { context: ctx, engine, store, rooms: this.rooms, prompts, sessions, settings: this.settings, assessor, resources,
         leadId: masterId, workspaceRoster: this.workspaceRoster,
+        stateDir: machine.stateDir, baseCwd: () => runtime.masterCwd(),
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
         createNativeSession: (cwd, title) => this.createNativeResidentSession(cwd, title),
         ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
@@ -413,6 +414,14 @@ export class Runtime extends Service implements SourceHost {
   businessSessionId(): string {
     const alice = this.store.team.superagents.list().find(member => isRootSuperagent(member))
     return alice ? sessionIdOfSuperagent(alice) : `superagent-${ALICE_ID}`
+  }
+  /**
+   * The directory Bob's main Session works in; his file tools resolve relative paths from it. It is the deployment
+   * state directory until the Session says otherwise, which is where his organization files live.
+   */
+  private masterCwd(): string {
+    const agent = this.ctx.agents.get(this.masterId as SessionId)
+    return agent ? this.ctx.workingDirectory.get(agent.session) || this.machine.stateDir : this.machine.stateDir
   }
   /** Mint a native DSH `session-<uuid>` for a newly created resident superagent, or undefined on hosts without native minting. */
   private async createNativeResidentSession(cwd: string | undefined, title: string): Promise<string | undefined> {

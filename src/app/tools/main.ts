@@ -14,6 +14,7 @@ import type { Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
+import { bobFileTools } from './files.ts'
 import { leadTeamTools } from './superagent.ts'
 import type { WorkspaceRosterService } from '../workspace-roster.ts'
 import type { WorkspaceBinding } from '../workspaces.ts'
@@ -28,6 +29,10 @@ export interface MainToolsHost {
   readonly store: Pick<Store, 'tickets' | 'triggers' | 'threads' | 'atomic' | 'replyStatus' | 'settings' | 'team'>
   /** The superagent identity of the main Session, which is the team's lead. */
   readonly leadId: string
+  /** The deployment state directory: the root of the organization files Bob may change. */
+  readonly stateDir: string
+  /** The directory Bob's Session works in; his file tools resolve relative paths from it. */
+  readonly baseCwd: () => string
   readonly prompts: Pick<Prompts, 'preview' | 'save'>
   readonly sessions: Pick<Sessions, 'status' | 'notify' | 'delivery' | 'modelRetry' | 'prompt'> & Partial<Pick<Sessions, 'refreshRestrictionsFor'>>
   readonly settings: Pick<Settings, 'view' | 'block' | 'save' | 'pause' | 'sync'>
@@ -426,6 +431,7 @@ export function bobOrganizationTools(host: MainToolsHost, agent: Agent): Tool[] 
           ...args.facts ? { facts: args.facts } : {}, ...args.template_proposal ? { templateProposal: args.template_proposal } : {} })
       },
     }),
+    ...bobFileTools({ stateDir: host.stateDir, baseCwd: host.baseCwd }),
     ...leadTeamTools({ engine: host.engine, store: host.store, rooms: host.rooms, leadId: host.leadId,
       ...host.createNativeSession ? { createNativeSession: host.createNativeSession } : {},
       ...host.ensureSuperagentSession ? { ensureSuperagentSession: host.ensureSuperagentSession } : {},
