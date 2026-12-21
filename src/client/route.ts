@@ -53,10 +53,13 @@ export function parseRoute(value: unknown): Route | undefined {
 
 const ROUTE_KEY = 'dsh-superagent/route'
 const GROUP_KEY = 'dsh-superagent/group'
+const DIRECT_KEY = 'dsh-superagent/direct'
 /** The sidebar asks the panel to open one team conversation in the management panel. */
 export const TEAM_OPEN = 'dsh-superagent:open-team'
 /** Opens one group conversation in the dedicated Group Chat main panel without disturbing settings/management routes. */
 export const GROUP_OPEN = 'dsh-superagent:open-group'
+/** Opens one person <-> PM 1:1 direct room in its dedicated main panel. */
+export const DIRECT_OPEN = 'dsh-superagent:open-direct'
 /** Broadcast whenever the active management panel route is updated so other slots stay in sync without polling. */
 export const ROUTE_CHANGED = 'dsh-superagent:route-changed'
 function notifyRouteChanged(route: Route): void {
@@ -79,6 +82,13 @@ export function currentGroupChat(): string | undefined {
 export function requestGroupChat(id: string): void {
   try { sessionStorage.setItem(GROUP_KEY, id) } catch { /* Group memory is a convenience. */ }
   window.dispatchEvent(new CustomEvent(GROUP_OPEN, { detail: id }))
+}
+export function currentDirectChat(): string | undefined {
+  try { return sessionStorage.getItem(DIRECT_KEY) || undefined } catch { return undefined }
+}
+export function requestDirectChat(superagentId: string): void {
+  try { sessionStorage.setItem(DIRECT_KEY, superagentId) } catch { /* Direct-room memory is a convenience. */ }
+  window.dispatchEvent(new CustomEvent(DIRECT_OPEN, { detail: superagentId }))
 }
 /** Opens any typed route in the management panel from another slot (roster, group chat, session inspector). */
 export const ROUTE_OPEN = 'dsh-superagent:open-route'

@@ -79,6 +79,8 @@ export interface SuperagentRow { id: string; name: string; role: string;
   companionRoleId?: string
   /** @deprecated Legacy optional field; no longer synthesized by the host (kept optional for Phase 4 client transition). */
   companionSessionId?: string
+  /** Durable 1:1 direct room id for this resident PM once ensured, avoiding an extra round-trip on open. */
+  directRoomId?: string
   /** Team Tickets this specialist delegated, including ones the person archived in the sidebar. */
   workers?: RosterWorkerRow[]
 }
@@ -173,10 +175,11 @@ function workersOf(store: Store, superagentId: string, a2aWorkbenchUrl?: string,
   }).sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
 }
 function superagentRow(store: Store, id: string, a2aWorkbenchUrl?: string,
-  tickets?: readonly Ticket[], archived?: ReadonlySet<string>): SuperagentRow {
+  tickets?: readonly Ticket[], archived?: ReadonlySet<string>, directRooms?: ReadonlyMap<string, string>): SuperagentRow {
   const superagent = store.team.superagents.get(id)
   const workers = workersOf(store, id, a2aWorkbenchUrl, tickets, archived)
   const isHuman = superagent?.role === 'human'
+  const directRoomId = !isHuman ? directRooms?.get(id) : undefined
   return { id, name: name(store, id), role: superagent?.role ?? 'specialist',
     ...isHuman ? {} : {
       resident: superagent ? superagentResident(superagent) : true,
@@ -200,6 +203,7 @@ function superagentRow(store: Store, id: string, a2aWorkbenchUrl?: string,
     ...superagent?.feishuCli ? { feishuCli: superagent.feishuCli } : {}, ...superagent?.disabled ? { disabled: superagent.disabled } : {},
     ...superagent?.acpRoleId ? { acpRoleId: superagent.acpRoleId } : {},
     ...superagent?.companionRoleId ? { companionRoleId: superagent.companionRoleId } : {},
+    ...directRoomId ? { directRoomId } : {},
     ...workers.length ? { workers } : {} }
 }
 /** Slim member identity for team lists and room rosters: omits heavyweight persona prompts, worker lists, and profile metadata. */
@@ -227,7 +231,14 @@ function teamMemberRow(store: Store, id: string): SuperagentRow {
 export function superagentList(store: Store, a2aWorkbenchUrl?: string): { superagents: SuperagentRow[] } {
   const tickets = store.tickets.list()
   const archived = new Set(store.get(KV.ui.archivedWorkers) ?? [])
-  return { superagents: store.team.superagents.list().map(superagent => superagentRow(store, superagent.id, a2aWorkbenchUrl, tickets, archived)) }
+  const directRooms = new Map<string, string>()
+  for (const team of store.team.teams.list()) {
+    if (team.kind !== 'direct' || team.observerOnly || team.closed || !team.roomId) continue
+    const botIds = team.memberIds.filter(id => store.team.superagents.get(id)?.role !== 'human')
+    if (botIds.length === 1 && !directRooms.has(botIds[0]!)) directRooms.set(botIds[0]!, team.roomId)
+  }
+  return { superagents: store.team.superagents.list().map(superagent =>
+    superagentRow(store, superagent.id, a2aWorkbenchUrl, tickets, archived, directRooms)) }
 }
 
 function summary(store: Store, team: Team, detailed = false): TeamSummary {

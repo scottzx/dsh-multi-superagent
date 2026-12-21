@@ -17,6 +17,7 @@ import { notifyWorkspaceChanged, useA2ALive } from './a2a-live.ts'
 import { App } from './app.tsx'
 import { Button } from './controls.tsx'
 import { PluginConfig, usePageForm } from './deployment.tsx'
+import { DirectRoomPage } from './direct-room.tsx'
 import { GroupChatPage } from './group-chat.tsx'
 import { en, zh } from './locales.ts'
 import { MobileCommandBar } from './mobile-bar.tsx'
@@ -27,7 +28,7 @@ import { buildBindResidentBody, createEmptyResidentDraft, findWorkspacePmConflic
   residentSessionId, type ResidentDraft } from './resident-form.tsx'
 import { usePoll, type Call, type StateView } from './api.ts'
 import { ConversationRightSidebar, liveSidebarOutcomes, liveSidebarTasks, sidebarStyles } from './right-sidebar.tsx'
-import { GROUP_OPEN, currentGroupChat, requestGroupChat, requestRoute, type Route } from './route.ts'
+import { DIRECT_OPEN, GROUP_OPEN, currentDirectChat, currentGroupChat, requestDirectChat, requestGroupChat, requestRoute, type Route } from './route.ts'
 import { usePresence, type Presence } from './presence.ts'
 import rosterStyles from './roster.css?raw'
 import { errorText as textOfError, type T } from './text.ts'
@@ -65,6 +66,7 @@ interface ClientDiagnosticPayload {
 const NS = 'dshSuperagent'
 const PANEL_ID = 'dsh-superagent' as MainPanelId
 export const GROUP_PANEL_ID = 'dsh-superagent-group' as MainPanelId
+export const DIRECT_PANEL_ID = 'dsh-superagent-direct' as MainPanelId
 export const OFFICE_PANEL_ID = 'dsh-superagent-office' as MainPanelId
 const ENTRY = 'dsh-superagent'
 const WORKSPACES_SLOT = 'sidebar.workspaces'
@@ -415,6 +417,19 @@ function useSelectedGroup(): string | undefined {
     return () => window.removeEventListener(GROUP_OPEN, onOpen)
   }, [])
   return groupId
+}
+
+function useSelectedDirect(): string | undefined {
+  const [directId, setDirectId] = useState<string | undefined>(() => currentDirectChat())
+  useEffect(() => {
+    const onOpen = (event: Event) => {
+      const id = (event as CustomEvent<string>).detail
+      if (typeof id === 'string' && id) setDirectId(id)
+    }
+    window.addEventListener(DIRECT_OPEN, onOpen)
+    return () => window.removeEventListener(DIRECT_OPEN, onOpen)
+  }, [])
+  return directId
 }
 
 function useActivePanelId(ctx: ClientContext): MainPanelId | null {
@@ -939,6 +954,16 @@ function MountedGroupChat({ ctx, t }: { ctx: ClientContext; t: T }) {
   </PanelProvider>
 }
 
+/** Mounted dedicated 1:1 Direct Room panel for person <-> PM conversations. */
+function MountedDirectRoom({ ctx, t }: { ctx: ClientContext; t: T }) {
+  const openSession = useOpenSession(ctx, t)
+  const navigate = usePanelNavigate(ctx)
+  const directId = useSelectedDirect()
+  return <PanelProvider t={t} openSession={openSession} navigate={navigate}>
+    <DirectRoomPage superagentId={directId} sessions={ctx.sessions} onOpenManage={() => selectPanel(ctx, PANEL_ID)} />
+  </PanelProvider>
+}
+
 function MountedRoster({ ctx, t, wide, bindScrollerRef, onSwitchToNative }: {
   ctx: ClientContext; t: T; wide: boolean; bindScrollerRef?: (el: HTMLElement | null) => void
   onSwitchToNative?: () => void
@@ -947,13 +972,16 @@ function MountedRoster({ ctx, t, wide, bindScrollerRef, onSwitchToNative }: {
   const navigate = usePanelNavigate(ctx)
   const activePanel = useActivePanelId(ctx)
   const groupId = useSelectedGroup()
+  const directId = useSelectedDirect()
   return <PanelProvider t={t} openSession={openSession} navigate={navigate}>
     <style>{rosterStyles}</style>
     <Roster wide={wide} sessions={ctx.sessions} status={sessionStatus(ctx)}
       bindScrollerRef={bindScrollerRef}
       activeGroupId={activePanel === GROUP_PANEL_ID ? groupId : undefined}
+      activeDirectId={activePanel === DIRECT_PANEL_ID ? directId : undefined}
       inConversation={activePanel === null}
       openGroup={id => { requestGroupChat(id); selectPanel(ctx, GROUP_PANEL_ID) }}
+      openDirect={id => { requestDirectChat(id); selectPanel(ctx, DIRECT_PANEL_ID) }}
       openTeam={() => selectPanel(ctx, PANEL_ID)}
       onSwitchToNative={onSwitchToNative} />
   </PanelProvider>
@@ -1178,7 +1206,7 @@ function MountedMobileBar({ ctx, t }: { ctx: ClientContext; t: T }) {
     try {
       const layout = ctx.get?.('layout') as LayoutLike | undefined
       layout?.selectPanel?.(id)
-      if (id === PANEL_ID || id === GROUP_PANEL_ID || id === OFFICE_PANEL_ID) layout?.closeRightbar?.()
+      if (id === PANEL_ID || id === GROUP_PANEL_ID || id === DIRECT_PANEL_ID || id === OFFICE_PANEL_ID) layout?.closeRightbar?.()
     } catch {}
   }, [ctx])
   const toggleSidebar = useCallback(() => {
@@ -1308,6 +1336,8 @@ export function apply(ctx: ClientContext): void {
     (props: { t: T }) => <Mounted ctx={ctx} t={props.t} />))
   ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: GROUP_PANEL_ID, locale: NS, inject: () => ({}) },
     (props: { t: T }) => <MountedGroupChat ctx={ctx} t={props.t} />))
+  ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: DIRECT_PANEL_ID, locale: NS, inject: () => ({}) },
+    (props: { t: T }) => <MountedDirectRoom ctx={ctx} t={props.t} />))
   ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: OFFICE_PANEL_ID, locale: NS, inject: () => ({}) },
     (props: { t: T }) => <OfficeBoundary t={props.t}><MountedOffice ctx={ctx} t={props.t} /></OfficeBoundary>))
   // Roster defaults to the single slot and is disposable; native mode lets DSH's own occupant win.
@@ -1360,7 +1390,7 @@ function selectPanel(ctx: ClientContext, id: MainPanelId = PANEL_ID): void {
   try {
     const layout = ctx.get?.('layout') as LayoutLike | undefined
     layout?.selectPanel?.(id)
-    if (id === PANEL_ID || id === GROUP_PANEL_ID || id === OFFICE_PANEL_ID) layout?.closeRightbar?.()
+    if (id === PANEL_ID || id === GROUP_PANEL_ID || id === DIRECT_PANEL_ID || id === OFFICE_PANEL_ID) layout?.closeRightbar?.()
   } catch {}
 }
 

@@ -158,6 +158,7 @@ body[data-ds-dark-theme] .dt-roster-corner-dot { background: var(--dsw-alias-bg-
 .dt-statedot[data-native-state='idle']::after { background: var(--dsw-alias-state-idle-primary, #c5c5c5); }
 .dt-statedot-spinner { position: relative; display: inline-block; flex: none; width: 14px; height: 14px; color: var(--dsw-alias-label-tertiary, #6b7075); }
 .dt-statedot-track, .dt-statedot-arc { position: absolute; box-sizing: border-box; border: var(--dsh-state-dot-stroke, 1.17px) solid currentColor; border-radius: 50%; }
+/* Quiet full ring: the idle layer of the one ongoing glyph. The arc above it is the live work. */
 .dt-statedot-track { inset: var(--dsh-state-dot-inset, 0.88px); opacity: 0.25; }
 .dt-statedot-rotor { position: absolute; inset: 0; animation: dt-sd-rotate 1.5s linear infinite; }
 .dt-statedot-clip { position: absolute; top: 0; width: 50%; height: 100%; overflow: hidden; }

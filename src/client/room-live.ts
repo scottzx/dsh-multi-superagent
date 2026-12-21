@@ -6,6 +6,34 @@ import { mergeRoomMessages } from './room-view.ts'
 /** A burst of body-less `room_message` events costs one history request. */
 export const ROOM_HISTORY_DEBOUNCE_MS = 150
 
+/** Bounded in-memory SWR snapshot cache so revisiting a room paints immediately while refreshing in the background. */
+const ROOM_CACHE_LIMIT = 32
+const roomSnapshotCache = new Map<string, RoomLiveData>()
+
+function readCachedRoom(roomId: string): RoomLiveData | undefined {
+  const hit = roomSnapshotCache.get(roomId)
+  if (!hit) return undefined
+  roomSnapshotCache.delete(roomId)
+  roomSnapshotCache.set(roomId, hit)
+  return hit
+}
+
+function writeCachedRoom(room: RoomLiveData): void {
+  if (!room.roomId) return
+  roomSnapshotCache.delete(room.roomId)
+  roomSnapshotCache.set(room.roomId, room)
+  while (roomSnapshotCache.size > ROOM_CACHE_LIMIT) {
+    const oldest = roomSnapshotCache.keys().next().value
+    if (oldest === undefined) break
+    roomSnapshotCache.delete(oldest)
+  }
+}
+
+/** Clear the in-memory room snapshot cache (used by tests to isolate runs). */
+export function clearRoomLiveCache(): void {
+  roomSnapshotCache.clear()
+}
+
 export interface RoomLiveData extends RoomSnapshotView {
   messages: RoomMessageView[]
   members: RoomMemberView[]
@@ -154,14 +182,17 @@ function emptyRoom(roomId: string): RoomLiveData {
  * Every asynchronous completion is fenced by the effect generation and an AbortController, so changing rooms or
  * unmounting cannot let an old response overwrite the new room.
  */
-export function useRoomLive(input: { roomId: string; enabled?: boolean }): RoomLiveState {
+export function useRoomLive(input: { roomId: string; enabled?: boolean; includeApprovals?: boolean; useCache?: boolean }): RoomLiveState {
   const roomId = input.roomId.trim()
   const enabled = input.enabled !== false && !!roomId
-  const [data, setData] = useState<RoomLiveData>()
-  const [loading, setLoading] = useState(enabled)
+  const includeApprovals = input.includeApprovals !== false
+  const useCache = input.useCache === true
+  const initialCached = enabled && useCache ? readCachedRoom(roomId) : undefined
+  const [data, setData] = useState<RoomLiveData | undefined>(initialCached)
+  const [loading, setLoading] = useState(enabled && !initialCached)
   const [error, setError] = useState<Error>()
   const [connected, setConnected] = useState(false)
-  const lastGood = useRef<RoomLiveData>()
+  const lastGood = useRef<RoomLiveData | undefined>(initialCached)
   const generation = useRef(0)
   const refresh = useRef<() => void>(() => {})
   const reload = useCallback(() => refresh.current(), [])
@@ -187,16 +218,18 @@ export function useRoomLive(input: { roomId: string; enabled?: boolean }): RoomL
     const seenBusinessKeys = new Set<string>()
     const queuedBusiness: Array<{ event: Event; key: string | undefined; apply: () => void }> = []
 
-    lastGood.current = undefined
-    setData(undefined)
+    const cached = enabled && useCache ? readCachedRoom(roomId) : undefined
+    lastGood.current = cached
+    setData(cached)
     setError(undefined)
     setConnected(false)
-    setLoading(enabled)
+    setLoading(enabled && !cached)
 
     const current = () => active && generation.current === currentGeneration && !controller.signal.aborted
     const commit = (next: RoomLiveData) => {
       if (!current()) return
       lastGood.current = next
+      if (useCache) writeCachedRoom(next)
       setData(next)
     }
     const update = (change: (previous: RoomLiveData) => RoomLiveData) => {
@@ -249,7 +282,8 @@ export function useRoomLive(input: { roomId: string; enabled?: boolean }): RoomL
       snapshotReads += 1
       const startedAtRevision = revision
       try {
-        const snapshot = await roomRequest<RoomSnapshotView>(roomId, '', { method: 'GET' }, controller.signal)
+        const suffix = includeApprovals ? '' : '?includeApprovals=0'
+        const snapshot = await roomRequest<RoomSnapshotView>(roomId, suffix, { method: 'GET' }, controller.signal)
         if (!current()) return
         // Events accepted during a resync are newer than the snapshot response. Keep them and read once more rather
         // than rolling members/hops/requests back to the older response.
@@ -438,7 +472,7 @@ export function useRoomLive(input: { roomId: string; enabled?: boolean }): RoomL
       stream = undefined
       setConnected(false)
     }
-  }, [enabled, roomId])
+  }, [enabled, roomId, includeApprovals, useCache])
 
   // Do not paint the previous room during the render before the new effect has cleared it.
   const visible = enabled && data?.roomId === roomId ? data : undefined

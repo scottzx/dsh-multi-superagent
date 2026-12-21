@@ -36,16 +36,18 @@ function roomForId(rooms: readonly RoomSummaryView[], teams: readonly TeamSummar
   return rooms.find(room => room.roomId === id || room.teamId === id)
 }
 
-/** The standing all-hands group is preferred when nothing else was requested; otherwise the first visible room wins. */
+/** The standing all-hands group is preferred when nothing else was requested; otherwise the first visible group room wins. */
 function fallbackRoom(rooms: readonly RoomSummaryView[], teams: readonly TeamSummary[]): RoomSummaryView | undefined {
+  const groupRooms = rooms.filter(room => room.kind !== 'direct')
   const allHands = teams.find(team => team.id === ALL_HANDS_ID)
-  return roomForId(rooms, teams, allHands?.roomId ?? allHands?.id)
-    ?? rooms.find(room => room.teamId === ALL_HANDS_ID)
+  return roomForId(groupRooms, teams, allHands?.roomId ?? allHands?.id)
+    ?? groupRooms.find(room => room.teamId === ALL_HANDS_ID)
+    ?? groupRooms[0]
     ?? rooms[0]
 }
 
 /** Re-render when a host Session store emits a change, without introducing any polling interval. */
-function useTick(source: { subscribe(listener: () => void): () => void } | undefined): void {
+export function useTick(source: { subscribe(listener: () => void): () => void } | undefined): void {
   const [, bump] = useState(0)
   useEffect(() => typeof source?.subscribe === 'function' ? source.subscribe(() => bump(value => value + 1)) : undefined, [source])
 }
@@ -171,7 +173,7 @@ export function deriveGroupPulse({
 }
 
 /** One management read per subscription. Mutations call `reload` explicitly; there is no timer or visibility refresh. */
-function useOnce<T>(load: () => Promise<T>, deps: readonly unknown[]) {
+export function useOnce<T>(load: () => Promise<T>, deps: readonly unknown[]) {
   const loader = useRef(load)
   loader.current = load
   const generation = useRef(0)
@@ -213,7 +215,7 @@ function narrowInspector(): boolean {
   return matched ?? window.innerWidth <= 1200
 }
 
-function Avatar({ id, name, human, working, className = 'dt-gc-avatar' }: {
+export function Avatar({ id, name, human, working, className = 'dt-gc-avatar' }: {
   id: string; name: string; human?: boolean; working?: boolean; className?: string
 }) {
   return <span className={working ? `${className} dt-gc-avatar-working` : className}
@@ -228,7 +230,7 @@ function MentionChip({ name, onRemove }: { name: string; onRemove?: () => void }
 }
 
 /** Room traffic is discussion only. Reply, task, report and decision cards have no room contract. */
-function MessageTurn({ message, members, ownerId, workingMemberIds }: {
+export function MessageTurn({ message, members, ownerId, workingMemberIds }: {
   message: MessageRow; members: SuperagentRow[]; ownerId?: string; workingMemberIds?: ReadonlySet<string>
 }) {
   const { t } = usePanel()
@@ -509,7 +511,7 @@ function InfoDrawer({ team, members, workingMemberIds, onOpenProfile, onOpenMana
 }
 
 /** Room snapshots already carry normalized Workbench approvals; reject malformed rows rather than rendering a broken card. */
-function roomApprovals(requests: readonly RoomProcessRequestView[]): WorkbenchApprovalItem[] {
+export function roomApprovals(requests: readonly RoomProcessRequestView[]): WorkbenchApprovalItem[] {
   return requests.flatMap(request => {
     const approval = request as unknown as WorkbenchApprovalItem
     return typeof approval.requestId === 'string' && ['question', 'permission', 'plan'].includes(String(approval.kind))
@@ -517,7 +519,7 @@ function roomApprovals(requests: readonly RoomProcessRequestView[]): WorkbenchAp
   })
 }
 
-function approvalKey(approval: WorkbenchApprovalItem): string {
+export function approvalKey(approval: WorkbenchApprovalItem): string {
   return `${approval.sourceJobId ?? approval.jobId ?? ''}:${approval.requestId}`
 }
 
@@ -541,11 +543,13 @@ export function GroupChatPage({ teamId, sessions, onOpenManage }: {
     [needDirectory],
   )
   const summaries = rooms.data?.rooms ?? []
+  const groupSummaries = useMemo(() => summaries.filter(room => room.kind !== 'direct'), [summaries])
   const teams = list.data?.teams ?? []
-  const requestedRoom = useMemo(() => roomForId(summaries, teams, teamId) ?? fallbackRoom(summaries, teams),
-    [summaries, teams, teamId])
+  const requestedRoom = useMemo(() => roomForId(summaries, teams, teamId) ?? fallbackRoom(groupSummaries, teams),
+    [summaries, groupSummaries, teams, teamId])
   const activeRoom = useMemo(() => roomForId(summaries, teams, selectedRoomId) ?? requestedRoom,
     [summaries, teams, selectedRoomId, requestedRoom])
+  const switchableRooms = activeRoom?.kind === 'direct' ? [activeRoom] : groupSummaries
   const localTeamId = activeRoom?.teamId ?? teams.find(team => team.roomId === activeRoom?.roomId)?.id
   const detail = useOnce<TeamDetailView | undefined>(() => localTeamId ? call('GET teams/:id', { id: localTeamId }) : Promise.resolve(undefined),
     [localTeamId])
@@ -705,13 +709,13 @@ export function GroupChatPage({ teamId, sessions, onOpenManage }: {
           <button type="button" className="dt-textlink" onClick={onOpenManage}>‹ {t('groupBreadcrumbBack')}</button>
           <span aria-hidden="true">/</span><span className="dt-gc-breadcrumb-current">{title}</span>
         </div>
-        {summaries.length > 1 && <select className="dt-gc-room-switch" data-testid="dt-gc-room-switch"
+        {switchableRooms.length > 1 && <select className="dt-gc-room-switch" data-testid="dt-gc-room-switch"
           aria-label={t('teamName')} value={activeRoom.roomId} onChange={event => {
             const next = event.target.value
             setSelectedRoomId(next)
             requestGroupChat(next)
           }}>
-          {summaries.map(room => <option key={room.roomId} value={room.roomId}>
+          {switchableRooms.map(room => <option key={room.roomId} value={room.roomId}>
             {room.teamId === ALL_HANDS_ID ? teamName(t, { id: room.teamId, name: room.teamName ?? room.title }) : room.title}
           </option>)}
         </select>}

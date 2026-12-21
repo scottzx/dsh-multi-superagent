@@ -1,6 +1,6 @@
 /** Parameterized 6-role 2.5D Kitten Crew SVG actors & focus previews (zero external CDN/runtime, dual-theme CSS variables, 7-layer SPEC DOM). */
 import type { CSSProperties } from 'react'
-import { NativeStateDot, secondaryRosterLabel, visibleRosterStatus, type ResolvedNativeStatus } from '../session-status-dot.tsx'
+import { composeRosterLamp, NativeStateDot, type ResolvedNativeStatus } from '../session-status-dot.tsx'
 
 export type KittenRole = 'bob' | 'alice' | 'pm' | 'assistant' | 'worker-dsh' | 'worker-a2a'
 export type KittenState = 'idle' | 'working' | 'chat' | 'done' | 'attention'
@@ -437,8 +437,7 @@ export function KittenSquareAvatar({
 }: KittenSquareAvatarProps) {
   const badgeState: KittenAvatarPresence = presence === 'idle' && active ? 'open' : presence
   const markerState = dotState ?? (presence === 'open' || presence === 'error' ? 'idle' : presence)
-  const visibleLamp = visibleRosterStatus(nativeStatus, a2aStatus)
-  const lampDetail = secondaryRosterLabel(visibleLamp, nativeStatus, a2aStatus)
+  const lamp = composeRosterLamp(nativeStatus, a2aStatus)
   const baseClass = folderState ? 'dt-roster-avatar dt-kitten-folder' : 'dt-roster-avatar dt-kitten-sq'
   const sqClass = className ? `${baseClass} ${className}` : baseClass
   return (
@@ -463,14 +462,15 @@ export function KittenSquareAvatar({
             : <g data-kitten-head="true"><KittenHeadGlyph role={role} accentColor={accentColor} /></g>}
         </svg>
       </span>
-      {showCornerDot && visibleLamp && visibleLamp.state !== 'idle' && (
-        <span className="dt-roster-corner-dot" data-native-state={visibleLamp.state}>
+      {showCornerDot && lamp && lamp.status.state !== 'idle' && (
+        <span className="dt-roster-corner-dot" data-native-state={lamp.status.state} data-rest={lamp.rest}>
           <NativeStateDot
-            state={visibleLamp.state}
-            label={visibleLamp.label}
-            size={visibleLamp.state === 'ongoing' ? 12 : 10}
+            state={lamp.status.state}
+            label={lamp.status.label}
+            rest={lamp.rest}
+            size={lamp.status.state === 'ongoing' ? 12 : 10}
           />
-          {lampDetail && <span className="dt-roster-sr">{lampDetail}</span>}
+          {lamp.detail && <span className="dt-roster-sr">{lamp.detail}</span>}
         </span>
       )}
       {showCornerDot && !nativeStatus && !a2aStatus && label !== undefined && (

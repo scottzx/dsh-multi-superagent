@@ -513,6 +513,18 @@ const TEXT = {
   groupPulseAttentionTitle: ['包含 A2A 失败/待审批与本地待处理工单，点击展开侧栏查看', 'Includes failed or pending-approval A2A tasks and local tickets needing attention; click to open the inspector'],
   groupPulseActiveTasks: ['进行中 {count}', '{count} in progress'],
   groupPulseSidebar: ['查看侧栏 ›', 'Inspector ›'],
+  // 1:1 Direct Room (Stage 1)
+  directComposerHint: ['回车发送 · Shift+回车换行', 'Enter to send · Shift+Enter for a newline'],
+  directPlaceholder: ['给 {name} 发消息…', 'Message {name}…'],
+  directEmptyHint: ['直接输入消息开始 1:1 对话，无需 @', 'Start typing for a 1:1 chat — no @ needed'],
+  directOpenNativeSession: ['原生会话', 'Native session'],
+  directOpenNativeSessionTitle: ['打开该 PM 的原始 DSH 会话（用于排查或查看底层执行记录）', 'Open this PM\'s underlying DSH session for inspection'],
+  directDisabledNotice: ['该业务主理已停用，仅可查看历史消息', 'This PM is disabled; history is read-only'],
+  directRetry: ['重试', 'Retry'],
+  directSubtitle: ['1:1 直聊房间', '1:1 direct room'],
+  directBreadcrumbBack: ['返回 Superagent', 'Back to Superagent'],
+  directUnavailable: ['直聊房间暂不可用', 'Direct room is unavailable'],
+  directUnavailableHint: ['可重试连接，或临时打开该 PM 的原生会话。', 'Retry connecting, or open this PM\'s native session instead.'],
   // Mobile command bar & compact navigation (Wave 4 WP-4)
   mobileNavLabel: ['底部快捷导航', 'Mobile navigation'],
   mobileNavMessages: ['消息', 'Chat'],

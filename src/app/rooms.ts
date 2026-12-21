@@ -1,14 +1,24 @@
 /** Durable Workbench rooms backing local team conversations. */
-import { ALL_HANDS_ID, UserError, openTeam, sessionIdOfSuperagent, type Engine, type Superagent, type Team } from '../core/index.ts'
+import { ALL_HANDS_ID, UserError, openTeam, sessionIdOfSuperagent, superagentActive, type Engine, type Superagent, type Team } from '../core/index.ts'
 import type { RoomHistoryPage, RoomMemberRef, RoomPostResult, RoomSnapshot, WorkbenchClient } from './workbench-client.ts'
 
 /** The upstream room service's hard member cap. Check it before any mutating call so local validation fails closed. */
 export const ROOM_MEMBER_CAP = 16
 
+/** Deterministic team id for a person <-> PM 1:1 direct room. */
+export const directTeamId = (superagentId: string): string => `direct-${superagentId}`
+
+/** Append `@<sessionId>` when missing so 1ACP wakes the target PM in a 1:1 direct room without requiring manual `@`. */
+export function ensureRoomMention(text: string, sessionId: string): string {
+  const escaped = sessionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  if (new RegExp(`(?<![A-Za-z0-9._%+-])@${escaped}(?![A-Za-z0-9_-])`).test(text)) return text
+  return `${text} @${sessionId}`
+}
+
 /** The Workbench room surface and local domain state RoomManager needs. */
 export interface RoomManagerHost {
   readonly workbench: Pick<WorkbenchClient, 'listRooms' | 'roomCreate' | 'roomMembers' | 'roomPost' | 'roomHistory' | 'getRoom' | 'postRoomPerson'>
-  readonly engine: Pick<Engine, 'team' | 'setTeamRoom' | 'superagent' | 'removeTeamMember'>
+  readonly engine: Pick<Engine, 'team' | 'setTeamRoom' | 'superagent' | 'removeTeamMember'> & Partial<Pick<Engine, 'addTeam' | 'openTeams'>>
   readonly sessionHost: string
   readonly personSeatSessionId: string
 }
@@ -19,6 +29,8 @@ const identityKey = (member: RoomMemberRef): string => `${member.host}\0${member
 export interface RoomAccess {
   roomId: string
   title: string
+  kind?: Team['kind']
+  directSuperagentId?: string
   members: RoomMemberRef[]
   viewer: RoomMemberRef
   createdBySessionId?: string
@@ -35,7 +47,56 @@ export interface RoomAccess {
  * idempotent through `clientRequestId`, while membership sync is an explicit reconcile against the current local roster.
  */
 export class RoomManager {
+  private readonly pendingDirect = new Map<string, Promise<Team>>()
+
   constructor(private readonly host: RoomManagerHost) {}
+
+  /** Find an existing open non-observer 1:1 direct Team backing the conversation between the person and `superagentId`. */
+  directTeamFor(superagentId: string): Team | undefined {
+    const matchesDirect = (team: Team | undefined): team is Team => {
+      if (!team || team.kind !== 'direct' || team.observerOnly || !openTeam(team)) return false
+      const botIds = team.memberIds.filter(id => this.host.engine.superagent(id)?.role !== 'human')
+      return botIds.length === 1 && botIds[0] === superagentId
+    }
+    const preferred = this.host.engine.team(directTeamId(superagentId))
+    if (matchesDirect(preferred)) return preferred
+    return (this.host.engine.openTeams?.() ?? []).find(matchesDirect)
+  }
+
+  /**
+   * Ensure a 1:1 direct Team and its durable 1ACP room exist for the person and one non-human superagent.
+   * Concurrent calls for the same superagent share a single in-flight promise so no duplicate Team is created.
+   */
+  async ensureDirect(superagentId: string): Promise<Team> {
+    const superagent = this.host.engine.superagent(superagentId)
+    if (!superagent) throw new UserError('unknownSuperagent', { superagent: superagentId })
+    if (superagent.role === 'human') throw new UserError('humanHasNoSession')
+    const inflight = this.pendingDirect.get(superagentId)
+    if (inflight) return inflight
+    const work = (async () => {
+      const existing = this.directTeamFor(superagentId)
+      if (existing) return this.ensure(existing)
+      if (!superagentActive(superagent)) throw new UserError('superagentDisabled', { superagent: superagentId })
+      if (typeof this.host.engine.addTeam !== 'function') {
+        throw new Error('RoomManager host does not support creating direct teams')
+      }
+      const id = this.allocateDirectTeamId(superagentId)
+      const created = this.host.engine.addTeam({
+        id,
+        name: superagent.name,
+        kind: 'direct',
+        memberIds: [superagentId],
+        createdAt: '',
+      })
+      return this.ensure(created)
+    })()
+    this.pendingDirect.set(superagentId, work)
+    try {
+      return await work
+    } finally {
+      if (this.pendingDirect.get(superagentId) === work) this.pendingDirect.delete(superagentId)
+    }
+  }
 
   /**
    * All rooms visible to this deployment's local Sessions: gateway rooms whose `rooms.json` lists at least one local
@@ -46,6 +107,11 @@ export class RoomManager {
     const viewerIds = new Set(sessionIds.filter(id => typeof id === 'string' && id.length > 0))
     const localTeams = new Map(fallbackTeams.filter(team => team.roomId).map(team => [team.roomId!, team]))
     const accesses = new Map<string, RoomAccess>()
+    const directMeta = (team: Team | undefined): { kind?: Team['kind']; directSuperagentId?: string } => {
+      if (!team) return {}
+      const directSuperagentId = team.kind === 'direct' && !team.observerOnly ? this.singleBotId(team) : undefined
+      return { kind: team.kind, ...directSuperagentId ? { directSuperagentId } : {} }
+    }
     for (const room of this.host.workbench.listRooms()) {
       const localMembers = room.members.filter(member =>
         member.host === this.host.sessionHost && viewerIds.has(member.sessionId))
@@ -54,6 +120,7 @@ export class RoomManager {
       accesses.set(room.roomId, {
         roomId: room.roomId,
         title: room.title ?? team?.name ?? room.roomId,
+        ...directMeta(team),
         members: room.members,
         viewer: this.viewerOf(localMembers, sessionIds),
         ...room.createdBySessionId ? { createdBySessionId: room.createdBySessionId } : {},
@@ -71,6 +138,7 @@ export class RoomManager {
       accesses.set(team.roomId, {
         roomId: team.roomId,
         title: team.name,
+        ...directMeta(team),
         members,
         viewer: this.viewerOf(localMembers, sessionIds),
         teamId: team.id,
@@ -166,7 +234,16 @@ export class RoomManager {
     if (!this.members(team).some(member => identityKey(member) === identityKey(person))) {
       throw new Error(`The person is not a member of team ${teamId}`)
     }
-    return this.host.workbench.postRoomPerson({ ...person, roomId: team.roomId!, text,
+    let outboundText = text
+    if (team.kind === 'direct') {
+      const bots = this.roster(team).filter(member => member.role !== 'human')
+      if (bots.length === 1) {
+        const bot = bots[0]!
+        if (!superagentActive(bot)) throw new UserError('superagentDisabled', { superagent: bot.id })
+        outboundText = ensureRoomMention(text, sessionIdOfSuperagent(bot))
+      }
+    }
+    return this.host.workbench.postRoomPerson({ ...person, roomId: team.roomId!, text: outboundText,
       ...messageId !== undefined ? { messageId } : {} })
   }
 
@@ -215,6 +292,24 @@ export class RoomManager {
     const team = this.host.engine.team(teamId)
     if (!team) throw new Error(`Unknown team ${teamId}`)
     return team
+  }
+
+  private allocateDirectTeamId(superagentId: string): string {
+    const base = directTeamId(superagentId)
+    if (!this.host.engine.team(base)) return base
+    for (let suffix = 2; suffix < 100; suffix++) {
+      const candidate = `${base}-${suffix}`
+      if (!this.host.engine.team(candidate)) return candidate
+    }
+    throw new Error(`Could not allocate a direct team id for ${superagentId}`)
+  }
+
+  private singleBotId(team: Team): string | undefined {
+    const botIds = team.memberIds.filter(id => {
+      const member = this.host.engine.superagent(id)
+      return member !== undefined && member.role !== 'human'
+    })
+    return botIds.length === 1 ? botIds[0] : undefined
   }
 
   /** Person seat first, then the caller's ordered local identities, then any remaining local member. */

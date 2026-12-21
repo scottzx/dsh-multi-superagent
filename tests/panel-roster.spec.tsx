@@ -483,6 +483,7 @@ it('reflects the parent session and the A2A subtask on one lamp', async () => {
     { id: 'n-running', name: 'Running PM', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 's-running',
       workers: [{ ticketId: 't-a2a', title: 'Remote', summary: 'Remote', stage: 'working', executor: 'a2a', jobId: 'job-local', archived: false, updatedAt: '2026-09-23T00:00:00.000Z' }] },
     { id: 'n-idle', name: 'Idle PM', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 's-idle' },
+    { id: 'n-child', name: 'Child PM', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 's-child' },
     { id: 'n-attention', name: 'Attention PM', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 's-attention' },
   ] }
   server.workspaceRoster = {
@@ -490,6 +491,7 @@ it('reflects the parent session and the A2A subtask on one lamp', async () => {
       { id: 'alice', name: 'Alice', cwd: '/state', level: 0, status: 'active', updatedAt: '', compressed: false, depth: 0, sessionId: 'superagent-alice' },
       { id: 'n-running', name: 'Running PM', cwd: '/w', level: 1, status: 'active', updatedAt: '', parentId: 'alice', compressed: false, depth: 1, superagentId: 'n-running', sessionId: 's-running' },
       { id: 'n-idle', name: 'Idle PM', cwd: '/w2', level: 1, status: 'active', updatedAt: '', parentId: 'alice', compressed: false, depth: 1, superagentId: 'n-idle', sessionId: 's-idle' },
+      { id: 'n-child', name: 'Child PM', cwd: '/w4', level: 1, status: 'active', updatedAt: '', parentId: 'alice', compressed: false, depth: 1, superagentId: 'n-child', sessionId: 's-child' },
       { id: 'n-attention', name: 'Attention PM', cwd: '/w3', level: 1, status: 'active', updatedAt: '', parentId: 'alice', compressed: false, depth: 1, superagentId: 'n-attention', sessionId: 's-attention' },
     ] },
     active: [],
@@ -497,13 +499,15 @@ it('reflects the parent session and the A2A subtask on one lamp', async () => {
   }
   server.a2aTasks = [
     { jobId: 'job-live', originSessionId: 's-idle', title: 'Broken child', executionStatus: 'failed' },
+    { jobId: 'job-run', originSessionId: 's-child', title: 'Still going', executionStatus: 'running' },
     { jobId: 'job-ask', originSessionId: 's-attention', title: 'Needs a person', executionStatus: 'waiting_for_user' },
   ]
-  const sessions = { list: { getSnapshot: () => ({ byId: { 's-running': { running: true }, 's-idle': { running: false }, 's-attention': { running: true } } }), subscribe: () => () => {} } }
+  const sessions = { list: { getSnapshot: () => ({ byId: { 's-running': { running: true }, 's-idle': { running: false }, 's-child': { running: false }, 's-attention': { running: true } } }), subscribe: () => () => {} } }
   const status = {
     getSnapshot: () => new Map<string, { running?: boolean; completionUnread?: boolean }>([
       ['s-running', { running: true }],
       ['s-idle', { running: false, completionUnread: false }],
+      ['s-child', { running: false, completionUnread: false }],
       ['s-attention', { running: true }],
     ]),
     subscribe: () => () => {},
@@ -524,6 +528,7 @@ it('reflects the parent session and the A2A subtask on one lamp', async () => {
     expect(running.querySelector('.dt-roster-corner-dot, .dt-roster-dual-lamps, [data-lamp]')).toBeNull()
     expect(running.querySelectorAll('.dt-statedot, .dt-statedot-spinner')).toHaveLength(1)
     expect(runningRow.querySelector('.dt-roster-state .dt-statedot-spinner')?.getAttribute('aria-label')).toBe(zh['nativeStatus.running'])
+    expect(runningRow.querySelector('.dt-roster-state .dt-statedot-spinner')?.getAttribute('data-rest')).toBeNull()
     expect(runningRow.querySelector('.dt-roster-sr')?.textContent).toBe(a2aRunning)
     expect(runningRow.getAttribute('aria-label')).toContain(a2aRunning)
     const idle = host.querySelector<HTMLElement>('[data-node-id="n-idle"]')!
@@ -533,6 +538,19 @@ it('reflects the parent session and the A2A subtask on one lamp', async () => {
     expect(idle.querySelectorAll('.dt-statedot, .dt-statedot-spinner')).toHaveLength(1)
     expect(idleRow.querySelector('.dt-roster-state .dt-statedot')?.getAttribute('aria-label')).toBe(a2aFailed)
     expect(idleRow.getAttribute('aria-label')).toContain(zh['nativeStatus.idle'])
+    const child = host.querySelector<HTMLElement>('[data-node-id="n-child"]')!
+    const childRow = child.querySelector<HTMLElement>('.dt-ws-node-row')!
+    const idleAndRunning = `${zh['nativeStatus.idle']} · ${a2aRunning}`
+    expect(child.querySelector('.dt-roster-corner-dot, .dt-roster-dual-lamps, [data-lamp]')).toBeNull()
+    expect(child.querySelectorAll('.dt-statedot, .dt-statedot-spinner')).toHaveLength(1)
+    const childLamp = childRow.querySelector('.dt-roster-state .dt-statedot-spinner')!
+    expect(childLamp.getAttribute('data-native-state')).toBe('ongoing')
+    expect(childLamp.getAttribute('data-rest')).toBe('idle')
+    expect(childLamp.getAttribute('aria-label')).toBe(idleAndRunning)
+    expect(childLamp.querySelector('.dt-statedot-track')).not.toBeNull()
+    expect(childLamp.querySelectorAll('.dt-statedot-arc')).toHaveLength(2)
+    expect(child.querySelector('[data-kitten-avatar]')?.getAttribute('data-state')).toBe('idle')
+    expect(childRow.getAttribute('aria-label')).toContain(idleAndRunning)
     const attention = host.querySelector<HTMLElement>('[data-node-id="n-attention"]')!
     const attentionRow = attention.querySelector<HTMLElement>('.dt-ws-node-row')!
     const a2aAttention = zh['nativeStatus.a2aAttention'].replace('{n}', '1')
@@ -549,13 +567,21 @@ it('reflects the parent session and the A2A subtask on one lamp', async () => {
     await settle()
     const railMarks = [...host.querySelectorAll<HTMLButtonElement>('.dt-roster-mark')]
     const markByTitle = (title: string) => railMarks.find(item => item.title === title || item.title?.startsWith(`${title} ·`))!
-    for (const title of ['Running PM', 'Idle PM', 'Attention PM']) {
+    for (const title of ['Running PM', 'Idle PM', 'Child PM', 'Attention PM']) {
       const mark = markByTitle(title)
       expect(mark.querySelectorAll('.dt-statedot, .dt-statedot-spinner')).toHaveLength(1)
       expect(mark.querySelector('.dt-roster-state, .dt-roster-dual-lamps, [data-lamp]')).toBeNull()
     }
     expect(markByTitle('Running PM').querySelector('.dt-roster-corner-dot .dt-statedot-spinner')?.getAttribute('aria-label')).toBe(zh['nativeStatus.running'])
     expect(markByTitle('Idle PM').querySelector('.dt-roster-corner-dot .dt-statedot')?.getAttribute('aria-label')).toBe(a2aFailed)
+    const childMark = markByTitle('Child PM')
+    const childCorner = childMark.querySelector('.dt-roster-corner-dot .dt-statedot-spinner')!
+    expect(childCorner.getAttribute('data-rest')).toBe('idle')
+    expect(childCorner.getAttribute('aria-label')).toBe(idleAndRunning)
+    expect(childCorner.querySelector('.dt-statedot-track')).not.toBeNull()
+    expect(childCorner.querySelectorAll('.dt-statedot-arc')).toHaveLength(2)
+    expect(childMark.querySelector('[data-kitten-avatar]')?.getAttribute('data-state')).toBe('idle')
+    expect(childMark.querySelectorAll('.dt-statedot, .dt-statedot-spinner')).toHaveLength(1)
     expect(markByTitle('Attention PM').querySelector('.dt-roster-corner-dot .dt-statedot')?.getAttribute('aria-label')).toBe(a2aAttention)
   } finally {
     act(() => { root.unmount() })

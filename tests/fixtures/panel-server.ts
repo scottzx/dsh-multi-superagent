@@ -500,6 +500,17 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     if (member.role === 'human') return refuse(400, 'Human has no direct agent session')
     return { superagentId: params.id, sessionId: `superagent-${params.id}`, status: 'idle', messages: [] }
   } },
+  'POST superagents/:id/direct-room': { answer: ({ params }) => {
+    const member = server.superagents.superagents.find(row => row.id === params.id || row.sessionId === params.id)
+    if (!member) return refuse(404, 'Superagent not found')
+    if (member.role === 'human') return refuse(400, 'Human has no direct room')
+    if (member.resident === false || (member.layer ?? 'pm') !== 'pm' || member.roleKind === 'companion') {
+      return refuse(400, 'Direct room is only available for resident PMs')
+    }
+    const roomId = `room-direct-${member.id}`
+    const sessionId = member.sessionId || `superagent-${member.id}`
+    return { teamId: `direct-${member.id}`, roomId, superagentId: member.id, sessionId, name: member.name }
+  } },
   'GET superagents/:id/profile': { answer: ({ params }) => {
     const member = server.superagents.superagents.find(row => row.id === params.id)
     if (!member) return refuse(404, 'Superagent not found')

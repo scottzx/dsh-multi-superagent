@@ -14,7 +14,7 @@ import type { ReviewListView, ReviewVerdict } from './views/reviews.ts'
 import type { WorkbenchAnswerOutcomeInput, WorkbenchAnswerResult, WorkbenchApprovalItem, WorkbenchTaskDetail,
   WorkbenchTaskFilter, WorkbenchTaskSummary } from './workbench-client.ts'
 import type { ResidentRoleKind, ResidentToolPolicy, ResidentTriggerAction, ResidentTriggerRule, SessionCapabilities,
-  SuperagentLayer } from '../core/model.ts'
+  SuperagentLayer, TeamKind } from '../core/model.ts'
 import type { WorkspaceDecisionResult, WorkspaceRosterView } from './workspace-roster.ts'
 import type { WorkspaceDecisionsView } from './workbench-client.ts'
 import type { CapabilityPack, CapabilityPackId, CapabilityPackRole, OneAgentsToolCatalog, ToolCatalogSnapshot } from './tool-catalog.ts'
@@ -65,6 +65,8 @@ export interface RoomTranscriptView { messages: RoomTranscriptRow[] }
 export interface RoomSummaryView {
   roomId: string
   title: string
+  kind?: TeamKind
+  directSuperagentId?: string
   teamId?: string
   teamName?: string
   createdBySessionId?: string
@@ -79,6 +81,9 @@ export interface RoomProcessRequestView {
 export interface RoomSnapshotView {
   roomId: string
   title: string
+  kind?: TeamKind
+  directSuperagentId?: string
+  directSessionId?: string
   createdAt: string
   createdBySessionId: string
   maxAutoHops: number
@@ -222,6 +227,16 @@ export interface Api {
   'GET workspaces': { response: { workspaces: LocalWorkspaceRow[] } }
   'GET superagents': { response: { superagents: TeamListView['teams'][number]['members'] } }
   'GET superagents/:id/messages': { query?: { after?: string; limit?: number }; response: DirectMessagesView }
+  /** Ensure and return the durable 1:1 direct room between the person seat and a resident PM. */
+  'POST superagents/:id/direct-room': {
+    response: {
+      teamId: string
+      roomId: string
+      superagentId: string
+      sessionId: string
+      name: string
+    }
+  }
   'GET superagents/:id/profile': { response: ProfileView }
   'PUT superagents/:id/agents-md': { body: AgentsMdWrite; response: ProfileView }
   'GET superagents/:id/skills/:name': { response: { name: string; content: string } }

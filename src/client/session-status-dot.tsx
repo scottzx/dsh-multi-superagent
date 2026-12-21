@@ -181,14 +181,41 @@ export function preferNativeStatus(primary: ResolvedNativeStatus, secondary: Res
 }
 
 /**
- * The one visible roster lamp. Same order as DSH 0.3 `SessionStatusDots`:
- * warning, then ongoing, then error, then done, then idle. Extra statuses stay
- * in the accessible name instead of painting another dot.
+ * The one visible roster lamp. Same order as DSH 0.3 `SessionStatusDots`
+ * (`Rows.tsx` `sessionStatuses`): warning, then ongoing, then error, then done,
+ * then idle. Extra statuses stay in the accessible name instead of painting another dot.
  */
 export function visibleRosterStatus(parent?: ResolvedNativeStatus, a2a?: ResolvedNativeStatus): ResolvedNativeStatus | undefined {
   const lamps = [parent, a2a].filter((item): item is ResolvedNativeStatus => !!item)
   if (!lamps.length) return undefined
   return lamps.reduce((best, item) => preferNativeStatus(best, item))
+}
+
+/** One roster lamp after parent and A2A are folded. `rest` marks the idle layer of that same glyph. */
+export interface RosterLamp {
+  status: ResolvedNativeStatus
+  detail?: string
+  /**
+   * Parent session is idle while the arc shows live work.
+   * DSH 0.3 `StateDot` ongoing is one glyph: a quiet full ring behind a breathing arc
+   * (`StateDot.tsx` `OngoingLoader`, `StateDot.module.css`). The ring is the idle layer.
+   */
+  rest?: 'idle'
+}
+
+/**
+ * Fold parent and A2A into the single 3080 lamp.
+ * Idle parent + ongoing work keeps both meanings on that lamp: the quiet ring is idle,
+ * the breathing arc is the live work, and the accessible name says both.
+ * Any other pair still paints only the more urgent state.
+ */
+export function composeRosterLamp(parent?: ResolvedNativeStatus, a2a?: ResolvedNativeStatus): RosterLamp | undefined {
+  const status = visibleRosterStatus(parent, a2a)
+  if (!status) return undefined
+  if (parent?.state === 'idle' && status.state === 'ongoing' && status !== parent) {
+    return { status: { ...status, label: `${parent.label} · ${status.label}` }, rest: 'idle' }
+  }
+  return { status, detail: secondaryRosterLabel(status, parent, a2a) }
 }
 
 /** Label of the non-visible status, when it is live and different from the painted lamp. */
@@ -219,11 +246,14 @@ export function NativeStateDot({
   label,
   size,
   className,
+  rest,
 }: {
   state: NativeDotState
   label: string
   size?: number
   className?: string
+  /** Idle companion of this same ongoing glyph. Omitted unless the parent session is idle. */
+  rest?: 'idle'
 }) {
   if (state === 'ongoing') {
     const dim = size ?? 14
@@ -232,6 +262,7 @@ export function NativeStateDot({
       <span
         className={cls}
         data-native-state="ongoing"
+        data-rest={rest}
         role="img"
         aria-label={label}
         title={label}
@@ -265,11 +296,11 @@ export function NativeStateDot({
 }
 
 /** Wide-mode trailing row status slot: silent on `idle`, one `NativeStateDot` plus compact warning text otherwise. */
-export function NativeStatusSlot({ status, detail }: { status: ResolvedNativeStatus; detail?: string }) {
+export function NativeStatusSlot({ status, detail, rest }: { status: ResolvedNativeStatus; detail?: string; rest?: 'idle' }) {
   if (status.state === 'idle') return null
   return (
-    <span className="dt-roster-state" data-native-state={status.state}>
-      <NativeStateDot state={status.state} label={status.label} />
+    <span className="dt-roster-state" data-native-state={status.state} data-rest={rest}>
+      <NativeStateDot state={status.state} label={status.label} rest={rest} />
       {status.trailingLabel && <span className="dt-roster-state-text">{status.trailingLabel}</span>}
       {detail && <span className="dt-roster-sr">{detail}</span>}
     </span>

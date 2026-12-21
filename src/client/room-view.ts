@@ -73,6 +73,30 @@ export function displayRoomMentions(value: string, roster: readonly SuperagentRo
   return result
 }
 
+/**
+ * Strip trailing auto-injected `@<alias>` tokens from a human message in a 1:1 direct room so the UI bubble reads cleanly.
+ * Mentions inside the prose are never modified.
+ */
+export function stripTrailingRoomMention(value: string, aliases: readonly string[]): string {
+  const unique = [...new Set(aliases.map(alias => alias.trim()).filter(Boolean))]
+    .sort((left, right) => right.length - left.length)
+  if (!unique.length) return value
+  let result = value
+  let changed = true
+  while (changed) {
+    changed = false
+    for (const alias of unique) {
+      const pattern = new RegExp(`(?:^|\\s)@${escapeRegExp(alias)}\\s*$`)
+      const match = pattern.exec(result)
+      if (!match) continue
+      result = result.slice(0, match.index)
+      changed = true
+      break
+    }
+  }
+  return result.trimEnd()
+}
+
 function mentionId(value: string, roster: readonly SuperagentRow[]): string {
   const token = value.startsWith('@') ? value.slice(1) : value
   return findMember(roster, token, token)?.id
@@ -81,7 +105,11 @@ function mentionId(value: string, roster: readonly SuperagentRow[]): string {
 }
 
 /** Map one normalized room message to the row shape already consumed by the group-chat transcript. */
-export function roomMessageToRow(message: RoomMessageView, roster: readonly SuperagentRow[]): RoomTranscriptRow {
+export function roomMessageToRow(
+  message: RoomMessageView,
+  roster: readonly SuperagentRow[],
+  options?: { direct?: boolean; directAliases?: readonly string[] },
+): RoomTranscriptRow {
   const seat = seatOf(message)
   const known = findMember(roster, seat.sessionId, seat.superagentId)
   const person = seat.kind === 'person' || seat.superagentId === HUMAN_ID || known?.role === 'human'
@@ -91,7 +119,10 @@ export function roomMessageToRow(message: RoomMessageView, roster: readonly Supe
     ? (known?.name ?? (seat.name && !seat.name.startsWith('person-') ? seat.name : 'You'))
     : (known?.name ?? seat.name ?? from)
   const mentions = message.mentions?.map(mention => mentionId(mention, roster))
-  return { id: message.messageId, from, fromName, text: displayRoomMentions(message.text, roster), at: message.createdAt,
+  const rawText = options?.direct && person
+    ? stripTrailingRoomMention(message.text, options.directAliases ?? [])
+    : message.text
+  return { id: message.messageId, from, fromName, text: displayRoomMentions(rawText, roster), at: message.createdAt,
     kind: 'discussion', ...mentions?.length ? { mentions } : {} }
 }
 

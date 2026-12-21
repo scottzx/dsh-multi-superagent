@@ -227,4 +227,37 @@ describe('RoomManager', () => {
       sessionId: PERSON, host: HOST, roomId: 'room-person', text: 'hi',
     })
   })
+
+  it('ensures an idempotent 1:1 direct room, auto-appends @sessionId on person posts, and tags visible direct rooms', async () => {
+    const { engine, workbench, rooms } = harness()
+    engine.addSuperagent(bot('pm-1'))
+    engine.addSuperagent({ ...bot('disabled-pm'), disabled: { at, by: 'bob' } })
+
+    const [first, second] = await Promise.all([rooms.ensureDirect('pm-1'), rooms.ensureDirect('pm-1')])
+    expect(first.id).toBe('direct-pm-1')
+    expect(second.id).toBe('direct-pm-1')
+    expect(first.kind).toBe('direct')
+    expect(first.roomId).toBe('room-1')
+    expect(workbench.roomCreate).toHaveBeenCalledTimes(1)
+
+    await expect(rooms.ensureDirect('me')).rejects.toThrow()
+    await expect(rooms.ensureDirect('disabled-pm')).rejects.toThrow()
+
+    await rooms.postPerson(first.id, '帮我看下进度', 'msg-1')
+    expect(workbench.postRoomPerson).toHaveBeenLastCalledWith({
+      sessionId: PERSON, host: HOST, roomId: 'room-1', text: '帮我看下进度 @superagent-pm-1', messageId: 'msg-1',
+    })
+
+    await rooms.postPerson(first.id, '@superagent-pm-1 已经提过了', 'msg-2')
+    expect(workbench.postRoomPerson).toHaveBeenLastCalledWith({
+      sessionId: PERSON, host: HOST, roomId: 'room-1', text: '@superagent-pm-1 已经提过了', messageId: 'msg-2',
+    })
+
+    const visible = rooms.visibleRooms([PERSON, 'superagent-pm-1'], [first])
+    expect(visible.find(item => item.roomId === 'room-1')).toMatchObject({
+      kind: 'direct',
+      directSuperagentId: 'pm-1',
+      teamId: 'direct-pm-1',
+    })
+  })
 })

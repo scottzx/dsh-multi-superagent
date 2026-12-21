@@ -19,6 +19,7 @@ import { AgentDelivery, messageId } from './delivery.ts'
 import type { Effects } from './effects.ts'
 import { MissingToolRecovery, type RecoveryRole } from './missing-tool-recovery.ts'
 import { PmAntiPollGuard } from './pm-anti-poll.ts'
+import { PmReplyGuard, type KnownRoomRef } from './pm-reply-guard.ts'
 import { RetryHealth } from './retry-health.ts'
 import { initializeRoleModel } from './role-models.ts'
 import { companionSection, type PromptVersion, type Prompts } from './prompts.ts'
@@ -480,6 +481,8 @@ export class Sessions {
   private readonly missingTools = new MissingToolRecovery(requestId => String(this.promptedId(requestId)))
   /** Same-turn anti-poll circuit breaker for resident PM sessions. */
   private readonly pmAntiPoll = new PmAntiPollGuard()
+  /** Single-shot reply-omission guard for resident PM sessions woken by a room message. */
+  private readonly pmReplyGuard = new PmReplyGuard(requestId => String(this.promptedId(requestId)))
   private readonly ctx: Context
   private acpInjection?: ReturnType<Context['inject']>
   private catalogInjection?: ReturnType<Context['inject']>
@@ -514,6 +517,7 @@ export class Sessions {
       this.retryHealth.clear(agent.id); this.updateModelHealth()
       this.missingTools.clear(agent.id)
       this.pmAntiPoll.clear(agent.id)
+      this.pmReplyGuard.clear(agent.id)
     })
     ctx.on('session/event', (session, event) => {
       const agent = ctx.agents.get(session.id)
@@ -521,11 +525,13 @@ export class Sessions {
       if (!agent || !binding) return
       this.retryHealth.observe(agent.id, event)
       this.updateModelHealth()
-      this.recoverMissingTool(agent.id, event)
+      const recovered = this.recoverMissingTool(agent.id, event)
       if (this.isResidentPmBinding(binding)) {
         this.pmAntiPoll.observe(agent.id, event)
+        this.guardPmReply(agent.id, event, recovered)
       } else {
         this.pmAntiPoll.clear(agent.id)
+        this.pmReplyGuard.clear(agent.id)
       }
     })
     ctx.on('agent/created', async ({ agent }) => { await this.decorate(agent); return undefined })
@@ -1320,16 +1326,42 @@ export class Sessions {
     if (!member) return undefined
     return member.roleKind === 'companion' ? 'companion' : 'superagent'
   }
+  /** Known local durable rooms used by the PM reply guard to match room-wake messages accurately. */
+  private knownRooms(): KnownRoomRef[] {
+    const teams = (this.host.store.team as Partial<Store['team']>).teams
+    if (typeof teams?.list !== 'function') return []
+    return teams.list().flatMap(team => team.roomId ? [{ roomId: team.roomId, kind: team.kind }] : [])
+  }
+  /** Queue a single-shot reminder when a resident PM finishes a room-woken turn without posting to that room. */
+  private guardPmReply(sessionId: string, event: { type: string; seq: number; data: unknown }, suppressSend: boolean): void {
+    const effect = this.pmReplyGuard.observe({
+      sessionId,
+      closing: this.host.closing(),
+      knownRooms: this.knownRooms(),
+      suppressSend,
+      event,
+    })
+    if (!effect) return
+    this.ctx.logger.warn('dsh-superagent: PM reply guard nudging %s for room %s (requestId=%s)',
+      sessionId, effect.roomId, effect.requestId)
+    try {
+      void Promise.resolve(this.prompt(sessionId, effect.requestId, effect.text, 'queue')).catch(error => {
+        this.ctx.logger.warn('dsh-superagent: could not send PM reply guard reminder to %s: %s', sessionId, String(error))
+      })
+    } catch (error) {
+      this.ctx.logger.warn('dsh-superagent: could not send PM reply guard reminder to %s: %s', sessionId, String(error))
+    }
+  }
   /**
    * Queue a correction when this turn's assistant text is only the gateway's missing-tool placeholder and the turn
    * completes, or names no reason. Any other end, a closing host, and a third consecutive stop do not send.
    */
-  private recoverMissingTool(sessionId: string, event: { type: string; seq: number; data: unknown }): void {
+  private recoverMissingTool(sessionId: string, event: { type: string; seq: number; data: unknown }): boolean {
     const effect = this.missingTools.observe({ sessionId, role: this.recoveryRole(sessionId), closing: this.host.closing(), event })
-    if (!effect) return
+    if (!effect) return false
     if (effect.kind === 'give-up') {
       this.ctx.logger.warn('dsh-superagent: missing-tool recovery stopped for %s at seq %s', effect.sessionId, effect.seq)
-      return
+      return false
     }
     try {
       void Promise.resolve(this.prompt(sessionId, effect.requestId, effect.text, 'queue')).catch(error => {
@@ -1338,11 +1370,13 @@ export class Sessions {
     } catch (error) {
       this.ctx.logger.warn('dsh-superagent: could not send missing-tool recovery to %s: %s', sessionId, String(error))
     }
+    return true
   }
   /** Releases registrations for `agent` in reverse order (LIFO); disposing its skill scope releases its skills as well. */
   private release(agent: Agent): void {
     this.missingTools.clear(agent.id)
     this.pmAntiPoll.clear(agent.id)
+    this.pmReplyGuard.clear(agent.id)
     const binding = this.bindings.get(agent)
     if (!binding) return
     this.bindings.delete(agent)
@@ -1380,5 +1414,6 @@ export class Sessions {
     this.catalogSource = 'fallback'
     this.missingTools.dispose()
     this.pmAntiPoll.dispose()
+    this.pmReplyGuard.dispose()
   }
 }

@@ -12,10 +12,10 @@ import { KittenSquareAvatar, type KittenAvatarRole, type KittenFolderState } fro
 import { isViewing, presenceShape, usePresence, type Presence } from './presence.ts'
 import { usePanel, usePanelData } from './provider.tsx'
 import { isRootRow, ResidentCreateModal, residentSessionId } from './resident-form.tsx'
-import { requestGroupChat, requestTeam } from './route.ts'
+import { primeDirectRoom } from './direct-room.tsx'
+import { requestDirectChat, requestGroupChat, requestTeam } from './route.ts'
 import {
-  NativeStatusSlot, nativeStateToAvatarPresence, resolveA2ASubtaskStatus, resolveNativeSessionStatus, runningSubagentCountFor,
-  secondaryRosterLabel, visibleRosterStatus,
+  composeRosterLamp, NativeStatusSlot, nativeStateToAvatarPresence, resolveA2ASubtaskStatus, resolveNativeSessionStatus, runningSubagentCountFor,
   type ResolvedNativeStatus, type SessionCatalogLike, type SessionListRowLike, type SessionStatusEntry,
 } from './session-status-dot.tsx'
 import { errorText, teamName } from './text.ts'
@@ -134,8 +134,10 @@ function Avatar({ role, presence, label, active, size = 22, accent, shape, folde
   a2aStatus?: ResolvedNativeStatus
   showCornerDot?: boolean
 }) {
-  const signaled = visibleRosterStatus(nativeStatus, a2aStatus)
-  const avatarPresence = signaled ? nativeStateToAvatarPresence(signaled.state) : presence
+  const signaled = composeRosterLamp(nativeStatus, a2aStatus)
+  // An idle parent stays idle on the avatar. The single lamp carries the child, so the folder does not turn "working".
+  const avatarBasis = nativeStatus?.state === 'idle' ? nativeStatus : (signaled?.status ?? nativeStatus)
+  const avatarPresence = avatarBasis ? nativeStateToAvatarPresence(avatarBasis.state) : presence
   return <KittenSquareAvatar role={role} presence={avatarPresence} dotState={presence} nativeStatus={nativeStatus}
     a2aStatus={a2aStatus} showCornerDot={showCornerDot} folderState={folderState} size={size} label={nativeStatus?.label ?? label}
     shape={shape ?? presenceShape(presence)} accentColor={accent} active={active} />
@@ -145,10 +147,9 @@ function statusPhrase(parent: ResolvedNativeStatus, a2a?: ResolvedNativeStatus):
   return a2a && a2a.state !== 'idle' ? `${parent.label} · ${a2a.label}` : parent.label
 }
 
-/** One trailing lamp. The painted state is the more urgent of parent and A2A; the other stays in the accessible name. */
-function rosterSlot(parent: ResolvedNativeStatus, a2a?: ResolvedNativeStatus): { status: ResolvedNativeStatus; detail?: string } {
-  const status = visibleRosterStatus(parent, a2a) ?? parent
-  return { status, detail: secondaryRosterLabel(status, parent, a2a) }
+/** One trailing lamp. Idle parent + ongoing work stays on that lamp as quiet ring + breathing arc. */
+function rosterSlot(parent: ResolvedNativeStatus, a2a?: ResolvedNativeStatus): { status: ResolvedNativeStatus; detail?: string; rest?: 'idle' } {
+  return composeRosterLamp(parent, a2a) ?? { status: parent }
 }
 
 function rowOf(catalog: SessionCatalogLike | undefined, id: string | undefined): SessionListRowLike | undefined {
@@ -182,10 +183,28 @@ function useTick(source: { subscribe(listener: () => void): () => void } | undef
   useEffect(() => typeof source?.subscribe === 'function' ? source.subscribe(() => bump(value => value + 1)) : undefined, [source])
 }
 
+/** Whether a sidebar resident row is a PM eligible for the Stage 1 1:1 Direct Room default entry. */
+export function isDirectRoomPm(
+  member: Pick<SuperagentRow, 'role' | 'resident' | 'layer' | 'roleKind'> | undefined,
+  node?: Pick<WorkspaceTreeNode, 'layer' | 'roleKind' | 'status'>,
+): boolean {
+  if (node?.status === 'archived') return false
+  if (member) {
+    if (member.role === 'human' || member.resident === false || member.roleKind === 'companion') return false
+    return (member.layer ?? 'pm') === 'pm'
+  }
+  if (node) {
+    if (node.roleKind === 'companion') return false
+    return (node.layer ?? 'pm') === 'pm'
+  }
+  return false
+}
+
 /** The HR-orchestrator, specialist, and group list that occupies the sidebar's session-browser seat. */
-export function Roster({ wide, sessions, status, openTeam, openGroup, activeGroupId, inConversation = true, bindScrollerRef, onSwitchToNative }: {
+export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect, activeGroupId, activeDirectId, inConversation = true, bindScrollerRef, onSwitchToNative }: {
   wide: boolean; sessions?: Pick<ISessions, 'list'>; status?: StatusSource; openTeam?: () => void
-  openGroup?: (id: string) => void; activeGroupId?: string; inConversation?: boolean
+  openGroup?: (id: string) => void; openDirect?: (superagentId: string) => void
+  activeGroupId?: string; activeDirectId?: string; inConversation?: boolean
   bindScrollerRef?: (el: HTMLElement | null) => void; onSwitchToNative?: () => void
 }) {
   const { t, call, openSession, notify } = usePanel()
@@ -341,9 +360,25 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
     })
   }
   const openAny = (id: string) => openMember({ id, name: id, role: 'specialist', sessionId: id }, id)
-  const openRoot = () => openAny(aliceSessionId)
+  const openRoot = () => {
+    if (openDirect && isDirectRoomPm(aliceMember, aliceRoot)) {
+      const target = aliceMember?.id ?? rootId
+      primeDirectRoom(aliceMember, target)
+      requestDirectChat(target)
+      openDirect(target)
+      return
+    }
+    openAny(aliceSessionId)
+  }
   const openNode = (node: WorkspaceTreeNode) => {
     const member = memberOf(node)
+    if (openDirect && isDirectRoomPm(member, node)) {
+      const target = member?.id ?? node.superagentId ?? node.id
+      primeDirectRoom(member, target)
+      requestDirectChat(target)
+      openDirect(target)
+      return
+    }
     const session = nodeSession(node)
     if (session) openAny(session)
     else if (member) setProfile(member)
@@ -358,8 +393,17 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
     if (openGroup) { requestGroupChat(teamId); openGroup(teamId) }
     else { requestTeam(teamId); openTeam?.() }
   }
+  const isDirectActive = (member?: SuperagentRow, node?: WorkspaceTreeNode, fallbackId?: string, sid?: string) =>
+    activeDirectId !== undefined && (
+      (member?.id !== undefined && activeDirectId === member.id)
+      || (node?.superagentId !== undefined && activeDirectId === node.superagentId)
+      || (node?.id !== undefined && activeDirectId === node.id)
+      || (fallbackId !== undefined && activeDirectId === fallbackId)
+      || (sid !== undefined && activeDirectId === sid)
+    )
   const bobActive = inConversation && (bobRow?.retainedBy?.mainView ?? 0) > 0
-  const aliceActive = inConversation && (aliceRow?.retainedBy?.mainView ?? 0) > 0
+  const aliceActive = isDirectActive(aliceMember, aliceRoot, rootId, aliceSessionId)
+    || (inConversation && (aliceRow?.retainedBy?.mainView ?? 0) > 0)
   const effectiveGroupsOpen = collapse.groupsOpen || (!!effectiveFilter && groups.length > 0)
   const effectiveShowFoldedGroups = showFoldedGroups || (!!effectiveFilter && foldedGroups.length > 0)
   const groupsCountTitle = foldedGroups.length > 0
@@ -402,7 +446,8 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
       const nodeNative = nativeOf(id, nodePresence)
       const nodeA2A = a2aOf(id, member)
       const nodePhrase = statusPhrase(nodeNative, nodeA2A)
-      const active = !!id && inConversation && (rowOf(catalog, id)?.retainedBy?.mainView ?? 0) > 0
+      const active = isDirectActive(member, node, node.id, id)
+        || (!!id && inConversation && (rowOf(catalog, id)?.retainedBy?.mainView ?? 0) > 0)
       const kitten = kittenRoleForNode(node, member)
       return <button key={node.id} type="button" className="dt-roster-mark" title={node.name}
         aria-label={`${node.name} · ${nodePhrase}`}
@@ -456,7 +501,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
           <span className="dt-roster-badge" title={t('bobBadge')}>{t('bobBadge')}</span>
         </span>
         <span className="dt-roster-status dt-roster-sr">{bobStatusText}</span>
-        <NativeStatusSlot status={bobSlot.status} detail={bobSlot.detail} />
+        <NativeStatusSlot status={bobSlot.status} detail={bobSlot.detail} rest={bobSlot.rest} />
       </button>
       <div className="dt-roster-sep" aria-hidden />
       <div className="dt-roster-head">
@@ -468,7 +513,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
         rootPresenceLabel={alicePhrase}
         rootAvatar={<Avatar role="alice" presence={alicePresence} nativeStatus={aliceNative} a2aStatus={aliceA2A} showCornerDot={false} label={alicePhrase} active={aliceActive} />}
         renderRootAvatar={open => <Avatar role="alice" folderState={open ? 'open' : 'closed'} presence={alicePresence} nativeStatus={aliceNative} a2aStatus={aliceA2A} showCornerDot={false} label={alicePhrase} active={aliceActive} />}
-        rootTrailing={<NativeStatusSlot status={aliceSlot.status} detail={aliceSlot.detail} />}
+        rootTrailing={<NativeStatusSlot status={aliceSlot.status} detail={aliceSlot.detail} rest={aliceSlot.rest} />}
         rootOpen={collapse.aliceOpen}
         onToggleRoot={() => updateCollapse(prev => ({ ...prev, aliceOpen: !prev.aliceOpen }))}
         forceExpandTree={!!effectiveFilter}
@@ -483,12 +528,13 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
           const nodeA2A = a2aOf(id, member)
           const nodePhrase = statusPhrase(nodeNative, nodeA2A)
           const nodeSlot = rosterSlot(nodeNative, nodeA2A)
-          const active = !!id && inConversation && (rowOf(catalog, id)?.retainedBy?.mainView ?? 0) > 0
+          const active = isDirectActive(member, node, node.id, id)
+            || (!!id && inConversation && (rowOf(catalog, id)?.retainedBy?.mainView ?? 0) > 0)
           const kitten = kittenRoleForNode(node, member)
           return {
             avatar: <Avatar role={kitten.role} accent={kitten.accent} presence={nodePresence} nativeStatus={nodeNative} a2aStatus={nodeA2A} showCornerDot={false} label={nodePhrase} active={active} />,
             renderAvatar: open => <Avatar role={kitten.role} accent={kitten.accent} folderState={open ? 'open' : 'closed'} presence={nodePresence} nativeStatus={nodeNative} a2aStatus={nodeA2A} showCornerDot={false} label={nodePhrase} active={active} />,
-            trailing: <NativeStatusSlot status={nodeSlot.status} detail={nodeSlot.detail} />,
+            trailing: <NativeStatusSlot status={nodeSlot.status} detail={nodeSlot.detail} rest={nodeSlot.rest} />,
             active,
             presence: nodePresence,
             presenceLabel: nodePhrase,

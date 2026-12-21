@@ -19,7 +19,7 @@ import { policyVersion } from '../policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
 import { ALL_HANDS_ID, SUPERAGENT_HOST_PATTERN, UserError, WorkspaceBindingError, isRootSuperagent, key, openTeam,
-  sessionIdOfSuperagent, superagentActive, superagentResident, type EngineForPeople, type EngineForTeamPanel,
+  sessionIdOfSuperagent, superagentActive, superagentLayerOf, superagentResident, type EngineForPeople, type EngineForTeamPanel,
   type Superagent, type Team, type Ticket } from '../core/index.ts'
 import { KV } from '../kv.ts'
 import { clashesWithCompanion } from './companion.ts'
@@ -802,14 +802,47 @@ function routes(runtime: HttpHost): Routes {
         roomId: access.roomId,
         title: access.title,
         source: access.source,
+        ...access.kind ? { kind: access.kind } : {},
+        ...access.directSuperagentId ? { directSuperagentId: access.directSuperagentId } : {},
         ...access.teamId ? { teamId: access.teamId, teamName: access.teamName ?? access.title } : {},
         ...access.createdBySessionId ? { createdBySessionId: access.createdBySessionId } : {},
       })),
     }),
-    'GET rooms/:roomId': async ({ params }) => {
+    'GET rooms/:roomId': async ({ params, query }) => {
       const access = requireRoom(runtime, params.roomId)
-      const snapshot = await runtime.rooms.snapshot(access.roomId)
       const roster = roomRoster(runtime, access.roomId)
+      const team = localTeamForRoom(runtime, access.roomId)
+      const includeApprovals = query?.includeApprovals !== '0'
+      const directBot = team?.kind === 'direct' && !team.observerOnly
+        ? team.memberIds.map(id => runtime.store.team.superagents.get(id))
+          .filter((member): member is Superagent => !!member && member.role !== 'human')
+        : []
+      const directMeta = team?.kind === 'direct' && directBot.length === 1
+        ? { kind: 'direct' as const, directSuperagentId: directBot[0]!.id, directSessionId: sessionIdOfSuperagent(directBot[0]!) }
+        : team ? { kind: team.kind } : {}
+      const localOriginSessionIds = team
+        ? [...new Set(team.memberIds.map(id => runtime.store.team.superagents.get(id))
+          .filter((member): member is Superagent => !!member && member.role !== 'human')
+          .map(sessionIdOfSuperagent))]
+        : undefined
+      // When local team membership is already known, fetch snapshot and approvals in parallel instead of serially.
+      if (!includeApprovals) {
+        const snapshot = await runtime.rooms.snapshot(access.roomId)
+        return { ...roomSnapshotView(snapshot, runtime.personSeatSessionId, roster, []), ...directMeta }
+      }
+      if (localOriginSessionIds && localOriginSessionIds.length > 0) {
+        const [snapshot, settled] = await Promise.all([
+          runtime.rooms.snapshot(access.roomId),
+          Promise.allSettled(localOriginSessionIds.map(async originSessionId =>
+            runtime.workbench.listApprovals({ originSessionId }, { signal: runtime.lifetime }))),
+        ])
+        const pages = settled.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+        const approvalsUnavailable = settled.some(result => result.status === 'rejected')
+        const processRequests = mergeApprovals(pages).items.map(item => ({ ...item }))
+        const view = { ...roomSnapshotView(snapshot, runtime.personSeatSessionId, roster, processRequests), ...directMeta }
+        return approvalsUnavailable ? { ...view, approvalsUnavailable: true } : view
+      }
+      const snapshot = await runtime.rooms.snapshot(access.roomId)
       const originSessionIds = roomBotSessionIds(snapshot, runtime.personSeatSessionId, roster)
       // One Session's approval page failing must not drop the room snapshot. Successful pages are still merged.
       const settled = await Promise.allSettled(originSessionIds.map(async originSessionId =>
@@ -817,7 +850,7 @@ function routes(runtime: HttpHost): Routes {
       const pages = settled.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
       const approvalsUnavailable = settled.some(result => result.status === 'rejected')
       const processRequests = mergeApprovals(pages).items.map(item => ({ ...item }))
-      const view = roomSnapshotView(snapshot, runtime.personSeatSessionId, roster, processRequests)
+      const view = { ...roomSnapshotView(snapshot, runtime.personSeatSessionId, roster, processRequests), ...directMeta }
       return approvalsUnavailable ? { ...view, approvalsUnavailable: true } : view
     },
     'GET rooms/:roomId/messages': async ({ params, query }) => {
@@ -979,6 +1012,27 @@ function routes(runtime: HttpHost): Routes {
         ? await runtime.sessions.readMessages(sessionId, { ...after ? { after } : {}, limit })
         : { status: 'offline' as const, messages: [] }
       return { superagentId: superagent.id, sessionId, status: read.status, messages: read.messages }
+    },
+    'POST superagents/:id/direct-room': async ({ params }) => {
+      const superagent = resolveSuperagent(store, params.id)
+      if (!superagent) throw new RouteError(404, 'Superagent not found')
+      if (superagent.role === 'human') throw new RouteError(400, 'Human has no direct room')
+      if (!superagentResident(superagent)) throw new RouteError(400, 'Only resident PMs have a direct room')
+      if (superagentLayerOf(superagent) !== 'pm' || superagent.roleKind === 'companion') {
+        throw new RouteError(400, 'Direct room is only available for resident PMs')
+      }
+      const existing = runtime.rooms.directTeamFor(superagent.id)
+      if (!existing && !superagentActive(superagent)) {
+        throw new UserError('superagentDisabled', { superagent: superagent.id })
+      }
+      const team = await runtime.rooms.ensureDirect(superagent.id)
+      return {
+        teamId: team.id,
+        roomId: team.roomId!,
+        superagentId: superagent.id,
+        sessionId: sessionIdOfSuperagent(superagent),
+        name: superagent.name,
+      }
     },
     'GET superagents/:id/profile': ({ params }) => {
       const superagent = resolveSuperagent(store, params.id)
