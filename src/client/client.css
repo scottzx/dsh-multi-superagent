@@ -569,11 +569,8 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 @media (max-width: 640px) {
   .dt-cockpit { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
-/* Wave 1 WP-1A H5 (< 768px): disable rightbar slide-in transform transition stall so manual opens land cleanly on-screen. */
+/* Narrow-layout form fixes. DSH's native right-panel DOM/CSS is intentionally left untouched. */
 @media (max-width: 767.98px) {
-  [data-sidebar-right-panel][data-sidebar-right-open] { --dsh-sidebar-right-panel-width: calc(100vw + 1px); width: calc(100vw + 1px); }
-  [data-sidebar-right-panel] [data-dockkit-host='dock'], [data-sidebar-right-panel] [data-dockkit-empty], [data-sidebar-right-panel] [data-dockkit-divider] { transition: none !important; }
-  [data-sidebar-right-panel][data-sidebar-right-open] [data-dockkit-host='dock'], [data-sidebar-right-panel][data-sidebar-right-open] [data-dockkit-empty], [data-sidebar-right-panel][data-sidebar-right-open] [data-dockkit-divider] { transform: none !important; visibility: visible !important; }
   .dt-settings { grid-template-columns: 1fr; gap: 12px; }
 }
 /* Wave 2 WP-2A: workspace admin modal shared by left sidebar and Team tab. */

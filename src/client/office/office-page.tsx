@@ -1,9 +1,9 @@
-/** Wave 5 (Option I): Unattended 2.5D Command Office workspace with live operational drill-down and zero extra polling. */
+/** Wave 5 (Option I): Unattended 2.5D Command Office view. Pure shell: all host data and
+ * services arrive through the injected OfficeAdapter; this module never imports host stores,
+ * SSE hooks, the locale registry, or the panel provider. */
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { TeamSummary } from '../app/views/teams.ts'
-import { useA2ALive } from './a2a-live.ts'
-import { Button, Icon } from './controls.tsx'
+import { Button, Icon } from '../controls.tsx'
+import { useOfficeAdapter } from './adapter.tsx'
 import { KittenPreview, type KittenState } from './office-kittens.tsx'
 import {
   buildOfficeModel,
@@ -15,26 +15,17 @@ import {
   type TempDeskState,
 } from './office-model.ts'
 import { OfficeScene, type OfficeSceneLabels, type OfficeSelection } from './office-scene.tsx'
-import { usePanel, usePanelData } from './provider.tsx'
-import { errorText, teamName, type T } from './text.ts'
-import { fetchWorkspaceRoster, useWorkspaceQuery } from './workspace-model.ts'
 import officeStyles from './office.css?raw'
-
-export interface OfficePageProps {
-  sessions?: Pick<ISessions, 'list'>
-  onSwitchAttended?: () => void
-  openGroupChat?: (teamId: string) => void
-}
 
 const ZOOM_STEPS = [0.75, 1, 1.25, 1.5] as const
 
-/** Subscribe to a DSH host store without introducing any polling timer. */
+/** Subscribe to an injected host store without introducing any polling timer. */
 function useTick(source: { subscribe(listener: () => void): () => void } | undefined): void {
   const [, bump] = useState(0)
   useEffect(() => typeof source?.subscribe === 'function' ? source.subscribe(() => bump(value => value + 1)) : undefined, [source])
 }
 
-function stateLabel(t: T, state: AgentActivityState | TempDeskState): string {
+function stateLabel(t: ReturnType<typeof useOfficeAdapter>['t'], state: AgentActivityState | TempDeskState): string {
   if (state === 'working') return t('officeStateWorking')
   if (state === 'chat') return t('officeStateChat')
   if (state === 'attention') return t('officeStateAttention')
@@ -49,7 +40,7 @@ function deskPreviewState(state: TempDeskState): KittenState {
   return 'idle'
 }
 
-function alertKindLabel(t: T, kind: OfficeAttentionItem['kind']): string {
+function alertKindLabel(t: ReturnType<typeof useOfficeAdapter>['t'], kind: OfficeAttentionItem['kind']): string {
   if (kind === 'question') return t('officeAlertQuestion')
   if (kind === 'approval') return t('officeAlertApproval')
   if (kind === 'failed') return t('officeAlertFailed')
@@ -57,70 +48,41 @@ function alertKindLabel(t: T, kind: OfficeAttentionItem['kind']): string {
   return t('officeAlertSystem')
 }
 
-export function OfficePage({ sessions, onSwitchAttended, openGroupChat }: OfficePageProps) {
-  const { t, call, navigate, openSession, notify } = usePanel()
-  const { state, reload: reloadState, restarts } = usePanelData()
+/** The pure Office view. Props are the host callbacks; data/services come from the adapter. */
+export function OfficePage({ onSwitchAttended, openGroupChat }: {
+  onSwitchAttended?: () => void
+  openGroupChat?: (teamId: string) => void
+}) {
+  const { t, navigate, openSession, notify, state, sessions, roster, teams, a2aTasks, approvals, reload, errorText, teamName } = useOfficeAdapter()
+
   useTick(sessions?.list)
 
   const [filter, setFilter] = useState<OfficeFilter>('all')
   const [zoomIndex, setZoomIndex] = useState(1)
   const [reducedMotion, setReducedMotion] = useState(false)
   const [selection, setSelection] = useState<OfficeSelection>()
-  const [teams, setTeams] = useState<TeamSummary[]>([])
-
-  // Read workspace roster once on mount + SSE workspace_decision event (no interval).
-  const rosterQuery = useWorkspaceQuery('office-roster', fetchWorkspaceRoster)
-
-  // Read teams once on mount and on restart/manual reload (reuses sharedEtagCache, no interval).
-  const loadTeams = useCallback(() => {
-    let active = true
-    call('GET teams').then(res => {
-      if (active && Array.isArray(res?.teams)) setTeams(res.teams)
-    }).catch(() => {})
-    return () => { active = false }
-  }, [call])
-
-  useEffect(() => loadTeams(), [loadTeams, restarts])
-
-  // Subscribe to live A2A tasks & approvals for every active superagent Session via one shared SSE stream.
-  const originSessionIds = useMemo(() => {
-    const ids = new Set<string>()
-    if (state?.businessSessionId) ids.add(state.businessSessionId)
-    for (const member of state?.superagents ?? []) {
-      if (member.role === 'human' || member.resident === false || member.disabled) continue
-      ids.add(member.sessionId || member.id)
-    }
-    return [...ids]
-  }, [state?.businessSessionId, state?.superagents])
-
-  const live = useA2ALive({ originSessionIds, enabled: originSessionIds.length > 0 })
 
   const model = useMemo(() => buildOfficeModel({
     state,
-    rosterView: rosterQuery.data,
+    rosterView: roster,
     teams,
-    a2aTasks: live.tasks,
-    approvals: live.approvals,
+    a2aTasks,
+    approvals,
     sessions,
-  }), [state, rosterQuery.data, teams, live.tasks, live.approvals, sessions])
+  }), [state, roster, teams, a2aTasks, approvals, sessions])
 
   const zoom = ZOOM_STEPS[zoomIndex] ?? 1
 
   const openDirect = useCallback((sessionId: string | undefined) => {
     if (!sessionId) return
     openSession(sessionId).catch(failure => notify(errorText(failure)))
-  }, [openSession, notify])
+  }, [openSession, notify, errorText])
 
   const openTicket = useCallback((ticketId: string) => {
     navigate({ page: 'execution', id: ticketId })
   }, [navigate])
 
-  const refreshAll = useCallback(() => {
-    void reloadState()
-    rosterQuery.reload()
-    live.reload()
-    loadTeams()
-  }, [reloadState, rosterQuery, live, loadTeams])
+  const refreshAll = useCallback(() => { reload() }, [reload])
 
   const sceneLabels: OfficeSceneLabels = useMemo(() => ({
     canvasAriaLabel: t('officeCanvasAria'),

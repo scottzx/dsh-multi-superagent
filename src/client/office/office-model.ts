@@ -1,10 +1,11 @@
 /** Pure data projection and 2:1 isometric geometry helpers for the Wave 5 Unattended Command Office. Zero React dependency. */
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { RosterWorkerRow, SuperagentRow, TeamSummary } from '../app/views/teams.ts'
-import type { WorkbenchApprovalItem, WorkbenchTaskSummary } from '../app/workbench-client.ts'
-import type { ResidentRoleKind } from '../core/model.ts'
-import type { StateView } from './api.ts'
-import { isWorkspaceRoot, WORKSPACE_ROOT_ID, type WorkspaceRosterView, type WorkspaceTreeNode } from './workspace-model.ts'
+import type { RosterWorkerRow, SuperagentRow, TeamSummary } from '../../app/views/teams.ts'
+import type { WorkbenchApprovalItem, WorkbenchTaskSummary } from '../../app/workbench-client.ts'
+import type { ResidentRoleKind } from '../../core/model.ts'
+import type { StateView } from '../api.ts'
+import type { WorkspaceRosterView, WorkspaceTreeNode } from '../workspace-model.ts'
+import { isWorkspaceRoot, WORKSPACE_ROOT_ID } from '../workspace-root.ts'
 
 export type AgentActivityState = 'working' | 'chat' | 'attention' | 'done' | 'idle'
 export type ZonePmState = 'working' | 'chat' | 'attention' | 'done' | 'idle'

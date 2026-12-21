@@ -11,6 +11,7 @@ import type { WorkspaceParentSource, WorkspaceParentWarning, WorkspaceParentWarn
 import type { Call } from './api.ts'
 import { retainWorkspaceDecisionStream, WORKSPACE_DECISION_EVENT } from './a2a-live.ts'
 import { usePanel } from './provider.tsx'
+import { isWorkspaceRoot, WORKSPACE_ROOT_ID } from './workspace-root.ts'
 
 export interface WorkspaceTreeNode {
   id: string
@@ -233,18 +234,7 @@ export function normalizeDecisions(value: unknown): WorkspaceDecisionListView {
 }
 
 /** Legacy fallback root id when the backend does not supply `tree.root.id` or `isRoot`. */
-export const WORKSPACE_ROOT_ID = 'alice'
-
-/** Whether a workspace tree node or roster row represents the L0 business root (Alice). */
-export function isWorkspaceRoot(
-  node: Pick<WorkspaceTreeNode, 'id' | 'level' | 'isRoot' | 'parentSource' | 'sessionId'> | Pick<WorkspaceRosterRow, 'id' | 'level' | 'isRoot' | 'parentSource' | 'sessionId'>,
-  rootId?: string,
-): boolean {
-  if (node.isRoot === true || node.level === 0 || node.parentSource === 'root') return true
-  if (rootId && (node.id === rootId || node.sessionId === rootId)) return true
-  return node.id === WORKSPACE_ROOT_ID
-}
-
+export { WORKSPACE_ROOT_ID, isWorkspaceRoot } from './workspace-root.ts'
 /** Alice's workspace root node from the roster tree or active list, when present. */
 export function workspaceRootNode(view: WorkspaceRosterView | undefined): WorkspaceTreeNode | undefined {
   if (!view) return undefined

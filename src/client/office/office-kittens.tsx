@@ -1,6 +1,6 @@
 /** Parameterized 6-role 2.5D Kitten Crew SVG actors & focus previews (zero external CDN/runtime, dual-theme CSS variables, 7-layer SPEC DOM). */
 import type { CSSProperties } from 'react'
-import { NativeStateDot, type ResolvedNativeStatus } from './session-status-dot.tsx'
+import { NativeStateDot, type ResolvedNativeStatus } from '../session-status-dot.tsx'
 
 export type KittenRole = 'bob' | 'alice' | 'pm' | 'assistant' | 'worker-dsh' | 'worker-a2a'
 export type KittenState = 'idle' | 'working' | 'chat' | 'done' | 'attention'

@@ -8,7 +8,7 @@ import { zh } from '../src/client/locales.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
 import { ROSTER_COLLAPSE_STORAGE_KEY, Roster } from '../src/client/roster.tsx'
 import { GroupChatPage } from '../src/client/group-chat.tsx'
-import { SuperagentSessionInspector, superagentOfSession, registerSessionSidebar } from '../src/client/index.tsx'
+import { INSPECTOR_TAB_ID, SuperagentSessionInspector, superagentOfSession, registerSessionSidebar } from '../src/client/index.tsx'
 import { at, remount, settle, tab, click, type, field, usePanel } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
@@ -178,7 +178,8 @@ it('lets the shipped priority-0 rightbar owner win without throwing', async () =
   const core = new loaded!.SlotCore!()
   core.register({ name: 'root', children: {
     'rightbar.session': { kind: 'single', scope: 'session' },
-    'sidebar.right.tab.guide': { kind: 'chain', scope: 'session' },
+    'sidebar.right.pane.tab': { kind: 'keyed', scope: 'session' },
+    'sidebar.right.pane.tab.title': { kind: 'keyed', scope: 'session' },
   } } as never, (() => null) as never)
   const shipped = () => null
   core.register({ name: 'rightbar.session' } as never, shipped as never)
@@ -191,9 +192,10 @@ it('lets the shipped priority-0 rightbar owner win without throwing', async () =
   expect(entries).toHaveLength(2)
   expect(entries.map(entry => entry.options.priority ?? 0)).toEqual([0, 1_000_000])
   expect(core.entriesOfSlot('rightbar.session')[0]!.component).toBe(shipped)
-  const guides = core.entries('sidebar.right.tab.guide')
-  expect(guides).toHaveLength(1)
-  expect(guides[0]!.select!({} as never)).toBe(true)
+  // The guide chain is no longer registered or selected: the shipped guide page is left alone.
+  expect(core.entries('sidebar.right.tab.guide')).toHaveLength(0)
+  expect(core.entries('sidebar.right.pane.tab').some(entry => entry.options.key === INSPECTOR_TAB_ID)).toBe(true)
+  expect(core.entries('sidebar.right.pane.tab.title').some(entry => entry.options.key === INSPECTOR_TAB_ID)).toBe(true)
 })
 
 it('groups the Team tab by group chats and the prompt editor into three indented part groups', async () => {

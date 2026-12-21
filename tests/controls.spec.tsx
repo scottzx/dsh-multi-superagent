@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { readdirSync, readFileSync } from 'node:fs'
+import { readdirSync, readFileSync, statSync } from 'node:fs'
 import { join } from 'node:path'
 import { act, useState } from 'react'
 import { createRoot } from 'react-dom/client'
@@ -12,7 +12,9 @@ globalThis.IS_REACT_ACT_ENVIRONMENT = true
 it('imports no DSH client runtime package, only React and type declarations', () => {
   const dir = join(process.cwd(), 'src/client')
   for (const name of readdirSync(dir)) {
-    const source = readFileSync(join(dir, name), 'utf8')
+    const path = join(dir, name)
+    if (!statSync(path).isFile()) continue
+    const source = readFileSync(path, 'utf8')
     for (const match of source.matchAll(/^import (type )?[^'"]*from '(@deepseek-ai\/[^']+)'/gm)) expect({ name, from: match[2], typeOnly: !!match[1] }).toMatchObject({ typeOnly: true })
     expect(source).not.toContain('dsh-client-ui-primitives\'')
   }

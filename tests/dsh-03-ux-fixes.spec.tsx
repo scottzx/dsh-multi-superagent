@@ -1,11 +1,10 @@
 // @vitest-environment jsdom
 /**
- * Focused coverage for the 5 DSH 0.3.0-rc.2 UI/UX fixes and the top-bar `:3080` dual-tab switcher:
+ * Focused coverage for the 5 DSH 0.3.0-rc.2 UI/UX fixes:
  * 1. Left sidebar scroll handoff (`useSectionScroller`), manifest `dsh.client.inject`, and token updates
  * 2. Org tree unbound specialist merge, live presence/active/avatar, clean subtitle, empty twistie fix, and collapse persistence
  * 3. Agent conversation box tokens, macOS leading clearance, card accents, viewport-anchored jump button, and drawer mutual exclusion
  * 4. Right sidebar DockKit adaptation, always-mounted `<style>`, real `ctx` PromotePanel navigation without double polling, and `close()`
- * 5. Top-bar `:3080` switcher zero-flicker interception, dual-tab focus reuse, and full descriptor cleanup
  */
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -18,8 +17,8 @@ import { WorkspaceRosterService } from '../src/app/workspace-roster.ts'
 import { clearSharedEtagCache } from '../src/client/api.ts'
 import { SearchBox } from '../src/client/app.tsx'
 import { GroupChatPage } from '../src/client/group-chat.tsx'
-import { DESKTOP_SWITCHER_ID, GROUP_PANEL_ID, GuideInspector, apply, desktopSessionUrl, installDesktopSwitcher, installRightbarGuard } from '../src/client/index.tsx'
-import { en, zh } from '../src/client/locales.ts'
+import { GROUP_PANEL_ID, GuideInspector, apply, installRightbarGuard } from '../src/client/index.tsx'
+import { zh } from '../src/client/locales.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
 import { ROSTER_COLLAPSE_STORAGE_KEY, Roster } from '../src/client/roster.tsx'
 import { sidebarStyles } from '../src/client/right-sidebar.tsx'
@@ -401,11 +400,11 @@ describe('4. Right sidebar GuideInspector styles, PromotePanel navigation, close
       expect(readClient('right-sidebar.css')).not.toContain('--dsw-alias-label-error')
       expect(readClient('right-sidebar.css')).toContain('.dt-session-inspector .dt-rsb-root, .dt-rsb-docked { flex: 1 1 auto; width: 100%; max-width: none; border-left: 0; }')
 
-      // Quick button invokes BOTH openTab and close().
+      // Quick buttons open a sibling tab; they never replace or close the inspector tab.
       const filesBtn = host.querySelector<HTMLButtonElement>('.dt-si-launch-action')!
       await act(async () => { filesBtn.click() })
-      expect(openTab).toHaveBeenCalledWith('files', { replaceTab: true })
-      expect(close).toHaveBeenCalledTimes(1)
+      expect(openTab).toHaveBeenCalledWith('files')
+      expect(close).not.toHaveBeenCalled()
 
       // ResidentBindPanel merges into the existing superagent and opens its preserved Session through ctx.uiWorkspace.openSession!
       const existingBtn = host.querySelector<HTMLButtonElement>('[data-bind-target="existing"]')!
@@ -433,84 +432,6 @@ describe('4. Right sidebar GuideInspector styles, PromotePanel navigation, close
       act(() => { root.unmount() })
       host.remove()
     }
-  })
-})
-
-describe('5. Top-bar :3080 switcher (zero-flicker, dual-tab reuse, and cleanup)', () => {
-  it('formats the desktop URL from location and provides bilingual copy', () => {
-    expect(desktopSessionUrl({ protocol: 'http:', hostname: 'localhost' })).toBe('http://localhost:3080/')
-    expect(desktopSessionUrl({ protocol: 'https:', hostname: 'mac-mini.local' })).toBe('https://mac-mini.local:3080/')
-    expect(zh.openDesktopSession).toBe('会话桌面')
-    expect(en.openDesktopSession).toBe('Session Desktop')
-  })
-
-  it('intercepts layout.selectPanel via ctx.inject, reuses the open :3080 tab without reload, and restores descriptors on cleanup', () => {
-    class FakeLayout {
-      selected: (MainPanelId | null)[] = []
-      selectPanel(id: MainPanelId | null) {
-        this.selected.push(id)
-      }
-    }
-    const layout = new FakeLayout()
-    const cleanups: (() => void)[] = []
-    const ctx = {
-      slots: {
-        inject: (_name: string, register: () => void) => { register(); return () => {} },
-        register: () => () => {},
-      },
-      locale: { register: () => () => {}, bind: () => t },
-      effect: (fn: () => (() => void) | void) => { const d = fn(); if (typeof d === 'function') cleanups.push(d) },
-      inject: (_deps: string[], callback: (child: { layout: FakeLayout; effect: (fn: () => (() => void) | void) => void }) => void) => {
-        callback({ layout, effect: fn => { const d = fn(); if (typeof d === 'function') cleanups.push(d) } })
-      },
-      sessions: { list: { getSnapshot: () => ({ phase: 'ready', byId: {} }), subscribe: () => () => {} }, refresh: vi.fn(async () => {}) },
-      uiWorkspace: { openSession: vi.fn() },
-      get: (name: string) => name === 'layout' ? layout : undefined,
-    }
-
-    const firstTab = { closed: false, focus: vi.fn() }
-    const secondTab = { closed: false, focus: vi.fn() }
-    const openSpy = vi.spyOn(window, 'open')
-      .mockReturnValueOnce(firstTab as unknown as Window)
-      .mockReturnValueOnce(secondTab as unknown as Window)
-
-    apply(ctx as never)
-
-    // First click opens named tab (no noopener/noreferrer) and focuses it without calling FakeLayout.prototype.selectPanel.
-    layout.selectPanel(DESKTOP_SWITCHER_ID)
-    expect(openSpy).toHaveBeenCalledTimes(1)
-    expect(openSpy).toHaveBeenCalledWith(desktopSessionUrl(), DESKTOP_SWITCHER_ID)
-    expect(firstTab.focus).toHaveBeenCalledTimes(1)
-    expect(layout.selected).toEqual([])
-
-    // Second click while tab is open reuses it via focus() with zero reload (no second window.open).
-    layout.selectPanel(DESKTOP_SWITCHER_ID)
-    expect(openSpy).toHaveBeenCalledTimes(1)
-    expect(firstTab.focus).toHaveBeenCalledTimes(2)
-    expect(layout.selected).toEqual([])
-
-    // Once user closes the :3080 tab, clicking opens a fresh named tab.
-    firstTab.closed = true
-    layout.selectPanel(DESKTOP_SWITCHER_ID)
-    expect(openSpy).toHaveBeenCalledTimes(2)
-    expect(secondTab.focus).toHaveBeenCalledTimes(1)
-
-    // Other panels pass through untouched with intact `this`.
-    layout.selectPanel(GROUP_PANEL_ID)
-    expect(layout.selected).toEqual([GROUP_PANEL_ID])
-
-    // Cleanup removes the own property shadowing FakeLayout.prototype.selectPanel.
-    for (const dispose of cleanups) dispose()
-    expect(Object.prototype.hasOwnProperty.call(layout, 'selectPanel')).toBe(false)
-    expect(layout.selectPanel).toBe(FakeLayout.prototype.selectPanel)
-
-    // Plain object descriptor cleanup also restores the exact original descriptor.
-    const originalFn = vi.fn()
-    const plain = { selectPanel: originalFn }
-    const restorePlain = installDesktopSwitcher(plain)
-    expect(plain.selectPanel).not.toBe(originalFn)
-    restorePlain()
-    expect(plain.selectPanel).toBe(originalFn)
   })
 })
 
@@ -646,7 +567,7 @@ describe('6. sidebar.workspaces takeover hardening & zero-overhead diagnostics',
     }
   })
 
-  it('registers sidebar.workspaces even if installDesktopSwitcher or registerSessionSidebar fails, and only sends diagnostics on failure', () => {
+  it('registers sidebar.workspaces even if registerSessionSidebar fails, and only sends diagnostics on failure', () => {
     vi.useFakeTimers()
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {})
     try {
@@ -1009,18 +930,13 @@ describe('7. 2026-12-15 Desktop + H5 QA audit fixes (P1/P2 + ETag sharing)', () 
     expect(rsbCss).toContain('.dt-rsb-caps { list-style: none; margin: 0; padding: 0; display: flex; flex-wrap: wrap;')
     expect(rsbCss).toContain('.dt-rsb-cap { display: inline-flex; align-items: center; width: auto;')
 
-    // Wave 1 WP-1A H5 (< 768px) rightbar manual open fix: scoped strictly under @media (max-width: 767.98px)
-    // so desktop (>= 768px) keeps native DSH animations untouched.
-    const mobileRightbarBlock = /@media \(max-width: 767\.98px\) \{([\s\S]*?)\n\}/.exec(clientCss)?.[1]
-    expect(mobileRightbarBlock).toBeDefined()
-    expect(mobileRightbarBlock).toContain('[data-sidebar-right-panel][data-sidebar-right-open] { --dsh-sidebar-right-panel-width: calc(100vw + 1px); width: calc(100vw + 1px); }')
-    expect(mobileRightbarBlock).toContain("[data-sidebar-right-panel] [data-dockkit-host='dock']")
-    expect(mobileRightbarBlock).toContain('transition: none !important;')
-    expect(mobileRightbarBlock).toContain("[data-sidebar-right-panel][data-sidebar-right-open] [data-dockkit-host='dock']")
-    expect(mobileRightbarBlock).toContain('transform: none !important; visibility: visible !important;')
-    // Verify none of these host-panel overrides leak outside the mobile media query.
-    const withoutMobileBlock = clientCss.replace(/@media \(max-width: 767\.98px\) \{[\s\S]*?\n\}/g, '')
-    expect(withoutMobileBlock).not.toContain('data-sidebar-right-panel')
-    expect(withoutMobileBlock).not.toContain('data-dockkit-host')
+    // The H5 rightbar's native DOM/CSS is restored: no scoped overrides of DSH's own panel/dockkit markup.
+    const mobileBlock = /@media \(max-width: 767\.98px\) \{([\s\S]*?)\n\}/.exec(clientCss)?.[1]
+    expect(mobileBlock).toBeDefined()
+    expect(mobileBlock).toContain('.dt-settings { grid-template-columns: 1fr; gap: 12px; }')
+    expect(clientCss).not.toContain('data-sidebar-right-panel')
+    expect(clientCss).not.toContain('data-dockkit-host')
+    expect(clientCss).not.toContain('data-dockkit-empty')
+    expect(clientCss).not.toContain('data-dockkit-divider')
   })
 })

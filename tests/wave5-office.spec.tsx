@@ -10,7 +10,7 @@ import type { WorkbenchApprovalItem, WorkbenchTaskSummary } from '../src/app/wor
 import { clearSharedEtagCache, type StateView } from '../src/client/api.ts'
 import { App } from '../src/client/app.tsx'
 import { en, zh } from '../src/client/locales.ts'
-import { KittenActor, KittenPreview, type KittenRole, type KittenState } from '../src/client/office-kittens.tsx'
+import { KittenActor, KittenPreview, type KittenRole, type KittenState } from '../src/client/office/index.ts'
 import {
   buildOfficeModel,
   computeOfficeLayout,
@@ -19,8 +19,8 @@ import {
   isoBoxTop,
   isoPoint,
   MAX_TEMP_DESKS,
-} from '../src/client/office-model.ts'
-import { OfficePage } from '../src/client/office-page.tsx'
+} from '../src/client/office/index.ts'
+import { OfficePanelHost } from '../src/client/office-panel-host.tsx'
 import { PanelProvider } from '../src/client/provider.tsx'
 import type { Route } from '../src/client/route.ts'
 import type { WorkspaceRosterView } from '../src/client/workspace-model.ts'
@@ -498,7 +498,7 @@ describe('office-model: pure domain mapping & 2:1 isometric geometry', () => {
   })
 })
 
-describe('<OfficePage /> rendering, drill-down, filters, zoom, motion, and bandwidth discipline', () => {
+describe('<OfficePanelHost /> rendering, drill-down, filters, zoom, motion, and bandwidth discipline', () => {
   function setupOfficeFetch(seenPaths: string[]) {
     vi.stubGlobal('EventSource', FakeSource)
     const pmAlpha: SuperagentRow = {
@@ -585,7 +585,7 @@ describe('<OfficePage /> rendering, drill-down, filters, zoom, motion, and bandw
         openSession={async id => { openedSessions.push(id) }}
         navigate={route => navigated.push(route)}
       >
-        <OfficePage
+        <OfficePanelHost
           sessions={makeSessions(['superagent-pm-alpha'])}
           onSwitchAttended={switchAttended}
           openGroupChat={teamId => openedGroups.push(teamId)}
@@ -650,7 +650,7 @@ describe('<OfficePage /> rendering, drill-down, filters, zoom, motion, and bandw
 
     const view = mountNode(
       <PanelProvider t={translator(zh)}>
-        <OfficePage sessions={makeSessions(['superagent-pm-alpha'])} />
+        <OfficePanelHost sessions={makeSessions(['superagent-pm-alpha'])} />
       </PanelProvider>,
     )
     await flush()
@@ -753,7 +753,7 @@ describe('<OfficePage /> rendering, drill-down, filters, zoom, motion, and bandw
         openSession={async id => { openedSessions.push(id) }}
         navigate={route => navigated.push(route)}
       >
-        <OfficePage sessions={makeSessions(['master-bob', 'superagent-alice'])} />
+        <OfficePanelHost sessions={makeSessions(['master-bob', 'superagent-alice'])} />
       </PanelProvider>,
     )
     await flush()
@@ -790,7 +790,7 @@ describe('<OfficePage /> rendering, drill-down, filters, zoom, motion, and bandw
 
     const view = mountNode(
       <PanelProvider t={translator(zh)}>
-        <OfficePage />
+        <OfficePanelHost />
       </PanelProvider>,
     )
     await flush()
@@ -840,7 +840,7 @@ describe('Wave 5 Kitten Crew SVG component, CSS motion tokens & i18n guards', ()
   })
 
   it('enforces dark theme, 15 motion keyframes, .motion-paused, prefers-reduced-motion, one rule per line, explicit fallbacks on var(--dt-*), zero CDN, and bilingual copy', () => {
-    const css = readFileSync(join(process.cwd(), 'src/client/office.css'), 'utf8')
+    const css = readFileSync(join(process.cwd(), 'src/client/office/office.css'), 'utf8')
     expect(css).toContain('@media (prefers-reduced-motion: reduce)')
     expect(css).toContain('.motion-paused')
     expect(css).toContain('body[data-ds-dark-theme]')
@@ -872,7 +872,7 @@ describe('Wave 5 Kitten Crew SVG component, CSS motion tokens & i18n guards', ()
 
     // Zero external CDN or runtime animation library references across all Wave 5 client modules.
     for (const file of ['office-kittens.tsx', 'office-model.ts', 'office-scene.tsx', 'office-page.tsx', 'office.css']) {
-      const src = readFileSync(join(process.cwd(), 'src/client', file), 'utf8')
+      const src = readFileSync(join(process.cwd(), 'src/client/office', file), 'utf8')
       expect(src).not.toMatch(/cdn\.tailwindcss|lottie-web|https?:\/\/cdn\./i)
     }
 

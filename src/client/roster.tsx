@@ -8,7 +8,7 @@ import { SessionNavigationError } from '../navigation.ts'
 import { usePoll } from './api.ts'
 import { ProfileForm } from './chat.tsx'
 import { Icon, Input } from './controls.tsx'
-import { KittenSquareAvatar, type KittenAvatarRole, type KittenFolderState } from './office-kittens.tsx'
+import { KittenSquareAvatar, type KittenAvatarRole, type KittenFolderState } from './office/index.ts'
 import { isViewing, presenceShape, usePresence, type Presence } from './presence.ts'
 import { usePanel, usePanelData } from './provider.tsx'
 import { isRootRow, ResidentCreateModal, residentSessionId } from './resident-form.tsx'
@@ -18,6 +18,7 @@ import {
   type ResolvedNativeStatus, type SessionCatalogLike, type SessionListRowLike, type SessionStatusEntry,
 } from './session-status-dot.tsx'
 import { errorText, teamName } from './text.ts'
+import type { T } from './text.ts'
 import { WorkspaceTree } from './workspace-tree.tsx'
 import { activateWorkspace, activeTreeNodes, fetchWorkspaceRoster, useWorkspaceQuery, WORKSPACE_ROOT_ID, workspaceRootNode, type WorkspaceTreeNode } from './workspace-model.ts'
 import { notifyWorkspaceChanged } from './a2a-live.ts'
@@ -102,6 +103,14 @@ function Create({ members, onDone }: { members: readonly SuperagentRow[]; onDone
   </>
 }
 
+function ViewSwitchButton({ wide, t, onSwitch }: { wide: boolean; t: T; onSwitch?: () => void }) {
+  if (!onSwitch) return null
+  return <button type="button" className="dt-roster-view-switch" data-sidebar-view-switch=""
+    title={t('sidebarSwitchToNative')} aria-label={t('sidebarSwitchToNative')} onClick={onSwitch}>
+    {wide ? t('sidebarSwitchToNative') : t('sidebarSwitchToNativeShort')}
+  </button>
+}
+
 function kittenRoleForNode(node: WorkspaceTreeNode, member?: SuperagentRow): { role: KittenAvatarRole; accent?: string } {
   const layer = node.layer ?? member?.layer
   const roleKind = node.roleKind ?? member?.roleKind
@@ -161,10 +170,10 @@ function useTick(source: { subscribe(listener: () => void): () => void } | undef
 }
 
 /** The HR-orchestrator, specialist, and group list that occupies the sidebar's session-browser seat. */
-export function Roster({ wide, sessions, status, openTeam, openGroup, activeGroupId, inConversation = true, bindScrollerRef }: {
+export function Roster({ wide, sessions, status, openTeam, openGroup, activeGroupId, inConversation = true, bindScrollerRef, onSwitchToNative }: {
   wide: boolean; sessions?: Pick<ISessions, 'list'>; status?: StatusSource; openTeam?: () => void
   openGroup?: (id: string) => void; activeGroupId?: string; inConversation?: boolean
-  bindScrollerRef?: (el: HTMLElement | null) => void
+  bindScrollerRef?: (el: HTMLElement | null) => void; onSwitchToNative?: () => void
 }) {
   const { t, call, openSession, notify } = usePanel()
   const [filter, setFilter] = useState('')
@@ -344,6 +353,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
     </li>
   }
   if (!wide) return <div className="dt-roster dt-roster-rail" aria-label={t('superagentsTitle')}>
+    <ViewSwitchButton wide={false} t={t} onSwitch={onSwitchToNative} />
     <button type="button" className="dt-roster-mark dt-roster-mark-bob" title={`${t('bobName')} · ${t('bobRole')}`}
       aria-label={`${t('bobName')} · ${bobNative.label}`}
       data-active={bobActive ? 'true' : undefined} disabled={!masterId} onClick={openBob}>
@@ -384,6 +394,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
   // Never show counts or empty copy before the first roster read settles; an empty array is a real empty state.
   if (membersLoading || teams.loading || workspace.loading) return <div className="dt-roster" aria-busy="true" aria-label={t('superagentsTitle')}>
     <div className="dt-roster-top">
+      <ViewSwitchButton wide t={t} onSwitch={onSwitchToNative} />
       <div className="dt-roster-head"><span>{t('rosterOrchestrator')}</span></div>
     </div>
     <div ref={bindScrollerRef} className="dt-roster-scroll">
@@ -394,6 +405,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, activeGrou
   const bobStatusText = bobNative.state === 'idle' ? t('bobRole') : `${t('bobRole')} · ${bobNative.label}`
   return <div className="dt-roster">
     <div className="dt-roster-top">
+      <ViewSwitchButton wide t={t} onSwitch={onSwitchToNative} />
       <div className="dt-roster-head"><span>{t('rosterOrchestrator')}</span></div>
       <div className="dt-roster-filter">
         <Icon name="search" size={12} />

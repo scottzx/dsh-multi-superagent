@@ -20,7 +20,7 @@ import { PluginConfig, usePageForm } from './deployment.tsx'
 import { GroupChatPage } from './group-chat.tsx'
 import { en, zh } from './locales.ts'
 import { MobileCommandBar } from './mobile-bar.tsx'
-import { OfficePage } from './office-page.tsx'
+import { OfficePanelHost } from './office-panel-host.tsx'
 import { Roster } from './roster.tsx'
 import { useEnclosingPanel, usePanel, usePanelData, PanelProvider } from './provider.tsx'
 import { buildBindResidentBody, createEmptyResidentDraft, findWorkspacePmConflict, ResidentFormFields,
@@ -66,13 +66,44 @@ const NS = 'dshSuperagent'
 const PANEL_ID = 'dsh-superagent' as MainPanelId
 export const GROUP_PANEL_ID = 'dsh-superagent-group' as MainPanelId
 export const OFFICE_PANEL_ID = 'dsh-superagent-office' as MainPanelId
-export const DESKTOP_SWITCHER_ID = 'dsh-desktop-session' as MainPanelId
 const ENTRY = 'dsh-superagent'
 const WORKSPACES_SLOT = 'sidebar.workspaces'
 const WORKSPACES_PRIORITY = -1_000_000
+export const WORKSPACE_VIEW_STORAGE_KEY = 'dsh-superagent.sidebar.workspaces.view'
+export const WORKSPACE_VIEW_EVENT = 'dsh-superagent:sidebar-workspaces-view'
+const NATIVE_SWITCH_ATTR = 'data-dsh-superagent-native-switch'
+const NATIVE_SWITCH_STYLE_ATTR = 'data-dsh-superagent-native-switch-style'
 
-export function desktopSessionUrl(loc: Pick<Location, 'protocol' | 'hostname'> = window.location): string {
-  return `${loc.protocol}//${loc.hostname}:3080/`
+export type SidebarWorkspaceViewMode = 'roster' | 'native'
+export type SidebarWorkspaceViewController = {
+  getMode(): SidebarWorkspaceViewMode
+  setMode(mode: SidebarWorkspaceViewMode): void
+  switchToNative(): void
+  switchToRoster(): void
+  dispose(): void
+}
+
+function normalizedWorkspaceViewMode(raw: string | null | undefined): SidebarWorkspaceViewMode {
+  return raw === 'native' ? 'native' : 'roster'
+}
+
+/** Invalid, absent, or blocked storage always falls back to the Superagent roster. */
+export function readWorkspaceViewMode(): SidebarWorkspaceViewMode {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return 'roster'
+    return normalizedWorkspaceViewMode(window.localStorage.getItem(WORKSPACE_VIEW_STORAGE_KEY))
+  } catch {
+    return 'roster'
+  }
+}
+
+function writeWorkspaceViewMode(mode: SidebarWorkspaceViewMode): void {
+  try {
+    if (typeof window === 'undefined' || !window.localStorage) return
+    window.localStorage.setItem(WORKSPACE_VIEW_STORAGE_KEY, mode)
+  } catch {
+    // Private mode, quota, or a blocked Storage prototype must never break the switch.
+  }
 }
 
 function HammerIcon({ size }: SidebarPanelIconOwnerProps) {
@@ -84,19 +115,6 @@ function HammerIcon({ size }: SidebarPanelIconOwnerProps) {
 function OfficeIcon({ size }: SidebarPanelIconOwnerProps) {
   return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
     <path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z" /><path d="M12 12l8-4.5" /><path d="M12 12v9" /><path d="M12 12L4 7.5" />
-  </svg>
-}
-
-function DesktopSessionIcon({ size }: SidebarPanelIconOwnerProps) {
-  return <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden>
-    <rect x="3" y="4" width="18" height="13" rx="2" /><path d="M8 21h8" /><path d="M12 17v4" />
-  </svg>
-}
-
-function DesktopSessionTrailing({ wide }: { wide: boolean }) {
-  if (!wide) return null
-  return <svg width={13} height={13} viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden style={{ opacity: 0.6 }}>
-    <path d="M14 5h5v5" /><path d="M10 14 19 5" /><path d="M19 13v5a1 1 0 0 1-1 1H6a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5" />
   </svg>
 }
 
@@ -295,40 +313,6 @@ export function installRightbarGuard(
       if (ownOpenDescriptor) Object.defineProperty(layout, 'openRightbar', ownOpenDescriptor)
       else delete (layout as { openRightbar?: unknown }).openRightbar
     }
-  }
-}
-
-/**
- * Intercepts `layout.selectPanel(DESKTOP_SWITCHER_ID)` synchronously inside the click gesture so switching
- * to `:3080` reuses the named tab without reloading or disturbing the current panel/route on `:3082`.
- */
-export function installDesktopSwitcher(layout: LayoutLike | undefined): () => void {
-  if (!layout || typeof layout.selectPanel !== 'function') return () => {}
-  const ownDescriptor = Object.getOwnPropertyDescriptor(layout, 'selectPanel')
-  const original = layout.selectPanel
-  let desktopTab: Window | null = null
-  const wrapped = function (this: unknown, id: MainPanelId | null) {
-    if (id === DESKTOP_SWITCHER_ID) {
-      if (desktopTab && !desktopTab.closed) {
-        desktopTab.focus()
-        return
-      }
-      desktopTab = window.open(desktopSessionUrl(), DESKTOP_SWITCHER_ID)
-      desktopTab?.focus()
-      return
-    }
-    return original.call(this === undefined ? layout : this, id)
-  }
-  Object.defineProperty(layout, 'selectPanel', {
-    configurable: true,
-    enumerable: ownDescriptor?.enumerable ?? false,
-    writable: true,
-    value: wrapped,
-  })
-  return () => {
-    if (layout.selectPanel !== wrapped) return
-    if (ownDescriptor) Object.defineProperty(layout, 'selectPanel', ownDescriptor)
-    else delete (layout as { selectPanel?: unknown }).selectPanel
   }
 }
 
@@ -562,9 +546,8 @@ function guideQuickEntries(t: T, getGuideEntries?: GetGuideEntries): readonly (r
   return registered.length ? registered : FALLBACK_GUIDE_KINDS.map(([kind, key]) => [kind, t(key)] as const)
 }
 /** One-click bridges to every native guide card currently registered (Workspace Files, New Terminal, Browser, ...). */
-function GuideQuickButtons({ openTab, closeTab, t, compact, getGuideEntries }: {
+function GuideQuickButtons({ openTab, t, compact, getGuideEntries }: {
   openTab?: GuideTabActions['openTab']
-  closeTab?: GuideTabActions['close']
   t: T
   compact?: boolean
   getGuideEntries?: GetGuideEntries
@@ -572,7 +555,7 @@ function GuideQuickButtons({ openTab, closeTab, t, compact, getGuideEntries }: {
   return <>
     {guideQuickEntries(t, getGuideEntries).map(([kind, label], index) =>
       <button key={`${kind}:${index}`} type="button" className={compact ? 'dt-rsb-action' : 'dt-si-launch-action'} disabled={!openTab}
-        onClick={() => { openTab?.(kind, { replaceTab: true }); closeTab?.() }}>{label}</button>)}
+        onClick={() => { openTab?.(kind) }}>{label}</button>)}
   </>
 }
 /**
@@ -679,8 +662,7 @@ export function isPromotableSession(sessionId: string | undefined, members: read
 function GuideInspectorBody({ t, sessionId, ctx, tabInfo, getGuideEntries }: Omit<GuideInspectorProps, 'useTabInfo'> & { tabInfo?: GuideTabInfo }) {
   const text = t ?? fallbackT
   const openTab = tabInfo?.tab?.actions?.openTab
-  const closeTab = tabInfo?.tab?.actions?.close
-  return <BoundGuideInspector t={text} sessionId={sessionId} ctx={ctx} openTab={openTab} closeTab={closeTab} getGuideEntries={getGuideEntries} />
+  return <BoundGuideInspector t={text} sessionId={sessionId} ctx={ctx} openTab={openTab} getGuideEntries={getGuideEntries} />
 }
 function BoundGuideProvider({ t: text, ctx, children }: { t: T; ctx: ClientContext; children: ReactNode }) {
   const navigate = usePanelNavigate(ctx)
@@ -688,18 +670,18 @@ function BoundGuideProvider({ t: text, ctx, children }: { t: T; ctx: ClientConte
   return <PanelProvider t={text} navigate={navigate} openSession={openSession}>{children}</PanelProvider>
 }
 /** The guide body proper, which needs the panel: the roster that decides whether a Session is already a superagent's. */
-function BoundGuideInspector({ t: text, sessionId, ctx, openTab, closeTab, getGuideEntries }: { t: T; sessionId?: string
-  ctx?: ClientContext; openTab?: GuideTabActions['openTab']; closeTab?: GuideTabActions['close']; getGuideEntries?: GetGuideEntries }) {
+function BoundGuideInspector({ t: text, sessionId, ctx, openTab, getGuideEntries }: { t: T; sessionId?: string
+  ctx?: ClientContext; openTab?: GuideTabActions['openTab']; getGuideEntries?: GetGuideEntries }) {
   // Reuse the panel already around this body when there is one: a nested provider would poll `GET state` a second time, every
   // interval, for a column that only needs the roster this body reads.
   const enclosing = useEnclosingPanel()
-  const panels = <GuideInspectorPanels t={text} sessionId={sessionId} ctx={ctx} openTab={openTab} closeTab={closeTab} getGuideEntries={getGuideEntries} />
+  const panels = <GuideInspectorPanels t={text} sessionId={sessionId} ctx={ctx} openTab={openTab} getGuideEntries={getGuideEntries} />
   if (enclosing) return panels
   return ctx ? <BoundGuideProvider t={text} ctx={ctx}>{panels}</BoundGuideProvider> : <PanelProvider t={text}>{panels}</PanelProvider>
 }
 /** The panel-aware body: resident Sessions get the full inspector, ordinary ones the quick launches and resident-bind panel. */
-function GuideInspectorPanels({ t: text, sessionId, ctx, openTab, closeTab, getGuideEntries }: { t: T; sessionId?: string
-  ctx?: ClientContext; openTab?: GuideTabActions['openTab']; closeTab?: GuideTabActions['close']; getGuideEntries?: GetGuideEntries }) {
+function GuideInspectorPanels({ t: text, sessionId, ctx, openTab, getGuideEntries }: { t: T; sessionId?: string
+  ctx?: ClientContext; openTab?: GuideTabActions['openTab']; getGuideEntries?: GetGuideEntries }) {
   const { call } = usePanel()
   const { state, reload: reloadState } = usePanelData()
   const { members, settled, reload: reloadRoster } = useSuperagents(call, state, !!sessionId)
@@ -717,7 +699,7 @@ function GuideInspectorPanels({ t: text, sessionId, ctx, openTab, closeTab, getG
       </div>
       {openTab ? <div className="dt-si-quickbar">
         <span className="dt-si-quickbar-label">{text('sidebarQuickTitle')}</span>
-        <GuideQuickButtons openTab={openTab} closeTab={closeTab} t={text} compact getGuideEntries={getGuideEntries} />
+        <GuideQuickButtons openTab={openTab} t={text} compact getGuideEntries={getGuideEntries} />
       </div> : null}
     </div>
   </>
@@ -726,7 +708,7 @@ function GuideInspectorPanels({ t: text, sessionId, ctx, openTab, closeTab, getG
     <div className="dt-si-launch">
       <h2 className="dt-si-launch-title">{text('sidebarQuickTitle')}</h2>
       <p className="dt-si-launch-hint">{openTab ? text('sidebarQuickHint') : text('sidebarQuickUnavailable')}</p>
-      <div className="dt-si-launch-actions"><GuideQuickButtons openTab={openTab} closeTab={closeTab} t={text} getGuideEntries={getGuideEntries} /></div>
+      <div className="dt-si-launch-actions"><GuideQuickButtons openTab={openTab} t={text} getGuideEntries={getGuideEntries} /></div>
       {/* Never offer the bind panel before the roster has arrived: on the first frame every Session looks like nobody's. */}
       {sessionId && settled && isPromotableSession(sessionId, members) && (
         <ResidentBindPanel sessionId={sessionId} members={members} onDone={reloadMembers} />
@@ -739,7 +721,7 @@ function GuideInspectorWithTab({ useTabInfo, ...rest }: GuideInspectorProps & { 
   const info = useTabInfo()
   return <GuideInspectorBody {...rest} tabInfo={rest.tabInfo ?? info} />
 }
-/** DSH's guide-tab chain replacement: full inspector for our Sessions, native quick launches for all others. */
+/** The right-sidebar tab body: full inspector for our Sessions, native quick launches for all others. */
 export function GuideInspector(props: GuideInspectorProps): ReactNode {
   return typeof props.useTabInfo === 'function'
     ? <GuideInspectorWithTab {...props} useTabInfo={props.useTabInfo} />
@@ -750,14 +732,160 @@ type SlotAccess = {
   inject?: (name: string, register: () => void) => () => void
   register?: (options: Record<string, unknown>, component: (props: GuideComponentProps) => ReactNode) => () => void
 }
+/** Right-sidebar tab kind of our inspector; it is deliberately not DSH's built-in `guide` kind. */
+export const INSPECTOR_TAB_KIND = 'dsh-superagent-inspector'
+/** Implementation identity of the inspector type; also the key of its body/title slots. */
+export const INSPECTOR_TAB_ID = 'dsh-superagent-inspector'
+/** Rendered by our title slot so client CSS can hide the native close control for this tab. */
+export const INSPECTOR_TAB_TITLE_ATTR = 'data-dsh-superagent-tab-title'
+type InspectorTabDefinition = { id: string; kind: string; priority: 'extension'; title: () => string }
+type InspectorTabRegistry = { register?: (definition: InspectorTabDefinition) => () => void }
+type InspectorTabRecord = { id: string; kind: string }
+type InspectorSidebarRight = {
+  openTab?: (kind: string, options?: { replaceTab?: string }) => void
+  focus?: (tabId: string) => void
+  tabsIn?: (sessionId: string) => readonly InspectorTabRecord[]
+  isExpanded?: () => boolean
+  mounted?: { getSnapshot?: () => string | undefined; subscribe?: (listener: () => void) => () => void }
+  openTabs?: { subscribe?: (listener: () => void) => () => void }
+}
+
+function InspectorTabTitle({ label }: { label: string }) {
+  return <>
+    <style>{`[data-dockkit-tab]:has([${INSPECTOR_TAB_TITLE_ATTR}]) [data-dockkit-tab-close] { display: none !important; }`}</style>
+    <span {...{ [INSPECTOR_TAB_TITLE_ATTR]: '' }}>{label}</span>
+  </>
+}
+
 /**
- * Add a 1:1 inspector to DSH's native session rightbar. Slot priority is ascending and the lowest live entry wins;
- * a second entry at an occupied cell's exact priority throws (`ui-slots` `SlotCore.register`). DSH's shipped sidebar
- * owns `rightbar.session` at the default priority 0, so this registers as a fallback at a high priority: it never
- * shadows the shipped sidebar, never races it, and still fills the seat when DSH leaves it unowned. When the shipped
- * sidebar is present, its guide tab is a `chain` slot: our selector elects it, so the replacement renders quick-open
- * buttons for every guide card currently registered on `sidebarRightTabs.guide()` (files, terminal, browser, ...),
- * falling back to files/terminal where that service is absent.
+ * Keep the inspector as the first right-sidebar tab next to DSH's native tabs.
+ *
+ * DSH 0.3 has no generic "pinned" tab flag: the only tab that cannot be closed is the native `guide` tab.
+ * So on the first expansion (where DSH seeds the guide at index 0) we open our page in the guide's slot
+ * (`replaceTab`, so it takes tab 0 and is focused), then reopen the guide as the peer tab. If our tab is
+ * later closed through a route the hidden close button does not cover (menu or shortcut), the same pass
+ * restores it. Nothing here touches the guide's contents: the native guide page renders itself.
+ */
+export function installInspectorTabPresence(sb: InspectorSidebarRight | undefined): () => void {
+  if (!sb || typeof sb.openTab !== 'function' || typeof sb.tabsIn !== 'function') return () => {}
+  // Bind the receiver: these methods read `this.adopted` on the real controller.
+  const openTab = sb.openTab.bind(sb)
+  const tabsIn = sb.tabsIn.bind(sb)
+  let applying = false
+  let disposed = false
+  const reported = new Set<string>()
+  const report = (stage: string, error: unknown): void => {
+    const detail = error instanceof Error ? `${error.name}: ${error.message}` : String(error)
+    const key = `${stage}:${detail}`
+    if (reported.has(key)) return
+    reported.add(key)
+    console.error(`[dsh-superagent] inspector tab ${stage} failed:`, error)
+  }
+  let scheduled = false
+  // Never mutate the layout inside a sidebar store notification: SidebarRightController's adopt sync
+  // notifies `openTabs` before it reconciles `tabDomain.sync(layout)`, so a synchronous openTab here is
+  // overwritten by the outer stale sync and leaves the new tab without a committed occurrence.
+  const schedule = (): void => {
+    if (disposed || scheduled) return
+    scheduled = true
+    const run = (): void => { scheduled = false; if (!disposed) ensure() }
+    if (typeof queueMicrotask === 'function') queueMicrotask(run)
+    else setTimeout(run, 0)
+  }
+  const ensure = (): void => {
+    if (disposed || applying) return
+    let sessionId: string | undefined
+    try { sessionId = sb.mounted?.getSnapshot?.() } catch (error) { report('mounted snapshot', error); return }
+    if (!sessionId) return
+    try { if (typeof sb.isExpanded === 'function' && !sb.isExpanded()) return } catch (error) { report('isExpanded', error); return }
+    let tabs: readonly InspectorTabRecord[]
+    // Call through `sb` (or bind): SidebarRightController's methods read `this.adopted`.
+    try { tabs = tabsIn(sessionId) } catch (error) { report('tabsIn', error); return }
+    if (!tabs || tabs.length === 0) return
+    if (tabs.some(tab => tab.kind === INSPECTOR_TAB_KIND)) return
+    applying = true
+    try {
+      const guide = tabs.find(tab => tab.kind === 'guide')
+      openTab(INSPECTOR_TAB_KIND, guide ? { replaceTab: guide.id } : undefined)
+      if (guide) openTab('guide')
+      const mine = tabsIn(sessionId).find(tab => tab.kind === INSPECTOR_TAB_KIND)
+      if (mine) sb.focus?.(mine.id)
+    } catch (error) {
+      report('placement', error)
+    } finally { applying = false }
+  }
+  const unsubscribes: (() => void)[] = []
+  try { const off = sb.mounted?.subscribe?.(schedule); if (typeof off === 'function') unsubscribes.push(off) }
+  catch (error) { report('mounted subscribe', error) }
+  try { const off = sb.openTabs?.subscribe?.(schedule); if (typeof off === 'function') unsubscribes.push(off) }
+  catch (error) { report('openTabs subscribe', error) }
+  const timer = typeof setInterval === 'function' ? setInterval(schedule, 1000) : undefined
+  schedule()
+  return () => {
+    disposed = true
+    if (timer !== undefined) clearInterval(timer)
+    for (const off of unsubscribes) { try { off() } catch (error) { report('unsubscribe', error) } }
+  }
+}
+
+/** Register the inspector's tab type with DSH's official registry and keep it present; services may arrive later. */
+function registerInspectorTabType(ctx: ClientContext, t: T): () => void {
+  const disposers: (() => void)[] = []
+  const keep = (value: unknown): void => { if (typeof value === 'function') disposers.push(value as () => void) }
+  const register = (registry: unknown): (() => void) => {
+    const typed = registry as InspectorTabRegistry | undefined
+    if (typeof typed?.register !== 'function') return () => {}
+    try {
+      const dispose = typed.register({
+        id: INSPECTOR_TAB_ID, kind: INSPECTOR_TAB_KIND, priority: 'extension',
+        title: () => t('sidebarInspectorTab'),
+      })
+      return typeof dispose === 'function' ? dispose : () => {}
+    } catch (error) {
+      console.error('[dsh-superagent] inspector tab type registration failed:', error)
+      return () => {}
+    }
+  }
+  const bind = (scoped: unknown, registerType: () => () => void): void => {
+    const child = scoped as { effect?: (fn: () => () => void, label?: string) => (() => void) | void }
+    if (typeof child.effect === 'function') keep(child.effect(registerType, 'dsh-superagent: inspector rightbar tab'))
+    else registerType()
+  }
+  try {
+    if (typeof ctx.inject === 'function') {
+      const spawn = (deps: string[], callback: (child: unknown) => void): void => {
+        const fiber = ctx.inject!(deps, callback as never) as unknown as { dispose?: () => unknown }
+        if (fiber && typeof fiber.dispose === 'function') keep(() => { void fiber.dispose!() })
+      }
+      spawn(['sidebarRightTabs'], (child) => {
+        const scoped = child as { sidebarRightTabs?: unknown; get?: (name: string) => unknown }
+        bind(child, () => register(scoped.sidebarRightTabs ?? scoped.get?.('sidebarRightTabs')))
+      })
+      spawn(['sidebarRight'], (child) => {
+        const scoped = child as { sidebarRight?: unknown; get?: (name: string) => unknown }
+        bind(child, () => installInspectorTabPresence(
+          (scoped.sidebarRight ?? scoped.get?.('sidebarRight')) as InspectorSidebarRight | undefined))
+      })
+    } else {
+      // Minimal hosts and unit tests can pass an already-provided service without a Cordis injector.
+      keep(register(ctx.get?.('sidebarRightTabs')))
+      keep(installInspectorTabPresence(ctx.get?.('sidebarRight') as InspectorSidebarRight | undefined))
+    }
+  } catch (error) {
+    console.error('[dsh-superagent] inspector rightbar tab setup failed:', error)
+  }
+  return () => { for (const dispose of disposers) { try { dispose() } catch {} } }
+}
+
+/**
+ * Add a 1:1 inspector to DSH's native session rightbar as a real right-sidebar tab.
+ *
+ * `rightbar.session` stays a high-priority fallback: DSH's shipped sidebar owns that seat at priority 0
+ * and wins. The inspector itself is a peer of the native guide/files/terminal/browser tab types,
+ * registered through DSH's two-stage tab contract (type definition + keyed body/title slots) with its
+ * own id and kind. We no longer register or select `sidebar.right.tab.guide`, so the native guide page
+ * renders its own Files/Terminal/Browser cards again. Quick-launch buttons open sibling tabs and never
+ * replace or close the inspector.
  */
 export function registerSessionSidebar(ctx: ClientContext, t: T): () => void {
   const slots = ctx.slots as unknown as SlotAccess | undefined
@@ -765,11 +893,15 @@ export function registerSessionSidebar(ctx: ClientContext, t: T): () => void {
   const getGuideEntries: GetGuideEntries = () => (ctx.get?.('sidebarRightTabs') as GuideTabs | undefined)?.guide?.()
   const disposeRightbar = slots.inject('rightbar.session', () => slots.register!({ name: 'rightbar.session', priority: 1_000_000, locale: NS },
     (props: GuideComponentProps) => <SuperagentSessionInspector t={t} sessionId={props.sessionId} ctx={ctx} />))
-  const disposeGuide = slots.inject('sidebar.right.tab.guide', () => slots.register!({
-    name: 'sidebar.right.tab.guide', locale: NS, select: () => true,
+  const disposeBody = slots.inject('sidebar.right.pane.tab', () => slots.register!({
+    name: 'sidebar.right.pane.tab', key: INSPECTOR_TAB_ID, locale: NS,
   }, (props: GuideComponentProps) => <GuideInspector t={t} sessionId={props.sessionId} ctx={ctx}
     useTabInfo={props.useTabInfo} tabInfo={props.tabInfo} getGuideEntries={getGuideEntries} />))
-  return () => { disposeRightbar(); disposeGuide() }
+  const disposeTitle = slots.inject('sidebar.right.pane.tab.title', () => slots.register!({
+    name: 'sidebar.right.pane.tab.title', key: INSPECTOR_TAB_ID, locale: NS,
+  }, () => <InspectorTabTitle label={t('sidebarInspectorTab')} />))
+  const disposeType = registerInspectorTabType(ctx, t)
+  return () => { disposeType(); disposeTitle(); disposeBody(); disposeRightbar() }
 }
 
 /** Mounted management/settings panel wrapper. */
@@ -793,7 +925,7 @@ function MountedOffice({ ctx, t }: { ctx: ClientContext; t: T }) {
     selectPanel(ctx, GROUP_PANEL_ID)
   }, [ctx])
   return <PanelProvider t={t} openSession={openSession} navigate={navigate}>
-    <OfficePage sessions={ctx.sessions} onSwitchAttended={() => selectPanel(ctx, PANEL_ID)} openGroupChat={openGroupChat} />
+    <OfficePanelHost sessions={ctx.sessions} onSwitchAttended={() => selectPanel(ctx, PANEL_ID)} openGroupChat={openGroupChat} />
   </PanelProvider>
 }
 
@@ -807,8 +939,9 @@ function MountedGroupChat({ ctx, t }: { ctx: ClientContext; t: T }) {
   </PanelProvider>
 }
 
-function MountedRoster({ ctx, t, wide, bindScrollerRef }: {
+function MountedRoster({ ctx, t, wide, bindScrollerRef, onSwitchToNative }: {
   ctx: ClientContext; t: T; wide: boolean; bindScrollerRef?: (el: HTMLElement | null) => void
+  onSwitchToNative?: () => void
 }) {
   const openSession = useOpenSession(ctx, t)
   const navigate = usePanelNavigate(ctx)
@@ -821,24 +954,207 @@ function MountedRoster({ ctx, t, wide, bindScrollerRef }: {
       activeGroupId={activePanel === GROUP_PANEL_ID ? groupId : undefined}
       inConversation={activePanel === null}
       openGroup={id => { requestGroupChat(id); selectPanel(ctx, GROUP_PANEL_ID) }}
-      openTeam={() => selectPanel(ctx, PANEL_ID)} />
+      openTeam={() => selectPanel(ctx, PANEL_ID)}
+      onSwitchToNative={onSwitchToNative} />
   </PanelProvider>
 }
 
-function MountedRosterWithScroller({ ctx, t, wide, useSectionScroller }: {
+function MountedRosterWithScroller({ ctx, t, wide, useSectionScroller, onSwitchToNative }: {
   ctx: ClientContext; t: T; wide: boolean; useSectionScroller: UseSectionScroller
+  onSwitchToNative?: () => void
 }) {
   const scroller = useSectionScroller()
   const bindScrollerRef = scroller && typeof scroller.bindScrollerRef === 'function' ? scroller.bindScrollerRef : undefined
-  return <MountedRoster ctx={ctx} t={t} wide={wide} bindScrollerRef={bindScrollerRef} />
+  return <MountedRoster ctx={ctx} t={t} wide={wide} bindScrollerRef={bindScrollerRef} onSwitchToNative={onSwitchToNative} />
 }
 
-function SidebarWorkspaces({ ctx, t, wide, useSectionScroller }: {
+function SidebarWorkspaces({ ctx, t, wide, useSectionScroller, onSwitchToNative }: {
   ctx: ClientContext; t: T; wide: boolean; useSectionScroller?: UseSectionScroller
+  onSwitchToNative?: () => void
 }) {
   return typeof useSectionScroller === 'function'
-    ? <MountedRosterWithScroller ctx={ctx} t={t} wide={wide} useSectionScroller={useSectionScroller} />
-    : <MountedRoster ctx={ctx} t={t} wide={wide} />
+    ? <MountedRosterWithScroller ctx={ctx} t={t} wide={wide} useSectionScroller={useSectionScroller} onSwitchToNative={onSwitchToNative} />
+    : <MountedRoster ctx={ctx} t={t} wide={wide} onSwitchToNative={onSwitchToNative} />
+}
+
+/**
+ * Owns the single `sidebar.workspaces` seat without permanently shadowing DSH's native session browser.
+ *
+ * `slots.inject` remains the declaration wait: while the slot exists we register the Roster at the
+ * deliberately lower priority in roster mode; switching to native disposes only our entry, so DSH's
+ * shipped priority-0 occupant becomes the winner again. The native header has no public slot, so its
+ * return button is a small DOM contribution observed on the stable `data-sidebar-workspace-header`.
+ */
+export function installWorkspaceViewController(ctx: ClientContext, t: T): SidebarWorkspaceViewController {
+  const slots = ctx.slots as unknown as SlotAccess | undefined
+  let mode = readWorkspaceViewMode()
+  let slotAvailable = false
+  let rosterDispose: (() => void) | undefined
+  let observer: MutationObserver | undefined
+  let nativeButton: HTMLButtonElement | undefined
+  let nativeStyle: HTMLStyleElement | undefined
+  let disposed = false
+
+  function reportRegistrationError(error: unknown): void {
+    reportClientDiagnostic(ctx, {
+      event: 'workspace-view-registration-error',
+      message: error instanceof Error ? error.message : String(error),
+      stack: error instanceof Error ? error.stack : undefined,
+    })
+    console.error('[dsh-superagent] sidebar.workspaces roster registration failed:', error)
+  }
+
+  function registerRoster(): (() => void) | undefined {
+    if (!slots?.register) return undefined
+    const component = (props: { wide?: boolean; useSectionScroller?: UseSectionScroller }) =>
+        <RosterBoundary t={t} onError={(error, info) => reportClientDiagnostic(ctx, {
+          event: 'roster-boundary-error',
+          slot: WORKSPACES_SLOT,
+          message: error instanceof Error ? error.message : String(error),
+          stack: [error instanceof Error ? error.stack : undefined, info.componentStack].filter(Boolean).join('\n'),
+        })}>
+          <SidebarWorkspaces ctx={ctx} t={t} wide={props?.wide !== false}
+            useSectionScroller={props?.useSectionScroller} onSwitchToNative={() => setMode('native')} />
+        </RosterBoundary>
+    return slots.register({ name: WORKSPACES_SLOT, priority: WORKSPACES_PRIORITY },
+      component as unknown as (props: GuideComponentProps) => ReactNode)
+  }
+
+  function removeNativeButton(): void {
+    observer?.disconnect()
+    observer = undefined
+    if (nativeButton?.isConnected) nativeButton.remove()
+    nativeButton = undefined
+    if (nativeStyle?.isConnected) nativeStyle.remove()
+    nativeStyle = undefined
+  }
+
+  function ensureNativeStyle(): void {
+    if (typeof document === 'undefined' || !document.head) return
+    if (document.head.querySelector(`style[${NATIVE_SWITCH_STYLE_ATTR}]`)) return
+    const style = document.createElement('style')
+    style.setAttribute(NATIVE_SWITCH_STYLE_ATTR, '')
+    style.textContent = rosterStyles
+    document.head.append(style)
+    nativeStyle = style
+  }
+
+  function syncNativeButton(): void {
+    if (disposed || mode !== 'native' || !slotAvailable || typeof document === 'undefined') {
+      removeNativeButton()
+      return
+    }
+    if (nativeButton && (!nativeButton.isConnected || !nativeButton.closest('[data-sidebar-workspace-header]'))) {
+      nativeButton = undefined
+    }
+    if (!nativeButton) {
+      // Another controller in this page may already own the marker; reuse it instead of adding a twin.
+      nativeButton = document.querySelector<HTMLButtonElement>(`button[${NATIVE_SWITCH_ATTR}]`) ?? undefined
+    }
+    if (!nativeButton) {
+      const header = document.querySelector<HTMLElement>('[data-sidebar-workspace-header]')
+      if (header) {
+        ensureNativeStyle()
+        const button = document.createElement('button')
+        button.type = 'button'
+        button.className = 'dt-roster-view-switch dt-roster-native-view-switch'
+        button.setAttribute(NATIVE_SWITCH_ATTR, '')
+        button.title = t('sidebarSwitchToRoster')
+        button.setAttribute('aria-label', t('sidebarSwitchToRoster'))
+        button.textContent = t('sidebarSwitchToRosterShort')
+        button.addEventListener('click', () => setMode('roster'))
+        // DSH's stable data attribute marks the header; its last direct div is the headerActions row.
+        const actions = header.querySelector<HTMLElement>(':scope > div:last-of-type')
+        ;(actions ?? header).append(button)
+        nativeButton = button
+      }
+    }
+    if (!observer && typeof MutationObserver === 'function' && document.body) {
+      observer = new MutationObserver(() => syncNativeButton())
+      observer.observe(document.body, { childList: true, subtree: true })
+    }
+  }
+
+  function sync(): void {
+    if (disposed) return
+    const shouldRenderRoster = mode === 'roster' && slotAvailable
+    if (shouldRenderRoster && !rosterDispose) {
+      try { rosterDispose = registerRoster() }
+      catch (error) { reportRegistrationError(error) }
+    } else if (!shouldRenderRoster && rosterDispose) {
+      const dispose = rosterDispose
+      rosterDispose = undefined
+      try { dispose() }
+      catch (error) { reportRegistrationError(error) }
+    }
+    syncNativeButton()
+  }
+
+  function setMode(next: SidebarWorkspaceViewMode, options: { persist?: boolean; broadcast?: boolean } = {}): void {
+    if (disposed || mode === next) return
+    mode = next
+    if (options.persist !== false) writeWorkspaceViewMode(next)
+    if (options.broadcast !== false && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      try { window.dispatchEvent(new CustomEvent(WORKSPACE_VIEW_EVENT, { detail: next })) }
+      catch { /* A restricted host must still apply the local switch. */ }
+    }
+    sync()
+  }
+
+  function setSlotAvailable(value: boolean): void {
+    if (disposed || slotAvailable === value) return
+    slotAvailable = value
+    sync()
+  }
+
+  const onViewChange = (event: Event): void => {
+    const detail = (event as CustomEvent<unknown>).detail
+    const next = typeof detail === 'string' ? detail
+      : detail && typeof detail === 'object' && 'mode' in detail ? (detail as { mode?: unknown }).mode : undefined
+    if (next === 'roster' || next === 'native') setMode(next, { persist: false, broadcast: false })
+  }
+  const onStorage = (event: StorageEvent): void => {
+    if (event.key !== WORKSPACE_VIEW_STORAGE_KEY && event.key !== null) return
+    setMode(normalizedWorkspaceViewMode(event.newValue), { persist: false, broadcast: false })
+  }
+  if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+    window.addEventListener(WORKSPACE_VIEW_EVENT, onViewChange)
+    window.addEventListener('storage', onStorage)
+  }
+
+  let disposeSlotWatch: () => void
+  if (typeof slots?.inject === 'function') {
+    const dispose = slots.inject(WORKSPACES_SLOT, () => {
+      setSlotAvailable(true)
+      return () => setSlotAvailable(false)
+    })
+    disposeSlotWatch = typeof dispose === 'function' ? dispose : () => {}
+  } else {
+    setSlotAvailable(true)
+    disposeSlotWatch = () => {}
+  }
+
+  return {
+    getMode: () => mode,
+    setMode: next => setMode(next),
+    switchToNative: () => setMode('native'),
+    switchToRoster: () => setMode('roster'),
+    dispose: () => {
+      if (disposed) return
+      disposed = true
+      try { disposeSlotWatch() } catch (error) { reportRegistrationError(error) }
+      removeNativeButton()
+      if (rosterDispose) {
+        const dispose = rosterDispose
+        rosterDispose = undefined
+        try { dispose() } catch (error) { reportRegistrationError(error) }
+      }
+      if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+        window.removeEventListener(WORKSPACE_VIEW_EVENT, onViewChange)
+        window.removeEventListener('storage', onStorage)
+      }
+    },
+  }
 }
 
 /** Mounted H5 shell.bottom command bar reusing shared panel state without starting a second poll. */
@@ -930,7 +1246,7 @@ function reportClientDiagnostic(ctx: ClientContext, payload: ClientDiagnosticPay
   }
 }
 
-function installWorkspaceDiagnostics(ctx: ClientContext): void {
+function installWorkspaceDiagnostics(ctx: ClientContext, getMode?: () => SidebarWorkspaceViewMode): void {
   try {
     const slots = ctx.slots as unknown as SlotDiagnosticsAccess | undefined
     if (typeof slots?.onEntryError === 'function') {
@@ -948,6 +1264,8 @@ function installWorkspaceDiagnostics(ctx: ClientContext): void {
       && (typeof slots?.entriesOfSlot === 'function' || typeof slots?.snapshot === 'function')) {
       ctx.effect(() => {
         const timer = window.setTimeout(() => {
+          // In native mode the roster entry is intentionally absent; its absence is not a failure.
+          if (getMode?.() === 'native') return
           const status = readWorkspaceOccupants(slots)
           if (!status.canInspect || status.active) return
           reportClientDiagnostic(ctx, {
@@ -968,7 +1286,7 @@ function installWorkspaceDiagnostics(ctx: ClientContext): void {
 }
 
 export const inject = ['slots', 'locale', 'sessions', 'uiWorkspace']
-/** Registers the management panel, dedicated group chat panel, sidebar icon, desktop switcher, and Plugin Manager config view. */
+/** Registers the management panel, dedicated group chat panel, sidebar icons, and Plugin Manager config view. */
 export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-superagent: dictionaries')
   const t = ctx.locale.bind(NS)
@@ -978,31 +1296,15 @@ export function apply(ctx: ClientContext): void {
     (props: { t: T }) => <MountedGroupChat ctx={ctx} t={props.t} />))
   ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: OFFICE_PANEL_ID, locale: NS, inject: () => ({}) },
     (props: { t: T }) => <OfficeBoundary t={props.t}><MountedOffice ctx={ctx} t={props.t} /></OfficeBoundary>))
-  // The shipped session browser registers first at the default priority and keeps the seat.
-  // A lower priority sorts first and replaces it. RosterBoundary stays outermost so failures
-  // never bubble to DSH's SlotErrorBoundary and abdicate back to WorkspaceBrowser.
-  ctx.slots.inject(WORKSPACES_SLOT, () => ctx.slots.register({ name: WORKSPACES_SLOT, priority: WORKSPACES_PRIORITY },
-    (props: { wide?: boolean; useSectionScroller?: UseSectionScroller }) =>
-      <RosterBoundary t={t} onError={(error, info) => reportClientDiagnostic(ctx, {
-        event: 'roster-boundary-error',
-        slot: WORKSPACES_SLOT,
-        message: error instanceof Error ? error.message : String(error),
-        stack: [error instanceof Error ? error.stack : undefined, info.componentStack].filter(Boolean).join('\n'),
-      })}>
-        <SidebarWorkspaces ctx={ctx} t={t} wide={props?.wide !== false} useSectionScroller={props?.useSectionScroller} />
-      </RosterBoundary>))
-  installWorkspaceDiagnostics(ctx)
-  ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: DESKTOP_SWITCHER_ID, order: -10, label: () => t('openDesktopSession'), locale: NS }, DesktopSessionIcon))
-  ctx.slots.inject('sidebar.panellist.trailing', () => ctx.slots.register({ name: 'sidebar.panellist.trailing', id: DESKTOP_SWITCHER_ID, locale: NS }, DesktopSessionTrailing))
+  // Roster defaults to the single slot and is disposable; native mode lets DSH's own occupant win.
+  const workspaceView = installWorkspaceViewController(ctx, t)
+  ctx.effect(() => () => workspaceView.dispose(), 'dsh-superagent: workspace view controller')
+  installWorkspaceDiagnostics(ctx, workspaceView.getMode)
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: PANEL_ID, order: 10, label: () => t('panel'), locale: NS }, HammerIcon))
   ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({ name: 'sidebar.panellist', id: OFFICE_PANEL_ID, order: 15, label: () => t('officePanel'), locale: NS }, OfficeIcon))
   try {
     if (typeof ctx.inject === 'function') {
       ctx.inject(['layout'], child => {
-        child.effect(() => {
-          try { return installDesktopSwitcher(child.layout) }
-          catch (error) { console.error('[dsh-superagent] installDesktopSwitcher failed:', error); return () => {} }
-        }, 'dsh-superagent: desktop switcher')
         child.effect(() => {
           try { return installRightbarGuard(child.layout, () => ctx.get?.('sidebarRight') as SidebarRightLike | undefined) }
           catch (error) { console.error('[dsh-superagent] installRightbarGuard failed:', error); return () => {} }
@@ -1010,7 +1312,7 @@ export function apply(ctx: ClientContext): void {
       })
     }
   } catch (error) {
-    console.error('[dsh-superagent] installDesktopSwitcher registration failed:', error)
+    console.error('[dsh-superagent] rightbar guard registration failed:', error)
   }
   try {
     ctx.slots.inject('plugins.row.config', () => ctx.slots.register({ name: 'plugins.row.config', key: `${ENTRY}#${ENTRY}`, locale: NS },

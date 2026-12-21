@@ -7,7 +7,7 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { SearchBox } from '../src/client/app.tsx'
 import { Modal } from '../src/client/controls.tsx'
-import { GuideInspector, registerSessionSidebar, type GuideInspectorProps } from '../src/client/index.tsx'
+import { GuideInspector, INSPECTOR_TAB_ID, registerSessionSidebar, type GuideInspectorProps } from '../src/client/index.tsx'
 import { en, zh } from '../src/client/locales.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
 import { GroupChatPage } from '../src/client/group-chat.tsx'
@@ -93,11 +93,12 @@ it('pins the AA-safe light and dark palette, including glossary headers and succ
   expect(roster).not.toContain('#1f8a4c')
 })
 
-it('registers both the session fallback and the guide chain, and disposes them together', () => {
-  const disposers = { rightbar: vi.fn(), guide: vi.fn() }
+it('registers the session fallback plus the inspector tab body/title, never the guide chain, and disposes them together', () => {
+  const disposers = { rightbar: vi.fn(), body: vi.fn(), title: vi.fn() }
   const inject = vi.fn((name: string, callback: () => void) => {
     callback()
-    return name === 'rightbar.session' ? disposers.rightbar : disposers.guide
+    return name === 'rightbar.session' ? disposers.rightbar
+      : name === 'sidebar.right.pane.tab' ? disposers.body : disposers.title
   })
   const registered: { options: Record<string, unknown>; component: (props: Record<string, unknown>) => ReactNode }[] = []
   const register = vi.fn((options: Record<string, unknown>, component: (props: Record<string, unknown>) => ReactNode) => {
@@ -105,15 +106,19 @@ it('registers both the session fallback and the guide chain, and disposes them t
     return () => {}
   })
   const dispose = registerSessionSidebar({ slots: { inject, register } } as never, t)
-  expect(inject.mock.calls.map(call => call[0])).toEqual(['rightbar.session', 'sidebar.right.tab.guide'])
+  expect(inject.mock.calls.map(call => call[0])).toEqual(['rightbar.session', 'sidebar.right.pane.tab', 'sidebar.right.pane.tab.title'])
+  expect(inject.mock.calls.some(call => call[0] === 'sidebar.right.tab.guide')).toBe(false)
   const fallback = registered.find(entry => entry.options.name === 'rightbar.session')!
   expect(fallback.options).toMatchObject({ name: 'rightbar.session', priority: 1_000_000, locale: 'dshSuperagent' })
-  const guide = registered.find(entry => entry.options.name === 'sidebar.right.tab.guide')!
-  expect(guide.options).toMatchObject({ name: 'sidebar.right.tab.guide', locale: 'dshSuperagent' })
-  expect((guide.options.select as () => unknown)()).toBe(true)
+  const body = registered.find(entry => entry.options.name === 'sidebar.right.pane.tab')!
+  expect(body.options).toMatchObject({ name: 'sidebar.right.pane.tab', key: INSPECTOR_TAB_ID, locale: 'dshSuperagent' })
+  expect(body.options.select).toBeUndefined()
+  const title = registered.find(entry => entry.options.name === 'sidebar.right.pane.tab.title')!
+  expect(title.options).toMatchObject({ name: 'sidebar.right.pane.tab.title', key: INSPECTOR_TAB_ID, locale: 'dshSuperagent' })
   dispose()
   expect(disposers.rightbar).toHaveBeenCalledTimes(1)
-  expect(disposers.guide).toHaveBeenCalledTimes(1)
+  expect(disposers.body).toHaveBeenCalledTimes(1)
+  expect(disposers.title).toHaveBeenCalledTimes(1)
   expect(() => registerSessionSidebar({ slots: {} } as never, t)).not.toThrow()
 })
 
@@ -134,8 +139,8 @@ it('guides superagent sessions into the three-tab inspector with native quick ac
     expect(quick.map(button => button.textContent)).toEqual([zh.sidebarQuickFiles, zh.sidebarQuickTerminal])
     await act(async () => { quick[0]!.click() })
     await act(async () => { quick[1]!.click() })
-    expect(openTab).toHaveBeenNthCalledWith(1, 'files', { replaceTab: true })
-    expect(openTab).toHaveBeenNthCalledWith(2, 'terminal', { replaceTab: true })
+    expect(openTab).toHaveBeenNthCalledWith(1, 'files')
+    expect(openTab).toHaveBeenNthCalledWith(2, 'terminal')
   } finally { view.dispose() }
 })
 
@@ -152,8 +157,8 @@ it('calls the injected tab hook unconditionally and gives ordinary sessions a qu
     expect(buttons.map(button => button.textContent)).toEqual([zh.sidebarQuickFiles, zh.sidebarQuickTerminal])
     await act(async () => { buttons[0]!.click() })
     await act(async () => { buttons[1]!.click() })
-    expect(openTab).toHaveBeenNthCalledWith(1, 'files', { replaceTab: true })
-    expect(openTab).toHaveBeenNthCalledWith(2, 'terminal', { replaceTab: true })
+    expect(openTab).toHaveBeenNthCalledWith(1, 'files')
+    expect(openTab).toHaveBeenNthCalledWith(2, 'terminal')
     expect(errors.mock.calls.some(call => String(call[0]).includes('Rendered more hooks'))).toBe(false)
   } finally { view.dispose(); errors.mockRestore() }
 })
@@ -180,7 +185,7 @@ it('lists every registered native guide card, including browser, and falls back 
     expect(buttons.map(button => button.textContent)).toEqual(['Workspace Files', 'New Terminal', 'Browser'])
     for (const [index, kind] of ['files', 'terminal', 'browser'].entries()) {
       await act(async () => { buttons[index]!.click() })
-      expect(openTab).toHaveBeenNthCalledWith(index + 1, kind, { replaceTab: true })
+      expect(openTab).toHaveBeenNthCalledWith(index + 1, kind)
     }
   } finally { view.dispose() }
   for (const absent of [() => undefined, () => []]) {
