@@ -24,6 +24,7 @@ import { feishuKind, feishuTrigger } from '../src/sources/feishu.ts'
 import { githubKind } from '../src/sources/github.ts'
 import { testMachine } from './fixtures/deployment.ts'
 import { fakeA2AGateway, type FakeA2AJob } from './fixtures/host.ts'
+import { fakeWorkbench } from './fixtures/workbench.ts'
 import { workingDirectoryFake } from './fixtures/working-directory.ts'
 
 type Role = 'orchestrator' | 'alice' | 'superagent'
@@ -168,7 +169,7 @@ async function start() {
   // The only executor a ticket can run on: an in-memory gateway whose polling timer is off, so nothing leaks.
   const gateway = fakeA2AGateway()
   const runtime = new Runtime(ctx, testMachine({ stateDir: directory }), () => {},
-    { a2aGateway: gateway.client, defaultA2ATargetId: 'test:a2a-target' })
+    { a2aGateway: gateway.client, defaultA2ATargetId: 'test:a2a-target', workbench: fakeWorkbench() })
   await runtime.ready
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
   const settings = runtime.store.settings()

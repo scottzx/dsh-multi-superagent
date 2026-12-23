@@ -21,6 +21,7 @@ import type { Trigger } from '../../src/core/index.ts'
 import type { ExecutionCancelRequest, ExecutionContinueRequest, ExecutionGetRequest, ExecutionSnapshot, ExecutionSubmitRequest, A2AGatewayClient, GatewayRun } from '../../src/executor/a2a.ts'
 import type { ExecutionStatus, ReviewStatus } from '@1agents/dreammate-network'
 import { testMachine } from './deployment.ts'
+import { fakeWorkbench } from './workbench.ts'
 import { workingDirectoryFake } from './working-directory.ts'
 
 export const MEMBER = 'ou_alice'
@@ -464,7 +465,7 @@ export async function startRuntime(seed?: (store: Store) => void, options: Runti
   const gateway = fakeA2AGateway()
   const runtime = new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn(),
     { a2aGateway: gateway.client, defaultA2ATargetId: options.defaultA2ATargetId ?? 'test:a2a-target',
-      ...options.workbench ? { workbench: options.workbench } : {},
+      workbench: options.workbench ?? fakeWorkbench(),
       ...options.extractHandoff ? { extractHandoff: options.extractHandoff } : {} })
   await runtime.ready
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)

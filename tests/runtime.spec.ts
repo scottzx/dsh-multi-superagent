@@ -9,6 +9,7 @@ import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
 import { fakeA2AGateway, jobRegistry, type FakeA2AJob } from './fixtures/host.ts'
+import { fakeWorkbench } from './fixtures/workbench.ts'
 import { workingDirectoryFake } from './fixtures/working-directory.ts'
 import { evalsHealth } from '../src/app/views/overview.ts'
 import { mandateInstructions } from '../src/executor/messages.ts'
@@ -137,7 +138,7 @@ async function restart(machine: Partial<Machine> = {}, accounts: Accounts = {}):
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
   runtime = new Runtime(ctx, testMachine({ stateDir: directory, ...machine }), restarts,
-    { a2aGateway: a2a.client, defaultA2ATargetId: 'test:a2a-target' })
+    { a2aGateway: a2a.client, defaultA2ATargetId: 'test:a2a-target', workbench: fakeWorkbench() })
   return runtime
 }
 let deliveries: ReturnType<typeof vi.fn<(request: { sessionId: string; mode: 'queue' | 'steer'; id: string; text: string }) => void>>
@@ -246,7 +247,7 @@ beforeEach(async () => {
   for (const cli of [AGENT(), OTHER(), BOT()]) writeFileSync(cli, '#!/bin/sh\n', { mode: 0o755 })
   const store = new Store(join(directory, 'orchestrator.sqlite')); seed(store); store.close()
   runtime = new Runtime(ctx, testMachine({ stateDir: directory }), restarts,
-    { a2aGateway: a2a.client, defaultA2ATargetId: 'test:a2a-target' })
+    { a2aGateway: a2a.client, defaultA2ATargetId: 'test:a2a-target', workbench: fakeWorkbench() })
   await runtime.ready
   // Source kinds are normally registered by plugins that are not loaded in unit tests.
   runtime.sources.register(feishuKind); runtime.sources.register(githubKind)
@@ -1327,7 +1328,7 @@ it('refuses a second process on the same state directory before it opens the dat
   db.close()
   const ctx = new Context()
   for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service)
-  expect(() => new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn())).toThrow(/already being held/)
+  expect(() => new Runtime(ctx, testMachine({ stateDir: directory }), vi.fn(), { workbench: fakeWorkbench() })).toThrow(/already being held/)
   expect(runtime.store.get(KV.store.schema)).toBe(10)
   runtime.store.set(KV.store.schema, SCHEMA_VERSION)
 })
@@ -1362,12 +1363,12 @@ it('releases the database and the state directory lock when it fails to start, s
   db.prepare("UPDATE kv SET value='99' WHERE key='schema'").run()
   db.close()
   const context = () => { const ctx = new Context(); for (const [name, service] of Object.entries(services)) ctx.reflect.provide(name, service); return ctx }
-  expect(() => new Runtime(context(), testMachine({ stateDir: directory }), vi.fn())).toThrow('Unsupported orchestrator database version 99')
+  expect(() => new Runtime(context(), testMachine({ stateDir: directory }), vi.fn(), { workbench: fakeWorkbench() })).toThrow('Unsupported orchestrator database version 99')
   const fixed = new DatabaseSync(join(directory, 'orchestrator.sqlite'))
   fixed.prepare('UPDATE kv SET value=? WHERE key=?').run(String(SCHEMA_VERSION), 'schema')
   fixed.close()
   // A lock kept by the failed start would make this throw that the lock is already held.
-  runtime = new Runtime(context(), testMachine({ stateDir: directory }), vi.fn())
+  runtime = new Runtime(context(), testMachine({ stateDir: directory }), vi.fn(), { workbench: fakeWorkbench() })
   await runtime.ready
   expect(runtime.store.get(KV.store.schema)).toBe(SCHEMA_VERSION)
 })
