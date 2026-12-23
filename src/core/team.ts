@@ -532,24 +532,34 @@ export function checkedAgentPreset(value: string): string {
   }
   return trimmed
 }
-/** Copy and normalize a superagent's chronological shift history records. */
+/** Maximum historical Session shift records retained on a superagent (most recent kept). */
+const MAX_SESSION_HISTORY = 100
+
+/** Copy, deduplicate (by `sessionId`, keeping latest), and bound a superagent's chronological shift history records. */
 export function normalizeSessionHistory(records: readonly SuperagentSessionRecord[]): SuperagentSessionRecord[] {
-  return records.flatMap((record): SuperagentSessionRecord[] => {
+  const bySessionId = new Map<string, SuperagentSessionRecord>()
+  for (const record of records) {
     const sessionId = typeof record.sessionId === 'string' ? record.sessionId.trim() : ''
     const startedAt = typeof record.startedAt === 'string' ? record.startedAt.trim() : ''
-    if (!sessionId || !startedAt) return []
+    if (!sessionId || !startedAt) continue
     const agentPreset = typeof record.agentPreset === 'string' && record.agentPreset.trim() ? record.agentPreset.trim() : undefined
     const rotatedAt = typeof record.rotatedAt === 'string' && record.rotatedAt.trim() ? record.rotatedAt.trim() : undefined
     const reason = typeof record.reason === 'string' && record.reason.trim() ? record.reason.trim() : undefined
-    return [{
+    const clientRequestId = typeof record.clientRequestId === 'string' && record.clientRequestId.trim()
+      ? record.clientRequestId.trim() : undefined
+    if (bySessionId.has(sessionId)) bySessionId.delete(sessionId)
+    bySessionId.set(sessionId, {
       sessionId,
       ...(agentPreset ? { agentPreset } : {}),
       startedAt,
       ...(rotatedAt ? { rotatedAt } : {}),
       ...(reason ? { reason } : {}),
+      ...(clientRequestId ? { clientRequestId } : {}),
       ...(typeof record.archived === 'boolean' ? { archived: record.archived } : {}),
-    }]
-  })
+    })
+  }
+  const deduped = [...bySessionId.values()]
+  return deduped.length > MAX_SESSION_HISTORY ? deduped.slice(-MAX_SESSION_HISTORY) : deduped
 }
 /** Capability levels are non-negative safe integers at every write boundary; only Alice may be level 0. */
 function checkedSuperagentLevel(value: unknown, allowZero = false): number {

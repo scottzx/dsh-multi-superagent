@@ -14,7 +14,7 @@ import { join } from 'node:path'
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import {
   ALICE_ID, MemoryRepositories, RESERVED_SUPERAGENT_PRESETS, UserError, checkedAgentPreset, isExternalAcpPreset,
-  isRootSuperagent, sessionIdOfSuperagent, sessionWorkingDirectory,
+  isRootSuperagent, normalizeSessionHistory, sessionIdOfSuperagent, sessionWorkingDirectory,
   type Policy, type SessionCapabilities, type Superagent,
 } from '../src/core/index.ts'
 import { Engine } from '../src/core/engine.ts'
@@ -23,10 +23,10 @@ import { resolveSuperagentMemoryNamespace } from '../src/app/runtime.ts'
 import { SUPERAGENT_PRESET, type EnsureSessionOptions } from '../src/app/sessions.ts'
 import type { SessionHandoff } from '../src/app/session-handoff.ts'
 import {
-  RotateSessionError, rotateSuperagentSession, safeRotatedFilename,
-  type RotateSessionHost, type RotateWorkbenchInput,
+  RotateSessionError, formatRotatedMemoryMarkdown, rotateSuperagentSession, safeRotatedFilename,
+  writeRotatedMemoryFile, type RotateSessionHost, type RotateWorkbenchInput,
 } from '../src/app/session-rotate.ts'
-import { superagentList } from '../src/app/views/teams.ts'
+import { superagentList, teamList, teamRoomRoster } from '../src/app/views/teams.ts'
 import {
   WorkbenchClient, WorkbenchHttpError, type WorkbenchClientOptions, type WorkbenchSessionRotateResult,
 } from '../src/app/workbench-client.ts'
@@ -441,26 +441,35 @@ describe('rotateSuperagentSession core workflow', () => {
         startedAt: '2026-12-20T00:00:00.000Z',
         rotatedAt: hop1.rotatedAt,
         reason: 'switch to native DSH for deep refactor',
+        clientRequestId: 'rot-hop-1',
         archived: true,
       }])
 
-      // Verify strict ordering invariant: createNativeSession -> bindSession -> rotateWorkbenchSession -> ensureSuperagentSession -> injectContext
-      const idxRelease = h.sequence.indexOf('releaseSession:session-pm-0:keepInbox=true')
+      // Verify exact bindSession capability stamp `{ pm: true, resident: true, homeCwd }`.
+      expect(h.bound).toContainEqual({
+        sessionId: 'session-pm-1',
+        capabilities: { pm: true, resident: true, homeCwd: h.projectDir },
+      })
+
+      // Verify strict ordering invariant (B-1 + M-2):
+      // extractHandoff -> createNativeSession -> bindSession -> rotateWorkbenchSession -> recordForward -> releaseSession(old) -> ensureSuperagentSession -> injectContext -> archiveSession(old)
       const idxCreate = h.sequence.indexOf('createNativeSession:session-pm-1')
       const idxBind = h.sequence.indexOf('bindSession:session-pm-1')
       const idxRotate = h.sequence.indexOf('rotateWorkbenchSession:session-pm-0->session-pm-1')
+      const idxForward = h.sequence.indexOf('recordForward:session-pm-0->session-pm-1')
+      const idxRelease = h.sequence.indexOf('releaseSession:session-pm-0:keepInbox=true')
       const idxEnsure = h.sequence.indexOf('ensureSuperagentSession:session-pm-1')
       const idxInject = h.sequence.indexOf('injectContext:session-pm-1')
-      const idxForward = h.sequence.indexOf('recordForward:session-pm-0->session-pm-1')
       const idxArchive = h.sequence.indexOf('archiveSession:session-pm-0')
-      expect(idxRelease).toBeGreaterThanOrEqual(0)
-      expect(idxCreate).toBeGreaterThan(idxRelease)
+      expect(idxCreate).toBeGreaterThanOrEqual(0)
       expect(idxBind).toBeGreaterThan(idxCreate)
       expect(idxRotate).toBeGreaterThan(idxBind)
-      expect(idxEnsure).toBeGreaterThan(idxRotate)
+      // M-2: recordForward runs immediately after rotateWorkbenchSession, strictly before ensureSuperagentSession and injectContext.
+      expect(idxForward).toBe(idxRotate + 1)
+      expect(idxRelease).toBeGreaterThan(idxForward)
+      expect(idxEnsure).toBeGreaterThan(idxRelease)
       expect(idxInject).toBeGreaterThan(idxEnsure)
-      expect(idxForward).toBeGreaterThan(idxInject)
-      expect(idxArchive).toBeGreaterThan(idxForward)
+      expect(idxArchive).toBeGreaterThan(idxInject)
 
       // Model option passed to native preset creation.
       expect(h.minted[0]!.options).toEqual({
@@ -511,6 +520,7 @@ describe('rotateSuperagentSession core workflow', () => {
         startedAt: hop1.rotatedAt,
         rotatedAt: hop2.rotatedAt,
         reason: 'back to agy2 PM shell',
+        clientRequestId: 'rot-hop-2',
         archived: true,
       })
 
@@ -523,7 +533,34 @@ describe('rotateSuperagentSession core workflow', () => {
     }
   })
 
-  it('rolls back orphan new shell (release + archive) and leaves roster untouched when 1ACP session_rotate fails with 409 codes', async () => {
+  it('B-1: rolls back only orphan new shell and NEVER releases old shell when bindSession or 1ACP session_rotate fails', async () => {
+    // 1. bindSession fails
+    {
+      const h = rotateHarness({
+        initialPreset: SUPERAGENT_PRESET,
+        bindError: new WorkbenchHttpError('session_capability_declare failed', 403, 'superagent_capability_auth_required'),
+      })
+      try {
+        const before = structuredClone(h.engine.superagent('pm-alpha')!)
+        const err = await rotateSuperagentSession(h.host, {
+          superagentId: 'pm-alpha',
+          agentPreset: 'oneagents-acp-agy2-pm',
+        }).catch((e: unknown) => e)
+        expect(err).toBeInstanceOf(RotateSessionError)
+        expect(err).toMatchObject({ status: 403, code: 'superagent_capability_auth_required' })
+
+        const orphanId = h.minted[0]!.sessionId
+        expect(h.released).toEqual([{ sessionId: orphanId, keepInbox: false }])
+        expect(h.released.some(entry => entry.sessionId === 'session-pm-0')).toBe(false)
+        expect(h.archived).toEqual([orphanId])
+        expect(h.engine.superagent('pm-alpha')).toEqual(before)
+        expect(h.host.forwardRule!('session-pm-0')).toBeUndefined()
+      } finally {
+        h.cleanup()
+      }
+    }
+
+    // 2. rotateWorkbenchSession fails with 409 codes
     for (const code of ['TARGET_NOT_BOUND', 'ALREADY_ROTATED', 'ROTATION_CYCLE'] as const) {
       const h = rotateHarness({
         initialPreset: SUPERAGENT_PRESET,
@@ -539,18 +576,251 @@ describe('rotateSuperagentSession core workflow', () => {
         expect(err).toMatchObject({ status: 409, code })
 
         // New orphan shell was created, bound, then released (keepInbox: false) and archived on rollback.
+        // Old shell was NEVER released!
         expect(h.minted).toHaveLength(1)
         const orphanId = h.minted[0]!.sessionId
-        expect(h.released).toContainEqual({ sessionId: orphanId, keepInbox: false })
-        expect(h.archived).toContain(orphanId)
+        expect(h.released).toEqual([{ sessionId: orphanId, keepInbox: false }])
+        expect(h.released.some(entry => entry.sessionId === 'session-pm-0')).toBe(false)
+        expect(h.archived).toEqual([orphanId])
         expect(h.injected).toHaveLength(0)
 
-        // Roster is completely untouched.
+        // Roster and forwards are completely untouched.
         expect(h.engine.superagent('pm-alpha')).toEqual(before)
         expect(h.host.forwardRule!('session-pm-0')).toBeUndefined()
       } finally {
         h.cleanup()
       }
+    }
+  })
+
+  it('B-2: past point-of-no-return (after session_rotate succeeds), post-commit failures NEVER release or archive newSessionId', async () => {
+    for (const failureMode of ['writeMemory', 'ensureSession', 'injectContext'] as const) {
+      const h = rotateHarness({ initialPreset: SUPERAGENT_PRESET })
+      try {
+        if (failureMode === 'writeMemory') {
+          h.host.writeRotatedMemory = () => { throw new Error('disk full') }
+        } else if (failureMode === 'ensureSession') {
+          h.host.ensureSuperagentSession = vi.fn(async () => { throw new Error('room sync unavailable') })
+        } else if (failureMode === 'injectContext') {
+          h.host.injectContext = vi.fn(async () => { throw new Error('inject timeout') })
+        }
+
+        const result = await rotateSuperagentSession(h.host, {
+          superagentId: 'pm-alpha',
+          agentPreset: 'oneagents-acp-agy2-pm',
+          clientRequestId: `b2-${failureMode}`,
+        })
+
+        expect(result.sessionId).toBe('session-pm-1')
+        expect(result.previousSessionId).toBe('session-pm-0')
+        if (failureMode === 'writeMemory') expect(result.memoryFilePath).toBe('')
+
+        // Point of no return: newSessionId is NEVER released or archived!
+        expect(h.released.some(r => r.sessionId === 'session-pm-1')).toBe(false)
+        expect(h.archived).not.toContain('session-pm-1')
+
+        // Old shell WAS released and forward rule + roster switch ARE committed.
+        expect(h.released).toContainEqual({ sessionId: 'session-pm-0', keepInbox: true })
+        expect(h.host.forwardRule!('session-pm-0')?.targetSessionId).toBe('session-pm-1')
+        expect(h.engine.superagent('pm-alpha')?.sessionId).toBe('session-pm-1')
+        expect(h.engine.superagent('pm-alpha')?.agentPreset).toBe('oneagents-acp-agy2-pm')
+      } finally {
+        h.cleanup()
+      }
+    }
+
+    // Even if updateSuperagent itself throws after session_rotate succeeds, NEVER cleanupOrphan(newSessionId).
+    const h = rotateHarness({ initialPreset: SUPERAGENT_PRESET })
+    try {
+      const failingHost: RotateSessionHost = {
+        ...h.host,
+        engine: {
+          updateSuperagent: () => { throw new Error('sqlite busy') },
+        },
+      }
+      await expect(rotateSuperagentSession(failingHost, {
+        superagentId: 'pm-alpha',
+        agentPreset: 'oneagents-acp-agy2-pm',
+      })).rejects.toMatchObject({ status: 500 })
+      expect(h.released.some(r => r.sessionId === 'session-pm-1')).toBe(false)
+      expect(h.archived).not.toContain('session-pm-1')
+      expect(h.host.forwardRule!('session-pm-0')?.targetSessionId).toBe('session-pm-1')
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  it('M-3: preserves current superagent.agentPreset when agentPreset is omitted, and enforces ACP model rejection', async () => {
+    const h = rotateHarness({ initialPreset: 'oneagents-acp-agy2-pm' })
+    try {
+      // Passing DSH model while omitting agentPreset on an external ACP PM must be rejected with 400.
+      await expect(rotateSuperagentSession(h.host, {
+        superagentId: 'pm-alpha',
+        model: { provider: 'openai', model: 'gpt-5' },
+      })).rejects.toMatchObject({ status: 400, code: 'MODEL_NOT_ALLOWED_FOR_ACP_PRESET' })
+      expect(h.minted).toHaveLength(0)
+
+      // Omitting agentPreset without model rotates onto a fresh shift with the same `oneagents-acp-agy2-pm` preset.
+      const res = await rotateSuperagentSession(h.host, {
+        superagentId: 'pm-alpha',
+        reason: 'fresh shift same shell',
+      })
+      expect(res.previousAgentPreset).toBe('oneagents-acp-agy2-pm')
+      expect(res.agentPreset).toBe('oneagents-acp-agy2-pm')
+      expect(h.minted[0]!.options).toEqual({ agentPreset: 'oneagents-acp-agy2-pm' })
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  it('M-4: enforces durable clientRequestId idempotency (zero-side-effect replay & 409 IDEMPOTENCY_CONFLICT) and per-superagent concurrency mutex', async () => {
+    const h = rotateHarness({ initialPreset: SUPERAGENT_PRESET })
+    try {
+      // 1. Concurrency mutex: second concurrent call for the same superagentId gets 409 ROTATION_IN_PROGRESS.
+      let releaseFirstMint!: () => void
+      const firstMintGate = new Promise<void>(resolve => { releaseFirstMint = resolve })
+      const baseCreate = h.host.createNativeSession
+      let firstCall = true
+      h.host.createNativeSession = vi.fn(async (cwd, title, opts) => {
+        if (firstCall) {
+          firstCall = false
+          await firstMintGate
+        }
+        return baseCreate(cwd, title, opts)
+      })
+
+      const firstPromise = rotateSuperagentSession(h.host, {
+        superagentId: 'pm-alpha',
+        agentPreset: 'oneagents-acp-agy2-pm',
+        reason: 'idem-shift',
+        clientRequestId: 'req-idem-1',
+      })
+
+      // Wait until first call reaches createNativeSession (lock is held).
+      await vi.waitFor(() => {
+        expect(h.host.createNativeSession).toHaveBeenCalledTimes(1)
+      })
+
+      await expect(rotateSuperagentSession(h.host, {
+        superagentId: 'pm-alpha',
+        agentPreset: 'oneagents-acp-agy2-pm',
+        clientRequestId: 'req-concurrent-2',
+      })).rejects.toMatchObject({ status: 409, code: 'ROTATION_IN_PROGRESS' })
+
+      releaseFirstMint()
+      const firstResult = await firstPromise
+      expect(firstResult.sessionId).toBe('session-pm-1')
+      expect(h.minted).toHaveLength(1)
+
+      // 2. Same clientRequestId + identical params -> returns exact cached result with ZERO side effects.
+      const replay = await rotateSuperagentSession(h.host, {
+        superagentId: 'pm-alpha',
+        agentPreset: 'oneagents-acp-agy2-pm',
+        reason: 'idem-shift',
+        clientRequestId: 'req-idem-1',
+      })
+      expect(replay).toEqual(firstResult)
+      expect(h.minted).toHaveLength(1)
+      expect(h.rotatedRpc).toHaveLength(1)
+
+      // Also works when replaying with the old sessionId reference.
+      const replayByOldSid = await rotateSuperagentSession(h.host, {
+        superagentId: 'session-pm-0',
+        agentPreset: 'oneagents-acp-agy2-pm',
+        reason: 'idem-shift',
+        clientRequestId: 'req-idem-1',
+      })
+      expect(replayByOldSid).toEqual(firstResult)
+      expect(h.minted).toHaveLength(1)
+
+      // 3. Same clientRequestId + different params -> 409 IDEMPOTENCY_CONFLICT.
+      await expect(rotateSuperagentSession(h.host, {
+        superagentId: 'pm-alpha',
+        agentPreset: SUPERAGENT_PRESET,
+        reason: 'idem-shift',
+        clientRequestId: 'req-idem-1',
+      })).rejects.toMatchObject({ status: 409, code: 'IDEMPOTENCY_CONFLICT' })
+      expect(h.minted).toHaveLength(1)
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  it('sanitizes rotated memory filenames against traversal/oversized ids, prevents YAML frontmatter injection, and bounds/deduplicates sessionHistory', () => {
+    const root = mkdtempSync(join(tmpdir(), 'dsh-rotate-fence-'))
+    try {
+      const roleDir = join(root, 'role')
+      mkdirSync(roleDir, { recursive: true })
+      const handoff: SessionHandoff = {
+        sourceSessionId: '../../etc/passwd',
+        extractor: 'fallback',
+        totalTurns: 1,
+        includedTurns: 1,
+        charCount: 10,
+        markdown: '# Notes',
+      }
+
+      for (const maliciousId of ['../../etc/passwd', '..', '../..', 'a'.repeat(500), '///']) {
+        const fname = safeRotatedFilename(maliciousId)
+        expect(fname).not.toContain('/')
+        expect(fname).not.toContain('\\')
+        expect(fname).not.toContain('..')
+        expect(fname.length).toBeLessThanOrEqual('rotated-from-'.length + 120 + '.md'.length)
+
+        const written = writeRotatedMemoryFile(roleDir, handoff, {
+          rotatedAt: '2026-12-23T10:00:00.000Z',
+          superagentId: 'pm-alpha',
+          superagentName: 'Alpha PM',
+          fromSessionId: maliciousId,
+          toSessionId: 'session-new-1',
+          toAgentPreset: SUPERAGENT_PRESET,
+          reason: 'line1\n---\ninjected: true\r\nline2',
+        })
+        expect(written.startsWith(join(roleDir, 'tdai-memory'))).toBe(true)
+        const text = readFileSync(written, 'utf8')
+        // Frontmatter remains strictly bounded by exactly one opening and one closing `---` delimiter.
+        const delimiters = text.split('\n').filter(line => line === '---')
+        expect(delimiters).toHaveLength(2)
+        expect(text).toContain('reason: line1 --- injected: true line2')
+      }
+
+      const md = formatRotatedMemoryMarkdown(handoff, {
+        rotatedAt: '2026-12-23T10:00:00.000Z',
+        superagentId: 'pm\nid',
+        superagentName: 'Alpha',
+        fromSessionId: 'old\rsid',
+        toSessionId: 'new\nsid',
+        toAgentPreset: SUPERAGENT_PRESET,
+        reason: 'multi\nline\rreason',
+      })
+      expect(md.split('\n').filter(line => line === '---')).toHaveLength(2)
+      expect(md).toContain('superagent_id: pm id')
+      expect(md).toContain('reason: multi line reason')
+
+      // normalizeSessionHistory deduplicates by sessionId (keeping latest), preserves clientRequestId, and caps at 100 entries.
+      const many = Array.from({ length: 120 }, (_, i) => ({
+        sessionId: `session-${i}`,
+        startedAt: `2026-01-01T00:00:${String(i % 60).padStart(2, '0')}.000Z`,
+        clientRequestId: `req-${i}`,
+        archived: i % 2 === 0,
+      }))
+      many.push({
+        sessionId: 'session-50',
+        startedAt: '2026-02-01T00:00:00.000Z',
+        clientRequestId: 'req-50-updated',
+        archived: true,
+      })
+      const normalized = normalizeSessionHistory(many)
+      expect(normalized).toHaveLength(100)
+      expect(normalized.at(-1)).toEqual({
+        sessionId: 'session-50',
+        startedAt: '2026-02-01T00:00:00.000Z',
+        clientRequestId: 'req-50-updated',
+        archived: true,
+      })
+      expect(normalized.filter(item => item.sessionId === 'session-50')).toHaveLength(1)
+    } finally {
+      rmSync(root, { recursive: true, force: true })
     }
   })
 
@@ -591,11 +861,14 @@ describe('rotateSuperagentSession core workflow', () => {
       // Zero side effects so far.
       expect(h.minted).toHaveLength(0)
 
-      // Now rotate: readActiveWorkSummary error and archiveSession error both degrade without blocking rotation.
+      // Now rotate: readActiveWorkSummary error and archiveSession error both degrade without blocking rotation,
+      // and sessionHistory accurately reflects `archived: false`.
       const res = await rotateSuperagentSession(h.host, { superagentId: 'pm-alpha' })
       expect(res.sessionId).toBe('session-pm-1')
       expect(res.agentPreset).toBe(SUPERAGENT_PRESET)
       expect(res.archived).toBe(false)
+      expect(res.sessionHistory.at(-1)?.archived).toBe(false)
+      expect(h.engine.superagent('pm-alpha')?.sessionHistory?.at(-1)?.archived).toBe(false)
     } finally {
       h.cleanup()
     }
@@ -734,12 +1007,15 @@ describe('Runtime + Sessions + HTTP end-to-end rotation', () => {
       // Selecting Alice's configured `oneagents-acp-agy2-pm` does NOT fight back to `SUPERAGENT_PRESET`.
       ctx.emit('agent-preset/selected', aliceNewSid, 'oneagents-acp-agy2-pm')
       expect(selectPreset).not.toHaveBeenCalled()
-      // Selecting an unexpected preset (`standard`) corrects back to `oneagents-acp-agy2-pm` (NOT `SUPERAGENT_PRESET`).
+      // Forwarded old shell stays completely silent when receiving `agent-preset/selected`.
+      ctx.emit('agent-preset/selected', aliceOldSid, 'standard')
+      expect(selectPreset).not.toHaveBeenCalled()
+      // Selecting an unexpected preset (`standard`) on the active shell corrects back to `oneagents-acp-agy2-pm` (NOT `SUPERAGENT_PRESET`).
       ctx.emit('agent-preset/selected', aliceNewSid, 'standard')
       expect(selectPreset).toHaveBeenCalledTimes(1)
       expect(selectPreset).toHaveBeenCalledWith(newAliceAgent, 'oneagents-acp-agy2-pm')
 
-      // 3. SuperagentRow projection exposes `agentPreset` and `sessionHistory`.
+      // 3. SuperagentRow AND teamMemberRow projections expose `agentPreset` and `sessionHistory`.
       const list = superagentList(runtime.store)
       const aliceRow = list.superagents.find(row => row.id === aliceBefore.id)!
       expect(aliceRow.sessionId).toBe(aliceNewSid)
@@ -748,8 +1024,16 @@ describe('Runtime + Sessions + HTTP end-to-end rotation', () => {
       expect(aliceRow.sessionHistory![0]).toMatchObject({
         sessionId: aliceOldSid,
         reason: 'move Alice onto agy2 ACP',
+        clientRequestId: 'alice-rot-1',
         archived: true,
       })
+
+      const teamsView = teamList(runtime.store)
+      const allHands = teamsView.teams.find(team => team.id === 'all-hands')!
+      const teamAliceRow = allHands.members.find(member => member.id === aliceBefore.id)!
+      expect(teamAliceRow.sessionHistory).toEqual(aliceRow.sessionHistory)
+      const roomRoster = teamRoomRoster(runtime.store, runtime.store.team.teams.get('all-hands')!)
+      expect(roomRoster.find(member => member.id === aliceBefore.id)?.sessionHistory).toEqual(aliceRow.sessionHistory)
 
       // 4. Split-brain forwarding prevention:
       // Message arriving on archived `aliceOldSid` forwards to `aliceNewSid`.
@@ -940,6 +1224,90 @@ describe('Runtime + Sessions + HTTP end-to-end rotation', () => {
       expect(failed.body.code).toBe('TARGET_NOT_BOUND')
       expect(runtime.store.team.superagents.get(alice.id)).toEqual(beforeRollback)
       expect(workspaceRegistry.archivedSessionIds.length).toBeGreaterThanOrEqual(3) // s0, s1, and orphan s3
+
+      // HTTP-level M-4 idempotency: replay with same clientRequestId returns identical result without minting a new shell;
+      // same key with different params returns 409 IDEMPOTENCY_CONFLICT.
+      failRotateCode = undefined
+      const countBeforeIdem = agents.size
+      const idem1 = await api('POST', `superagents/${encodeURIComponent(alice.id)}/rotate-session`, {
+        agentPreset: 'oneagents-acp-agy2-pm',
+        reason: 'http-idem',
+        clientRequestId: 'http-idem-key-1',
+      })
+      expect(idem1.status).toBe(200)
+      expect(agents.size).toBe(countBeforeIdem + 1)
+
+      const idemReplay = await api('POST', `superagents/${encodeURIComponent(alice.id)}/rotate-session`, {
+        agentPreset: 'oneagents-acp-agy2-pm',
+        reason: 'http-idem',
+        clientRequestId: 'http-idem-key-1',
+      })
+      expect(idemReplay.status).toBe(200)
+      expect(idemReplay.body).toEqual(idem1.body)
+      expect(agents.size).toBe(countBeforeIdem + 1)
+
+      const idemConflict = await api('POST', `superagents/${encodeURIComponent(alice.id)}/rotate-session`, {
+        agentPreset: SUPERAGENT_PRESET,
+        reason: 'http-idem',
+        clientRequestId: 'http-idem-key-1',
+      })
+      expect(idemConflict.status).toBe(409)
+      expect(idemConflict.body.code).toBe('IDEMPOTENCY_CONFLICT')
+      expect(agents.size).toBe(countBeforeIdem + 1)
+    } finally {
+      await host.stop()
+    }
+  })
+
+  it('M-1: Runtime.rotateSession fails closed with 403 superagent_capability_auth_required when ONEAGENTS_SUPERAGENT_TOKEN is missing', async () => {
+    const { stub, calls } = makeTransport(() => jsonResponse(200, { result: { ok: true } }))
+    const noTokenWorkbench = new WorkbenchClient({
+      baseUrl: 'http://workbench.invalid',
+      readConfig: false,
+      env: {},
+      fetch: async (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        if (url.pathname === '/workbench/activity') {
+          return jsonResponse(200, { deviceId: 'dev-1', archiveAfterMs: 2592000000, items: [] })
+        }
+        if (url.pathname === '/workbench/activity/decisions') {
+          return jsonResponse(200, { decisions: [] })
+        }
+        return stub(input, init)
+      },
+    })
+    expect(noTokenWorkbench.hasSuperAgentToken).toBe(false)
+
+    const host = await startRuntime(undefined, {
+      nativeSessions: true,
+      workbench: noTokenWorkbench,
+      extractHandoff: async sourceSessionId => ({
+        sourceSessionId, extractor: 'fallback', totalTurns: 1, includedTurns: 1, charCount: 10, markdown: '# Shift',
+      }),
+    })
+    try {
+      const { runtime, agents, api } = host
+      const alice = runtime.store.team.superagents.list().find(m => isRootSuperagent(m))!
+      const before = structuredClone(alice)
+      const agentCountBefore = agents.size
+      const invokeCallsBefore = calls.length
+
+      // Direct Runtime.rotateSession call must fail closed with 403 superagent_capability_auth_required.
+      const err = await runtime.rotateSession(alice.id, { agentPreset: 'oneagents-acp-agy2-pm' }).catch((e: unknown) => e)
+      expect(err).toBeInstanceOf(RotateSessionError)
+      expect(err).toMatchObject({ status: 403, code: 'superagent_capability_auth_required' })
+
+      // HTTP route propagates 403 + code cleanly.
+      const httpRes = await api('POST', `superagents/${encodeURIComponent(alice.id)}/rotate-session`, {
+        agentPreset: 'oneagents-acp-agy2-pm',
+      })
+      expect(httpRes.status).toBe(403)
+      expect(httpRes.body.code).toBe('superagent_capability_auth_required')
+
+      // Zero side effects: no new Session minted, no roster mutation, no 1ACP /invoke calls.
+      expect(agents.size).toBe(agentCountBefore)
+      expect(runtime.store.team.superagents.get(alice.id)).toEqual(before)
+      expect(calls.length).toBe(invokeCallsBefore)
     } finally {
       await host.stop()
     }

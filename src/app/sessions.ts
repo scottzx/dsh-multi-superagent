@@ -554,6 +554,7 @@ export class Sessions {
     ctx.inject(['agentPresets'], child => {
       child.on('agent-preset/selected', (sessionId, preset) => {
         if (isLegacyCompanionSession(sessionId)) return
+        if (this.forwardRule(sessionId)) return
         const agent = ctx.agents.get(sessionId as SessionId)
         // A native or promoted resident addresses a `session-<uuid>`, so the roster decides, not the id's prefix.
         const member = findSuperagentBySession(sessionId, this.host.store.team.superagents.list())

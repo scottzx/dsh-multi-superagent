@@ -233,6 +233,7 @@ function teamMemberRow(store: Store, id: string): SuperagentRow {
     ...superagent?.joinAllHands !== undefined ? { joinAllHands: superagent.joinAllHands } : {},
     sessionId: superagent ? sessionIdOfSuperagent(superagent) : `superagent-${id}`, ...superagent?.builtin ? { builtin: true } : {},
     ...superagent?.agentPreset ? { agentPreset: superagent.agentPreset } : {},
+    ...superagent?.sessionHistory?.length ? { sessionHistory: superagent.sessionHistory } : {},
     ...superagent?.directory ? { directory: superagent.directory } : {},
     ...superagent?.workspaceId ? { workspaceId: superagent.workspaceId } : {},
     ...superagent?.host ? { host: superagent.host } : {},

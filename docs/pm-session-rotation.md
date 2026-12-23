@@ -235,7 +235,9 @@ export interface SuperagentSessionRecord {
   rotatedAt?: string
   /** 轮转原因说明。 */
   reason?: string
-  /** 该历史班次是否已完成归档。 */
+  /** 本次轮转贯通的幂等键（便于与 1ACP `rotationId` 对账）。 */
+  clientRequestId?: string
+  /** 该历史班次是否已完成归档（真实反映归档调用结果）。 */
   archived?: boolean
 }
 ```
@@ -266,8 +268,9 @@ export interface SuperagentSessionRecord {
 | 字段 | 类型 | 必填 | 说明 |
 |---|---|---|---|
 | `agentPreset` | `string` | 否 | 目标班次期望的 DSH `agentPreset`；省略时沿用当前 `Superagent.agentPreset`（或默认 `dsh-superagent-superagent`），用于同壳型主动开新班次 |
+| `model` | `{ provider: string; model: string; reasoningEffort?: string }` | 否 | 仅原生 DSH preset 可传的模型路由覆盖；外部 ACP preset（`oneagents-acp-*`）自行管理模型，传 `model` 时返回 `400 MODEL_NOT_ALLOWED_FOR_ACP_PRESET` |
 | `reason` | `string` | 否 | 写入 `session_rotate` 与 `sessionHistory[]` 的审计原因 |
-| `clientRequestId` | `string` | 否 | 幂等键；省略时由服务端生成并贯通本次轮转全流程 |
+| `clientRequestId` | `string` | 否 | 幂等键；省略时由服务端生成；显式传入时在 HTTP 层（`KV.sessions.rotations`）与 1ACP 双边持久化幂等（同键同参零副作用返回原结果，同键异参返回 `409 IDEMPOTENCY_CONFLICT`） |
 
 **响应体（`200 OK`）**：
 
@@ -290,25 +293,25 @@ export interface SuperagentSessionRecord {
 
 ```mermaid
 flowchart TD
-  S0["1. 入口校验：定位活跃常驻 Superagent，读取 fromSessionId 与目标 agentPreset"] --> S1["2. 分配干净新壳 Session（不触发首次 ACP 握手 / tools/list / prompt）"]
-  S1 --> S2["3. 预绑定：调 1ACP session_bind(toSessionId, host, toSessionId)"]
-  S2 --> S3["4. 预声明能力：调 1ACP session_capability_declare(pm: true, resident: true, homeCwd)"]
-  S3 --> S4["5. 一等轮转：调 1ACP session_rotate(from, to, host, clientRequestId, reason)"]
-  S4 -- "4xx / 409 / 网络失败" --> FailPre["失败止损：不切 Superagent.sessionId，清理未启用新壳并向调用方返回错误"]
-  S4 -- "200 OK" --> S5["6. 原子切换本地状态：更新 sessionId/agentPreset、追加 sessionHistory[]、写 KV.sessions.forwards(from->to)"]
-  S5 --> S6["7. 确定性交接：复用 session-handoff 提取摘要并 agent.inject 注入新壳（零 LLM 回合）"]
-  S6 --> S7["8. 归档旧壳：释放并归档 fromSessionId（触发 1ACP ~2s DSH_ACP_ARCHIVE_SWEEP_MS 回收 ACP 子进程）"]
+  S0["1. 前置校验、鉴权 fail-closed、本地 clientRequestId 幂等查询与按 superagent.id 互斥锁（零副作用）"] --> S1["2. 提取确定性 handoff 与活跃 1ACP 工作摘要（绝不提前 release 旧壳）"]
+  S1 --> S2["3. 铸造干净新壳 Session（配置目标 agentPreset 与可选原生 model，不触发首轮 ACP 握手/prompt）"]
+  S2 --> S3["4. 预绑定与能力声明 -> 一等轮转：session_bind -> session_capability_declare -> session_rotate"]
+  S3 -- "Step 3/4 任一步失败" --> FailPre["失败止损：旧壳从未被 release 保持完好；仅清理孤儿新壳，不写 forwards/roster，透传错误"]
+  S3 -- "session_rotate 200 OK（不可回退点，此后严禁清理新壳）" --> S4["5a. 立即写 KV.sessions.forwards(from->to) 并 release 旧壳（零防脑裂窗口）"]
+  S4 --> S5["5b. 立即提交本地 roster 切换（sessionId/agentPreset/sessionHistory[]）并持久化 KV.sessions.rotations 幂等结果"]
+  S5 --> S6["5c. 独立容错收尾：写 tdai-memory 交接文件、装饰新壳与同步房间、agent.inject 静默注入、归档旧壳并回写实际 archived 布尔值"]
 ```
 
 **关键容错与防脑裂闭环**：
-1. **轮转前失败零污染**：步骤 1–4 任一步失败，均不修改 `Superagent.sessionId` 与 `KV.sessions.forwards`，旧壳保持完全可用。
-2. **轮转后双边一致**：步骤 5 一旦完成 `session_rotate`，即写入 `KV.sessions.forwards` 与新 `Superagent.sessionId`；若进程在步骤 5–8 间异常中断，可使用同一 `clientRequestId` 重放 `session_rotate`（幂等成功）完成本地收口。
-3. **四重防脑裂**：
+1. **轮转前失败零污染**：在 `session_rotate` 成功前绝不 `releaseSession(old)`，也绝不改写 `Superagent.sessionId` 或 `KV.sessions.forwards`；步骤 3–4 任一步失败仅清理未启用的孤儿新壳，旧壳保持完全完好可用。缺少 `ONEAGENTS_SUPERAGENT_TOKEN` 时在入口严格 fail-closed 返回 `403 superagent_capability_auth_required`。
+2. **不可回退点与零防脑裂窗口**：`session_rotate` 一旦返回 `200 OK`，即进入不可回退点（**此后绝对禁止清理或归档新壳**）：第一时间写入 `KV.sessions.forwards(from -> to)` 并释放旧壳，紧接着提交本地 roster 切换与 `KV.sessions.rotations` 持久化幂等记录。后续写交接文件、装饰新壳、静默 `agent.inject` 与旧壳归档均做独立 `try/catch` 保护并记录告警，绝不因后置收尾失败撤销已认领的新壳；`sessionHistory` 末条的 `archived` 真实反映归档是否成功，并保留 `clientRequestId` 供对账。
+3. **HTTP 层真幂等与并发互斥**：同一 `superagent.id` 并发轮转时由进程内互斥锁拒绝重入（`409 ROTATION_IN_PROGRESS`）；显式 `clientRequestId` 在 `KV.sessions.rotations` 持久化请求摘要与结果，客户端超时重放同参直接零副作用返回原结果，同键异参返回 `409 IDEMPOTENCY_CONFLICT`。
+4. **四重防脑裂**：
    - `KV.sessions.forwards` + `agent/inbox/inserted`：拦截并转发所有打到旧壳的在途与延迟消息到新壳；
    - `agent/pre-step`：即使人工把旧壳从归档恢复，也强拒模型执行并把输入转发到新壳；
    - `1acp` `rotatedOutTo`：拒绝旧壳再调用派单或任何写操作；
    - 旧壳归档触发 `DSH_ACP_ARCHIVE_SWEEP_MS`（~2s）：主动回收旧 ACP 子进程与槽位，杜绝幽灵进程滞留。
-4. **身份零迁移核验**：新壳首次对话时，`resolveSuperagentMemoryNamespace` 通过 `Superagent.sessionId === toSessionId` 命中同一 `Superagent.id`，直接挂载原 `agent:<id>` 记忆库与 `<project>/.1agents/roles/<id>/AGENTS.md`。
+5. **身份零迁移核验**：新壳首次对话时，`resolveSuperagentMemoryNamespace` 通过 `Superagent.sessionId === toSessionId` 命中同一 `Superagent.id`，直接挂载原 `agent:<id>` 记忆库与 `<project>/.1agents/roles/<id>/AGENTS.md`。
 
 ---
 

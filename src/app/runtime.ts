@@ -60,7 +60,7 @@ import { WorkbenchClient } from './workbench-client.ts'
 import { WorkspaceRosterService } from './workspace-roster.ts'
 import { RoomManager } from './rooms.ts'
 import { promoteSuperagent, type PromoteRequest, type PromoteResult } from './promote.ts'
-import { rotateSuperagentSession, type RotateSessionRequest, type RotateSessionResult } from './session-rotate.ts'
+import { RotateSessionError, rotateSuperagentSession, type RotateSessionRequest, type RotateSessionResult } from './session-rotate.ts'
 import { extractSessionHandoff, type SessionHandoff } from './session-handoff.ts'
 import { AcpMcpServer, registerAcpMcpProvider } from './acp-mcp.ts'
 import { listLocalWorkspaces, resolveLocalWorkspaceBinding, type LocalWorkspaceRow, type WorkspaceBinding,
@@ -609,11 +609,18 @@ export class Runtime extends Service implements SourceHost {
   }
   /**
    * Rotate a resident superagent onto a freshly minted Session with the requested `agentPreset` (and optional `model`),
-   * strictly enforcing `sessionBind` + `sessionCapabilityDeclare` before 1ACP `session_rotate` and rolling back any
-   * orphan Session on failure.
+   * strictly enforcing `ONEAGENTS_SUPERAGENT_TOKEN` fail-closed auth, `sessionBind` + `sessionCapabilityDeclare` before
+   * 1ACP `session_rotate`, and orphan cleanup on pre-rotate failure.
    */
-  rotateSession(superagentId: string, request: Omit<RotateSessionRequest, 'superagentId'> = {}): Promise<RotateSessionResult> {
-    return rotateSuperagentSession({
+  async rotateSession(superagentId: string, request: Omit<RotateSessionRequest, 'superagentId'> = {}): Promise<RotateSessionResult> {
+    if (!this.workbench.hasSuperAgentToken) {
+      throw new RotateSessionError(
+        403,
+        'Session rotation requires ONEAGENTS_SUPERAGENT_TOKEN to declare capabilities and rotate 1ACP Workbench state',
+        'superagent_capability_auth_required',
+      )
+    }
+    return await rotateSuperagentSession({
       context: this.ctx,
       store: this.store,
       engine: this.engine,
@@ -624,21 +631,15 @@ export class Runtime extends Service implements SourceHost {
         return this.createNativeResidentSession(initialCwd, title, options)
       },
       bindSession: async (sessionId, capabilities) => {
-        if (this.workbench.hasSuperAgentToken) {
-          await this.bindSession(sessionId, capabilities)
-        } else {
-          await this.workbench.sessionBind({ originSessionId: sessionId, host: this.workbenchSessionHost, sessionId }).catch(() => {})
-        }
+        await this.bindSession(sessionId, capabilities)
       },
-      ...(this.workbench.hasSuperAgentToken ? {
-        rotateWorkbenchSession: input => this.workbench.sessionRotate({
-          fromOriginSessionId: input.fromOriginSessionId,
-          toOriginSessionId: input.toOriginSessionId,
-          host: this.workbenchSessionHost,
-          clientRequestId: input.clientRequestId,
-          ...(input.reason ? { reason: input.reason } : {}),
-        }, { signal: this.lifetime }),
-      } : {}),
+      rotateWorkbenchSession: input => this.workbench.sessionRotate({
+        fromOriginSessionId: input.fromOriginSessionId,
+        toOriginSessionId: input.toOriginSessionId,
+        host: this.workbenchSessionHost,
+        clientRequestId: input.clientRequestId,
+        ...(input.reason ? { reason: input.reason } : {}),
+      }, { signal: this.lifetime }),
       readActiveWorkSummary: sessionId => this.readActiveWorkSummary(sessionId),
       extractHandoff: this.customExtractHandoff
         ?? (sourceSessionId => extractSessionHandoff(this.ctx, sourceSessionId, { signal: this.lifetime })),

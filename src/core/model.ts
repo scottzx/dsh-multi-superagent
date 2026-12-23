@@ -617,6 +617,7 @@ export interface SuperagentSessionRecord {
   startedAt: string
   rotatedAt?: string
   reason?: string
+  clientRequestId?: string
   archived?: boolean
 }
 /**
