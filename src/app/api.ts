@@ -170,6 +170,10 @@ export interface Api {
   }
   /** One A2A task in full, with its receipt, gate, artifacts and the pending request a person may answer. */
   'GET a2a/tasks/:jobId': { response: WorkbenchTaskDetail }
+  /** Continue or retry an A2A task with a new human prompt via the Workbench page relay. */
+  'POST a2a/tasks/:jobId/continue': { body: { prompt: string }; response: WorkbenchTaskDetail }
+  /** Dismiss a failed/blocked A2A task locally so it leaves the attention bucket and clears error indicators. */
+  'POST a2a/tasks/:jobId/cancel': { body: { updatedAt?: string }; response: { ok: true; jobId: string; dismissed: true } }
   /**
    * The open process requests live from the Workbench, merged the same way as `a2a/tasks`. The full list is the default:
    * `?summary=1` asks the Workbench for counts only (no `items`), and `?summary=0` is refused by `:36814`.

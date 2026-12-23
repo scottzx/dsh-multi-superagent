@@ -8,7 +8,7 @@ import {
   rosterKittenVisual,
 } from '../src/client/roster-kitten-state.ts'
 import { ROSTER_SPRITE_SYMBOL_IDS, composeRosterKittenLayers } from '../src/client/roster-kitten.tsx'
-import type { ResolvedNativeStatus } from '../src/client/session-status-dot.tsx'
+import { resolveA2ASubtaskStatus, type ResolvedNativeStatus } from '../src/client/session-status-dot.tsx'
 
 const status = (state: ResolvedNativeStatus['state'], label: string = state): ResolvedNativeStatus => ({ state, label })
 
@@ -90,6 +90,26 @@ describe('v4 75-state orthogonal roster kitten kit', () => {
     })).toBe('unread')
 
     expect(resolveRosterSubState({})).toBe('idle')
+
+    // Dismissed failed/blocked tasks no longer light up the error bar or status lamp.
+    expect(resolveRosterSubState({
+      tasks: [
+        { jobId: 'j-fail-dismissed', executionStatus: 'failed', dismissed: true },
+        { jobId: 'j-block-dismissed', executionStatus: 'blocked', dismissed: true },
+      ],
+    })).toBe('idle')
+    const identityT = ((key: string) => key) as unknown as Parameters<typeof resolveA2ASubtaskStatus>[0]['t']
+    expect(resolveA2ASubtaskStatus({
+      tasks: [
+        { jobId: 'j-fail-dismissed', executionStatus: 'failed', dismissed: true },
+        { jobId: 'j-block-dismissed', executionStatus: 'blocked', dismissed: true },
+      ],
+      t: identityT,
+    }).state).toBe('idle')
+    expect(resolveA2ASubtaskStatus({
+      tasks: [{ jobId: 'j-fail-live', executionStatus: 'failed' }],
+      t: identityT,
+    }).state).toBe('error')
   })
 
   it('decouples concurrent hasUnread sparkle strictly from explicitUnread, not plain completionUnread', () => {

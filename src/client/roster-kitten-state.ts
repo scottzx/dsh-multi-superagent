@@ -78,6 +78,7 @@ function workerSubState(worker: A2AWorkerSignal): RosterKittenSubState | undefin
 
 function taskSubState(task: A2ATaskSignal): RosterKittenSubState | undefined {
   const status = (task.executionStatus ?? '').toLowerCase()
+  if (task.dismissed === true && (status === 'failed' || status === 'blocked')) return undefined
   if (status === 'failed' || status === 'blocked') return 'error'
   if ((task.pendingProcessRequestCount ?? 0) > 0 || task.pendingApprovalId || A2A_TASK_WARNING.has(status)) return 'warning'
   if (!status || A2A_TERMINAL.has(status)) return undefined

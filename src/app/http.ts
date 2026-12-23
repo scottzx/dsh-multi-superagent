@@ -480,6 +480,17 @@ function compactTaskSummary(task: WorkbenchTaskSummary): WorkbenchTaskSummary {
   if (chars.length <= TASK_LIST_SUMMARY_MAX) return task
   return { ...task, resultSummary: `${chars.slice(0, TASK_LIST_SUMMARY_MAX - 1).join('')}…` }
 }
+/** Project a locally canceled/dismissed A2A task as `canceled` and clear pending attention markers until retried or updated upstream. */
+function annotateDismissed<T extends WorkbenchTaskSummary>(task: T, dismissedMap: Readonly<Record<string, string>>): T {
+  const status = (task.executionStatus ?? '').toLowerCase()
+  if (status === 'completed' || status === 'canceled' || status === 'cancelled') return task
+  const stamped = dismissedMap[task.jobId]
+  if (stamped === undefined) return task
+  if (task.updatedAt && stamped !== task.updatedAt && stamped !== '*') return task
+  const next = { ...task, executionStatus: 'canceled', dismissed: true, pendingProcessRequestCount: 0 }
+  delete next.pendingApprovalId
+  return next
+}
 /**
  * Merge approval pages into one list, newest first, without duplicate request ids. Each page already holds only the
  * process requests a person can answer (the client drops governance proposals), so `total` is the number of cards the
@@ -762,7 +773,8 @@ function routes(runtime: HttpHost): Routes {
           runtime.workbench.listTasks({ ...originSessionId ? { originSessionId } : {}, filter, limit: max, offset: from },
             { signal: runtime.lifetime })))
         const merged = mergeTasks(pages)
-        return { tasks: merged.tasks.slice(0, max).map(compactTaskSummary), total: merged.total }
+        const dismissedMap = typeof store?.get === 'function' ? (store.get(KV.a2a.dismissedJobs) ?? {}) : {}
+        return { tasks: merged.tasks.slice(0, max).map(task => annotateDismissed(compactTaskSummary(task), dismissedMap)), total: merged.total }
       } catch (error) {
         const unavailable = workbenchProblem(error)
         if (unavailable === undefined) throw error
@@ -772,13 +784,50 @@ function routes(runtime: HttpHost): Routes {
     /** One A2A task in full: its receipt, gate, artifacts, suggested steps and any pending request. */
     'GET a2a/tasks/:jobId': async ({ params }) => {
       try {
-        return await runtime.workbench.getTask(params.jobId, { signal: runtime.lifetime })
+        const detail = await runtime.workbench.getTask(params.jobId, { signal: runtime.lifetime })
+        const dismissedMap = typeof store?.get === 'function' ? (store.get(KV.a2a.dismissedJobs) ?? {}) : {}
+        return annotateDismissed(detail, dismissedMap)
       } catch (error) {
         if (error instanceof WorkbenchHttpError && error.status === 404) throw new RouteError(404, 'A2A task not found')
         if (error instanceof WorkbenchHttpError) throw new RouteError(502, error.message)
         if (error instanceof WorkbenchUnavailableError) throw new RouteError(502, error.message)
         throw error
       }
+    },
+    /** Continue or retry an A2A task with a new human prompt, clearing any prior local dismissal. */
+    'POST a2a/tasks/:jobId/continue': async ({ params, body }) => {
+      const { prompt } = z.object({ prompt: z.string().trim().min(1).max(20_000) }).parse(await body())
+      try {
+        const detail = await runtime.workbench.continueTask(params.jobId, prompt, { signal: runtime.lifetime })
+        if (typeof store?.get === 'function' && typeof store?.set === 'function') {
+          const dismissedMap = { ...(store.get(KV.a2a.dismissedJobs) ?? {}) }
+          if (params.jobId in dismissedMap) {
+            delete dismissedMap[params.jobId]
+            store.set(KV.a2a.dismissedJobs, dismissedMap)
+          }
+        }
+        return detail
+      } catch (error) {
+        if (error instanceof WorkbenchHttpError) {
+          throw new RouteError(error.status === 404 ? 404 : error.status === 409 ? 409 : error.status === 400 ? 400 : 502, error.message)
+        }
+        if (error instanceof WorkbenchUnavailableError) throw new RouteError(502, error.message)
+        throw error
+      }
+    },
+    /** Persist a local dismissal for a failed/blocked A2A task so it clears from attention buckets and error bars. */
+    'POST a2a/tasks/:jobId/cancel': async ({ params, body }) => {
+      let raw: unknown = {}
+      try { raw = await body() } catch (error) {
+        if (!(error instanceof RouteError) || error.message !== 'The request body is not JSON') throw error
+      }
+      const { updatedAt } = z.object({ updatedAt: z.string().trim().max(200).optional() }).parse(raw ?? {})
+      if (typeof store?.get === 'function' && typeof store?.set === 'function') {
+        const dismissedMap = { ...(store.get(KV.a2a.dismissedJobs) ?? {}) }
+        dismissedMap[params.jobId] = updatedAt || '*'
+        store.set(KV.a2a.dismissedJobs, dismissedMap)
+      }
+      return { ok: true as const, jobId: params.jobId, dismissed: true as const }
     },
     /**
      * Live A2A approvals, merged across the origin Sessions named and empty when the Workbench is unreachable.

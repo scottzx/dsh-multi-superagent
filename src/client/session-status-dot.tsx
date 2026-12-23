@@ -123,6 +123,7 @@ export interface A2ATaskSignal {
   executionStatus?: string
   pendingProcessRequestCount?: number
   pendingApprovalId?: string
+  dismissed?: boolean
 }
 
 function workerLamp(worker: A2AWorkerSignal): NativeDotState | undefined {
@@ -138,6 +139,7 @@ function workerLamp(worker: A2AWorkerSignal): NativeDotState | undefined {
 
 function taskLamp(task: A2ATaskSignal): NativeDotState | undefined {
   const status = (task.executionStatus ?? '').toLowerCase()
+  if (task.dismissed === true && (status === 'failed' || status === 'blocked')) return undefined
   if ((task.pendingProcessRequestCount ?? 0) > 0 || task.pendingApprovalId || A2A_TASK_WARNING.has(status)) return 'warning'
   if (status === 'failed' || status === 'blocked') return 'error'
   if (!status || A2A_TERMINAL.has(status)) return undefined

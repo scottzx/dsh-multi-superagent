@@ -663,3 +663,88 @@ it('accepts same-origin POST /orchestrator/api/client-diagnostics with 204 and r
     warnSpy.mockRestore()
   }
 })
+
+it('projects canceled failed and input_required A2A tasks as canceled and clears dismissal on continue or newer updatedAt', async () => {
+  const kv = new Map<string, unknown>()
+  const store = {
+    get: (key: string) => kv.get(key),
+    set: (key: string, value: unknown) => { kv.set(key, value) },
+  }
+  let upstreamTasks: Record<string, Record<string, unknown>> = {
+    'job-fail': {
+      jobId: 'job-fail',
+      originSessionId: 's1',
+      executionStatus: 'failed',
+      updatedAt: '2026-12-23T10:00:00Z',
+    },
+    'job-input': {
+      jobId: 'job-input',
+      originSessionId: 's1',
+      executionStatus: 'input_required',
+      pendingProcessRequestCount: 2,
+      pendingApprovalId: 'appr-1',
+      updatedAt: '2026-12-23T10:01:00Z',
+    },
+    'job-done': {
+      jobId: 'job-done',
+      originSessionId: 's1',
+      executionStatus: 'completed',
+      updatedAt: '2026-12-23T10:02:00Z',
+    },
+  }
+  const call = serve({
+    store,
+    lifetime: new AbortController().signal,
+    workbench: {
+      listTasks: async () => ({ tasks: Object.values(upstreamTasks), total: Object.keys(upstreamTasks).length }),
+      getTask: async (jobId: string) => upstreamTasks[jobId],
+      continueTask: async (jobId: string) => {
+        upstreamTasks[jobId] = { ...upstreamTasks[jobId], executionStatus: 'working' }
+        return upstreamTasks[jobId]
+      },
+    },
+  })
+
+  // Cancel failed, input_required, and completed tasks.
+  expect(await call('POST', 'a2a/tasks/job-fail/cancel', { updatedAt: '2026-12-23T10:00:00Z' }))
+    .toEqual({ status: 200, body: { ok: true, jobId: 'job-fail', dismissed: true } })
+  expect(await call('POST', 'a2a/tasks/job-input/cancel', { updatedAt: '2026-12-23T10:01:00Z' }))
+    .toEqual({ status: 200, body: { ok: true, jobId: 'job-input', dismissed: true } })
+  expect(await call('POST', 'a2a/tasks/job-done/cancel', { updatedAt: '2026-12-23T10:02:00Z' }))
+    .toEqual({ status: 200, body: { ok: true, jobId: 'job-done', dismissed: true } })
+
+  // GET a2a/tasks projects failed and input_required as canceled with cleared pending markers, while completed stays completed.
+  const listRes = await call('GET', 'a2a/tasks?originSessionId=s1')
+  expect(listRes.status).toBe(200)
+  const byId = Object.fromEntries((listRes.body.tasks as Record<string, unknown>[]).map(item => [item.jobId, item]))
+  expect(byId['job-fail']).toMatchObject({ executionStatus: 'canceled', dismissed: true, pendingProcessRequestCount: 0 })
+  expect(byId['job-fail']).not.toHaveProperty('pendingApprovalId')
+  expect(byId['job-input']).toMatchObject({ executionStatus: 'canceled', dismissed: true, pendingProcessRequestCount: 0 })
+  expect(byId['job-input']).not.toHaveProperty('pendingApprovalId')
+  expect(byId['job-done']).toMatchObject({ executionStatus: 'completed' })
+  expect(byId['job-done']).not.toHaveProperty('dismissed')
+
+  // GET a2a/tasks/:jobId applies the same projection.
+  const detailRes = await call('GET', 'a2a/tasks/job-input')
+  expect(detailRes.status).toBe(200)
+  expect(detailRes.body).toMatchObject({ executionStatus: 'canceled', dismissed: true, pendingProcessRequestCount: 0 })
+  expect(detailRes.body).not.toHaveProperty('pendingApprovalId')
+
+  // A newer upstream updatedAt stops overriding the status.
+  upstreamTasks['job-input'] = {
+    ...upstreamTasks['job-input'],
+    executionStatus: 'working',
+    updatedAt: '2026-12-23T10:05:00Z',
+  }
+  const updatedDetail = await call('GET', 'a2a/tasks/job-input')
+  expect(updatedDetail.body).toMatchObject({ executionStatus: 'working', pendingProcessRequestCount: 2, pendingApprovalId: 'appr-1' })
+  expect(updatedDetail.body).not.toHaveProperty('dismissed')
+
+  // Continuing a canceled task deletes its dismissal stamp and restores live status.
+  const continueRes = await call('POST', 'a2a/tasks/job-fail/continue', { prompt: 'retry it' })
+  expect(continueRes.status).toBe(200)
+  expect(kv.get(KV.a2a.dismissedJobs)).not.toHaveProperty('job-fail')
+  const afterContinue = await call('GET', 'a2a/tasks/job-fail')
+  expect(afterContinue.body).toMatchObject({ executionStatus: 'working' })
+  expect(afterContinue.body).not.toHaveProperty('dismissed')
+})

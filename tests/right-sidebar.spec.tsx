@@ -4,6 +4,7 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { beforeEach, expect, it, vi } from 'vitest'
 import type { RosterWorkerRow, SuperagentRow } from '../src/app/views/teams.ts'
+import { notifyA2ALiveChanged, useA2ALive } from '../src/client/a2a-live.ts'
 import { GroupChatPage } from '../src/client/group-chat.tsx'
 import { SuperagentSessionInspector } from '../src/client/index.tsx'
 import { zh } from '../src/client/locales.ts'
@@ -517,4 +518,238 @@ it('renders attention and active buckets expanded and completed bucket collapsed
     expect(panel.textContent).toContain('已完成的本地任务 1')
     expect(panel.textContent).toContain('已完成的本地任务 2')
   } finally { view.dispose() }
+})
+
+it('opens subtask session on A2A title click (direct and lazy fallback) and supports retry with prompt and cancel/dismiss', async () => {
+  const calls: { url: string; method: string; body?: unknown }[] = []
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'http://localhost')
+    const method = init?.method ?? 'GET'
+    const body = init?.body ? JSON.parse(String(init.body)) : undefined
+    calls.push({ url: url.pathname, method, ...body !== undefined ? { body } : {} })
+    const json = (value: unknown) => new Response(JSON.stringify(value), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+    if (url.pathname.endsWith('/orchestrator/api/state')) {
+      return json({ load: { running: 0, queued: 0, maxWorkers: 2 } })
+    }
+    if (url.pathname.endsWith('/orchestrator/api/a2a/tasks/job-direct')) {
+      return json({
+        jobId: 'job-direct',
+        title: 'Failed A2A task',
+        executionStatus: 'failed',
+        backendSessionId: 'session-sub-direct',
+        updatedAt: '2026-12-23T10:00:00Z',
+        resultSummary: 'Command timed out',
+      })
+    }
+    if (url.pathname.endsWith('/orchestrator/api/a2a/tasks/job-lazy')) {
+      return json({
+        jobId: 'job-lazy',
+        title: 'Lazy session A2A task',
+        executionStatus: 'working',
+        backendSessionId: 'session-sub-lazy',
+      })
+    }
+    if (url.pathname.endsWith('/orchestrator/api/a2a/tasks/job-direct/continue') && method === 'POST') {
+      return json({
+        jobId: 'job-direct',
+        title: 'Failed A2A task',
+        executionStatus: 'working',
+        backendSessionId: 'session-sub-direct',
+        resultSummary: 'Retrying',
+      })
+    }
+    if (url.pathname.endsWith('/orchestrator/api/a2a/tasks/job-direct/cancel') && method === 'POST') {
+      return json({ ok: true, jobId: 'job-direct', dismissed: true })
+    }
+    return json({})
+  }))
+
+  const openSession = vi.fn(async () => {})
+  const onA2AReload = vi.fn()
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => {
+      root.render(<PanelProvider t={translator(zh)} openSession={openSession}>
+        <ConversationRightSidebar
+          mode={{ kind: 'specialist', member: member('writer', 'Writer'), tasks: [] }}
+          onA2AReload={onA2AReload}
+          a2aTasks={[
+            { jobId: 'job-direct', title: 'Failed A2A task', executionStatus: 'failed', backendSessionId: 'session-sub-direct', updatedAt: '2026-12-23T10:00:00Z' },
+            { jobId: 'job-lazy', title: 'Lazy session A2A task', executionStatus: 'working' },
+          ]}
+        />
+      </PanelProvider>)
+    })
+    await settle()
+
+    // 1. Clicking title with backendSessionId opens subtask session directly.
+    const titleButtons = [...host.querySelectorAll<HTMLButtonElement>('.dt-rsb-a2a-title-btn')]
+    expect(titleButtons).toHaveLength(2)
+    await act(async () => { titleButtons[0]!.click() })
+    await settle()
+    expect(openSession).toHaveBeenCalledWith('session-sub-direct')
+
+    // 2. Clicking title without summary backendSessionId lazily fetches detail and opens session.
+    await act(async () => { titleButtons[1]!.click() })
+    await settle()
+    expect(openSession).toHaveBeenCalledWith('session-sub-lazy')
+
+    // 3. Open inline detail via detail toggle, retry with prompt -> POST a2a/tasks/:jobId/continue.
+    const detailToggles = [...host.querySelectorAll<HTMLButtonElement>('.dt-rsb-a2a-open')]
+    await act(async () => { detailToggles[0]!.click() })
+    await settle()
+    const detail = host.querySelector<HTMLElement>('.dt-rsb-a2a-detail')!
+    expect(detail).not.toBeNull()
+
+    const retryBtn = detail.querySelector<HTMLButtonElement>('[data-a2a-action="retry"]')!
+    await act(async () => { retryBtn.click() })
+    await settle()
+
+    const textarea = detail.querySelector<HTMLTextAreaElement>('.dt-rsb-a2a-retry-input')!
+    expect(textarea).not.toBeNull()
+    await act(async () => {
+      const setter = Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value')!.set!
+      setter.call(textarea, 'Please rerun with verbose logs')
+      textarea.dispatchEvent(new Event('input', { bubbles: true }))
+    })
+    await settle()
+
+    const submitBtn = detail.querySelector<HTMLButtonElement>('[data-a2a-action="retry-submit"]')!
+    await act(async () => { submitBtn.click() })
+    await settle()
+
+    expect(calls).toContainEqual({
+      url: '/orchestrator/api/a2a/tasks/job-direct/continue',
+      method: 'POST',
+      body: { prompt: 'Please rerun with verbose logs' },
+    })
+    expect(onA2AReload).toHaveBeenCalledTimes(1)
+
+    // 4. Click cancel/dismiss -> POST a2a/tasks/:jobId/cancel, triggers reload, and closes detail card.
+    const cancelBtn = host.querySelector<HTMLButtonElement>('[data-a2a-action="cancel"]')!
+    expect(cancelBtn).not.toBeNull()
+    await act(async () => { cancelBtn.click() })
+    await settle()
+
+    expect(calls).toContainEqual({
+      url: '/orchestrator/api/a2a/tasks/job-direct/cancel',
+      method: 'POST',
+      body: { updatedAt: '2026-12-23T10:00:00Z' },
+    })
+    expect(onA2AReload).toHaveBeenCalledTimes(2)
+    expect(host.querySelector('.dt-rsb-a2a-detail')).toBeNull()
+  } finally { act(() => root.unmount()); host.remove() }
+})
+
+it('moves dismissed failed or blocked A2A tasks out of attention into completed', () => {
+  const buckets = partitionA2ATasks([
+    { jobId: 'j-fail-active', title: 'Active Failure', executionStatus: 'failed' },
+    { jobId: 'j-fail-dismissed', title: 'Dismissed Failure', executionStatus: 'failed', dismissed: true },
+    { jobId: 'j-block-dismissed', title: 'Dismissed Blocked', executionStatus: 'blocked', dismissed: true },
+    { jobId: 'j-canceled', title: 'Canceled Task', executionStatus: 'canceled', dismissed: true, pendingProcessRequestCount: 0 },
+  ])
+  expect(buckets.attention.map(item => item.jobId)).toEqual(['j-fail-active'])
+  expect(buckets.active).toEqual([])
+  expect(buckets.completed.map(item => item.jobId)).toEqual(['j-fail-dismissed', 'j-block-dismissed', 'j-canceled'])
+})
+
+it('shows cancel button for input_required tasks and reloads sibling useA2ALive hooks via notifyA2ALiveChanged', async () => {
+  let taskStatus = 'input_required'
+  let listCalls = 0
+  vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = new URL(String(input), 'http://localhost')
+    const method = init?.method ?? 'GET'
+    const json = (value: unknown) => new Response(JSON.stringify(value), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    })
+    if (url.pathname.endsWith('/orchestrator/api/state')) {
+      return json({ load: { running: 0, queued: 0, maxWorkers: 2 } })
+    }
+    if (url.pathname.endsWith('/orchestrator/api/a2a/tasks')) {
+      listCalls += 1
+      return json({
+        tasks: [{
+          jobId: 'job-input',
+          originSessionId: 'superagent-writer',
+          title: 'Needs input task',
+          executionStatus: taskStatus,
+          ...(taskStatus === 'canceled' ? { dismissed: true, pendingProcessRequestCount: 0 } : { pendingProcessRequestCount: 1 }),
+          updatedAt: '2026-12-23T11:00:00Z',
+        }],
+        total: 1,
+      })
+    }
+    if (url.pathname.endsWith('/orchestrator/api/a2a/approvals')) {
+      return json({ items: [], total: 0 })
+    }
+    if (url.pathname.endsWith('/orchestrator/api/a2a/tasks/job-input')) {
+      return json({
+        jobId: 'job-input',
+        title: 'Needs input task',
+        executionStatus: taskStatus,
+        updatedAt: '2026-12-23T11:00:00Z',
+      })
+    }
+    if (url.pathname.endsWith('/orchestrator/api/a2a/tasks/job-input/cancel') && method === 'POST') {
+      taskStatus = 'canceled'
+      return json({ ok: true, jobId: 'job-input', dismissed: true })
+    }
+    return json({})
+  }))
+
+  function SiblingObserver() {
+    const live = useA2ALive({ originSessionIds: ['superagent-writer'] })
+    return <div data-testid="sibling-status">{live.tasks[0]?.executionStatus ?? 'empty'}</div>
+  }
+
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  try {
+    await act(async () => {
+      root.render(<PanelProvider t={translator(zh)}>
+        <SiblingObserver />
+        <ConversationRightSidebar
+          mode={{ kind: 'specialist', member: member('writer', 'Writer'), tasks: [] }}
+          a2aTasks={[{
+            jobId: 'job-input',
+            title: 'Needs input task',
+            executionStatus: 'input_required',
+            pendingProcessRequestCount: 1,
+            updatedAt: '2026-12-23T11:00:00Z',
+          }]}
+        />
+      </PanelProvider>)
+    })
+    await settle()
+
+    expect(host.querySelector('[data-testid="sibling-status"]')?.textContent).toBe('input_required')
+    const initialCalls = listCalls
+
+    // Open detail for input_required task -> cancel button is available.
+    const detailToggle = host.querySelector<HTMLButtonElement>('.dt-rsb-a2a-open')!
+    await act(async () => { detailToggle.click() })
+    await settle()
+    const cancelBtn = host.querySelector<HTMLButtonElement>('[data-a2a-action="cancel"]')!
+    expect(cancelBtn).not.toBeNull()
+
+    // Clicking Cancel notifies sibling useA2ALive hooks to reload immediately without SSE.
+    await act(async () => { cancelBtn.click() })
+    await settle()
+
+    expect(listCalls).toBeGreaterThan(initialCalls)
+    expect(host.querySelector('[data-testid="sibling-status"]')?.textContent).toBe('canceled')
+
+    // Direct notifyA2ALiveChanged() also triggers immediate reload.
+    const beforeDirect = listCalls
+    await act(async () => { notifyA2ALiveChanged() })
+    await settle()
+    expect(listCalls).toBeGreaterThan(beforeDirect)
+  } finally { act(() => root.unmount()); host.remove() }
 })

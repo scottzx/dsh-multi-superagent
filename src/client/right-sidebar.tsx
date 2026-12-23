@@ -4,7 +4,7 @@ import type { RosterWorkerRow, SuperagentRow } from '../app/views/teams.ts'
 import type { WorkbenchTaskDetail, WorkbenchTaskSummary } from '../app/workbench-client.ts'
 import { workbenchTaskHref } from '../core/workbench-link.ts'
 import { usePoll } from './api.ts'
-import { notifyWorkspaceChanged } from './a2a-live.ts'
+import { notifyA2ALiveChanged, notifyWorkspaceChanged } from './a2a-live.ts'
 import { AvatarPickerModal, SuperagentAvatar } from './avatar-picker.tsx'
 import { Button, Dot, Icon, Modal, Tag } from './controls.tsx'
 import { PendingRequestCard } from './pending-request-card.tsx'
@@ -215,7 +215,8 @@ export function partitionSidebarTasks(tasks: readonly SidebarTask[]): SidebarTas
 
 /** Attention accent tone for a live Workbench A2A task. */
 function a2aAttentionTone(task: WorkbenchTaskSummary): 'danger' | 'warning' | undefined {
-  const status = task.executionStatus ?? ''
+  const status = (task.executionStatus ?? '').toLowerCase()
+  if (task.dismissed === true && (status === 'failed' || status === 'blocked')) return undefined
   if (status === 'failed' || status === 'blocked') return 'danger'
   if ((task.pendingProcessRequestCount ?? 0) > 0 || task.pendingApprovalId
     || status === 'answer' || status === 'review' || status === 'waiting_for_user') return 'warning'
@@ -228,8 +229,10 @@ export function partitionA2ATasks(tasks: readonly WorkbenchTaskSummary[]): Sideb
   const active: WorkbenchTaskSummary[] = []
   const completed: WorkbenchTaskSummary[] = []
   for (const task of tasks) {
-    if (a2aAttentionTone(task)) attention.push(task)
-    else if (TERMINAL_TASK_STAGES.has(task.executionStatus ?? '')) completed.push(task)
+    const status = (task.executionStatus ?? '').toLowerCase()
+    if (task.dismissed === true && (status === 'failed' || status === 'blocked')) completed.push(task)
+    else if (a2aAttentionTone(task)) attention.push(task)
+    else if (TERMINAL_TASK_STAGES.has(status)) completed.push(task)
     else active.push(task)
   }
   return { attention, active, completed }
@@ -313,12 +316,18 @@ function readOnlyTask(task: WorkbenchTaskSummary): boolean {
  */
 function A2AJobDetail({ jobId, gatewayUrl, onClose, onReload }: { jobId: string; gatewayUrl?: string
   onClose: () => void; onReload?: () => void }) {
-  const { t, call } = usePanel()
+  const { t, call, openSession } = usePanel()
   const [detail, setDetail] = useState<WorkbenchTaskDetail>()
   const [error, setError] = useState<Error>()
   const [loading, setLoading] = useState(true)
-  // Re-reads the task after its pending request was answered, so the card disappears with the server's own verdict.
+  // Re-reads the task after its pending request was answered or retried, so the card stays in sync with the server.
   const [attempt, setAttempt] = useState(0)
+  const [retrying, setRetrying] = useState(false)
+  const [retryPrompt, setRetryPrompt] = useState('')
+  const [retryBusy, setRetryBusy] = useState(false)
+  const [retryError, setRetryError] = useState<string>()
+  const [cancelBusy, setCancelBusy] = useState(false)
+  const [cancelError, setCancelError] = useState<string>()
   useEffect(() => {
     let active = true
     setLoading(true)
@@ -342,6 +351,53 @@ function A2AJobDetail({ jobId, gatewayUrl, onClose, onReload }: { jobId: string;
   // and this re-checks the execution status and the receipt beside it so a hand-written payload cannot offer a step either.
   const steps = detail?.executionStatus === 'completed' && receipt?.ok === true ? (detail.suggestedNextSteps ?? []) : []
   const workbench = a2aWorkbenchUrl(gatewayUrl ?? configuredGateway(), jobId)
+  const status = (detail?.executionStatus ?? '').toLowerCase()
+  const isFailedOrBlocked = status === 'failed' || status === 'blocked'
+  const isTerminal = TERMINAL_TASK_STAGES.has(status)
+  const canCancel = Boolean(detail) && detail?.dismissed !== true && !isTerminal
+
+  const handleRetrySubmit = async (event: React.FormEvent<HTMLFormElement>) => {
+    event.preventDefault()
+    const trimmed = retryPrompt.trim()
+    if (!trimmed || retryBusy) return
+    setRetryBusy(true)
+    setRetryError(undefined)
+    try {
+      const updated = await call('POST a2a/tasks/:jobId/continue', { jobId, body: { prompt: trimmed } })
+      setDetail(updated)
+      setRetryPrompt('')
+      setRetrying(false)
+      onReload?.()
+      notifyA2ALiveChanged()
+      notifyWorkspaceChanged()
+      setAttempt(value => value + 1)
+    } catch (failure) {
+      setRetryError(failure instanceof Error ? failure.message : String(failure))
+    } finally {
+      setRetryBusy(false)
+    }
+  }
+
+  const handleCancel = async () => {
+    if (cancelBusy) return
+    setCancelBusy(true)
+    setCancelError(undefined)
+    try {
+      await call('POST a2a/tasks/:jobId/cancel', {
+        jobId,
+        body: detail?.updatedAt ? { updatedAt: detail.updatedAt } : {},
+      })
+      onReload?.()
+      notifyA2ALiveChanged()
+      notifyWorkspaceChanged()
+      onClose()
+    } catch (failure) {
+      setCancelError(failure instanceof Error ? failure.message : String(failure))
+    } finally {
+      setCancelBusy(false)
+    }
+  }
+
   return <section className="dt-rsb-a2a-detail" aria-label={t('a2aJobDetail')}>
     <header className="dt-rsb-a2a-detail-head">
       <strong className="dt-rsb-a2a-detail-title">{t('a2aJobDetail')}</strong>
@@ -359,6 +415,29 @@ function A2AJobDetail({ jobId, gatewayUrl, onClose, onReload }: { jobId: string;
         <span className="dt-rsb-kv-value">{detail.executionStatus ?? t('none')}</span>
       </div>
       {detail.resultSummary ? <p className="dt-rsb-a2a-summary">{detail.resultSummary}</p> : null}
+      <div className="dt-rsb-a2a-manual-actions">
+        {detail.backendSessionId ? <button type="button" className="dt-rsb-action" data-a2a-action="open-session"
+          onClick={() => { void openSession(detail.backendSessionId!) }}>{t('a2aOpenSubtaskSession')}</button> : null}
+        <button type="button" className="dt-rsb-action" data-a2a-action="retry" aria-expanded={retrying}
+          onClick={() => { setRetrying(value => !value); setRetryError(undefined) }}>{t('a2aRetryTask')}</button>
+        {canCancel ? <button type="button" className="dt-rsb-action dt-rsb-action-danger" data-a2a-action="cancel"
+          disabled={cancelBusy} onClick={() => { void handleCancel() }}>
+          {cancelBusy ? t('a2aCancelling') : isFailedOrBlocked ? t('a2aDismissFailure') : t('a2aCancelTask')}
+        </button> : null}
+      </div>
+      {cancelError ? <p className="dt-rsb-error dt-error" role="alert">{cancelError}</p> : null}
+      {retrying ? <form className="dt-rsb-a2a-retry-form" onSubmit={event => { void handleRetrySubmit(event) }}>
+        <textarea className="dt-rsb-a2a-retry-input" rows={3} value={retryPrompt}
+          onChange={event => setRetryPrompt(event.target.value)}
+          placeholder={t('a2aRetryPlaceholder')} disabled={retryBusy} />
+        <div className="dt-rsb-a2a-retry-actions">
+          <button type="submit" className="dt-rsb-action dt-rsb-action-primary" data-a2a-action="retry-submit"
+            disabled={retryBusy || !retryPrompt.trim()}>{retryBusy ? t('a2aRetrying') : t('a2aRetrySend')}</button>
+          <button type="button" className="dt-rsb-action" data-a2a-action="retry-cancel" disabled={retryBusy}
+            onClick={() => { setRetrying(false); setRetryError(undefined) }}>{t('cancel')}</button>
+        </div>
+        {retryError ? <p className="dt-rsb-error dt-error" role="alert">{retryError}</p> : null}
+      </form> : null}
       {artifacts.length ? <section className="dt-rsb-section">
         <h4 className="dt-rsb-section-title">{t('a2aResultArtifacts')}</h4>
         <ul className="dt-rsb-a2a-list">
@@ -408,7 +487,7 @@ function A2AJobDetail({ jobId, gatewayUrl, onClose, onReload }: { jobId: string;
         </ul>
       </section> : null}
       {detail.pendingProcessRequest ? <PendingRequestCard approval={detail.pendingProcessRequest} workbenchBase={gatewayUrl}
-        title={detail.title} onResolved={() => { onReload?.(); setAttempt(value => value + 1) }} /> : null}
+        title={detail.title} onResolved={() => { onReload?.(); notifyA2ALiveChanged(); notifyWorkspaceChanged(); setAttempt(value => value + 1) }} /> : null}
     </div> : null}
   </section>
 }
@@ -419,23 +498,54 @@ function A2AJobDetail({ jobId, gatewayUrl, onClose, onReload }: { jobId: string;
  */
 function A2ATaskSection({ tasks, gatewayUrl, onReload, focusBucket }: { tasks?: WorkbenchTaskSummary[]; gatewayUrl?: string
   onReload?: () => void; focusBucket?: SidebarFocusBucket }) {
-  const { t } = usePanel()
+  const { t, call, openSession } = usePanel()
   const [open, setOpen] = useState<string>()
+  const [openingJobId, setOpeningJobId] = useState<string>()
   const [showCompleted, setShowCompleted] = useState(false)
   useEffect(() => {
     if (focusBucket?.bucket === 'completed') setShowCompleted(true)
   }, [focusBucket?.bucket, focusBucket?.nonce])
   if (!tasks?.length) return null
   const buckets = partitionA2ATasks(tasks)
+  const handleTitleClick = async (task: WorkbenchTaskSummary) => {
+    if (task.backendSessionId) {
+      void openSession(task.backendSessionId)
+      return
+    }
+    if (openingJobId === task.jobId) return
+    setOpeningJobId(task.jobId)
+    try {
+      const detail = await call('GET a2a/tasks/:jobId', { jobId: task.jobId })
+      if (detail.backendSessionId) {
+        void openSession(detail.backendSessionId)
+        return
+      }
+    } catch {
+      // Fall back to toggling the inline detail panel so clicking the title is always responsive.
+    } finally {
+      setOpeningJobId(current => current === task.jobId ? undefined : current)
+    }
+    setOpen(current => current === task.jobId ? undefined : task.jobId)
+  }
   const renderRows = (items: readonly WorkbenchTaskSummary[]) => <ul className="dt-rsb-a2a-list">
     {items.map(task => {
       const workbench = a2aWorkbenchUrl(gatewayUrl ?? configuredGateway(), task.jobId)
       const attention = a2aAttentionTone(task)
+      const isExpanded = open === task.jobId
       return <li key={task.jobId} className="dt-rsb-a2a-row" data-status={task.executionStatus} data-attention={attention}>
-        <button type="button" className="dt-rsb-a2a-open" aria-expanded={open === task.jobId} title={t('a2aOpenJobDetail')}
-          onClick={() => setOpen(current => current === task.jobId ? undefined : task.jobId)}>
-          <span className="dt-rsb-a2a-title">{task.title ?? task.resultSummary ?? task.jobId}</span>
-        </button>
+        <div className="dt-rsb-a2a-row-head">
+          <button type="button" className="dt-rsb-a2a-title-btn"
+            title={task.backendSessionId ? t('a2aOpenSubtaskSession') : t('a2aOpenJobDetail')}
+            disabled={openingJobId === task.jobId}
+            onClick={() => { void handleTitleClick(task) }}>
+            <span className="dt-rsb-a2a-title">{task.title ?? task.resultSummary ?? task.jobId}</span>
+          </button>
+          <button type="button" className="dt-rsb-a2a-open dt-rsb-a2a-detail-toggle" aria-expanded={isExpanded}
+            title={t(isExpanded ? 'a2aCloseJobDetail' : 'a2aOpenJobDetail')}
+            onClick={() => setOpen(current => current === task.jobId ? undefined : task.jobId)}>
+            {isExpanded ? t('a2aCloseJobDetailShort') : t('a2aOpenJobDetailShort')}
+          </button>
+        </div>
         <div className="dt-rsb-task-meta">
           {task.executionStatus ? <span className="dt-rsb-stage">{task.executionStatus}</span> : null}
           {(task.pendingProcessRequestCount ?? 0) > 0 ? <Tag tone="warning">{t('a2aTaskNeedsAnswer')}</Tag>

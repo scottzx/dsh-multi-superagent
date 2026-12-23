@@ -436,6 +436,29 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     return { tasks, total: tasks.length }
   } },
   'GET a2a/tasks/:jobId': { answer: ({ params }) => server.a2aTaskDetails[params.jobId] ?? refuse(404, 'A2A task not found') },
+  'POST a2a/tasks/:jobId/continue': { body: true, answer: ({ params, body }) => {
+    const existing = server.a2aTaskDetails[params.jobId]
+      ?? server.a2aTasks.find(task => task.jobId === params.jobId)
+    if (!existing) return refuse(404, 'A2A task not found')
+    const updated: WorkbenchTaskDetail = {
+      ...existing,
+      executionStatus: 'working',
+      dismissed: undefined,
+      resultSummary: body.prompt,
+    }
+    server.a2aTaskDetails[params.jobId] = updated
+    server.a2aTasks = server.a2aTasks.map(task => task.jobId === params.jobId
+      ? { ...task, executionStatus: 'working', dismissed: undefined }
+      : task)
+    return updated
+  } },
+  'POST a2a/tasks/:jobId/cancel': { body: true, answer: ({ params }) => {
+    server.a2aTasks = server.a2aTasks.map(task => task.jobId === params.jobId ? { ...task, dismissed: true } : task)
+    if (server.a2aTaskDetails[params.jobId]) {
+      server.a2aTaskDetails[params.jobId] = { ...server.a2aTaskDetails[params.jobId]!, dismissed: true }
+    }
+    return { ok: true as const, jobId: params.jobId, dismissed: true as const }
+  } },
   'GET a2a/approvals': { query: ['originSessionId', 'originSessionIds', 'summary'], answer: () => ({
     items: server.a2aApprovals, total: server.a2aApprovals.length }) },
   'POST a2a/tasks/:sourceJobId/requests/:requestId/answer': { body: true, answer: ({ params, body }) => {

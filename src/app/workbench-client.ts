@@ -112,6 +112,8 @@ export interface WorkbenchPendingRequest {
 export interface WorkbenchTaskSummary {
   jobId: string
   originSessionId?: string
+  backendSessionId?: string
+  backendTaskId?: string
   targetId?: string
   roleId?: string
   title?: string
@@ -126,6 +128,8 @@ export interface WorkbenchTaskSummary {
   pendingProcessRequestCount?: number
   pendingApprovalId?: string
   canAnswer?: boolean
+  /** Populated by `:3082` when a failed/blocked task was manually dismissed by the user. */
+  dismissed?: boolean
 }
 
 /**
@@ -647,9 +651,21 @@ function taskSummary(raw: unknown): WorkbenchTaskSummary | undefined {
   const jobId = pick(row, 'jobId', 'job_id', 'id')
   if (!row || !jobId) return undefined
   const count = row.pendingProcessRequestCount ?? row.pending_process_request_count
+  const current = currentAttemptOf(row)
+  const backendRunRef = record(row.backendRunRef ?? row.backend_run_ref)
+    ?? record(current.attempt?.backendRunRef ?? current.attempt?.backend_run_ref)
+  const backendSessionId = pick(row, 'backendSessionId', 'backend_session_id', 'sessionId', 'session_id')
+    ?? pick(backendRunRef, 'sessionId', 'session_id')
+    ?? pick(current.attempt, 'backendSessionId', 'backend_session_id', 'sessionId', 'session_id')
+    ?? pick(current.result, 'backendSessionId', 'backend_session_id', 'sessionId', 'session_id')
+  const backendTaskId = pick(row, 'backendTaskId', 'backend_task_id')
+    ?? pick(backendRunRef, 'taskId', 'task_id')
+    ?? pick(current.attempt, 'backendTaskId', 'backend_task_id')
   return {
     jobId,
     ...pick(row, 'originSessionId', 'origin_session_id') ? { originSessionId: pick(row, 'originSessionId', 'origin_session_id') } : {},
+    ...backendSessionId ? { backendSessionId } : {},
+    ...backendTaskId ? { backendTaskId } : {},
     ...pick(row, 'targetId', 'target_id') ? { targetId: pick(row, 'targetId', 'target_id') } : {},
     ...pick(row, 'roleId', 'role_id') ? { roleId: pick(row, 'roleId', 'role_id') } : {},
     ...pick(row, 'title') ? { title: pick(row, 'title') } : {},
@@ -1139,20 +1155,22 @@ export class WorkbenchClient {
     const rows = rowsOf(body, 'tasks', 'items')
     return { tasks: rows.flatMap(row => taskSummary(row) ?? []), total: totalOf(body, rows) }
   }
-  /**
-   * One task in full. The result is sanitized for the panel: `artifactLinks` falls back to `resultArtifacts` so a job's
-   * deliverables always show, `suggestedNextSteps` obeys the completion gate, and the pending process request keeps the
-   * `toolTitle`/`toolDetail` a permission asks about.
-   */
-  async getTask(jobId: string, options: WorkbenchCallOptions = {}): Promise<WorkbenchTaskDetail> {
-    const { response, body } = await this.get(`/workbench/tasks/${encodeURIComponent(jobId)}`, options)
-    if (response.status === 404) throw new WorkbenchHttpError('The A2A Workbench has no such task', 404, 'not_found')
-    if (!response.ok) throw new WorkbenchHttpError(errorOf(body) ?? `The A2A Workbench refused the task (${response.status})`, response.status, errorOf(body))
+  /** Normalize a Workbench task detail payload from `getTask` or `continueTask`. */
+  private parseTaskDetail(body: unknown, jobId: string): WorkbenchTaskDetail {
     const outer = record(body) ?? {}
     const inner = record(outer.task) ?? record(outer.result) ?? record(outer.data) ?? outer
     const base = taskSummary(inner) ?? { jobId }
     const current = currentAttemptOf(inner)
     const attemptResult = current.result
+    const attemptBackendRunRef = record(current.attempt?.backendRunRef ?? current.attempt?.backend_run_ref)
+    const backendSessionId = pick(inner, 'backendSessionId', 'backend_session_id', 'sessionId', 'session_id')
+      ?? pick(attemptBackendRunRef, 'sessionId', 'session_id')
+      ?? pick(current.attempt, 'backendSessionId', 'backend_session_id', 'sessionId', 'session_id')
+      ?? pick(attemptResult, 'backendSessionId', 'backend_session_id', 'sessionId', 'session_id')
+      ?? base.backendSessionId
+    const backendTaskId = pick(inner, 'backendTaskId', 'backend_task_id')
+      ?? pick(attemptBackendRunRef, 'taskId', 'task_id')
+      ?? base.backendTaskId
     // `:36814` keeps the receipt on the current attempt (or its result) until its `projectWorkbenchTask` projection lifts
     // it to the top level, so both places are read and the gate below is applied to whichever receipt answered.
     const receipt = parseReceipt(inner.atomicTaskReceipt ?? inner.atomic_task_receipt
@@ -1181,6 +1199,8 @@ export class WorkbenchClient {
       ?? attemptResult?.suggestedNextSteps ?? attemptResult?.suggested_next_steps)
     return {
       ...base,
+      ...backendSessionId ? { backendSessionId } : {},
+      ...backendTaskId ? { backendTaskId } : {},
       ...resultSummary ? { resultSummary } : {},
       ...artifactLinks.length ? { artifactLinks, resultArtifacts: artifactLinks } : {},
       ...validation ? { validation } : {},
@@ -1194,6 +1214,39 @@ export class WorkbenchClient {
       suggestedNextSteps: gateSuggestedNextSteps(steps, base.executionStatus, receipt),
       ...request ? { pendingProcessRequest: request, pendingProcessRequestCount: base.pendingProcessRequestCount ?? 1 } : {},
     }
+  }
+  /**
+   * One task in full. The result is sanitized for the panel: `artifactLinks` falls back to `resultArtifacts` so a job's
+   * deliverables always show, `suggestedNextSteps` obeys the completion gate, and the pending process request keeps the
+   * `toolTitle`/`toolDetail` a permission asks about.
+   */
+  async getTask(jobId: string, options: WorkbenchCallOptions = {}): Promise<WorkbenchTaskDetail> {
+    const { response, body } = await this.get(`/workbench/tasks/${encodeURIComponent(jobId)}`, options)
+    if (response.status === 404) throw new WorkbenchHttpError('The A2A Workbench has no such task', 404, 'not_found')
+    if (!response.ok) throw new WorkbenchHttpError(errorOf(body) ?? `The A2A Workbench refused the task (${response.status})`, response.status, errorOf(body))
+    return this.parseTaskDetail(body, jobId)
+  }
+  /**
+   * Continue / retry an A2A task with a new human prompt via the authenticated page relay.
+   */
+  async continueTask(jobId: string, prompt: string, options: WorkbenchCallOptions = {}): Promise<WorkbenchTaskDetail> {
+    const headers: Record<string, string> = { 'content-type': 'application/json' }
+    if (this.#token) headers.authorization = `Bearer ${this.#token}`
+    if (this.#pageRelaySecret) headers['x-workbench-page-relay'] = this.#pageRelaySecret
+    const { response, body } = await this.send(
+      `${this.baseUrl}/workbench/tasks/${encodeURIComponent(jobId)}/continue`,
+      { method: 'POST', headers, body: JSON.stringify({ prompt }) },
+      jsonBody,
+      options,
+    )
+    if (!response.ok) {
+      throw new WorkbenchHttpError(
+        errorOf(body) ?? `The A2A Workbench refused to continue the task (${response.status})`,
+        response.status,
+        pick(record(body), 'code', 'error', 'status'),
+      )
+    }
+    return this.parseTaskDetail(body, jobId)
   }
   /**
    * The open process requests the Workbench lists for an origin Session.

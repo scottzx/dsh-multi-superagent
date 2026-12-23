@@ -30,11 +30,19 @@ const REFRESH_DEBOUNCE_MS = 200
 const LIVE_EVENTS = ['task_updated', 'process_request', 'process_request_resolved', 'resync_required', 'workspace_decision', 'task_health'] as const
 /** Workspace tree and decision cards listen for this DOM event; SSE is the only trigger, never an interval. */
 export const WORKSPACE_DECISION_EVENT = 'dsh-superagent:workspace-decision'
+/** Live A2A hooks listen for this DOM event when a local mutation (cancel/continue/approval) changes task state without an upstream SSE push. */
+export const A2A_LIVE_CHANGED_EVENT = 'dsh-superagent:a2a-live-changed'
 
 /** Ask every mounted workspace view to read the roster and the decision list again. */
 export function notifyWorkspaceChanged(): void {
   if (typeof window === 'undefined') return
   window.dispatchEvent(new CustomEvent(WORKSPACE_DECISION_EVENT))
+}
+
+/** Ask every mounted `useA2ALive` hook (e.g. left sidebar roster and right sidebar inspector) to reload immediately. */
+export function notifyA2ALiveChanged(): void {
+  if (typeof window === 'undefined') return
+  window.dispatchEvent(new CustomEvent(A2A_LIVE_CHANGED_EVENT))
 }
 
 let workspaceStream: EventSource | undefined
@@ -166,7 +174,9 @@ export function useA2ALive(input: { originSessionIds: readonly string[]; enabled
       return () => { active = false; clearTimeout(timer); inFlight = false; refresh.current = () => {} }
     }
     // A person-driven reload (after answering, say) is not a storm: it cancels a pending debounce and reads at once.
-    refresh.current = () => { clearTimeout(timer); timer = undefined; void once() }
+    const onLocalChange = () => { clearTimeout(timer); timer = undefined; void once() }
+    refresh.current = onLocalChange
+    if (typeof window !== 'undefined') window.addEventListener(A2A_LIVE_CHANGED_EVENT, onLocalChange)
     void once()
     // One connection covers every Session in `key`: the proxy filters a single upstream stream, so a group of any size
     // still costs one browser connection.
@@ -192,6 +202,7 @@ export function useA2ALive(input: { originSessionIds: readonly string[]; enabled
       inFlight = false
       again = false
       refresh.current = () => {}
+      if (typeof window !== 'undefined') window.removeEventListener(A2A_LIVE_CHANGED_EVENT, onLocalChange)
       if (stream) { stream.close(); stream = undefined }
       setConnected(false)
     }

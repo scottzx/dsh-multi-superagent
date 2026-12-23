@@ -52,6 +52,8 @@ export const KV = {
   sources: { labels: family<Record<string, string>, [source: string]>('source-labels:') },
   /** Sidebar: ticket ids a person archived. Hiding the row does not end the Ticket. */
   ui: { archivedWorkers: record<string[]>('ui:archived-workers') },
+  /** A2A live task dismissals: maps `jobId -> dismissedUpdatedAt` (or `'*'` when `updatedAt` was absent). */
+  a2a: { dismissedJobs: record<Record<string, string>>('a2a:dismissed-jobs') },
   /**
    * Workspace roster. Residency is the activity projection keyed by superagent id (the tree reads the projection, not this
    * record). Stage 1 template marks record a person's `stage1-template` choice and do not hire a resident.
