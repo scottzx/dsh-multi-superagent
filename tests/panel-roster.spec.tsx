@@ -2,6 +2,7 @@
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
+import { notifyWorkspaceChanged } from '../src/client/a2a-live.ts'
 import { zh } from '../src/client/locales.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
 import { ROSTER_COLLAPSE_STORAGE_KEY, Roster } from '../src/client/roster.tsx'
@@ -741,5 +742,86 @@ it('reuses state.superagents without polling GET superagents, and falls back whe
     expect(server.requests.filter(request => request.method === 'GET' && request.path === 'superagents').length).toBeGreaterThanOrEqual(1)
   } finally {
     fallback.dispose()
+  }
+})
+
+it('renders persisted custom avatarId in wide and narrow Roster and refreshes live on workspace change', async () => {
+  server.superagents = { superagents: [
+    { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+    { id: 'alice', name: 'Alice', role: 'specialist', sessionId: 'superagent-alice', builtin: true, avatarId: '11' },
+    { id: 'pm', name: 'Mina', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 'superagent-pm', avatarId: '02' },
+    { id: 'dev', name: 'Dev Cat', role: 'specialist', layer: 'specialist', roleKind: 'developer', parentSessionId: 'superagent-pm', sessionId: 'session-dev' },
+  ] }
+  server.workspaceRoster = {
+    tree: {
+      nodes: [
+        { id: 'alice', name: 'Alice', cwd: '/state', level: 0, status: 'active', updatedAt: '', compressed: false, depth: 0, sessionId: 'superagent-alice' },
+        { id: 'pm', name: 'Mina', cwd: '/srv/app', layer: 'pm', roleKind: 'pm', level: 1, status: 'active', updatedAt: '', parentId: 'alice', parentSource: 'path', compressed: false, depth: 1, superagentId: 'pm', sessionId: 'superagent-pm' },
+        { id: 'dev', name: 'Dev Cat', cwd: '/srv/app', layer: 'specialist', roleKind: 'developer', level: 1, status: 'active', updatedAt: '', parentId: 'pm', parentSource: 'explicit', compressed: false, depth: 2, superagentId: 'dev', sessionId: 'session-dev' },
+      ],
+    },
+    active: [],
+    archived: [],
+  }
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const sessions = { list: { getSnapshot: () => ({ byId: {} }), subscribe: () => () => {} } }
+  try {
+    await act(async () => {
+      root.render(<PanelProvider t={translator(zh)}>
+        <Roster wide sessions={sessions} />
+      </PanelProvider>)
+    })
+    await settle()
+
+    // Wide mode: Alice (open folder shell) and Mina (open folder shell) render custom PNGs inside .rk-layer-head.
+    const aliceAvatar = host.querySelector<HTMLElement>('.dt-ws-root > .dt-roster-line [data-kitten-avatar="alice"]')!
+    expect(aliceAvatar.dataset.avatarId).toBe('11')
+    expect(aliceAvatar.querySelector('.rk-layer-head image')?.getAttribute('href'))
+      .toBe('/orchestrator/api/avatars/64px/11_orange_crown_cat.png')
+
+    const pmAvatar = host.querySelector<HTMLElement>('[data-node-id="pm"] > .dt-roster-line [data-kitten-avatar="pm"]')!
+    expect(pmAvatar.dataset.avatarId).toBe('02')
+    expect(pmAvatar.querySelector('.rk-layer-head image')?.getAttribute('href'))
+      .toBe('/orchestrator/api/avatars/64px/02_ginger_cat_smile.png')
+    expect(pmAvatar.querySelector('.rk-layer-shell-back')).not.toBeNull()
+    expect(pmAvatar.querySelector('.rk-layer-shell-front')).not.toBeNull()
+
+    // Specialist without avatarId keeps default SVG head.
+    const devAvatar = host.querySelector<HTMLElement>('[data-node-id="dev"] > .dt-roster-line [data-kitten-avatar="assistant"]')!
+    expect(devAvatar.dataset.avatarId).toBeUndefined()
+    expect(devAvatar.querySelector('.rk-layer-head image')).toBeNull()
+
+    // Simulate AvatarPickerModal saving avatarId="05" for Mina and broadcasting notifyWorkspaceChanged().
+    server.superagents = {
+      superagents: server.superagents.superagents.map(row => row.id === 'pm' ? { ...row, avatarId: '05' } : row),
+    }
+    await act(async () => { notifyWorkspaceChanged() })
+    await settle()
+    const updatedPmAvatar = host.querySelector<HTMLElement>('[data-node-id="pm"] > .dt-roster-line [data-kitten-avatar="pm"]')!
+    expect(updatedPmAvatar.dataset.avatarId).toBe('05')
+    expect(updatedPmAvatar.querySelector('.rk-layer-head image')?.getAttribute('href'))
+      .toBe('/orchestrator/api/avatars/64px/05_siamese_headphones.png')
+
+    // Narrow rail renders the same custom avatars with plain shell.
+    await act(async () => {
+      root.render(<PanelProvider t={translator(zh)}>
+        <Roster wide={false} sessions={sessions} />
+      </PanelProvider>)
+    })
+    await settle()
+    const railAlice = host.querySelector<HTMLElement>('.dt-roster-mark-alice [data-kitten-avatar="alice"]')!
+    expect(railAlice.dataset.avatarId).toBe('11')
+    expect(railAlice.querySelector('.rk-layer-head image')?.getAttribute('href'))
+      .toBe('/orchestrator/api/avatars/64px/11_orange_crown_cat.png')
+    const railMina = [...host.querySelectorAll<HTMLButtonElement>('.dt-roster-mark')]
+      .find(btn => btn.title === 'Mina')!
+    expect(railMina.querySelector<HTMLElement>('[data-kitten-avatar="pm"]')?.dataset.avatarId).toBe('05')
+    expect(railMina.querySelector('.rk-layer-head image')?.getAttribute('href'))
+      .toBe('/orchestrator/api/avatars/64px/05_siamese_headphones.png')
+  } finally {
+    act(() => { root.unmount() })
+    host.remove()
   }
 })

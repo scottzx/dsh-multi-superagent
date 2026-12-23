@@ -22,6 +22,7 @@ import {
 import { zh } from '../src/client/locales.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
 import { ConversationRightSidebar, type ConversationSidebarMode } from '../src/client/right-sidebar.tsx'
+import { RosterKittenAvatar, composeRosterKittenLayers } from '../src/client/roster-kitten.tsx'
 import { settle, translator, usePanel } from './fixtures/panel.tsx'
 
 usePanel()
@@ -327,6 +328,74 @@ describe('SpecialistStatus avatar display and 20-avatar picker UI', () => {
       expect(alert?.textContent).toContain('Disk full')
     } finally {
       view.dispose()
+    }
+  })
+})
+
+describe('RosterKittenAvatar custom avatarId layer composition', () => {
+  it('renders custom 64px PNG image inside .rk-layer-head while preserving shells, bars, and unread indicators', () => {
+    const plainHtml = composeRosterKittenLayers('plain', 'idle', 'running', true, '02')
+    expect(plainHtml).toContain('<g class="rk-layer-shell-back">')
+    expect(plainHtml).toContain('<g class="rk-layer-head"><image href="/orchestrator/api/avatars/64px/02_ginger_cat_smile.png" x="2" y="2" width="28" height="28" preserveAspectRatio="xMidYMid meet" class="rk-custom-avatar-img" /></g>')
+    expect(plainHtml).toContain('<g class="rk-layer-shell-front">')
+    expect(plainHtml).toContain('<g class="rk-layer-bar">')
+    expect(plainHtml).toContain('<g class="rk-layer-unread">')
+
+    const openHtml = composeRosterKittenLayers('open', 'warning', 'error', true, '02')
+    expect(openHtml).toContain('<g class="rk-layer-head"><image href="/orchestrator/api/avatars/64px/02_ginger_cat_smile.png" x="5" y="3" width="22" height="22" preserveAspectRatio="xMidYMid meet" class="rk-custom-avatar-img" /></g>')
+    expect(openHtml).toContain('r4-emerald-back')
+    expect(openHtml).toContain('r4-porcelain-open')
+    expect(openHtml).toContain('<g class="rk-layer-bar">')
+    expect(openHtml).toContain('<g class="rk-layer-unread">')
+
+    const host = document.createElement('div')
+    document.body.append(host)
+    const root = createRoot(host)
+    try {
+      act(() => {
+        root.render(<>
+          <RosterKittenAvatar role="pm" avatarId="02" shell="plain" main="idle" sub="running" hasUnread />
+          <RosterKittenAvatar role="pm" avatarId="02" shell="open" main="warning" sub="error" hasUnread />
+          <RosterKittenAvatar role="pm" avatarId="99" shell="plain" main="idle" sub="idle" />
+        </>)
+      })
+      const spans = [...host.querySelectorAll<HTMLElement>('[data-kitten-avatar="pm"]')]
+      expect(spans).toHaveLength(3)
+
+      // Plain shell with valid avatarId="02"
+      expect(spans[0]!.dataset.avatarId).toBe('02')
+      const plainImg = spans[0]!.querySelector<SVGImageElement>('.rk-layer-head image.rk-custom-avatar-img')
+      expect(plainImg).not.toBeNull()
+      expect(plainImg!.getAttribute('href')).toBe('/orchestrator/api/avatars/64px/02_ginger_cat_smile.png')
+      expect(plainImg!.getAttribute('x')).toBe('2')
+      expect(plainImg!.getAttribute('y')).toBe('2')
+      expect(plainImg!.getAttribute('width')).toBe('28')
+      expect(plainImg!.getAttribute('height')).toBe('28')
+      expect(spans[0]!.querySelector('.rk-layer-shell-back')).not.toBeNull()
+      expect(spans[0]!.querySelector('.rk-layer-shell-front')).not.toBeNull()
+      expect(spans[0]!.querySelector('.rk-layer-bar')).not.toBeNull()
+      expect(spans[0]!.querySelector('.rk-layer-unread')).not.toBeNull()
+
+      // Open folder shell with valid avatarId="02"
+      expect(spans[1]!.dataset.avatarId).toBe('02')
+      const openImg = spans[1]!.querySelector<SVGImageElement>('.rk-layer-head image.rk-custom-avatar-img')
+      expect(openImg).not.toBeNull()
+      expect(openImg!.getAttribute('href')).toBe('/orchestrator/api/avatars/64px/02_ginger_cat_smile.png')
+      expect(openImg!.getAttribute('x')).toBe('5')
+      expect(openImg!.getAttribute('y')).toBe('3')
+      expect(openImg!.getAttribute('width')).toBe('22')
+      expect(openImg!.getAttribute('height')).toBe('22')
+      expect(spans[1]!.querySelector('.rk-layer-shell-back')).not.toBeNull()
+      expect(spans[1]!.querySelector('.rk-layer-shell-front')).not.toBeNull()
+      expect(spans[1]!.querySelector('.rk-layer-bar')).not.toBeNull()
+      expect(spans[1]!.querySelector('.rk-layer-unread')).not.toBeNull()
+
+      // Invalid avatarId falls back to default SVG head without data-avatar-id
+      expect(spans[2]!.dataset.avatarId).toBeUndefined()
+      expect(spans[2]!.querySelector('.rk-layer-head image')).toBeNull()
+    } finally {
+      act(() => { root.unmount() })
+      host.remove()
     }
   })
 })

@@ -32,7 +32,7 @@ import { errorText, teamName } from './text.ts'
 import type { T } from './text.ts'
 import { WorkspaceTree } from './workspace-tree.tsx'
 import { activateWorkspace, activeTreeNodes, fetchWorkspaceRoster, useWorkspaceQuery, WORKSPACE_ROOT_ID, workspaceRootNode, type WorkspaceTreeNode } from './workspace-model.ts'
-import { notifyWorkspaceChanged, useA2ALive } from './a2a-live.ts'
+import { notifyWorkspaceChanged, useA2ALive, WORKSPACE_DECISION_EVENT } from './a2a-live.ts'
 
 const REQUESTS = new Set(['approval', 'plan-review', 'question'])
 const ROLE_KIND_ACCENT: Partial<Record<ResidentRoleKind, string>> = {
@@ -138,8 +138,9 @@ function kittenRoleForNode(node: WorkspaceTreeNode, member?: SuperagentRow): { r
   return { role: 'pm' }
 }
 
-function Avatar({ role, shell = 'plain', label, active, size = 24, nativeStatus, a2aStatus, parentRunning, entry, runningSubagentCount, workers, tasks, explicitUnread, hasUnread }: {
+function Avatar({ role, avatarId, shell = 'plain', label, active, size = 24, nativeStatus, a2aStatus, parentRunning, entry, runningSubagentCount, workers, tasks, explicitUnread, hasUnread }: {
   role: KittenAvatarRole
+  avatarId?: string
   shell?: RosterKittenShell
   label: string
   active?: boolean
@@ -167,7 +168,7 @@ function Avatar({ role, shell = 'plain', label, active, size = 24, nativeStatus,
     explicitUnread,
     hasUnread,
   })
-  return <RosterKittenAvatar role={role} shell={visual.shell} main={visual.main} sub={visual.sub}
+  return <RosterKittenAvatar role={role} avatarId={avatarId} shell={visual.shell} main={visual.main} sub={visual.sub}
     hasUnread={visual.hasUnread} size={size} label={label} active={active} />
 }
 
@@ -283,6 +284,11 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
   const members = state?.superagents ?? list.data?.superagents ?? []
   const membersLoading = !hasStateSuperagents && (!needSuperagents || list.loading)
   const reloadMembers = () => (hasStateSuperagents ? reloadState() : list.reload())
+  useEffect(() => {
+    const onWorkspaceChanged = () => { void (hasStateSuperagents ? reloadState() : list.reload()) }
+    window.addEventListener(WORKSPACE_DECISION_EVENT, onWorkspaceChanged)
+    return () => window.removeEventListener(WORKSPACE_DECISION_EVENT, onWorkspaceChanged)
+  }, [hasStateSuperagents, reloadState, list.reload])
   const groups = ((teams.data as TeamListView | undefined)?.teams ?? [])
     .filter(team => team.kind === 'group')
     .sort((a, b) => Number(b.id === ALL_HANDS_ID) - Number(a.id === ALL_HANDS_ID) || Number(!!a.closed) - Number(!!b.closed))
@@ -343,6 +349,9 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
   }
   const catalog = sessions?.list?.getSnapshot?.() as SessionCatalogLike | undefined
   const statusMap = status?.getSnapshot?.()
+  const bobMember = members.find(member =>
+    member.role !== 'human'
+    && ((!!masterId && (member.id === masterId || residentSessionId(member) === masterId)) || member.id === 'bob'))
   const bobRow = rowOf(catalog, masterId)
   const bobKey = masterId ?? 'bob'
   const aliceSessionId = state?.businessSessionId
@@ -628,7 +637,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
     <button type="button" className="dt-roster-mark dt-roster-mark-bob" title={`${t('bobName')} · ${t('bobRole')}`}
       aria-label={`${t('bobName')} · ${bobPhrase}`}
       data-active={bobActive ? 'true' : undefined} disabled={!masterId} onClick={openBob}>
-      <Avatar role="bob" shell="plain" nativeStatus={bobNative} a2aStatus={bobA2A} parentRunning={selfRunning(masterId)}
+      <Avatar role="bob" avatarId={bobMember?.avatarId} shell="plain" nativeStatus={bobNative} a2aStatus={bobA2A} parentRunning={selfRunning(masterId)}
         entry={entryOf(masterId)} runningSubagentCount={childCountOf(masterId)} workers={workersFor(masterId)} tasks={tasksFor(masterId)}
         explicitUnread={bobExplicitUnread} label={bobPhrase} active={bobActive} />
     </button>
@@ -639,7 +648,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
       onPointerEnter={() => prefetchDirectMember(aliceMember, aliceRoot)}
       onFocus={() => prefetchDirectMember(aliceMember, aliceRoot)}
       onClick={openRoot}>
-      <Avatar role="alice" shell="plain" nativeStatus={aliceNative} a2aStatus={aliceA2A} parentRunning={selfRunning(aliceSessionId)}
+      <Avatar role="alice" avatarId={aliceMember?.avatarId} shell="plain" nativeStatus={aliceNative} a2aStatus={aliceA2A} parentRunning={selfRunning(aliceSessionId)}
         entry={entryOf(aliceSessionId)} runningSubagentCount={childCountOf(aliceSessionId)} workers={workersFor(aliceSessionId, aliceMember)} tasks={tasksFor(aliceSessionId)}
         explicitUnread={aliceExplicitUnread} label={alicePhrase} active={aliceActive} />
     </button>
@@ -659,7 +668,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
         onPointerEnter={() => prefetchDirectMember(member, node)}
         onFocus={() => prefetchDirectMember(member, node)}
         onClick={() => openNode(node)}>
-        <Avatar role={kitten.role} shell="plain" nativeStatus={nodeNative} a2aStatus={nodeA2A} parentRunning={selfRunning(id)}
+        <Avatar role={kitten.role} avatarId={member?.avatarId} shell="plain" nativeStatus={nodeNative} a2aStatus={nodeA2A} parentRunning={selfRunning(id)}
           entry={entryOf(id)} runningSubagentCount={childCountOf(id)} workers={workersFor(id, member)} tasks={tasksFor(id)}
           explicitUnread={nodeExplicitUnread} label={nodePhrase} active={active} />
       </button>
@@ -712,7 +721,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
       <button type="button" className="dt-roster-row dt-roster-bob" data-active={bobActive ? 'true' : undefined}
         aria-label={`${t('bobName')} · ${bobPhrase}`}
         disabled={!masterId} title={`${t('bobName')} · ${bobStatusText}\n${t('bobSessionHint')}`} onClick={openBob}>
-        <Avatar role="bob" shell="plain" nativeStatus={bobNative} a2aStatus={bobA2A} parentRunning={selfRunning(masterId)}
+        <Avatar role="bob" avatarId={bobMember?.avatarId} shell="plain" nativeStatus={bobNative} a2aStatus={bobA2A} parentRunning={selfRunning(masterId)}
           entry={entryOf(masterId)} runningSubagentCount={childCountOf(masterId)} workers={workersFor(masterId)} tasks={tasksFor(masterId)}
           explicitUnread={bobExplicitUnread} label={bobPhrase} active={bobActive} />
         <span className="dt-roster-name">
@@ -729,10 +738,10 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
       {visibleNodes.length === 0 && <p className="dt-roster-empty">{normalized ? t('rosterNoMatch') : t('rosterEmpty')}</p>}
       <WorkspaceTree root={{ id: rootId, name: aliceName }} rootActive={aliceActive} rootPresence={alicePresence}
         rootPresenceLabel={alicePhrase}
-        rootAvatar={<Avatar role="alice" shell="plain" nativeStatus={aliceNative} a2aStatus={aliceA2A} parentRunning={selfRunning(aliceSessionId)}
+        rootAvatar={<Avatar role="alice" avatarId={aliceMember?.avatarId} shell="plain" nativeStatus={aliceNative} a2aStatus={aliceA2A} parentRunning={selfRunning(aliceSessionId)}
           entry={entryOf(aliceSessionId)} runningSubagentCount={childCountOf(aliceSessionId)} workers={workersFor(aliceSessionId, aliceMember)} tasks={tasksFor(aliceSessionId)}
           explicitUnread={aliceExplicitUnread} label={alicePhrase} active={aliceActive} />}
-        renderRootAvatar={open => <Avatar role="alice" shell={open ? 'open' : 'closed'} nativeStatus={aliceNative} a2aStatus={aliceA2A} parentRunning={selfRunning(aliceSessionId)}
+        renderRootAvatar={open => <Avatar role="alice" avatarId={aliceMember?.avatarId} shell={open ? 'open' : 'closed'} nativeStatus={aliceNative} a2aStatus={aliceA2A} parentRunning={selfRunning(aliceSessionId)}
           entry={entryOf(aliceSessionId)} runningSubagentCount={childCountOf(aliceSessionId)} workers={workersFor(aliceSessionId, aliceMember)} tasks={tasksFor(aliceSessionId)}
           explicitUnread={aliceExplicitUnread} label={alicePhrase} active={aliceActive} />}
         rootOpen={collapse.aliceOpen}
@@ -768,10 +777,10 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
           const nodeTasks = tasksFor(id)
           const nodeParentRunning = selfRunning(id)
           return {
-            avatar: <Avatar role={kitten.role} shell="plain" nativeStatus={nodeNative} a2aStatus={nodeA2A} parentRunning={nodeParentRunning}
+            avatar: <Avatar role={kitten.role} avatarId={member?.avatarId} shell="plain" nativeStatus={nodeNative} a2aStatus={nodeA2A} parentRunning={nodeParentRunning}
               entry={nodeEntry} runningSubagentCount={nodeChildCount} workers={nodeWorkers} tasks={nodeTasks}
               explicitUnread={nodeExplicitUnread} label={nodePhrase} active={active} />,
-            renderAvatar: open => <Avatar role={kitten.role} shell={open ? 'open' : 'closed'} nativeStatus={nodeNative} a2aStatus={nodeA2A} parentRunning={nodeParentRunning}
+            renderAvatar: open => <Avatar role={kitten.role} avatarId={member?.avatarId} shell={open ? 'open' : 'closed'} nativeStatus={nodeNative} a2aStatus={nodeA2A} parentRunning={nodeParentRunning}
               entry={nodeEntry} runningSubagentCount={nodeChildCount} workers={nodeWorkers} tasks={nodeTasks}
               explicitUnread={nodeExplicitUnread} label={nodePhrase} active={active} />,
             active,

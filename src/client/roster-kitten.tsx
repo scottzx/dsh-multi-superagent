@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react'
+import { avatarImageUrl } from '../core/avatars.ts'
 import type { KittenAvatarRole } from './office/index.ts'
 import spriteSvg from './kittens/r4/dsh-roster-75-sprite.svg?raw'
 import type {
@@ -30,14 +31,29 @@ const SPRITE = parseSprite(spriteSvg)
 
 export const ROSTER_SPRITE_SYMBOL_IDS: readonly string[] = Object.keys(SPRITE.symbols)
 
+function escapeXmlAttr(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+}
+
 export function composeRosterKittenLayers(
   shell: RosterKittenShell,
   main: RosterKittenMainState,
   sub: RosterKittenSubState,
   hasUnread: boolean,
+  avatarId?: string,
 ): string {
   const back = SPRITE.symbols[`r4-shell-${shell}-back`] ?? ''
-  const head = SPRITE.symbols[`r4-head-${main}`] ?? ''
+  const customUrl = avatarImageUrl(avatarId, '64px')
+  const head = customUrl
+    ? (shell === 'plain'
+      ? `<image href="${escapeXmlAttr(customUrl)}" x="2" y="2" width="28" height="28" preserveAspectRatio="xMidYMid meet" class="rk-custom-avatar-img" />`
+      : `<image href="${escapeXmlAttr(customUrl)}" x="5" y="3" width="22" height="22" preserveAspectRatio="xMidYMid meet" class="rk-custom-avatar-img" />`)
+    : (SPRITE.symbols[`r4-head-${main}`] ?? '')
   const front = SPRITE.symbols[`r4-shell-${shell}-front`] ?? ''
   const bar = SPRITE.symbols[`r4-bar-${sub}`] ?? ''
   const unread = hasUnread ? (SPRITE.symbols['r4-indicator-unread'] ?? '') : ''
@@ -109,6 +125,7 @@ export function useRosterChrome(): RosterChrome {
 /** v4 75-state orthogonal icon kit (3 shells × 5 main states × 5 subtask bars + decoupled `hasUnread`). Motion and theme come from `dsh-roster-75-tokens.css`. */
 export function RosterKittenAvatar({
   role,
+  avatarId,
   shell,
   main,
   sub,
@@ -118,6 +135,7 @@ export function RosterKittenAvatar({
   active,
 }: {
   role: KittenAvatarRole
+  avatarId?: string
   shell: RosterKittenShell
   main: RosterKittenMainState
   sub: RosterKittenSubState
@@ -127,11 +145,13 @@ export function RosterKittenAvatar({
   active?: boolean
 }) {
   const unreadAttr = hasUnread ? 'true' : 'false'
+  const validAvatarId = avatarImageUrl(avatarId, '64px') ? avatarId : undefined
   const svgClass = `rk75 rk-roster-svg is-folder-${shell} is-main-${main} is-sub-${sub}${hasUnread ? ' has-unread' : ''}`
   return (
     <span
       className="dt-roster-avatar-wrap dt-roster-avatar rk-roster-kitten"
       data-kitten-avatar={role}
+      data-avatar-id={validAvatarId}
       data-shell={shell}
       data-main={main}
       data-sub={sub}
@@ -149,7 +169,7 @@ export function RosterKittenAvatar({
         data-sub={sub}
         data-has-unread={unreadAttr}
         aria-hidden="true"
-        dangerouslySetInnerHTML={{ __html: composeRosterKittenLayers(shell, main, sub, hasUnread) }}
+        dangerouslySetInnerHTML={{ __html: composeRosterKittenLayers(shell, main, sub, hasUnread, validAvatarId) }}
       />
       {label ? <span className="dt-roster-sr">{label}</span> : null}
     </span>
