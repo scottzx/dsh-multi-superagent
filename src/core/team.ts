@@ -52,6 +52,7 @@ export class Teams extends EnginePart {
       delete value.promotedFromSessionId
       delete value.workspaceId
       delete value.host
+      delete value.avatarId
     } else {
       const root = value.isRoot === true || value.id === ALICE_ID || value.legacyId === ALICE_ID
       const layer = root ? 'pm' : (value.layer ?? 'pm')
@@ -258,6 +259,8 @@ export class Teams extends EnginePart {
     else if (change.acpRoleId !== undefined) next.acpRoleId = change.acpRoleId
     if (change.companionRoleId === null) delete next.companionRoleId
     else if (change.companionRoleId !== undefined) next.companionRoleId = change.companionRoleId
+    if (change.avatarId === null) delete next.avatarId
+    else if (change.avatarId !== undefined && next.role !== 'human') next.avatarId = change.avatarId
     if (next.role !== 'human' && !aliceRoot) {
       if (change.sessionCapabilities === undefined && current.sessionCapabilities !== undefined
         && (change.layer !== undefined || change.directory !== undefined || change.resident !== undefined)) {
@@ -654,7 +657,8 @@ export interface SuperagentChange { name?: string; capabilities?: string[] | nul
   /** The Session this superagent addresses; `null` goes back to `superagent-<id>`. */
   sessionId?: string | null;
   resident?: boolean; roleKind?: ResidentRoleKind | null; toolPolicy?: ResidentToolPolicy | null;
-  parentSessionId?: string | null; triggers?: ResidentTriggerRule[] | null; joinAllHands?: boolean }
+  parentSessionId?: string | null; triggers?: ResidentTriggerRule[] | null; joinAllHands?: boolean;
+  avatarId?: string | null }
 /** Specification for dynamically spawning a specialist subagent inside an owned project group. */
 export interface SubagentSpawnSpec {
   id: string

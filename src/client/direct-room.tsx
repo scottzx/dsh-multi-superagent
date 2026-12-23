@@ -6,10 +6,10 @@ import type { ApiResponse, RoomMessageView } from '../app/api.ts'
 import type { SuperagentRow } from '../app/views/teams.ts'
 import type { WorkbenchApprovalItem } from '../app/workbench-client.ts'
 import { Icon } from './controls.tsx'
+import { SuperagentAvatar } from './avatar-picker.tsx'
 import { setDirectMode } from './direct-mode.ts'
 import { DshButton, DshScrollToBottomButton, DshStateDot, DshTextShimmer } from './dsh-primitives.tsx'
 import { MessageTurn, approvalKey, deriveGroupPulse, roomApprovals, useOnce, useTick } from './group-chat.tsx'
-import { KittenSquareAvatar } from './office/index.ts'
 import { PendingRequestList } from './pending-request-card.tsx'
 import { clearViewing, usePresence, viewing } from './presence.ts'
 import { usePanel, usePanelData } from './provider.tsx'
@@ -415,7 +415,7 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status }: {
               </div>}
               <div ref={bottom} />
             </div> : <div className="dt-gc-empty-wrap">
-              <KittenSquareAvatar role={kittenRole} size={48} presence={kittenPresence} showCornerDot={false} label={pmName} />
+              <SuperagentAvatar avatarId={pmMember.avatarId} name={pmName} defaultRole={kittenRole} size={48} presence={kittenPresence} showCornerDot={false} />
               <h2 className="dt-gc-empty-title">{pmName}</h2>
               <p className="dt-gc-empty-hint">{pmMember.disabled ? t('directDisabledNotice') : t('directEmptyHint')}</p>
               {isRunning && <div className="dt-dr-running dt-dr-empty-running" role="status" aria-live="polite" data-testid="dt-direct-running">
@@ -449,7 +449,7 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status }: {
 
   const headerAvatar = headerAvatarTarget ? createPortal(
     <span className="dt-dr-header-avatar" data-testid="dt-direct-header-avatar">
-      <KittenSquareAvatar role={kittenRole} size={26} presence={kittenPresence} showCornerDot={false} label={pmName} />
+      <SuperagentAvatar avatarId={pmMember.avatarId} name={pmName} defaultRole={kittenRole} size={26} imageSize="64px" presence={kittenPresence} showCornerDot={false} />
     </span>,
     headerAvatarTarget,
   ) : null

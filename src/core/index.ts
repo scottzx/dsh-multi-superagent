@@ -1,5 +1,6 @@
 /** Reusable proactive-agent core: model, ports, engine and in-memory repositories. */
 export * from './model.ts'
+export * from './avatars.ts'
 export * from './ports.ts'
 export { Engine, type AssignmentFacts, type DelegationFacts, type EngineForExecutor, type EngineForLead, type EngineForMainSession, type EngineForPeople,
   type EngineForSettings, type EngineForSources, type EngineForSpecialist, type EngineForTeamPanel,

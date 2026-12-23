@@ -368,6 +368,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/core/errors.ts` | `UserError` and `USER_ERRORS` |
 | `src/core/reasons.ts` | `Reason`, `REASONS` and `reasonText`: why the core recorded a Decision or set a Trigger aside, by code |
 | `src/core/ids.ts` | `key`: ids derived from their inputs, equal for equal inputs |
+| `src/core/avatars.ts` | Catalog, validators and static PNG URL helpers for the built-in 20 static Q-style superagent avatars (`assets/roster-avatars-20/`) |
 | `src/core/memory.ts` | `MemoryRepositories`: the Store's repositories in memory, in the Store's order and with its nested rollback, for domain tests |
 | `src/core/index.ts` | The core's exports |
 | `src/app/runtime.ts` | The Runtime, the composition root, with its start and stop |
@@ -477,6 +478,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/group-chat.tsx`, `group-chat.css` | The full-height group chat workspace, separate from the settings panel, with its return breadcrumb and inspector dock |
 | `src/client/pending-request-card.tsx` | The inline process-request cards: a structured question (radio, checkbox, custom answer), a permission or plan with a note, the child-job badge, the `http(s)`-only Workbench link, and the `already_decided` dismissal |
 | `src/client/right-sidebar.tsx`, `right-sidebar.css` | The Muse-style conversation inspector: `任务 / 状态 / 记忆` tabs for group chats and 1:1 superagent Sessions, with a read-only handbook digest and A2A Workbench links |
+| `src/client/avatar-picker.tsx` | Reusable static Q-style superagent avatar renderer (`SuperagentAvatar`, falling back to `KittenSquareAvatar`) and the 20-avatar picker modal (`AvatarPickerModal`) |
 | `src/client/mobile-bar.tsx`, `mobile-bar.css` | The H5 (`< 768px`) `shell.bottom` 3-entry mobile command bar (`消息` / `待办` with live badge / `团队`) and shared narrow-viewport hook, reading shared panel state with zero extra polling |
 | `src/client/office/index.ts`, `adapter.tsx`, `office-locales.ts`, `office-model.ts`, `office-scene.tsx`, `office-kittens.tsx`, `office-page.tsx`, `office.css` | Wave 5 (Option B) self-contained Command Office module behind one public entry (`index.ts`): `adapter.tsx` is the single host-injection seam (`OfficeAdapter` + context), `office-locales.ts` owns the 67 bilingual copy entries, `office-model.ts` is a pure domain projection & collision-free layout (L0 Glass Cabin + Feishu/GitHub cabinets, L1 studio pods, Catnip Coffee & Treadmill Lounge, 2×6 Elastic Hot-Desk Array), `office-scene.tsx` and `office-kittens.tsx` are inline SVG actors with 5-state GPU motion tokens, `office-page.tsx` is the adapter-driven view, and `office.css` carries dual light/dark themes with explicit fallbacks on every `--dt-*` token and `prefers-reduced-motion` / `.motion-paused` support — zero external CDN or extra polling |
 | `src/client/office-panel-host.tsx` | Host adapter for the Office module: the only place that binds PanelProvider, the shared A2A SSE hook, the workspace roster query and `GET teams` into an `OfficeAdapter`, so the module itself never imports a host service |
@@ -566,6 +568,7 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/wave2-views.spec.ts` | Wave 2 ticket briefs, A2A delegation metadata and the local/A2A executor load split |
 | `tests/wave2-error-localization.spec.ts` | Localized host and gateway error phrases with an actionable hint and a folded raw original |
 | `tests/right-sidebar.spec.tsx` | The three inspector tabs in group and specialist modes, handbook and outcomes, and the A2A Workbench URL helper |
+| `tests/avatar-picker.spec.tsx` | The 20-avatar catalog and packaged PNG integrity, the static `/orchestrator/api/avatars/:size/:filename` HTTP route and traversal guard, `PUT superagents/:id/avatar` persistence, and the `SpecialistStatus` avatar picker UI |
 | `tests/wave2-ui.spec.tsx` | A2A worker routing, a released local Session, the roster filter and state shapes, the group-chat breadcrumb and inspector mounts, and the grouped Team/prompt sections |
 | `tests/wave2-roster-surface.spec.tsx` | Wave 2 UI/UX v2 (WP-2A + WP-2B): folded closed/E2E/MCP groups with search auto-expand and rail hiding, Manage Workspaces modal in Roster and on-demand in Team tab, unified sidebar Create button and count tooltips, and light-mode `--dt-surface-canvas` hierarchy with dark-theme isolation |
 | `tests/wave3-visual-system.spec.tsx` | Wave 3 design tokens for light and DSH dark modes, accent discipline, color+shape status encoding, the glossary legend and two-column grid, keyboard-navigable in-flow search results, anti-jitter widths and the unified card language |

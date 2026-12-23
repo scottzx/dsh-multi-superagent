@@ -81,6 +81,8 @@ export interface SuperagentRow { id: string; name: string; role: string;
   companionSessionId?: string
   /** Durable 1:1 direct room id for this resident PM once ensured, avoiding an extra round-trip on open. */
   directRoomId?: string
+  /** Optional static avatar id (`'01'`..`'20'`) from the built-in 20-avatar pack. */
+  avatarId?: string
   /** Team Tickets this specialist delegated, including ones the person archived in the sidebar. */
   workers?: RosterWorkerRow[]
 }
@@ -203,6 +205,7 @@ function superagentRow(store: Store, id: string, a2aWorkbenchUrl?: string,
     ...superagent?.feishuCli ? { feishuCli: superagent.feishuCli } : {}, ...superagent?.disabled ? { disabled: superagent.disabled } : {},
     ...superagent?.acpRoleId ? { acpRoleId: superagent.acpRoleId } : {},
     ...superagent?.companionRoleId ? { companionRoleId: superagent.companionRoleId } : {},
+    ...superagent?.avatarId ? { avatarId: superagent.avatarId } : {},
     ...directRoomId ? { directRoomId } : {},
     ...workers.length ? { workers } : {} }
 }
@@ -225,6 +228,7 @@ function teamMemberRow(store: Store, id: string): SuperagentRow {
     ...superagent?.directory ? { directory: superagent.directory } : {},
     ...superagent?.workspaceId ? { workspaceId: superagent.workspaceId } : {},
     ...superagent?.host ? { host: superagent.host } : {},
+    ...superagent?.avatarId ? { avatarId: superagent.avatarId } : {},
     ...superagent?.disabled ? { disabled: superagent.disabled } : {} }
 }
 /** Every superagent identity, oldest first. `a2aWorkbenchUrl` is optional so existing callers compile unchanged. */

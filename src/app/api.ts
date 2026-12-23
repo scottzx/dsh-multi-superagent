@@ -251,6 +251,7 @@ export interface Api {
   }
   'GET superagents/:id/profile': { response: ProfileView }
   'PUT superagents/:id/agents-md': { body: AgentsMdWrite; response: ProfileView }
+  'PUT superagents/:id/avatar': { body: { avatarId: string | null }; response: { id: string; sessionId: string; avatarId: string | null } }
   'GET superagents/:id/skills/:name': { response: { name: string; content: string } }
   'POST superagents': {
     body: { id?: string; name: string; layer?: SuperagentLayer; level?: number; roleKind?: ResidentRoleKind;
@@ -258,7 +259,7 @@ export interface Api {
       sessionCapabilities?: SessionCapabilities;
       capabilities?: string[]; persona?: string; skills?: string[]; directory?: string; workspaceId?: string; host?: string;
       repository?: string; feishuCli?: string;
-      acpRoleId?: string; companionRoleId?: string }
+      acpRoleId?: string; companionRoleId?: string; avatarId?: string }
     response: { id: string; sessionId?: string }
   }
   'POST superagents/promote': {
@@ -297,7 +298,8 @@ export interface Api {
       joinAllHands?: boolean; sessionCapabilities?: SessionCapabilities | null;
       capabilities?: string[] | null; persona?: string | null; skills?: string[] | null; directory?: string | null;
       workspaceId?: string | null; host?: string | null; repository?: string | null;
-      feishuCli?: string | null; acpRoleId?: string | null; companionRoleId?: string | null; sessionId?: string | null; disabled?: boolean }
+      feishuCli?: string | null; acpRoleId?: string | null; companionRoleId?: string | null; sessionId?: string | null;
+      avatarId?: string | null; disabled?: boolean }
     response: { id: string }
   }
   'PUT sessions/:sessionId/resident': {
@@ -322,6 +324,7 @@ export interface Api {
       repository?: string | null
       feishuCli?: string | null
       acpRoleId?: string | null
+      avatarId?: string | null
       sessionCapabilities?: SessionCapabilities
     }
     response: { id: string; sessionId: string; sourceSessionId: string; mode: 'inherit'; resident: true; merged?: boolean; archived?: boolean; directory?: string; workspaceId?: string; host?: string }

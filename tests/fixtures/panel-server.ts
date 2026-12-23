@@ -527,6 +527,15 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     server.profiles[params.id] = { ...current, agentsMd: { path: current.agentsMd?.path ?? '', content: body.content, mtime: (current.agentsMd?.mtime ?? 0) + 1 } }
     return server.profiles[params.id]!
   } },
+  'PUT superagents/:id/avatar': { body: true, answer: ({ params, body }) => {
+    const member = server.superagents.superagents.find(row => row.id === params.id || row.sessionId === params.id)
+    if (!member) return refuse(404, 'Superagent not found')
+    const nextAvatar = body.avatarId ?? undefined
+    server.superagents = { superagents: server.superagents.superagents.map(row => row.id === member.id
+      ? { ...row, ...nextAvatar ? { avatarId: nextAvatar } : { avatarId: undefined } }
+      : row) }
+    return { id: member.id, sessionId: member.sessionId, avatarId: body.avatarId }
+  } },
   'GET superagents/:id/skills/:name': { answer: ({ params }) => ({ name: params.name, content: `# ${params.name}` }) },
   'POST superagents': { body: true, answer: ({ body }) => {
     const id = body.id ?? `session-new-${server.superagents.superagents.length + 1}`

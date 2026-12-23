@@ -5,6 +5,7 @@ import type { WorkbenchTaskDetail, WorkbenchTaskSummary } from '../app/workbench
 import { workbenchTaskHref } from '../core/workbench-link.ts'
 import { usePoll } from './api.ts'
 import { notifyWorkspaceChanged } from './a2a-live.ts'
+import { AvatarPickerModal, SuperagentAvatar } from './avatar-picker.tsx'
 import { Button, Dot, Icon, Modal, Tag } from './controls.tsx'
 import { PendingRequestCard } from './pending-request-card.tsx'
 import type { Presence } from './presence.ts'
@@ -603,8 +604,12 @@ function SpecialistStatus({ mode, members = [], onOpenDirect, onReloadMembers }:
   const { member } = mode
   const [editing, setEditing] = useState(false)
   const [confirmDemote, setConfirmDemote] = useState(false)
+  const [pickingAvatar, setPickingAvatar] = useState(false)
+  const [activeAvatarId, setActiveAvatarId] = useState<string | undefined>(member.avatarId)
+  useEffect(() => { setActiveAvatarId(member.avatarId) }, [member.id, member.avatarId])
   const presence = presenceStatus(t, mode.presence)
   const root = isRootRow(member)
+  const defaultAvatarRole = root ? 'alice' : member.layer === 'specialist' ? 'assistant' : 'pm'
   const sid = residentSessionId(member)
   const roleLabel = roleKindLabel(t, member.roleKind, member.layer)
   const parentName = member.parentSessionId
@@ -631,8 +636,28 @@ function SpecialistStatus({ mode, members = [], onOpenDirect, onReloadMembers }:
 
   return <div className="dt-rsb-status-block">
     <div className="dt-rsb-profile-head">
-      <strong className="dt-rsb-profile-name" title={member.name}>{member.name}</strong>
-      <span className="dt-rsb-profile-state" data-state={presence.lamp}>{presence.text}</span>
+      <button
+        type="button"
+        className="dt-rsb-avatar-trigger"
+        data-testid="dt-rsb-avatar-trigger"
+        aria-label={t('avatarChange')}
+        title={t('avatarChangeHint')}
+        onClick={() => setPickingAvatar(true)}
+      >
+        <SuperagentAvatar
+          avatarId={activeAvatarId}
+          name={member.name}
+          defaultRole={defaultAvatarRole}
+          size={44}
+          presence={mode.presence}
+          showCornerDot={false}
+        />
+        <span className="dt-rsb-avatar-badge" aria-hidden="true">✎</span>
+      </button>
+      <div className="dt-rsb-profile-meta">
+        <strong className="dt-rsb-profile-name" title={member.name}>{member.name}</strong>
+        <span className="dt-rsb-profile-state" data-state={presence.lamp}>{presence.text}</span>
+      </div>
     </div>
     <div className="dt-rsb-kv">
       <span className="dt-rsb-kv-label">{t('residentSidebarLayer')}</span>
@@ -691,6 +716,17 @@ function SpecialistStatus({ mode, members = [], onOpenDirect, onReloadMembers }:
     </div>
     {editing && <ResidentEditModal member={member} members={members.length ? members : [member]}
       onClose={() => setEditing(false)} onSaved={async () => { await onReloadMembers?.() }} />}
+    <AvatarPickerModal
+      open={pickingAvatar}
+      superagentId={member.id}
+      name={member.name}
+      currentAvatarId={activeAvatarId}
+      onClose={() => setPickingAvatar(false)}
+      onSaved={async nextId => {
+        setActiveAvatarId(nextId ?? undefined)
+        await onReloadMembers?.()
+      }}
+    />
     <Modal open={confirmDemote} onClose={() => setConfirmDemote(false)}
       title={t('residentDemoteTitle', { name: member.name })}
       description={t('residentDemoteConfirm')}

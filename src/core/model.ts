@@ -694,6 +694,8 @@ export interface Superagent {
   updatedAt?: string
   /** Workspace residency. Absent means active. Archived residents are not logical parents. */
   status?: ResidentStatus
+  /** Optional static avatar id (`'01'`..`'20'`) from the built-in 20-avatar pack. */
+  avatarId?: string
   createdAt: string
 }
 /** Whether this roster entry is the L0 business root (Alice). */

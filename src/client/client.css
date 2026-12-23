@@ -650,3 +650,5 @@ a.dt-btn, a.dt-btn:hover { text-decoration: none; }
 .dt-rf-pack-tags { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 2px; }
 .dt-rf-pack-tag { display: inline-flex; align-items: center; padding: 0 6px; border-radius: 6px; font-family: var(--ds-font-family-code, Menlo, monospace); font-size: 10px; line-height: 16px; background: var(--dsw-alias-bg-module-platform, rgba(0, 0, 0, 0.05)); color: var(--dt-ink-secondary, #5F6368); }
 .dt-rf-pack-skill { color: var(--dt-accent, #2f6feb); background: var(--dt-accent-soft, rgba(47, 111, 235, 0.09)); }
+.dt-avatar-static { flex: none; display: inline-flex; align-items: center; justify-content: center; border-radius: 12px; overflow: hidden; background: var(--dsw-alias-bg-module-platform, rgba(15, 23, 42, 0.06)); border: 0.5px solid var(--dt-hairline, var(--dsw-alias-border-l2, rgba(0, 0, 0, 0.08))); }
+.dt-avatar-img { display: block; width: 100%; height: 100%; object-fit: contain; user-select: none; }

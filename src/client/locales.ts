@@ -1430,6 +1430,16 @@ const TEXT = {
   residentPackUnknown: ['未注册能力包', 'Unregistered pack'],
   residentPacksSummary: ['能力包：{packs}', 'Packs: {packs}'],
   directTurnNav: ['对话导航', 'Turn navigator'],
+  avatarChange: ['更换头像', 'Change avatar'],
+  avatarChangeHint: ['点击选择静态头像', 'Click to choose an avatar'],
+  avatarPickerTitle: ['选择头像', 'Choose avatar'],
+  avatarPickerDescription: ['为「{name}」从 20 款静态 Q 版头像中选择一款，保存后立即生效。', 'Pick one of the 20 static avatars for "{name}". Saves immediately.'],
+  avatarResetDefault: ['恢复默认', 'Reset default'],
+  avatarSaved: ['已更新「{name}」的头像。', 'Updated avatar for "{name}".'],
+  avatarResetSaved: ['已恢复「{name}」的默认头像。', 'Reset "{name}" to the default avatar.'],
+  avatarSaving: ['正在保存头像…', 'Saving avatar…'],
+  avatarSaveFailed: ['保存头像失败：{error}', 'Failed to save avatar: {error}'],
+  avatarSelected: ['当前使用', 'Selected'],
 } as const satisfies Record<string, readonly [string, string]>
 export type DshSuperagentKey = keyof typeof TEXT
 const language = (index: 0 | 1) => Object.fromEntries(Object.entries(TEXT).map(([key, pair]) => [key, pair[index]])) as Record<DshSuperagentKey, string>

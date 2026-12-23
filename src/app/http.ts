@@ -2,11 +2,13 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { createHash, randomUUID } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isAbsolute } from 'node:path'
 import { Readable } from 'node:stream'
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
 import { z } from 'zod'
+import { packagePath } from '../infra/paths.ts'
 import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type ModelCatalog, type RoomApi, type RoomUnreadSummaryRow, type RouteParams } from './api.ts'
 import { WORKBENCH_TASK_FILTERS, WorkbenchHttpError, WorkbenchUnavailableError, workbenchOrigin, type WorkbenchApprovalItem,
   type WorkbenchClient, type WorkbenchPendingRequest, type WorkbenchRequestKind, type WorkbenchTaskDetail, type WorkbenchTaskFilter,
@@ -18,9 +20,9 @@ import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, b
 import { policyVersion } from '../policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
-import { ALL_HANDS_ID, SUPERAGENT_HOST_PATTERN, UserError, WorkspaceBindingError, isRootSuperagent, key, openTeam,
-  sessionIdOfSuperagent, superagentActive, superagentLayerOf, superagentResident, type EngineForPeople, type EngineForTeamPanel,
-  type Superagent, type Team, type Ticket } from '../core/index.ts'
+import { ALL_HANDS_ID, SUPERAGENT_HOST_PATTERN, UserError, WorkspaceBindingError, avatarEntryByFilename, isRootSuperagent,
+  isValidAvatarId, isValidAvatarSize, key, openTeam, sessionIdOfSuperagent, superagentActive, superagentLayerOf, superagentResident,
+  type EngineForPeople, type EngineForTeamPanel, type Superagent, type Team, type Ticket } from '../core/index.ts'
 import { KV } from '../kv.ts'
 import { clashesWithCompanion } from './companion.ts'
 import type { ResidentTriggerDispatcher } from './resident-triggers.ts'
@@ -344,6 +346,7 @@ const SessionCapabilitiesSchema = z.object({
 }).strict()
 const WorkspaceIdSchema = z.string().trim().min(1).max(200)
 const SuperagentHostSchema = z.string().trim().regex(SUPERAGENT_HOST_PATTERN, 'host must match host:<remote> (e.g. host:macbook)')
+const AvatarIdSchema = z.string().trim().refine(isValidAvatarId, 'avatarId must be one of 01..20')
 
 /** Look up a superagent by primary `id` first, falling back to `legacyId` for migrated bookmark/prompt compatibility. */
 function resolveSuperagent(store: Pick<Store, 'team'>, ref: string): Superagent | undefined {
@@ -1142,6 +1145,14 @@ function routes(runtime: HttpHost): Routes {
         throw error
       }
     },
+    'PUT superagents/:id/avatar': async ({ params, body }) => {
+      const args = z.object({ avatarId: AvatarIdSchema.nullable() }).strict().parse(await body())
+      const existing = resolveSuperagentBySession(store, params.id)
+      if (!existing) throw new RouteError(404, 'Superagent not found')
+      if (existing.role === 'human') throw new RouteError(400, 'Human seat has no avatar')
+      const updated = runtime.engine.updateSuperagent(existing.id, { avatarId: args.avatarId })
+      return { id: updated.id, sessionId: sessionIdOfSuperagent(updated), avatarId: updated.avatarId ?? null }
+    },
     'GET superagents/:id/skills/:name': ({ params }) => {
       const superagent = resolveSuperagent(store, params.id)
       if (!superagent) throw new RouteError(404, 'Superagent not found')
@@ -1164,7 +1175,8 @@ function routes(runtime: HttpHost): Routes {
         host: SuperagentHostSchema.optional(),
         repository: z.string().trim().max(200).optional(),
         feishuCli: z.string().trim().max(1000).optional(),
-        acpRoleId: z.string().trim().min(1).max(200).optional(), companionRoleId: z.string().trim().min(1).max(200).optional() }).parse(await body())
+        acpRoleId: z.string().trim().min(1).max(200).optional(), companionRoleId: z.string().trim().min(1).max(200).optional(),
+        avatarId: AvatarIdSchema.optional() }).parse(await body())
       if (args.id && clashesWithCompanion(args.id)) throw new UserError('companionIdReserved', { id: args.id })
       const resolvedWorkspace = runtime.resolveWorkspaceBinding
         ? runtime.resolveWorkspaceBinding({
@@ -1199,7 +1211,8 @@ function routes(runtime: HttpHost): Routes {
           ...args.host ? { host: args.host } : {},
           ...args.repository ? { repository: args.repository } : {},
           ...args.feishuCli ? { feishuCli: args.feishuCli } : {},
-          ...args.acpRoleId ? { acpRoleId: args.acpRoleId } : {}, ...args.companionRoleId ? { companionRoleId: args.companionRoleId } : {} })
+          ...args.acpRoleId ? { acpRoleId: args.acpRoleId } : {}, ...args.companionRoleId ? { companionRoleId: args.companionRoleId } : {},
+          ...args.avatarId ? { avatarId: args.avatarId } : {} })
       } catch (error) {
         if (nativeSessionId) runtime.releaseSession?.(nativeSessionId, { keepInbox: false })
         throw error
@@ -1283,7 +1296,8 @@ function routes(runtime: HttpHost): Routes {
         host: SuperagentHostSchema.nullable().optional(),
         repository: z.string().trim().max(200).nullable().optional(), feishuCli: z.string().trim().max(1000).nullable().optional(),
         acpRoleId: z.string().trim().min(1).max(200).nullable().optional(), companionRoleId: z.string().trim().min(1).max(200).nullable().optional(),
-        sessionId: z.string().trim().min(1).max(400).nullable().optional(), disabled: z.boolean().optional() }).parse(await body())
+        sessionId: z.string().trim().min(1).max(400).nullable().optional(),
+        avatarId: AvatarIdSchema.nullable().optional(), disabled: z.boolean().optional() }).parse(await body())
       const previous = resolveSuperagent(store, params.id)
       const targetId = previous?.id ?? params.id
       const before = previous?.feishuCli
@@ -1318,6 +1332,7 @@ function routes(runtime: HttpHost): Routes {
         ...args.acpRoleId !== undefined ? { acpRoleId: args.acpRoleId } : {},
         ...args.companionRoleId !== undefined ? { companionRoleId: args.companionRoleId } : {},
         ...args.sessionId !== undefined ? { sessionId: args.sessionId || null } : {},
+        ...args.avatarId !== undefined ? { avatarId: args.avatarId } : {},
         ...args.disabled === undefined ? {} : { disabled: args.disabled ? { at: new Date().toISOString(), by: 'panel' } : null } })
       // A changed (or cleared) Session leaves the old one acting as this superagent: give it up before decorating the new one.
       // Disabling is deliberately not a release: the guard that refuses a disabled superagent's tools must stay in place.
@@ -1358,6 +1373,7 @@ function routes(runtime: HttpHost): Routes {
         repository: z.string().trim().max(200).nullable().optional(),
         feishuCli: z.string().trim().max(1000).nullable().optional(),
         acpRoleId: z.string().trim().min(1).max(200).nullable().optional(),
+        avatarId: AvatarIdSchema.nullable().optional(),
         sessionCapabilities: SessionCapabilitiesSchema.optional(),
       }).strict().parse(await body())
       if (args.mode === 'bind') throw new RouteError(400, BIND_UNSUPPORTED_MESSAGE)
@@ -1395,6 +1411,7 @@ function routes(runtime: HttpHost): Routes {
           ...args.repository !== undefined ? { repository: args.repository || null } : {},
           ...args.feishuCli !== undefined ? { feishuCli: args.feishuCli || null } : {},
           ...args.acpRoleId !== undefined ? { acpRoleId: args.acpRoleId } : {},
+          ...args.avatarId !== undefined ? { avatarId: args.avatarId } : {},
           ...args.sessionCapabilities !== undefined ? { sessionCapabilities: args.sessionCapabilities } : {},
         })
         const sid = sessionIdOfSuperagent(updated)
@@ -1707,6 +1724,32 @@ export function registerHttp(ctx: Context, runtime: HttpHost): () => void {
         try { roomId = decoded(roomEvent[1]!) }
         catch (error) { json(res, ...failure(error)); return }
         await roomEvents(runtime, req, res, roomId, url, port, aborters)
+        return
+      }
+      if (url.pathname.startsWith('/orchestrator/api/avatars/')) {
+        if ((req.method ?? 'GET') !== 'GET') { json(res, 405, { error: 'Avatar assets require GET' }); return }
+        if (!samePageOrigin(req, port)) { json(res, 403, { error: 'Same-origin request required' }); return }
+        const avatarAsset = /^\/orchestrator\/api\/avatars\/([^/]+)\/([^/]+)$/.exec(url.pathname)
+        if (!avatarAsset) { res.writeHead(404); res.end(); return }
+        let size: string, filename: string
+        try { size = decoded(avatarAsset[1]!); filename = decoded(avatarAsset[2]!) }
+        catch (error) { json(res, ...failure(error)); return }
+        if (!isValidAvatarSize(size)) { res.writeHead(404); res.end(); return }
+        const entry = avatarEntryByFilename(filename)
+        if (!entry) { res.writeHead(404); res.end(); return }
+        const filePath = packagePath('assets', 'roster-avatars-20', size, entry.filename)
+        try {
+          const data = await readFile(filePath)
+          res.writeHead(200, {
+            'content-type': 'image/png',
+            'cache-control': 'public, max-age=31536000, immutable',
+            'content-length': String(data.length),
+            'x-content-type-options': 'nosniff',
+          })
+          res.end(data)
+        } catch {
+          res.writeHead(404); res.end()
+        }
         return
       }
       if (!url.pathname.startsWith('/orchestrator/api/')) { res.writeHead(404); res.end(); return }

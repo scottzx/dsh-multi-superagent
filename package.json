@@ -27,6 +27,7 @@
     "./locale/*.json": "./locale/*.json"
   },
   "files": [
+    "assets",
     "lib",
     "cordis.patch.yml",
     "locale/*.json",
