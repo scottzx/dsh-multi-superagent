@@ -202,6 +202,44 @@ export interface WorkbenchSessionCapabilityDeclareRequest {
   capabilities: { pm: boolean; resident: boolean; homeCwd: string }
 }
 
+/** Parameters for the 1ACP `session_rotate` RPC that transfers in-flight work from an old shell to a newly bound shell. */
+export interface WorkbenchSessionRotateRequest {
+  fromOriginSessionId: string
+  toOriginSessionId: string
+  host: string
+  clientRequestId: string
+  reason?: string
+}
+
+/** Counts and ids of in-flight 1ACP resources migrated during `session_rotate`. */
+export interface WorkbenchSessionRotateMigrated {
+  jobs?: string[]
+  todos?: number
+  processRequests?: number
+  executionNotices?: number
+  remoteNotices?: number
+  subscriptions?: number
+  reviewerBindings?: number
+  cases?: number
+  heartbeatMigrated?: boolean
+}
+
+/** Structured outcome returned by 1ACP `session_rotate` (aligned with `1acp/docs/design/pm-session-rotation-and-acp-launch-contract.md`). */
+export interface WorkbenchSessionRotateResult {
+  ok: true
+  rotationId?: string
+  fromOriginSessionId: string
+  toOriginSessionId: string
+  host: string
+  clientRequestId: string
+  rotatedAt?: string
+  reason?: string
+  idempotent?: boolean
+  migrated?: WorkbenchSessionRotateMigrated
+  successionDepth?: number
+  [key: string]: unknown
+}
+
 /** The identity of a Session that belongs to a room. */
 export interface RoomMemberRef { sessionId: string; host: string }
 /**
@@ -1376,6 +1414,86 @@ export class WorkbenchClient {
         response.status, 'invalid_session_capability_declaration_response')
     }
     this.capabilityDeclarations.set(input.sessionId, declaration)
+  }
+  /**
+   * Atomically rotate in-flight 1ACP jobs, todos, approvals, notices, and subscriptions from `fromOriginSessionId` to a
+   * newly bound `toOriginSessionId`. Requires `ONEAGENTS_SUPERAGENT_TOKEN` (fail-closed) and preserves HTTP status and
+   * structured gateway error codes (`TARGET_NOT_BOUND`, `ALREADY_ROTATED`, `ROTATION_CYCLE`, `IDEMPOTENCY_CONFLICT`, etc.).
+   */
+  async sessionRotate(input: WorkbenchSessionRotateRequest,
+    options: WorkbenchCallOptions = {}): Promise<WorkbenchSessionRotateResult> {
+    if (!this.#superAgentToken) {
+      throw new WorkbenchHttpError('Rotating a Session requires ONEAGENTS_SUPERAGENT_TOKEN',
+        0, 'missing_super_agent_token')
+    }
+    const reason = input.reason?.trim()
+    const params = {
+      fromOriginSessionId: input.fromOriginSessionId,
+      toOriginSessionId: input.toOriginSessionId,
+      host: input.host,
+      clientRequestId: input.clientRequestId,
+      ...(reason ? { reason } : {}),
+    }
+    const { response, body } = await this.send(`${this.baseUrl}/invoke`, {
+      method: 'POST',
+      redirect: 'error',
+      headers: {
+        'content-type': 'application/json',
+        'X-1agents-SuperAgent-Token': this.#superAgentToken,
+      },
+      body: JSON.stringify({ method: 'session_rotate', params }),
+    }, jsonBody, options)
+    const row = record(body)
+    const nestedError = record(row?.error)
+    const nestedData = record(nestedError?.data)
+    if (!response.ok || Boolean(row?.error)) {
+      const code = pick(nestedError, 'code')
+        ?? pick(nestedData, 'code')
+        ?? pick(row, 'code', 'error')
+        ?? errorOf(body)
+      const message = pick(nestedError, 'message')
+        ?? pick(row, 'message')
+        ?? errorOf(body)
+        ?? `The A2A Workbench refused session_rotate (${response.status})`
+      throw new WorkbenchHttpError(message, response.status, code)
+    }
+    const payload = record(row?.result) ?? row
+    if (!payload || payload.ok === false) {
+      throw new WorkbenchHttpError('The A2A Workbench returned an invalid session_rotate response',
+        response.status, 'invalid_session_rotate_response')
+    }
+    this.boundSessions.add(input.toOriginSessionId)
+    const migratedRaw = record(payload.migrated)
+    const migrated: WorkbenchSessionRotateMigrated | undefined = migratedRaw
+      ? {
+        ...(Array.isArray(migratedRaw.jobs) ? { jobs: migratedRaw.jobs.filter((id): id is string => typeof id === 'string') } : {}),
+        ...(typeof migratedRaw.todos === 'number' ? { todos: migratedRaw.todos } : {}),
+        ...(typeof migratedRaw.processRequests === 'number' ? { processRequests: migratedRaw.processRequests } : {}),
+        ...(typeof migratedRaw.executionNotices === 'number' ? { executionNotices: migratedRaw.executionNotices } : {}),
+        ...(typeof migratedRaw.remoteNotices === 'number' ? { remoteNotices: migratedRaw.remoteNotices } : {}),
+        ...(typeof migratedRaw.subscriptions === 'number' ? { subscriptions: migratedRaw.subscriptions } : {}),
+        ...(typeof migratedRaw.reviewerBindings === 'number' ? { reviewerBindings: migratedRaw.reviewerBindings } : {}),
+        ...(typeof migratedRaw.cases === 'number' ? { cases: migratedRaw.cases } : {}),
+        ...(typeof migratedRaw.heartbeatMigrated === 'boolean' ? { heartbeatMigrated: migratedRaw.heartbeatMigrated } : {}),
+      }
+      : undefined
+    const rotationId = pick(payload, 'rotationId', 'rotation_id')
+    const rotatedAt = pick(payload, 'rotatedAt', 'rotated_at')
+    const rotatedReason = pick(payload, 'reason')
+    return {
+      ...payload,
+      ok: true,
+      ...(rotationId ? { rotationId } : {}),
+      fromOriginSessionId: pick(payload, 'fromOriginSessionId', 'from_origin_session_id') ?? input.fromOriginSessionId,
+      toOriginSessionId: pick(payload, 'toOriginSessionId', 'to_origin_session_id') ?? input.toOriginSessionId,
+      host: pick(payload, 'host') ?? input.host,
+      clientRequestId: pick(payload, 'clientRequestId', 'client_request_id') ?? input.clientRequestId,
+      ...(rotatedAt ? { rotatedAt } : {}),
+      ...(rotatedReason ? { reason: rotatedReason } : {}),
+      ...(typeof payload.idempotent === 'boolean' ? { idempotent: payload.idempotent } : {}),
+      ...(migrated ? { migrated } : {}),
+      ...(typeof payload.successionDepth === 'number' ? { successionDepth: payload.successionDepth } : {}),
+    }
   }
   /** Invoke one private room RPC. Room methods deliberately carry no SuperAgent capability token. */
   private async roomInvoke(method: 'room_create' | 'room_members' | 'room_post' | 'room_history',

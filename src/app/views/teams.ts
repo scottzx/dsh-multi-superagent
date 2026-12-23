@@ -1,7 +1,8 @@
 /** Team views: room-backed organization metadata and legacy room transcript projection. */
 import { HUMAN_ID, isRootSuperagent, latestAssignment, liveTicket, outcomeMatchesDelegation, sessionIdOfSuperagent,
   superagentLayerOf, superagentResident, ticketStage, type ResidentRoleKind, type ResidentToolPolicy,
-  type ResidentTriggerRule, type SessionCapabilities, type SuperagentLayer, type Team, type Ticket } from '../../core/index.ts'
+  type ResidentTriggerRule, type SessionCapabilities, type SuperagentLayer, type SuperagentSessionRecord, type Team,
+  type Ticket } from '../../core/index.ts'
 import { KV } from '../../kv.ts'
 import type { Store } from '../store.ts'
 import type { RoomMessageView, RoomTranscriptView } from '../api.ts'
@@ -70,6 +71,10 @@ export interface SuperagentRow { id: string; name: string; role: string;
   sessionCapabilities?: SessionCapabilities
   /** The DSH Session this superagent addresses: its own `sessionId` when one was set, `superagent-<id>` otherwise. */
   sessionId: string
+  /** Preferred DSH/ACP agent preset for this resident's current Session, when explicitly configured. */
+  agentPreset?: string
+  /** Chronological history of previous Session shifts rotated out of this resident. */
+  sessionHistory?: SuperagentSessionRecord[]
   builtin?: boolean; /** The project path it is responsible for, when one was set. */ directory?: string;
   /** Bound local DSH `WorkspaceRegistry` workspace id, when resolved locally. */ workspaceId?: string;
   /** Reserved extension slot for 1ACP `host:<remote>` target (omitted defaults to local). */ host?: string;
@@ -197,6 +202,8 @@ function superagentRow(store: Store, id: string, a2aWorkbenchUrl?: string,
     ...superagent?.joinAllHands !== undefined ? { joinAllHands: superagent.joinAllHands } : {},
     ...superagent?.sessionCapabilities ? { sessionCapabilities: superagent.sessionCapabilities } : {},
     sessionId: superagent ? sessionIdOfSuperagent(superagent) : `superagent-${id}`, ...superagent?.builtin ? { builtin: true } : {},
+    ...superagent?.agentPreset ? { agentPreset: superagent.agentPreset } : {},
+    ...superagent?.sessionHistory?.length ? { sessionHistory: superagent.sessionHistory } : {},
     ...superagent?.directory ? { directory: superagent.directory } : {},
     ...superagent?.workspaceId ? { workspaceId: superagent.workspaceId } : {},
     ...superagent?.host ? { host: superagent.host } : {},
@@ -225,6 +232,7 @@ function teamMemberRow(store: Store, id: string): SuperagentRow {
     ...superagent?.parentSessionId ? { parentSessionId: superagent.parentSessionId } : {},
     ...superagent?.joinAllHands !== undefined ? { joinAllHands: superagent.joinAllHands } : {},
     sessionId: superagent ? sessionIdOfSuperagent(superagent) : `superagent-${id}`, ...superagent?.builtin ? { builtin: true } : {},
+    ...superagent?.agentPreset ? { agentPreset: superagent.agentPreset } : {},
     ...superagent?.directory ? { directory: superagent.directory } : {},
     ...superagent?.workspaceId ? { workspaceId: superagent.workspaceId } : {},
     ...superagent?.host ? { host: superagent.host } : {},

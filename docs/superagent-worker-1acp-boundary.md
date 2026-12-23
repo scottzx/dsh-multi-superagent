@@ -4,6 +4,7 @@
 > 关联文档（分工互链，不合并）：
 > - **L1/L2 运行时协议与通道边界真相源**：[1acp/docs/superagent-1acp-boundary.md](file:///Users/scott/Documents/01-开发项目/1agents/network/1acp/docs/superagent-1acp-boundary.md)（事实/结论、三通道、自动/人工、反向通道）
 > - **业务线组织、上下文归属与三阶段模板演进真相源**：本文档（`dsh-superagent/docs/superagent-worker-1acp-boundary.md`）
+> - **PM 会话换壳轮转与 `dsh-pm` 受控启动真相源**：[pm-session-rotation.md](./pm-session-rotation.md)（互链 1ACP 协议与 RPC 真相源：`1acp/docs/design/pm-session-rotation-and-acp-launch-contract.md`，分支 `feat/pm-session-rotate-acp-launch`）
 > - **1ACP 标杆捕获与复现保留提案**：[1acp/docs/proposals/exemplar-capture-distill-reproduce-20261129.md](file:///Users/scott/Documents/01-开发项目/1agents/network/1acp/docs/proposals/exemplar-capture-distill-reproduce-20261129.md)
 > - **跨仓统一术语真源（Glossary）**：`1acp/docs/glossary.md`（前端词典：`packages/service/workbench-ui/src/glossary.ts`）
 > - **参考历史会话**：`session-1a8bba4d-0387-469c-b995-3d6c24a01f78`（Mac 存储瘦身 / `mole` 实案）、`session-2c6a48ea-f817-42b5-b9cf-84c948a9fda4`（早期框架讨论）

@@ -601,6 +601,24 @@ export const checkedSuperagentId = (value: string): string => {
 }
 /** Pattern for the reserved 1ACP cross-device host target (`host:<remote>`). */
 export const SUPERAGENT_HOST_PATTERN = /^host:[A-Za-z0-9_.-]+$/
+/** Reserved internal presets that a business superagent may never select as its `agentPreset`. */
+export const RESERVED_SUPERAGENT_PRESETS = [
+  'dsh-superagent-router',
+  'dsh-superagent-person',
+  'dsh-superagent-worker',
+] as const
+/** Whether `preset` names an external 1ACP agent preset (which manages its own model routing outside DSH). */
+export const isExternalAcpPreset = (preset: string | undefined): boolean =>
+  typeof preset === 'string' && preset.trim().startsWith('oneagents-acp-')
+/** One historical Session shift previously occupied by a superagent before rotation. */
+export interface SuperagentSessionRecord {
+  sessionId: string
+  agentPreset?: string
+  startedAt: string
+  rotatedAt?: string
+  reason?: string
+  archived?: boolean
+}
 /**
  * Whether a workspace resident is in the live tree or kept only as history. Absent on a roster entry means active, so
  * residents stored before this field existed stay in the tree.
@@ -684,6 +702,10 @@ export interface Superagent {
    * means `superagent-<id>`, which is what every superagent registered before this field existed uses.
    */
   sessionId?: string
+  /** Preferred DSH/ACP agent preset for this resident's current Session; absent falls back to `dsh-superagent-superagent`. */
+  agentPreset?: string
+  /** Chronological history of previous Session shifts rotated out of this superagent. */
+  sessionHistory?: SuperagentSessionRecord[]
   /** Source ordinary Session id this superagent was promoted from via deterministic memory inheritance. */
   promotedFromSessionId?: string
   /** Short roster summary. The workspace tree copies it and does not interpret it. */

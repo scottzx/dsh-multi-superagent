@@ -435,19 +435,24 @@ export async function extractSessionHandoff(
   return buildFallbackHandoff(sourceSessionId, events, { cwd, agentPreset })
 }
 
-/** Build a sanitized filename `inherited-<safeSourceId>.md` that cannot escape its parent directory. */
-export function safeHandoffFilename(sourceSessionId: string): string {
-  const sanitized = sourceSessionId
+/** Sanitize a Session id into a safe single filename component that cannot escape its parent directory. */
+export function safeSessionFileSegment(sessionId: string): string {
+  const sanitized = sessionId
     .trim()
     .replace(/[^A-Za-z0-9._-]+/g, '_')
     .replace(/\.{2,}/g, '_')
     .replace(/^[._-]+/, '')
     .slice(0, 120)
-  const safe = sanitized || createHash('sha256').update(sourceSessionId).digest('hex').slice(0, 16)
-  return `inherited-${safe}.md`
+  return sanitized || createHash('sha256').update(sessionId).digest('hex').slice(0, 16)
 }
 
-function insideDirectory(target: string, root: string): boolean {
+/** Build a sanitized filename `inherited-<safeSourceId>.md` that cannot escape its parent directory. */
+export function safeHandoffFilename(sourceSessionId: string): string {
+  return `inherited-${safeSessionFileSegment(sourceSessionId)}.md`
+}
+
+/** Whether `target` resolves strictly inside `root` (never equal to `root`, never escaping via `..`). */
+export function insideDirectory(target: string, root: string): boolean {
   const diff = relative(root, target)
   return diff !== '' && diff !== '..' && !diff.startsWith(`..${sep}`) && !isAbsolute(diff)
 }

@@ -54,6 +54,22 @@ const defaultFetch: typeof fetch = async (input, init) => {
         },
       })
     }
+    if (rpcMethod === 'session_rotate') {
+      return jsonResponse({
+        result: {
+          ok: true,
+          fromOriginSessionId: params.fromOriginSessionId,
+          toOriginSessionId: params.toOriginSessionId,
+          host: params.host,
+          clientRequestId: params.clientRequestId,
+          movedJobs: 0,
+          movedTodos: 0,
+          movedApprovals: 0,
+          movedNotices: 0,
+          movedSubscriptions: 0,
+        },
+      })
+    }
     return jsonResponse({ error: 'fake_workbench_unconfigured' }, 503)
   }
 

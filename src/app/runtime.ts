@@ -46,7 +46,7 @@ import { Passes } from './passes.ts'
 import { Setup } from './setup.ts'
 import { feishuSettings } from '../sources/feishu.ts'
 import { health, type Health, type SourceContext, type SourceHost } from '../sources/host.ts'
-import { Sessions, superagentToolRefusal } from './sessions.ts'
+import { Sessions, superagentToolRefusal, type EnsureSessionOptions } from './sessions.ts'
 import type { ToolCatalogSnapshot } from './tool-catalog.ts'
 import { TeamMessageDelivery } from './delivery.ts'
 import { Settings } from './settings.ts'
@@ -60,6 +60,7 @@ import { WorkbenchClient } from './workbench-client.ts'
 import { WorkspaceRosterService } from './workspace-roster.ts'
 import { RoomManager } from './rooms.ts'
 import { promoteSuperagent, type PromoteRequest, type PromoteResult } from './promote.ts'
+import { rotateSuperagentSession, type RotateSessionRequest, type RotateSessionResult } from './session-rotate.ts'
 import { extractSessionHandoff, type SessionHandoff } from './session-handoff.ts'
 import { AcpMcpServer, registerAcpMcpProvider } from './acp-mcp.ts'
 import { listLocalWorkspaces, resolveLocalWorkspaceBinding, type LocalWorkspaceRow, type WorkspaceBinding,
@@ -424,10 +425,14 @@ export class Runtime extends Service implements SourceHost {
     return agent ? this.ctx.workingDirectory.get(agent.session) || this.machine.stateDir : this.machine.stateDir
   }
   /** Mint a native DSH `session-<uuid>` for a newly created resident superagent, or undefined on hosts without native minting. */
-  private async createNativeResidentSession(cwd: string | undefined, title: string): Promise<string | undefined> {
+  private async createNativeResidentSession(
+    cwd: string | undefined,
+    title: string,
+    options?: EnsureSessionOptions,
+  ): Promise<string | undefined> {
     const initialCwd = cwd?.trim() && isAbsolute(cwd.trim()) ? cwd.trim() : this.machine.stateDir
     try {
-      const { sessionId } = await this.sessions.createNative(initialCwd, title, 'superagent')
+      const { sessionId } = await this.sessions.createNative(initialCwd, title, 'superagent', undefined, options)
       return sessionId
     } catch (error) {
       if (error instanceof Error && error.message === 'sessionController.create did not return a native sessionId') {
@@ -497,7 +502,13 @@ export class Runtime extends Service implements SourceHost {
     const sid = sessionIdOfSuperagent(superagent)
     // `Sessions.ensure` binds the Session in the Workbench `session_bindings` table as part of provisioning it, so every
     // resident Session on `:3082` is discoverable from `:36814` without waiting for a manual `session_bind`.
-    await this.sessions.ensure(sid, workspace, superagent.name, 'superagent')
+    await this.sessions.ensure(
+      sid,
+      workspace,
+      superagent.name,
+      'superagent',
+      superagent.agentPreset ? { agentPreset: superagent.agentPreset } : undefined,
+    )
     // The Session now exists, so every room that already backs a team containing this superagent can name it. Hiring,
     // promotion, spawn, a sessionId change and startup all pass through here. A room that does not exist yet is left
     // alone: creating it is a separate ensure. One room failing is logged and does not undo the Session.
@@ -552,6 +563,93 @@ export class Runtime extends Service implements SourceHost {
       releaseSession: (sessionId, options) => this.releaseSession(sessionId, options),
       resolveWorkspaceBinding: input => this.resolveWorkspaceBinding(input),
     }, request)
+  }
+  /** Best-effort compact snapshot of active 1ACP tasks (`working`/`pending`) and open approvals for a Session being rotated. */
+  private async readActiveWorkSummary(sessionId: string): Promise<string | undefined> {
+    const [workingRes, pendingRes, approvalsRes] = await Promise.allSettled([
+      this.workbench.listTasks({ originSessionId: sessionId, filter: 'working', limit: 20 }, { signal: this.lifetime }),
+      this.workbench.listTasks({ originSessionId: sessionId, filter: 'pending', limit: 20 }, { signal: this.lifetime }),
+      this.workbench.listApprovals({ originSessionId: sessionId }, { signal: this.lifetime }),
+    ])
+    const taskMap = new Map<string, { jobId: string; title?: string; status?: string; roleId?: string; targetId?: string }>()
+    for (const settled of [workingRes, pendingRes]) {
+      if (settled.status !== 'fulfilled') continue
+      for (const task of settled.value.tasks) {
+        if (!taskMap.has(task.jobId)) {
+          taskMap.set(task.jobId, {
+            jobId: task.jobId,
+            ...(task.title ? { title: task.title } : {}),
+            ...(task.executionStatus ? { status: task.executionStatus } : {}),
+            ...(task.roleId ? { roleId: task.roleId } : {}),
+            ...(task.targetId ? { targetId: task.targetId } : {}),
+          })
+        }
+      }
+    }
+    const approvals = approvalsRes.status === 'fulfilled' ? approvalsRes.value.items : []
+    if (!taskMap.size && !approvals.length) return undefined
+    const lines: string[] = []
+    if (taskMap.size) {
+      lines.push('### Active Tasks')
+      for (const task of taskMap.values()) {
+        const meta = [task.status, task.roleId ?? task.targetId].filter(Boolean).join(', ')
+        lines.push(`- \`${task.jobId}\`${task.title ? ` ${task.title}` : ''}${meta ? ` (${meta})` : ''}`)
+      }
+    }
+    if (approvals.length) {
+      if (lines.length) lines.push('')
+      lines.push('### Pending Approvals')
+      for (const item of approvals) {
+        const label = item.title || item.toolTitle || item.question || item.kind
+        const jobSuffix = item.sourceJobId || item.jobId ? ` [job=${item.sourceJobId ?? item.jobId}]` : ''
+        lines.push(`- \`${item.requestId}\` (${item.kind}): ${label}${jobSuffix}`)
+      }
+    }
+    return lines.join('\n')
+  }
+  /**
+   * Rotate a resident superagent onto a freshly minted Session with the requested `agentPreset` (and optional `model`),
+   * strictly enforcing `sessionBind` + `sessionCapabilityDeclare` before 1ACP `session_rotate` and rolling back any
+   * orphan Session on failure.
+   */
+  rotateSession(superagentId: string, request: Omit<RotateSessionRequest, 'superagentId'> = {}): Promise<RotateSessionResult> {
+    return rotateSuperagentSession({
+      context: this.ctx,
+      store: this.store,
+      engine: this.engine,
+      machine: this.machine,
+      createNativeSession: (cwd, title, options) => {
+        const initialCwd = cwd.trim() && isAbsolute(cwd.trim()) ? cwd.trim() : this.machine.stateDir
+        if (!existsSync(initialCwd)) mkdirSync(initialCwd, { recursive: true })
+        return this.createNativeResidentSession(initialCwd, title, options)
+      },
+      bindSession: async (sessionId, capabilities) => {
+        if (this.workbench.hasSuperAgentToken) {
+          await this.bindSession(sessionId, capabilities)
+        } else {
+          await this.workbench.sessionBind({ originSessionId: sessionId, host: this.workbenchSessionHost, sessionId }).catch(() => {})
+        }
+      },
+      ...(this.workbench.hasSuperAgentToken ? {
+        rotateWorkbenchSession: input => this.workbench.sessionRotate({
+          fromOriginSessionId: input.fromOriginSessionId,
+          toOriginSessionId: input.toOriginSessionId,
+          host: this.workbenchSessionHost,
+          clientRequestId: input.clientRequestId,
+          ...(input.reason ? { reason: input.reason } : {}),
+        }, { signal: this.lifetime }),
+      } : {}),
+      readActiveWorkSummary: sessionId => this.readActiveWorkSummary(sessionId),
+      extractHandoff: this.customExtractHandoff
+        ?? (sourceSessionId => extractSessionHandoff(this.ctx, sourceSessionId, { signal: this.lifetime })),
+      ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
+      injectContext: (sessionId, requestId, text, summary) =>
+        this.sessions.prompt(sessionId, requestId, text, { inject: summary }),
+      forwardRule: sourceSessionId => this.sessions.forwardRule(sourceSessionId),
+      recordForward: (sourceSessionId, targetSessionId, targetSuperagentId, rotatedAt) =>
+        this.sessions.recordForward(sourceSessionId, targetSessionId, targetSuperagentId, rotatedAt),
+      releaseSession: (sessionId, options) => this.releaseSession(sessionId, options),
+    }, { ...request, superagentId })
   }
   /**
    * Give up a Session this plugin no longer owns: cancel a turn still running there, then release the prompt section, the
@@ -702,6 +800,7 @@ export class Runtime extends Service implements SourceHost {
       residentTriggers: runtime.residentTriggers,
       releaseSession: (sessionId, options) => runtime.releaseSession(sessionId, options),
       promote: request => runtime.promote(request),
+      rotateSession: (superagentId, request) => runtime.rotateSession(superagentId, request),
       delivery: runtime.delivery,
       workbench: runtime.workbench,
       workspaceRoster: runtime.workspaceRoster,

@@ -89,6 +89,7 @@ export const USER_ERRORS = {
   invalidParentSelf: ['refused', 'A superagent cannot be its own parent'],
   invalidParentNotResident: ['refused', 'Parent {parentSessionId} must be an existing active resident superagent'],
   parentCycleDetected: ['refused', 'Setting parent {parentSessionId} would create a cycle in the hierarchy'],
+  invalidAgentPreset: ['refused', 'Agent preset "{agentPreset}" is invalid or reserved and cannot be used for a business superagent'],
 } as const satisfies Record<string, readonly ['missing' | 'refused', string]>
 export type UserErrorCode = keyof typeof USER_ERRORS
 

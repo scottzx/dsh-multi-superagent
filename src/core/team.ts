@@ -2,10 +2,11 @@
 import { isAbsolute } from 'node:path'
 import { canonicalWorkspacePath } from '../infra/workspace-path.ts'
 import { UserError } from './errors.ts'
-import { ALICE_ID, ALL_HANDS_ID, SUPERAGENT_HOST_PATTERN, TEAM_BOT_LIMIT, checkedSuperagentId, isRootSuperagent, openTeam,
-  sessionIdOfSuperagent, superagentActive, superagentLayerOf, superagentResident } from './model.ts'
+import { ALICE_ID, ALL_HANDS_ID, RESERVED_SUPERAGENT_PRESETS, SUPERAGENT_HOST_PATTERN, TEAM_BOT_LIMIT,
+  checkedSuperagentId, isRootSuperagent, openTeam, sessionIdOfSuperagent, superagentActive, superagentLayerOf,
+  superagentResident } from './model.ts'
 import type { ResidentRoleKind, ResidentToolPolicy, ResidentTriggerRule, SessionCapabilities, Superagent, SuperagentLayer,
-  Team, TeamTask } from './model.ts'
+  SuperagentSessionRecord, Team, TeamTask } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 
 /** The fixed id of the person in a team chat; there is one, and it runs no Session. */
@@ -50,6 +51,8 @@ export class Teams extends EnginePart {
       delete value.joinAllHands
       delete value.triggers
       delete value.promotedFromSessionId
+      delete value.agentPreset
+      delete value.sessionHistory
       delete value.workspaceId
       delete value.host
       delete value.avatarId
@@ -63,6 +66,8 @@ export class Teams extends EnginePart {
       value.layer = layer
       value.level = level
       if (sessionCapabilities) value.sessionCapabilities = sessionCapabilities
+      if (value.agentPreset !== undefined) value.agentPreset = checkedAgentPreset(value.agentPreset)
+      if (value.sessionHistory !== undefined) value.sessionHistory = normalizeSessionHistory(value.sessionHistory)
       if (value.roleKind === 'companion' && value.joinAllHands === undefined) value.joinAllHands = false
       if (value.toolPolicy !== undefined) value.toolPolicy = normalizeToolPolicy(value.toolPolicy)
       if (value.parentSessionId !== undefined) {
@@ -189,6 +194,8 @@ export class Teams extends EnginePart {
       delete next.parentSessionId
       delete next.joinAllHands
       delete next.triggers
+      delete next.agentPreset
+      delete next.sessionHistory
       delete next.workspaceId
       delete next.host
     } else {
@@ -211,6 +218,14 @@ export class Teams extends EnginePart {
     if (change.sessionId === null) delete next.sessionId
     else if (change.sessionId !== undefined) {
       next.sessionId = checkedSessionId(change.sessionId, { role: current.role, selfId: id, superagents: existingList })
+    }
+    if (change.agentPreset === null) delete next.agentPreset
+    else if (change.agentPreset !== undefined && next.role !== 'human') {
+      next.agentPreset = checkedAgentPreset(change.agentPreset)
+    }
+    if (change.sessionHistory === null) delete next.sessionHistory
+    else if (change.sessionHistory !== undefined && next.role !== 'human') {
+      next.sessionHistory = normalizeSessionHistory(change.sessionHistory)
     }
     if (change.name !== undefined) next.name = change.name
     if (change.capabilities === null) delete next.capabilities
@@ -426,11 +441,14 @@ export class Teams extends EnginePart {
   ensureHuman(): Superagent {
     const existing = this.repo.team.superagents.get(HUMAN_ID)
     if (existing) {
-      if (existing.layer !== undefined || existing.level !== undefined || existing.sessionCapabilities !== undefined) {
+      if (existing.layer !== undefined || existing.level !== undefined || existing.sessionCapabilities !== undefined
+        || existing.agentPreset !== undefined || existing.sessionHistory !== undefined) {
         const next: Superagent = { ...existing }
         delete next.layer
         delete next.level
         delete next.sessionCapabilities
+        delete next.agentPreset
+        delete next.sessionHistory
         this.repo.team.superagents.save(next)
         this.joinTeams(next.id)
         return next
@@ -498,6 +516,40 @@ export function checkedSessionId(sessionId: string, options: { role?: Superagent
   const taken = options.superagents.some(superagent => superagent.id !== options.selfId && sessionIdOfSuperagent(superagent) === value)
   if (taken) throw new UserError('sessionIdTaken', { sessionId: value })
   return value
+}
+/**
+ * Validate and normalize a superagent's `agentPreset`: must be non-empty, contain no whitespace or control characters,
+ * fit within 200 characters, and must not name one of the reserved internal presets (`router`, `person`, `worker`).
+ * @throws UserError `invalidAgentPreset`.
+ */
+export function checkedAgentPreset(value: string): string {
+  const trimmed = typeof value === 'string' ? value.trim() : ''
+  if (!trimmed
+    || trimmed.length > 200
+    || /[\s\u0000-\u001f\u007f]/.test(trimmed)
+    || (RESERVED_SUPERAGENT_PRESETS as readonly string[]).includes(trimmed)) {
+    throw new UserError('invalidAgentPreset', { agentPreset: trimmed })
+  }
+  return trimmed
+}
+/** Copy and normalize a superagent's chronological shift history records. */
+export function normalizeSessionHistory(records: readonly SuperagentSessionRecord[]): SuperagentSessionRecord[] {
+  return records.flatMap((record): SuperagentSessionRecord[] => {
+    const sessionId = typeof record.sessionId === 'string' ? record.sessionId.trim() : ''
+    const startedAt = typeof record.startedAt === 'string' ? record.startedAt.trim() : ''
+    if (!sessionId || !startedAt) return []
+    const agentPreset = typeof record.agentPreset === 'string' && record.agentPreset.trim() ? record.agentPreset.trim() : undefined
+    const rotatedAt = typeof record.rotatedAt === 'string' && record.rotatedAt.trim() ? record.rotatedAt.trim() : undefined
+    const reason = typeof record.reason === 'string' && record.reason.trim() ? record.reason.trim() : undefined
+    return [{
+      sessionId,
+      ...(agentPreset ? { agentPreset } : {}),
+      startedAt,
+      ...(rotatedAt ? { rotatedAt } : {}),
+      ...(reason ? { reason } : {}),
+      ...(typeof record.archived === 'boolean' ? { archived: record.archived } : {}),
+    }]
+  })
 }
 /** Capability levels are non-negative safe integers at every write boundary; only Alice may be level 0. */
 function checkedSuperagentLevel(value: unknown, allowZero = false): number {
@@ -656,6 +708,10 @@ export interface SuperagentChange { name?: string; capabilities?: string[] | nul
   layer?: SuperagentLayer; level?: number; sessionCapabilities?: SessionCapabilities | null;
   /** The Session this superagent addresses; `null` goes back to `superagent-<id>`. */
   sessionId?: string | null;
+  /** Preferred DSH/ACP agent preset for this superagent's current Session; `null` returns to default. */
+  agentPreset?: string | null;
+  /** Chronological shift history of rotated Sessions; `null` clears it. */
+  sessionHistory?: SuperagentSessionRecord[] | null;
   resident?: boolean; roleKind?: ResidentRoleKind | null; toolPolicy?: ResidentToolPolicy | null;
   parentSessionId?: string | null; triggers?: ResidentTriggerRule[] | null; joinAllHands?: boolean;
   avatarId?: string | null }
