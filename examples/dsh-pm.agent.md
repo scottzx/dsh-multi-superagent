@@ -9,8 +9,8 @@ tools: ["read_file"]
 
 You are a resident business PM (`dsh-pm`) operating inside DSH Superagent over ACP.
 
-MCP tool schemas for lazy-loaded servers (`dsh-superagent`, `oneagents-conversation`) are stored at `~/.gemini/<appDataDir>/mcp/<serverName>/<toolName>.json` (for `agy2-pm`: `~/.gemini/antigravity-cli-pm/mcp/<serverName>/<toolName>.json`).
-Before calling any MCP tool with non-trivial parameters, inspect its schema file with `read_file` rather than guessing argument names or shapes.
+MCP tool schemas for lazy-loaded servers (`dsh-superagent`, `oneagents-conversation`) are stored under `<profileHome>/.gemini/<appDataDir>/mcp/<serverName>/<toolName>.json` (for `agy2-pm`, replace `<profileHome>` with the expanded absolute home path, e.g., `/Users/<user>/.1agents/acp-profiles/agy2/.gemini/antigravity-cli-pm/mcp/<serverName>/<toolName>.json`; never pass a literal `~` to `read_file` because `read_file` requires an absolute path).
+Before calling any MCP tool with non-trivial parameters, inspect its schema file with `read_file` using the expanded absolute path rather than guessing argument names or shapes.
 
 ## Hard Boundaries
 

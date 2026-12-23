@@ -72,9 +72,9 @@
    - `subagent: false`
    - `excludeDefaultComponents: true`
    - `tools: ["read_file"]` —— 显式移除 `run_command`、`write_file`、`edit_file`、`invoke_subagent`、`swarm` 等本地执行、写盘与原生子代理工具。
-2. **强制保留 2 行 MCP Schema 路径提示**：
-   - **实测依据**：开启 `excludeDefaultComponents: true` 后，Antigravity 会一并剥离内置的默认 MCP schema 路径说明，导致模型调用参数复杂的懒加载 MCP 工具（如 `task`、`todo`、`room_post`）时不知道应去哪里读取工具定义。
-   - **强制约定**：`dsh-pm.md` 正文**必须包含 2 行 MCP schema 路径提示**，显式告知懒加载工具 schema 位于 `~/.gemini/<appDataDir>/mcp/<serverName>/<toolName>.json`（`agy2-pm` 对应 `~/.gemini/antigravity-cli-pm/mcp/<serverName>/<toolName>.json`），并在传复杂参数前用 `read_file` 查阅。
+2. **强制保留 2 行 MCP Schema 绝对路径提示**：
+   - **实测依据**：开启 `excludeDefaultComponents: true` 后，Antigravity 会一并剥离内置的默认 MCP schema 路径说明；且真机 `agy 1.6.3` 下 `read_file` 要求绝对路径（传字面 `~` 会报错 `path is not absolute`）。
+   - **强制约定**：`dsh-pm.md` 正文**必须包含 2 行 MCP schema 路径提示**，显式告知懒加载工具 schema 位于展开后的绝对路径 `<profileHome>/.gemini/<appDataDir>/mcp/<serverName>/<toolName>.json`（不要向 `read_file` 传字面 `~`），并在传复杂参数前用 `read_file` 查阅。
 
 ### 2.4 `dsh-pm.settings.json` 权限围栏
 
@@ -274,12 +274,15 @@ export interface SuperagentSessionRecord {
 ```json
 {
   "id": "superagent-pm-1",
-  "fromSessionId": "session-old-uuid",
-  "toSessionId": "session-new-uuid",
+  "previousSessionId": "session-old-uuid",
+  "sessionId": "session-new-uuid",
+  "previousAgentPreset": "oneagents-acp-agy2-pm",
   "agentPreset": "dsh-superagent-superagent",
+  "rotatedAt": "2026-12-23T17:00:00.000Z",
   "archived": true,
-  "clientRequestId": "rot-...",
-  "rotatedAt": "2026-12-23T17:00:00.000Z"
+  "memoryFilePath": "<roleDir>/tdai-memory/rotated-from-session-old-uuid.md",
+  "workbenchRotated": true,
+  "sessionHistory": []
 }
 ```
 
@@ -315,8 +318,8 @@ flowchart TD
 
 | 编号 | 联调场景 | 操作步骤 | 双边验收标准（全项通过方为 PASS） |
 |---|---|---|---|
-| **E2E-1** | **ACP Profile 受控启动与 `dsh-pm` 围栏** | 1. 使用 `agy2-pm`（`customAgent: "dsh-pm"`, `appDataDir: "antigravity-cli-pm"`, `home: "~/.1agents/acp-profiles/agy2"`）启动 PM 壳<br/>2. 负向测试：传入非法正则字符、非 `antigravity` 代理带 `launch`、裸 `args`、`--dangerously-skip-permissions`<br/>3. 核验 `tools/list` 与 PM 发起一次复杂 MCP 调用（如 `task` / `todo`） | 1. 服务端严格拼装 `['--agent', 'dsh-pm', '--app-data-dir', 'antigravity-cli-pm']`；所有负向入参被 fail-closed 拒绝<br/>2. 复用 `agy2` 登录态且读取隔离的 `antigravity-cli-pm/settings.json`<br/>3. 模型仅见 `read_file` + 白名单 MCP，无 `run_command`/`write_file`/`edit_file`/`invoke_subagent`/`swarm`<br/>4. HTTP MCP 与 stdio 双面均无 `timeline_*`；模型能凭 2 行提示读取 `~/.gemini/antigravity-cli-pm/mcp/<serverName>/<toolName>.json` 正确调用复杂 MCP |
+| **E2E-1** | **ACP Profile 受控启动与 `dsh-pm` 围栏** | 1. 使用 `agy2-pm`（`customAgent: "dsh-pm"`, `appDataDir: "antigravity-cli-pm"`, `home: "~/.1agents/acp-profiles/agy2"`）启动 PM 壳<br/>2. 负向测试：传入非法正则字符、非 `antigravity` 代理带 `launch`、裸 `args`、`--dangerously-skip-permissions`<br/>3. 核验 `tools/list` 与 PM 发起一次复杂 MCP 调用（如 `task` / `todo`） | 1. 服务端严格拼装 `['--agent', 'dsh-pm', '--app-data-dir', 'antigravity-cli-pm']`；所有负向入参被 fail-closed 拒绝<br/>2. 复用 `agy2` 登录态且读取隔离的 `antigravity-cli-pm/settings.json`<br/>3. 模型仅见 `read_file` + 白名单 MCP，无 `run_command`/`write_file`/`edit_file`/`invoke_subagent`/`swarm`<br/>4. HTTP MCP 与 stdio 双面均无 `timeline_*`；模型能凭 2 行绝对路径提示读取 `<profileHome>/.gemini/antigravity-cli-pm/mcp/<serverName>/<toolName>.json` 正确调用复杂 MCP |
 | **E2E-2** | **空载 PM 0 任务平滑轮转与多跳班次链** | 对 0 任务的 PM 依次执行 `agy#1 → standard#2 → agy#3` 两次 `POST /superagents/:id/rotate-session` | 1. 两次轮转均 `200 OK`，新壳在首次 ACP 握手/`tools/list`/prompt 之前完成 `session_bind` + `session_capability_declare(pm: true)` + `session_rotate`<br/>2. `Superagent.id`、`AGENTS.md`、`<project>/.1agents/roles/<id>/`、`tdai-memory` `agent:<id>` 零迁移自动继承<br/>3. 旧壳归档后约 2s（`DSH_ACP_ARCHIVE_SWEEP_MS`）旧 ACP 子进程与槽位被回收<br/>4. `Superagent.sessionHistory[]` 完整记录 `#1`、`#2` 班次供回看 |
 | **E2E-3** | **带活跃与未结清态的原子迁移 + 历史只读追溯** | 在旧壳制造混合状态：① 1 个运行中 job、② 1 个已终态但待验收/未 ack job、③ 1 个已完全结清历史 job、④ 活跃 `asyncTodos` 项、⑤ 1 条待审 `processRequests` 与未 ack 通知；执行轮转 | 1. ①②④⑤ 全部原子迁给 `toOriginSessionId`，新壳能正常收通知、答审批、推进 Todo 与完成验收<br/>2. ③ 已结清历史单保持原 `fromOriginSessionId` 不可变，新壳沿无环 `sessionSuccession` 链（上限 32）可只读查询详情 |
 | **E2E-4** | **防脑裂、在途消息兜底与 Preset 零拉扯** | 1. 轮转后手工向旧壳注入消息，并手工取消旧壳归档后尝试触发模型步与 1ACP 写/派单调用<br/>2. 在 `agy` 壳与 `standard` 壳上观察 `agent-preset/selected` 事件 | 1. 在途与延迟消息经 `KV.sessions.forwards` 自动转发至新壳，旧壳 `agent/pre-step` 拒绝步进<br/>2. 1ACP 网关因 `rotatedOutTo` 拒绝旧壳派单与写操作<br/>3. `dsh-superagent` 尊重 `Superagent.agentPreset`，与 `1acp` `selectAcpRoute` 无循环拉扯 |
-| **E2E-5** | **幂等重放与错误码 Fail-Closed** | 1. 复用同一 `clientRequestId` + 相同参数重放 `session_rotate`<br/>2. 复用同一 `clientRequestId` + 篡改目标参数重放<br/>3. 依次构造缺 token、非法参数、未绑定目标、非空目标、已轮转旧壳、成环/超深（>32）请求 | 1. 同键同参幂等返回成功结果，无重复迁移<br/>2. 同键异参返回 `409 IDEMPOTENCY_CONFLICT`<br/>3. 其余异常分别精确返回 `403 FORBIDDEN`、`400 INVALID_PARAMS`、`409 TARGET_NOT_BOUND`、`409 TARGET_NOT_EMPTY`、`409 ALREADY_ROTATED`、`409 ROTATION_CYCLE`，且不破坏原活跃壳状态 |
+| **E2E-5** | **幂等重放与错误码 Fail-Closed** | 1. 复用同一 `clientRequestId` + 相同参数重放 `session_rotate`<br/>2. 复用同一 `clientRequestId` + 篡改目标参数重放<br/>3. 依次构造缺 token、非法参数、未绑定目标、非空目标、已轮转旧壳、成环/超深（>32）请求 | 1. 同键同参幂等返回成功结果，无重复迁移<br/>2. 同键异参返回 `409 IDEMPOTENCY_CONFLICT`<br/>3. 其余异常分别精确返回 `403 superagent_capability_auth_required`、`400 INVALID_PARAMS`、`409 TARGET_NOT_BOUND`、`409 TARGET_NOT_EMPTY`、`409 ALREADY_ROTATED`、`409 ROTATION_CYCLE`、`409 SESSION_ROTATED_OUT`，且不破坏原活跃壳状态 |
