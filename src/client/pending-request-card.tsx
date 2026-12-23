@@ -9,6 +9,7 @@
  */
 import { useId, useState } from 'react'
 import type { WorkbenchApprovalItem } from '../app/workbench-client.ts'
+import { workbenchTaskHref } from '../core/workbench-link.ts'
 import type { ProcessQuestionItem, ProcessRequestKind } from '../core/model.ts'
 import { Button, Tag, type TagTone } from './controls.tsx'
 import { usePanel } from './provider.tsx'
@@ -40,17 +41,13 @@ export interface PendingRequestListProps {
 }
 
 /**
- * `<gateway>/workbench?job=<encoded job>` for the job that asked, or nothing. Only `http(s)` escapes the page, the same
- * rule the server's `a2aWorkbenchLink` applies, so a `javascript:` base can never become an anchor. The URL is rebuilt from
- * the parsed origin and path, never by interpolating the raw `base`, so a quote or a query in the configured base cannot
- * reach the attribute.
+ * `<gateway>/workbench/ui/#acp/tasks/<encoded job>` for the job that asked, or nothing. Only `http(s)` escapes the page,
+ * the same rule the server's `a2aWorkbenchLink` applies, so a `javascript:` base can never become an anchor. The URL is
+ * rebuilt from the parsed origin and path, never by interpolating the raw `base`, so a quote or a query in the configured
+ * base cannot reach the attribute.
  */
 function workbenchLink(base: string | undefined, jobId: string | undefined): string | undefined {
-  if (!base?.trim() || !jobId?.trim()) return undefined
-  let url: URL
-  try { url = new URL(base) } catch { return undefined }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
-  return `${url.origin}${url.pathname.replace(/\/+$/, '')}/workbench?job=${encodeURIComponent(jobId)}`
+  return workbenchTaskHref(base, jobId)
 }
 
 /** Bounded text: a tool payload is untrusted, and it is rendered as text (never HTML), so it can never reach the DOM. */

@@ -15,22 +15,25 @@ import type { SuperagentRow } from '../app/views/teams.ts'
 import { openKnownSession, SessionNavigationError } from '../navigation.ts'
 import { notifyWorkspaceChanged, useA2ALive } from './a2a-live.ts'
 import { App } from './app.tsx'
-import { Button } from './controls.tsx'
+import { Button, Icon } from './controls.tsx'
 import { PluginConfig, usePageForm } from './deployment.tsx'
-import { DirectRoomPage } from './direct-room.tsx'
+import { DirectRoomEmbed, primeDirectRoom } from './direct-room.tsx'
+import { prefetchRoomSnapshot } from './room-live.ts'
+import { getDirectMode, setDirectMode, subscribeDirectMode, toggleDirectMode, useDirectMode } from './direct-mode.ts'
 import { GroupChatPage } from './group-chat.tsx'
 import { en, zh } from './locales.ts'
 import { MobileCommandBar } from './mobile-bar.tsx'
 import { OfficePanelHost } from './office-panel-host.tsx'
-import { Roster } from './roster.tsx'
-import { useEnclosingPanel, usePanel, usePanelData, PanelProvider } from './provider.tsx'
+import { isDirectRoomPm, Roster } from './roster.tsx'
+import { useEnclosingPanel, usePanel, usePanelData, useSharedPanelState, getSharedPanelState, subscribeSharedPanelState, PanelProvider } from './provider.tsx'
 import { buildBindResidentBody, createEmptyResidentDraft, findWorkspacePmConflict, ResidentFormFields,
   residentSessionId, type ResidentDraft } from './resident-form.tsx'
 import { usePoll, type Call, type StateView } from './api.ts'
 import { ConversationRightSidebar, liveSidebarOutcomes, liveSidebarTasks, sidebarStyles } from './right-sidebar.tsx'
-import { DIRECT_OPEN, GROUP_OPEN, currentDirectChat, currentGroupChat, requestDirectChat, requestGroupChat, requestRoute, type Route } from './route.ts'
+import { GROUP_OPEN, currentGroupChat, requestGroupChat, requestRoute, type Route } from './route.ts'
 import { usePresence, type Presence } from './presence.ts'
 import rosterStyles from './roster.css?raw'
+import rosterMotionTokens from './dsh-roster-75-tokens.css?raw'
 import { errorText as textOfError, type T } from './text.ts'
 
 type ClientContext = Context & { sessions: ISessions; get?(name: string): unknown }
@@ -66,7 +69,6 @@ interface ClientDiagnosticPayload {
 const NS = 'dshSuperagent'
 const PANEL_ID = 'dsh-superagent' as MainPanelId
 export const GROUP_PANEL_ID = 'dsh-superagent-group' as MainPanelId
-export const DIRECT_PANEL_ID = 'dsh-superagent-direct' as MainPanelId
 export const OFFICE_PANEL_ID = 'dsh-superagent-office' as MainPanelId
 const ENTRY = 'dsh-superagent'
 const WORKSPACES_SLOT = 'sidebar.workspaces'
@@ -419,17 +421,70 @@ function useSelectedGroup(): string | undefined {
   return groupId
 }
 
-function useSelectedDirect(): string | undefined {
-  const [directId, setDirectId] = useState<string | undefined>(() => currentDirectChat())
+type MountedSessionSource = { getSnapshot?: () => string | undefined; subscribe?: (listener: () => void) => () => void }
+const lastMountedSessions = new WeakMap<object, string>()
+let injectedMountedSession: MountedSessionSource | undefined
+const mountedSessionListeners = new Set<() => void>()
+function notifyMountedSession(): void {
+  for (const listener of [...mountedSessionListeners]) listener()
+}
+function readMountedSessionFrom(source: MountedSessionSource | undefined): string | undefined {
+  let current: string | undefined
+  try { current = source?.getSnapshot?.() } catch { current = undefined }
+  if (current) {
+    if (source && typeof source === 'object') lastMountedSessions.set(source, current)
+    return current
+  }
+  return source && typeof source === 'object' ? lastMountedSessions.get(source) : undefined
+}
+function mountedSessionSource(ctx: ClientContext): MountedSessionSource | undefined {
+  try { return injectedMountedSession ?? (ctx.get?.('sidebarRight') as { mounted?: MountedSessionSource } | undefined)?.mounted }
+  catch { return injectedMountedSession }
+}
+function readMountedSession(ctx: ClientContext): string | undefined {
+  return readMountedSessionFrom(mountedSessionSource(ctx))
+}
+/** The Session on screen, retained while a global panel replaces the conversation so room gating stays bound to it. */
+export function useMountedSessionId(ctx: ClientContext): string | undefined {
+  const source = mountedSessionSource(ctx)
+  const [sessionId, setSessionId] = useState(() => readMountedSession(ctx))
   useEffect(() => {
-    const onOpen = (event: Event) => {
-      const id = (event as CustomEvent<string>).detail
-      if (typeof id === 'string' && id) setDirectId(id)
+    const sync = () => setSessionId(readMountedSession(ctx))
+    mountedSessionListeners.add(sync)
+    sync()
+    const current = mountedSessionSource(ctx)
+    const unsubscribe = typeof current?.subscribe === 'function' ? current.subscribe(sync) : undefined
+    return () => { mountedSessionListeners.delete(sync); unsubscribe?.() }
+  }, [ctx, source])
+  return sessionId
+}
+/** DSH provides `sidebarRight` on a scoped fiber, not the root plugin context (`ctx.get`). Track it from activation. */
+export function installMountedSessionSource(ctx: ClientContext): () => void {
+  if (typeof ctx.inject !== 'function') return () => {}
+  let unsubscribe: (() => void) | undefined
+  let disposed = false
+  try {
+    const fiber = ctx.inject(['sidebarRight'], (child: unknown) => {
+      const scoped = child as { sidebarRight?: { mounted?: MountedSessionSource }; get?: (name: string) => unknown }
+      const source = scoped.sidebarRight?.mounted
+        ?? (scoped.get?.('sidebarRight') as { mounted?: MountedSessionSource } | undefined)?.mounted
+      if (disposed) return
+      injectedMountedSession = source
+      unsubscribe?.()
+      unsubscribe = undefined
+      const sync = () => { readMountedSessionFrom(source); notifyMountedSession() }
+      sync()
+      if (typeof source?.subscribe === 'function') unsubscribe = source.subscribe(sync)
+    }) as unknown as { dispose?: () => unknown } | undefined
+    return () => {
+      disposed = true
+      unsubscribe?.()
+      fiber?.dispose?.()
+      injectedMountedSession = undefined
     }
-    window.addEventListener(DIRECT_OPEN, onOpen)
-    return () => window.removeEventListener(DIRECT_OPEN, onOpen)
-  }, [])
-  return directId
+  } catch {
+    return () => {}
+  }
 }
 
 function useActivePanelId(ctx: ClientContext): MainPanelId | null {
@@ -902,6 +957,88 @@ function registerInspectorTabType(ctx: ClientContext, t: T): () => void {
  * renders its own Files/Terminal/Browser cards again. Quick-launch buttons open sibling tabs and never
  * replace or close the inspector.
  */
+const BACK_TO_DIRECT_CSS = `
+.dt-native-back-btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  height: 28px; padding: 0 10px; border: 0; border-radius: 14px;
+  background: transparent; color: var(--dsw-alias-label-secondary, var(--dsw-alias-label-primary));
+  font: inherit; font-size: 12px; line-height: 18px; white-space: nowrap; cursor: pointer;
+}
+.dt-native-back-btn:hover { background: var(--dsw-alias-interactive-bg-hover, rgba(0, 0, 0, 0.05)); color: var(--dsw-alias-label-primary); }
+.dt-native-back-btn:active { background: var(--dsw-alias-interactive-bg-active, rgba(0, 0, 0, 0.08)); }
+.dt-native-back-btn:focus-visible { outline: 2px solid var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb)); outline-offset: 2px; }
+@media (max-width: 767px) {
+  .dt-native-back-btn { flex: none; max-width: 7.5em; padding: 0 8px; min-width: 0; }
+  .dt-native-back-btn span { overflow: hidden; text-overflow: ellipsis; min-width: 0; }
+}
+.dt-native-btn-dot {
+  width: 6px; height: 6px; border-radius: 50%; flex: none;
+  background: var(--dt-accent, var(--dsw-alias-brand-primary, #2f6feb));
+  animation: dt-native-btn-pulse 1.4s ease-in-out infinite;
+}
+@keyframes dt-native-btn-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+@media (prefers-reduced-motion: reduce) { .dt-native-btn-dot { animation: none; } }
+`
+
+function findDirectPmBySession(sessionId: string | undefined): SuperagentRow | undefined {
+  if (!sessionId) return undefined
+  const member = getSharedPanelState()?.superagents?.find(
+    (row: SuperagentRow) => residentSessionId(row) === sessionId || row.id === sessionId,
+  )
+  return member && isDirectRoomPm(member) ? member : undefined
+}
+
+function residentPmSignature(): string {
+  const rows = getSharedPanelState()?.superagents ?? []
+  return rows.filter(row => isDirectRoomPm(row)).map(row => `${row.id}:${residentSessionId(row)}`).sort().join('|')
+}
+
+/** Single toggle button injected into a resident PM's native Session header to switch between 1:1 Direct Room and native session. */
+export function DirectModeToggleAction({ t, sessionId, ctx }: { t: T; sessionId?: string; ctx?: ClientContext }): ReactNode {
+  const state = useSharedPanelState()
+  const sessions = ctx?.sessions
+  const status = ctx ? sessionStatus(ctx) : undefined
+  useTick(sessions?.list)
+  useTick(status)
+  const member = sessionId
+    ? state?.superagents?.find((row: SuperagentRow) => residentSessionId(row) === sessionId || row.id === sessionId)
+    : undefined
+  const resolvedSessionId = member ? (residentSessionId(member) || sessionId) : sessionId
+  const mode = useDirectMode(resolvedSessionId)
+  if (!member || !isDirectRoomPm(member) || !resolvedSessionId) return null
+  const row = sessionRowOf(sessions, resolvedSessionId)
+  const statusEntry = status?.getSnapshot?.()?.get?.(resolvedSessionId)
+  const running = (statusEntry?.running ?? row?.running) === true
+  const inDirect = mode === 'direct'
+  const onToggle = () => {
+    primeDirectRoom(member, member.id)
+    toggleDirectMode(resolvedSessionId)
+  }
+  return <>
+    <style>{BACK_TO_DIRECT_CSS}</style>
+    <button type="button" className="dt-native-back-btn" data-testid="dt-native-direct-toggle"
+      aria-pressed={inDirect}
+      title={inDirect ? t('directOpenNativeSessionTitle') : t('directBackToDirectTitle')}
+      aria-label={inDirect ? t('directOpenNativeSession') : t('directBackToDirect')}
+      onClick={onToggle}>
+      <Icon name={inDirect ? 'session' : 'chevron-left'} size={14} />
+      <span>{inDirect ? t('directOpenNativeSession') : t('directBackToDirect')}</span>
+      {running && <span className="dt-native-btn-dot" data-testid="dt-native-direct-running-dot" aria-hidden="true" />}
+    </button>
+  </>
+}
+
+/** Mounted 1:1 Direct Room embedded inside DSH's native Session `conversation.composer` chain slot. */
+function MountedDirectEmbed({ ctx, t, superagentId, sessionId }: {
+  ctx: ClientContext; t: T; superagentId: string; sessionId: string
+}) {
+  const openSession = useOpenSession(ctx, t)
+  const navigate = usePanelNavigate(ctx)
+  return <PanelProvider t={t} openSession={openSession} navigate={navigate}>
+    <DirectRoomEmbed superagentId={superagentId} sessionId={sessionId} sessions={ctx.sessions} status={sessionStatus(ctx)} />
+  </PanelProvider>
+}
+
 export function registerSessionSidebar(ctx: ClientContext, t: T): () => void {
   const slots = ctx.slots as unknown as SlotAccess | undefined
   if (!slots?.inject || !slots.register) return () => {}
@@ -915,8 +1052,62 @@ export function registerSessionSidebar(ctx: ClientContext, t: T): () => void {
   const disposeTitle = slots.inject('sidebar.right.pane.tab.title', () => slots.register!({
     name: 'sidebar.right.pane.tab.title', key: INSPECTOR_TAB_ID, locale: NS,
   }, () => <InspectorTabTitle label={t('sidebarInspectorTab')} />))
+  let disposeHeaderToggle: () => void = () => {}
+  try {
+    disposeHeaderToggle = slots.inject('conversation.session.header.actions', () => slots.register!({
+      name: 'conversation.session.header.actions', id: 'dsh-superagent-direct-toggle', order: 100, locale: NS,
+      inject: (sessionId?: string) => ({ sessionId }),
+    }, (props: GuideComponentProps) => <DirectModeToggleAction t={t} sessionId={props.sessionId} ctx={ctx} />))
+  } catch {
+    // Optional slot: hosts without `conversation.session.header.actions` keep the sidebar/inspector entry points.
+  }
+  let disposeComposer: () => void = () => {}
+  let disposed = false
+  const mountComposer = () => {
+    disposeComposer()
+    disposeComposer = () => {}
+    if (disposed) return
+    try {
+      disposeComposer = slots.inject!('conversation.composer', () => slots.register!({
+        name: 'conversation.composer',
+        id: 'dsh-superagent-direct-composer',
+        priority: 10,
+        locale: NS,
+        select: (owner: { sessionId?: string }) => {
+          const sid = owner?.sessionId
+          const member = findDirectPmBySession(sid)
+          if (!member || !sid) return null
+          const resolvedSessionId = residentSessionId(member) || sid
+          if (getDirectMode(resolvedSessionId) !== 'direct') return null
+          return { superagentId: member.id, sessionId: resolvedSessionId }
+        },
+      }, (props: GuideComponentProps & { matched?: { superagentId: string; sessionId: string } }) =>
+        props.matched ? <MountedDirectEmbed ctx={ctx} t={t} superagentId={props.matched.superagentId} sessionId={props.matched.sessionId} /> : null))
+    } catch {
+      // Optional slot: hosts without `conversation.composer` still run the native session view.
+    }
+  }
+  mountComposer()
+  let lastPmSig = residentPmSignature()
+  const unsubscribeMode = subscribeDirectMode(mountComposer)
+  const unsubscribeState = subscribeSharedPanelState(() => {
+    const nextSig = residentPmSignature()
+    if (nextSig === lastPmSig) return
+    lastPmSig = nextSig
+    mountComposer()
+  })
   const disposeType = registerInspectorTabType(ctx, t)
-  return () => { disposeType(); disposeTitle(); disposeBody(); disposeRightbar() }
+  return () => {
+    disposed = true
+    unsubscribeState()
+    unsubscribeMode()
+    disposeType()
+    disposeComposer()
+    disposeHeaderToggle()
+    disposeTitle()
+    disposeBody()
+    disposeRightbar()
+  }
 }
 
 /** Mounted management/settings panel wrapper. */
@@ -949,18 +1140,9 @@ function MountedGroupChat({ ctx, t }: { ctx: ClientContext; t: T }) {
   const openSession = useOpenSession(ctx, t)
   const navigate = usePanelNavigate(ctx)
   const groupId = useSelectedGroup()
+  const sessionId = useMountedSessionId(ctx)
   return <PanelProvider t={t} openSession={openSession} navigate={navigate}>
-    <GroupChatPage teamId={groupId} sessions={ctx.sessions} onOpenManage={() => selectPanel(ctx, PANEL_ID)} />
-  </PanelProvider>
-}
-
-/** Mounted dedicated 1:1 Direct Room panel for person <-> PM conversations. */
-function MountedDirectRoom({ ctx, t }: { ctx: ClientContext; t: T }) {
-  const openSession = useOpenSession(ctx, t)
-  const navigate = usePanelNavigate(ctx)
-  const directId = useSelectedDirect()
-  return <PanelProvider t={t} openSession={openSession} navigate={navigate}>
-    <DirectRoomPage superagentId={directId} sessions={ctx.sessions} onOpenManage={() => selectPanel(ctx, PANEL_ID)} />
+    <GroupChatPage teamId={groupId} sessionId={sessionId} sessions={ctx.sessions} onOpenManage={() => selectPanel(ctx, PANEL_ID)} />
   </PanelProvider>
 }
 
@@ -972,16 +1154,23 @@ function MountedRoster({ ctx, t, wide, bindScrollerRef, onSwitchToNative }: {
   const navigate = usePanelNavigate(ctx)
   const activePanel = useActivePanelId(ctx)
   const groupId = useSelectedGroup()
-  const directId = useSelectedDirect()
   return <PanelProvider t={t} openSession={openSession} navigate={navigate}>
-    <style>{rosterStyles}</style>
+    <style>{`${rosterStyles}\n${rosterMotionTokens}`}</style>
     <Roster wide={wide} sessions={ctx.sessions} status={sessionStatus(ctx)}
       bindScrollerRef={bindScrollerRef}
       activeGroupId={activePanel === GROUP_PANEL_ID ? groupId : undefined}
-      activeDirectId={activePanel === DIRECT_PANEL_ID ? directId : undefined}
       inConversation={activePanel === null}
       openGroup={id => { requestGroupChat(id); selectPanel(ctx, GROUP_PANEL_ID) }}
-      openDirect={id => { requestDirectChat(id); selectPanel(ctx, DIRECT_PANEL_ID) }}
+      openDirect={id => {
+        const member = getSharedPanelState()?.superagents?.find((row: SuperagentRow) => row.id === id || residentSessionId(row) === id)
+        const sid = member ? (residentSessionId(member) || id) : id
+        if (member) {
+          primeDirectRoom(member, id)
+          if (member.directRoomId) prefetchRoomSnapshot(member.directRoomId, { includeApprovals: false })
+        }
+        setDirectMode(sid, 'direct')
+        void openSession(sid)
+      }}
       openTeam={() => selectPanel(ctx, PANEL_ID)}
       onSwitchToNative={onSwitchToNative} />
   </PanelProvider>
@@ -1105,8 +1294,13 @@ export function installWorkspaceViewController(ctx: ClientContext, t: T): Sideba
       icon.setAttribute('width', '16')
       icon.setAttribute('height', '16')
       icon.setAttribute('viewBox', '0 0 16 16')
+      icon.setAttribute('fill', 'none')
+      icon.setAttribute('stroke', 'currentColor')
+      icon.setAttribute('stroke-width', '1.5')
+      icon.setAttribute('stroke-linecap', 'round')
+      icon.setAttribute('stroke-linejoin', 'round')
       icon.setAttribute('aria-hidden', 'true')
-      icon.innerHTML = '<circle cx="5" cy="5.5" r="1.6" fill="currentColor"/><circle cx="11" cy="5.5" r="1.6" fill="currentColor"/><path d="M2.5 12.2c.4-1.8 1.8-2.7 3.5-2.7s3.1.9 3.5 2.7M8.2 12.2c.3-1.4 1.4-2.2 2.8-2.2 1.3 0 2.3.7 2.7 2.2" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/>'
+      icon.innerHTML = '<circle cx="6" cy="5.25" r="2.25"/><path d="M2.25 13c.45-2.1 1.9-3.25 3.75-3.25S9.3 10.9 9.75 13"/><circle cx="11.25" cy="6" r="1.75"/><path d="M10.75 10.1c1.35.25 2.4 1.15 2.75 2.9"/>'
       const caption = document.createElement('span')
       caption.className = 'dt-roster-sr'
       caption.textContent = t('sidebarSwitchToRosterShort')
@@ -1206,7 +1400,7 @@ function MountedMobileBar({ ctx, t }: { ctx: ClientContext; t: T }) {
     try {
       const layout = ctx.get?.('layout') as LayoutLike | undefined
       layout?.selectPanel?.(id)
-      if (id === PANEL_ID || id === GROUP_PANEL_ID || id === DIRECT_PANEL_ID || id === OFFICE_PANEL_ID) layout?.closeRightbar?.()
+      if (id === PANEL_ID || id === GROUP_PANEL_ID || id === OFFICE_PANEL_ID) layout?.closeRightbar?.()
     } catch {}
   }, [ctx])
   const toggleSidebar = useCallback(() => {
@@ -1331,13 +1525,12 @@ export const inject = ['slots', 'locale', 'sessions', 'uiWorkspace']
 /** Registers the management panel, dedicated group chat panel, sidebar icons, and Plugin Manager config view. */
 export function apply(ctx: ClientContext): void {
   ctx.effect(() => ctx.locale.register(NS, { zh, en }), 'dsh-superagent: dictionaries')
+  ctx.effect(() => installMountedSessionSource(ctx), 'dsh-superagent: mounted session source')
   const t = ctx.locale.bind(NS)
   ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: PANEL_ID, locale: NS, inject: () => ({}) },
     (props: { t: T }) => <Mounted ctx={ctx} t={props.t} />))
   ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: GROUP_PANEL_ID, locale: NS, inject: () => ({}) },
     (props: { t: T }) => <MountedGroupChat ctx={ctx} t={props.t} />))
-  ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: DIRECT_PANEL_ID, locale: NS, inject: () => ({}) },
-    (props: { t: T }) => <MountedDirectRoom ctx={ctx} t={props.t} />))
   ctx.slots.inject('main', () => ctx.slots.register({ name: 'main', key: OFFICE_PANEL_ID, locale: NS, inject: () => ({}) },
     (props: { t: T }) => <OfficeBoundary t={props.t}><MountedOffice ctx={ctx} t={props.t} /></OfficeBoundary>))
   // Roster defaults to the single slot and is disposable; native mode lets DSH's own occupant win.
@@ -1390,7 +1583,7 @@ function selectPanel(ctx: ClientContext, id: MainPanelId = PANEL_ID): void {
   try {
     const layout = ctx.get?.('layout') as LayoutLike | undefined
     layout?.selectPanel?.(id)
-    if (id === PANEL_ID || id === GROUP_PANEL_ID || id === DIRECT_PANEL_ID || id === OFFICE_PANEL_ID) layout?.closeRightbar?.()
+    if (id === PANEL_ID || id === GROUP_PANEL_ID || id === OFFICE_PANEL_ID) layout?.closeRightbar?.()
   } catch {}
 }
 
@@ -1438,7 +1631,7 @@ class RosterBoundary extends Component<
     let retryText = 'Retry'
     try { retryText = this.props.t?.('retry') || 'Retry' } catch {}
     return <div className="dt-roster" role="alert">
-      <style>{rosterStyles}</style>
+      <style>{`${rosterStyles}\n${rosterMotionTokens}`}</style>
       <p className="dt-roster-empty">{this.state.error}</p>
       <button type="button" className="dt-roster-retry" onClick={() => this.setState({ error: undefined })}>
         {retryText}

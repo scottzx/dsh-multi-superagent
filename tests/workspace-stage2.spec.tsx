@@ -67,9 +67,10 @@ it('renders Alice plus active nodes, and pulls a compressed node up on a -1 line
     expect(webButton.title).toContain('focused')
     expect(view.host.querySelector('[data-node-id="app"] [data-node-id="web"]')).toBeNull()
     expect(view.host.querySelector('[data-node-id="web"] [data-node-id="detail"]')).not.toBeNull()
-    // Expandable `web` node merges folder + kitten into a single icon; leaf `app` node renders a single pure-kitten icon.
+    // Expandable `web` keeps one status kitten on the row; the twist carries the folder state.
     expect(view.host.querySelectorAll('[data-node-id="web"] > .dt-roster-line [data-kitten-avatar]')).toHaveLength(1)
-    expect(view.host.querySelector('[data-node-id="web"] > .dt-roster-line [data-kitten-avatar]')?.getAttribute('data-folder-state')).toBe('open')
+    expect(view.host.querySelector('[data-node-id="web"] > .dt-roster-line .dt-roster-twist')?.getAttribute('data-folder-state')).toBe('open')
+    expect(view.host.querySelector('[data-node-id="web"] > .dt-roster-line [data-kitten-avatar]')?.getAttribute('data-folder-state')).toBeNull()
     expect(view.host.querySelectorAll('[data-node-id="app"] > .dt-roster-line [data-kitten-avatar]')).toHaveLength(1)
     expect(view.host.querySelector('[data-node-id="app"] > .dt-roster-line [data-kitten-avatar]')?.getAttribute('data-folder-state')).toBeNull()
     expect(view.host.querySelector('.dt-ws-active')?.textContent).not.toContain('/work/old')

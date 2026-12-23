@@ -140,6 +140,28 @@ describe('room JSON routes', () => {
     )
   })
 
+  it('narrows the room index and room gates to the mounted Session when one is supplied', async () => {
+    const { store, engine, businessSessionId, masterId } = teamHost()
+    const visibleRooms = vi.fn((sessionIds: readonly string[]) => sessionIds.includes('writer-session')
+      ? [{ ...roomAccess(), teamId: 't1', teamName: 'Review', source: 'local' as const }] : [])
+    const requireVisible = vi.fn((roomId: string, sessionIds: readonly string[]) =>
+      roomId === 'r1' && sessionIds.includes('writer-session') ? roomAccess(roomId) : undefined)
+    const { call } = serve({ store, engine, businessSessionId, masterId, personSeatSessionId: 'person-seat',
+      rooms: roomManager({ visibleRooms, requireVisible, snapshot: vi.fn(async () => snapshot) }) })
+    const member = await call('GET', 'rooms?sessionId=writer-session')
+    expect(member.status).toBe(200)
+    expect(member.body.rooms).toEqual([{ roomId: 'r1', title: 'Review', source: 'local', teamId: 't1', teamName: 'Review' }])
+    expect(visibleRooms).toHaveBeenCalledWith(['writer-session'], [engine.team('t1')])
+    const nonMember = await call('GET', 'rooms?sessionId=stranger-session')
+    expect(nonMember.status).toBe(200)
+    expect(nonMember.body.rooms).toEqual([])
+    expect(visibleRooms).toHaveBeenLastCalledWith(['stranger-session'], [engine.team('t1')])
+    expect(await call('GET', 'rooms/r1?sessionId=stranger-session')).toMatchObject({ status: 404 })
+    expect(await call('GET', 'rooms/r1/messages?sessionId=stranger-session')).toMatchObject({ status: 404 })
+    expect(await call('GET', 'rooms/r1?sessionId=writer-session&includeApprovals=0')).toMatchObject({ status: 200 })
+    expect(requireVisible).toHaveBeenCalledWith('r1', ['stranger-session'], [engine.team('t1')])
+  })
+
   it('aggregates approvals from only the room bot origin Sessions', async () => {
     const { store, engine, businessSessionId, masterId } = teamHost()
     const listApprovals = vi.fn(async ({ originSessionId }: { originSessionId?: string }) => ({ total: 1,
@@ -198,6 +220,11 @@ describe('room JSON routes', () => {
       sender: { kind: 'person', name: 'You' }, text: 'hello again' } })
     expect(postPerson).toHaveBeenCalledWith(team.id, 'hello again', 'm3')
     expect(await call('GET', 'rooms/r1/messages?after=-1')).toMatchObject({ status: 400 })
+    // Default and oversized limits must stay within upstream 1ACP `room_history`'s hard cap of 100.
+    expect(await call('GET', 'rooms/r1/messages?after=1')).toMatchObject({ status: 200 })
+    expect(historyForViewer).toHaveBeenLastCalledWith('t1', 100)
+    expect(await call('GET', 'rooms/r1/messages?after=1&limit=500')).toMatchObject({ status: 200 })
+    expect(historyForViewer).toHaveBeenLastCalledWith('t1', 100)
     expect(await call('GET', 'rooms/missing')).toMatchObject({ status: 404 })
   })
 
@@ -220,6 +247,70 @@ describe('room JSON routes', () => {
       status: 200, body: { message_id: 'client-1', woke: [] } })
     expect(postPerson).toHaveBeenLastCalledWith('t1', 'tracked', 'client-1')
     expect(await call('POST', 'teams/t1/pause', { paused: true })).toMatchObject({ status: 410 })
+  })
+
+  it('summarizes explicit user-addressed unread across direct and group rooms and distinguishes agent chatter', async () => {
+    const directTeam = { id: 'direct-lead', name: 'Lead', kind: 'direct', memberIds: ['me', 'lead'], createdAt: '', roomId: 'r-direct' }
+    const chatterTeam = { id: 't-chatter', name: 'Chatter', kind: 'group', memberIds: ['me', 'lead', 'writer'], leadId: 'lead', createdAt: '', roomId: 'r-chatter' }
+    const mentionTeam = { id: 't-mention', name: 'Mention', kind: 'group', memberIds: ['me', 'lead', 'writer'], leadId: 'lead', createdAt: '', roomId: 'r-mention' }
+    const teams = [directTeam, chatterTeam, mentionTeam]
+    const superagents: Record<string, unknown> = {
+      me: { id: 'me', name: 'You', role: 'human', createdAt: '' },
+      lead: { id: 'lead', name: 'Lead', role: 'specialist', sessionId: 'lead-session', createdAt: '' },
+      writer: { id: 'writer', name: 'Writer', role: 'specialist', sessionId: 'writer-session', createdAt: '' },
+    }
+    const store = { team: {
+      teams: { get: (id: string) => teams.find(t => t.id === id), list: () => teams },
+      superagents: { get: (id: string) => superagents[id], list: () => Object.values(superagents) },
+      tasks: { list: () => [] }, messages: { list: () => [] }, inbox: { list: () => [] },
+    }, tickets: { list: () => [] }, get: () => undefined }
+    const engine = { team: (id: string) => teams.find(t => t.id === id), openTeams: () => teams }
+    const historyForViewer = vi.fn(async (teamId: string) => {
+      if (teamId === 'direct-lead') {
+        return { roomId: 'r-direct', messages: [
+          { ...botMessage, seq: 3, messageId: 'd3', text: 'Done with phase 1', mentions: [], createdAt: '2026-12-12T10:03:00.000Z' },
+          { ...personMessage, seq: 4, messageId: 'd4', text: 'Thanks!', createdAt: '2026-12-12T10:04:00.000Z' },
+        ] }
+      }
+      if (teamId === 't-chatter') {
+        return { roomId: 'r-chatter', messages: [
+          { ...botMessage, seq: 2, messageId: 'c2', text: '@writer-session checking in', mentions: ['writer-session'] },
+        ] }
+      }
+      return { roomId: 'r-mention', messages: [
+        { ...botMessage, seq: 5, messageId: 'm5', text: '@writer-session working on it', mentions: ['writer-session'] },
+        { ...botMessage, seq: 6, messageId: 'm6', text: '@me please review this PR', mentions: ['me'], createdAt: '2026-12-12T10:06:00.000Z' },
+      ] }
+    })
+    const visibleRooms = vi.fn(() => [
+      { ...roomAccess('r-direct'), kind: 'direct' as const, directSuperagentId: 'lead', teamId: 'direct-lead', title: 'Lead' },
+      { ...roomAccess('r-chatter'), kind: 'group' as const, teamId: 't-chatter', title: 'Chatter' },
+      { ...roomAccess('r-mention'), kind: 'group' as const, teamId: 't-mention', title: 'Mention' },
+      { ...roomAccess('r-broken'), kind: 'group' as const, title: 'Broken' },
+    ])
+    const historyRoom = vi.fn(async () => { throw new Error('gateway down') })
+    const { call } = serve({
+      store,
+      engine,
+      businessSessionId: () => 'superagent-alice',
+      masterId: 'orchestrator-master',
+      personSeatSessionId: 'person-seat',
+      rooms: roomManager({ visibleRooms, historyForViewer, historyRoom }),
+    })
+    const answer = await call('GET', 'rooms/unread')
+    expect(answer.status).toBe(200)
+    expect(answer.body.rooms).toEqual([
+      { roomId: 'r-direct', kind: 'direct', directSuperagentId: 'lead', latestSeq: 4, latestAgentSeq: 3, latestAgentAt: '2026-12-12T10:03:00.000Z', addressedToUser: true },
+      { roomId: 'r-chatter', kind: 'group', latestSeq: 2, latestAgentSeq: 0, addressedToUser: false },
+      { roomId: 'r-mention', kind: 'group', latestSeq: 6, latestAgentSeq: 6, latestAgentAt: '2026-12-12T10:06:00.000Z', addressedToUser: true },
+    ])
+    // Short cache serves the second call without hitting history again.
+    const cached = await call('GET', 'rooms/unread')
+    expect(cached.status).toBe(200)
+    expect(historyForViewer).toHaveBeenCalledTimes(3)
+    expect(historyForViewer).toHaveBeenCalledWith('direct-lead', 5)
+    expect(historyForViewer).toHaveBeenCalledWith('t-chatter', 10)
+    expect(historyForViewer).toHaveBeenCalledWith('t-mention', 10)
   })
 })
 
@@ -261,6 +352,29 @@ describe('room SSE proxy', () => {
     expect(await call('GET', 'rooms/missing/events', undefined, { 'x-orchestrator-request': undefined }))
       .toMatchObject({ status: 404, body: { error: 'Room not found' } })
     expect(openRoomEventStream).not.toHaveBeenCalled()
+  })
+
+  it('gates the room event stream by the mounted Session', async () => {
+    const { store, businessSessionId, masterId } = teamHost()
+    const requireVisible = vi.fn((roomId: string, sessionIds: readonly string[]) =>
+      roomId === 'r1' && sessionIds.includes('writer-session') ? roomAccess(roomId) : undefined)
+    const openRoomEventStream = vi.fn(async () => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('event: snapshot\ndata: {"roomId":"r1"}\n\n')) },
+    }), { status: 200, headers: { 'content-type': 'text/event-stream' } }))
+    const { handler } = serve({ store, businessSessionId, masterId, personSeatSessionId: 'person-seat',
+      rooms: roomManager({ requireVisible }), workbench: { openRoomEventStream }, lifetime: new AbortController().signal })
+    const denied = streamResponse()
+    await handler({ method: 'GET', url: '/orchestrator/api/rooms/r1/events?afterEventId=0&sessionId=stranger-session',
+      headers: { host: '127.0.0.1:3082' } }, denied)
+    expect(denied.status()).toBe(404)
+    expect(requireVisible).toHaveBeenCalledWith('r1', ['stranger-session'], [expect.objectContaining({ id: 't1' })])
+    expect(openRoomEventStream).not.toHaveBeenCalled()
+    const allowed = streamResponse()
+    await handler({ method: 'GET', url: '/orchestrator/api/rooms/r1/events?afterEventId=0&sessionId=writer-session',
+      headers: { host: '127.0.0.1:3082' } }, allowed)
+    await allowed.firstWrite
+    expect(allowed.status()).toBe(200)
+    allowed.destroy()
   })
 })
 

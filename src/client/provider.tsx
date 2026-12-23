@@ -31,11 +31,11 @@ const PanelState = createContext<PanelData | undefined>(undefined)
 
 let sharedPanelState: StateView | undefined
 const sharedStateListeners = new Set<() => void>()
-function subscribeSharedPanelState(listener: () => void): () => void {
+export function subscribeSharedPanelState(listener: () => void): () => void {
   sharedStateListeners.add(listener)
   return () => { sharedStateListeners.delete(listener) }
 }
-function getSharedPanelState(): StateView | undefined { return sharedPanelState }
+export function getSharedPanelState(): StateView | undefined { return sharedPanelState }
 /** Publishes the latest `StateView` so standalone slots (such as `shell.bottom`) read it without polling again. */
 export function publishSharedPanelState(next: StateView | undefined): void {
   if (next === sharedPanelState) return

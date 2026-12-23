@@ -190,12 +190,19 @@ export const PM_STRIPPED_PROMPT_SECTIONS = [
   'tool:pty',
   'tool:pty-panel',
   'tool:web_search',
-  'tool:web_fetch',
-  'tool:skill',
   'tool:subagent',
   'tool:workflow',
-  'tool:schedule',
   'tool:goal',
+] as const
+
+/** Host tools explicitly retained for resident PM sessions (url fetch, skill loader, and host schedule CRUD). */
+export const PM_RETAINED_HOST_TOOLS = [
+  'web_fetch',
+  'skill',
+  'schedule_create',
+  'schedule_list',
+  'schedule_view',
+  'schedule_edit',
 ] as const
 
 /** Host prompt section name prefixes stripped from resident PM sessions. */
@@ -270,7 +277,7 @@ export function resolveResidentToolSurface(
     const resolved = resolvePacks(catalog, seedPacks)
     const deniedTools = uniqueTools(member.toolPolicy?.deniedTools ?? [])
     const denied = new Set(deniedTools)
-    const inherited = uniqueTools([...MEMORY_TOOLS, ...resolved.tools]).filter(name => !denied.has(name))
+    const inherited = uniqueTools([...MEMORY_TOOLS, ...PM_RETAINED_HOST_TOOLS, ...resolved.tools]).filter(name => !denied.has(name))
     const own = root
       ? [...PM_GROUP_TOOLS.filter(name => name !== 'superagent_team_spawn_subagent'), ...ALICE_BUSINESS_TOOL_SET]
       : [...PM_GROUP_TOOLS]

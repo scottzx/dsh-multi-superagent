@@ -59,11 +59,11 @@ export function runningSubagentCountFor(
 }
 
 /**
- * Resolve a session's native DSH 0.3 status in exact priority order (`Rows.tsx:304-358`):
+ * Resolve a session's native DSH 0.3 status in priority order:
  * 1. `warning` (approval / plan-review / question)
  * 2. `ongoing` (running or running subagents)
  * 3. `error` (completionUnread && completionFailed)
- * 4. `done` (completionUnread && !completionFailed, or fallbackPresence === 'done' when completionUnread is omitted)
+ * 4. `done` (explicit user-addressed unread only; plain-text turn completions stay idle)
  * 5. `idle`
  */
 export function resolveNativeSessionStatus(options: {
@@ -71,9 +71,10 @@ export function resolveNativeSessionStatus(options: {
   row?: SessionListRowLike
   runningSubagentCount?: number
   fallbackPresence?: Presence
+  explicitUnread?: boolean
   t: T
 }): ResolvedNativeStatus {
-  const { entry, row, runningSubagentCount = 0, fallbackPresence, t } = options
+  const { entry, row, runningSubagentCount = 0, explicitUnread = false, t } = options
   const kind = entry?.pendingInteraction?.kind
   if (kind === 'approval') {
     return { state: 'warning', label: t('nativeStatus.waitingApproval'), trailingLabel: t('nativeStatus.compactApproval') }
@@ -91,14 +92,10 @@ export function resolveNativeSessionStatus(options: {
   if (runningSubagentCount > 0) {
     return { state: 'ongoing', label: t('nativeStatus.subagentsRunning', { n: runningSubagentCount }) }
   }
-  if (entry?.completionUnread === true) {
-    if (entry.completionFailed === true) {
-      return { state: 'error', label: t('nativeStatus.failed') }
-    }
-    return { state: 'done', label: t('nativeStatus.unread') }
+  if (entry?.completionUnread === true && entry.completionFailed === true) {
+    return { state: 'error', label: t('nativeStatus.failed') }
   }
-  // Fallback when an older host or unit test omits `completionUnread` and relies on `usePresence` finished memory.
-  if (entry?.completionUnread === undefined && fallbackPresence === 'done') {
+  if (explicitUnread === true) {
     return { state: 'done', label: t('nativeStatus.unread') }
   }
   return { state: 'idle', label: t('nativeStatus.idle') }

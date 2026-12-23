@@ -418,6 +418,11 @@ describe('Wave 4 CSS & i18n invariants', () => {
     expect(css).toContain('safe-area-inset-bottom')
     expect(css).toContain('@media (min-width: 768px)')
     expect(css).toContain('.dt-mnav { display: none; }')
+    expect(css).toContain('padding: 4px 72px calc(4px + env(safe-area-inset-bottom, 0px)) 6px')
+    const roomCss = readFileSync(join(process.cwd(), 'src/client/group-chat.css'), 'utf8')
+    expect(roomCss).toContain('.dt-gc-to-bottom-slot')
+    expect(roomCss).toContain('.dt-gc-to-bottom')
+    expect(roomCss).not.toContain('.dt-gc-jump')
     expect(css).toContain('var(--dt-')
     // No bare var(--dt-*) without an explicit literal fallback.
     expect([...css.matchAll(/var\(--dt-[a-zA-Z0-9-]+\)/g)].map(match => match[0])).toEqual([])

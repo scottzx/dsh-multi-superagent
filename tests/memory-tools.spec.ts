@@ -86,11 +86,11 @@ describe('cross-store memory search tools', () => {
     const { sessions, allows, guards } = harness()
     await sessions.ensure('superagent-pm', '/srv/pm', 'PM', 'superagent')
 
-    // Scoped orchestration tools stay visible; the only inherited tools a specialist may call are the memory searches.
-    expect(allows.get('superagent-pm')).toEqual(MEMORY_TOOLS)
+    // Scoped orchestration tools stay visible; inherited tools keep memory searches plus PM-retained host tools (`web_fetch`, `skill`, schedule CRUD).
+    expect(allows.get('superagent-pm')).toEqual([...MEMORY_TOOLS, 'web_fetch'])
     const guard = guards.get('superagent-pm')!
-    for (const name of MEMORY_TOOLS) expect(guard({ name }), name).toBeUndefined()
-    for (const name of ['bash', 'read', 'write', 'edit', 'web_search', 'web_fetch']) expect(guard({ name }), name).toMatch(/capability-pack/)
+    for (const name of [...MEMORY_TOOLS, 'web_fetch']) expect(guard({ name }), name).toBeUndefined()
+    for (const name of ['bash', 'read', 'write', 'edit', 'web_search']) expect(guard({ name }), name).toMatch(/capability-pack/)
     sessions.dispose()
   })
 

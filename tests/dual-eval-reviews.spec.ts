@@ -69,12 +69,12 @@ it('projects both nested delegation.review and flat mirror review fields into ev
       ticketId: 't-nested', ticketSummary: 'Fix the login page crash', ticketTitle: '## Task: Fix the login page crash',
       superagentId: 'owner-1', superagentName: 'Owner One', executor: 'a2a', targetId: 'legacy:dsh', jobId: 'job/42',
       verdict: 'changes_requested', note: 'Add a regression test', reviewer: 'Coach Bot', at: nestedAt,
-      workbenchUrl: 'https://workbench.example/workbench?job=job%2F42' },
+      workbenchUrl: 'https://workbench.example/workbench/ui/#acp/tasks/job%2F42' },
     { id: `review:t-flat:a-flat:accepted:${flatAt}`,
       ticketId: 't-flat', ticketSummary: 'Ship the CRM module', ticketTitle: 'Ship the CRM module',
       superagentId: 'owner-1', superagentName: 'Owner One', executor: 'a2a', targetId: 'legacy:dsh', jobId: 'job-7',
       verdict: 'accepted', note: 'Looks good', reviewer: 'Human Reviewer', at: flatAt,
-      workbenchUrl: 'https://workbench.example/workbench?job=job-7' },
+      workbenchUrl: 'https://workbench.example/workbench/ui/#acp/tasks/job-7' },
   ])
 })
 
@@ -156,7 +156,7 @@ it('builds the workbench link from the host base, omits it without a base or job
     delegation: delegation({ job_id: 'job&space/42', target_id: 'legacy:dsh', review_status: 'accepted',
       reviewer: 'Coach', reviewed_at: reviewAt, updated_at: at }) }] })
   const linked = reviewList(host('https://workbench.example/')).items[0]!
-  expect(linked.workbenchUrl).toBe('https://workbench.example/workbench?job=job%26space%2F42')
+  expect(linked.workbenchUrl).toBe('https://workbench.example/workbench/ui/#acp/tasks/job%26space%2F42')
   expect(reviewList(host()).items[0]).not.toHaveProperty('workbenchUrl')
 
   saveTicket({ id: 't-nojob', title: 'No job id', assignments: [{ id: 'a-nojob', state: 'ended' as const,
@@ -174,7 +174,7 @@ it('builds the workbench link from the host base, omits it without a base or job
   const deduped = reviewList(host('https://workbench.example')).items.filter(row => row.ticketId === 't-dup')
   expect(deduped).toHaveLength(1)
   expect(deduped[0]).toMatchObject({ id: `review:t-dup:a-dup:accepted:${reviewAt}`, verdict: 'accepted',
-    note: 'Approved', jobId: 'job-dup', workbenchUrl: 'https://workbench.example/workbench?job=job-dup' })
+    note: 'Approved', jobId: 'job-dup', workbenchUrl: 'https://workbench.example/workbench/ui/#acp/tasks/job-dup' })
   expect(reviewList(host('https://workbench.example')).total).toBe(3)
 })
 
@@ -229,7 +229,7 @@ it('GET reviews parses verdict/window/offset/limit through the HTTP host and ret
     expect(all.body.items.map(row => [row.ticketId, row.verdict])).toEqual([
       ['t-a', 'accepted'], ['t-s', 'stopped'], ['t-old', 'accepted'], ['t-r', 'changes_requested'],
     ])
-    expect(all.body.items[0]!.workbenchUrl).toBe('https://workbench.example/workbench?job=job-a')
+    expect(all.body.items[0]!.workbenchUrl).toBe('https://workbench.example/workbench/ui/#acp/tasks/job-a')
 
     // The host's ViewsQuery defaults an absent verdict to 'all'; an unknown one falls back to 'all' too.
     expect((await call('reviews?verdict=accepted')).body.items.map(row => row.verdict)).toEqual(['accepted', 'accepted'])
@@ -291,7 +291,7 @@ describe('real delivery review writers', () => {
       { id: `coach:${world.ticketId}:${review.id}`, ticketId: world.ticketId, ticketSummary: ticketBrief(stored.title),
         ticketTitle: stored.title, superagentId: 'owner-1', superagentName: 'Owner One', executor: 'a2a',
         targetId: 'legacy:dsh', jobId: 'job-real', verdict: 'accepted', note: 'Looks right.', reviewer: 'owner-1', at: review.at,
-        workbenchUrl: 'https://workbench.example/workbench?job=job-real' },
+        workbenchUrl: 'https://workbench.example/workbench/ui/#acp/tasks/job-real' },
     ])
   })
 
@@ -371,5 +371,7 @@ it('sorts and filters non-Z timezone review timestamps by parsed time, not by th
 it('omits the workbench link for a non-HTTP base', () => {
   expect(a2aWorkbenchLink('ftp://workbench.example', 'job-1')).toBeUndefined()
   expect(a2aWorkbenchLink('not a url', 'job-1')).toBeUndefined()
-  expect(a2aWorkbenchLink('http://workbench.example', 'job-1')).toBe('http://workbench.example/workbench?job=job-1')
+  expect(a2aWorkbenchLink('http://workbench.example', 'job-1')).toBe('http://workbench.example/workbench/ui/#acp/tasks/job-1')
+  expect(a2aWorkbenchLink('https://workbench.example/prefix/?x=1#frag', 'job id')).toBe('https://workbench.example/prefix/workbench/ui/#acp/tasks/job%20id')
+  expect(a2aWorkbenchLink('http://workbench.example', 'job-1')).not.toContain('/workbench?job=')
 })

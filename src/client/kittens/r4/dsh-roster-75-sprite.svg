@@ -1,0 +1,193 @@
+<svg xmlns="http://www.w3.org/2000/svg" style="display:none" aria-hidden="true">
+<defs>
+  <!-- Deep Emerald-Teal Architectural Folder Backplate -->
+  <linearGradient id="r4-emerald-back" x1="0" y1="0" x2="0.2" y2="1">
+    <stop offset="0%" stop-color="var(--rk-emerald-hi, #1a836f)"/>
+    <stop offset="52%" stop-color="var(--rk-emerald-mid, #0f5c4d)"/>
+    <stop offset="100%" stop-color="var(--rk-emerald-lo, #083930)"/>
+  </linearGradient>
+
+  <!-- Porcelain-Ivory Front Pocket / Shell -->
+  <linearGradient id="r4-porcelain-front" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0%" stop-color="var(--rk-shell-hi, #ffffff)"/>
+    <stop offset="62%" stop-color="var(--rk-shell-mid, #f2f6f7)"/>
+    <stop offset="100%" stop-color="var(--rk-shell-lo, #d7e2e6)"/>
+  </linearGradient>
+
+  <!-- Tilted Open Porcelain Flap (Top Light Catch) -->
+  <linearGradient id="r4-porcelain-open" x1="0.1" y1="0" x2="0.1" y2="1">
+    <stop offset="0%" stop-color="var(--rk-shell-hi, #ffffff)"/>
+    <stop offset="55%" stop-color="var(--rk-shell-mid, #eef4f6)"/>
+    <stop offset="100%" stop-color="var(--rk-shell-lo, #cbd8dd)"/>
+  </linearGradient>
+
+  <!-- Luminous Inner Sheet / Cavity -->
+  <linearGradient id="r4-inner-sheet" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0%" stop-color="var(--rk-inner-hi, #f2faf8)"/>
+    <stop offset="100%" stop-color="var(--rk-inner-lo, #d6eae5)"/>
+  </linearGradient>
+
+  <!-- Sculpted Noir Kitten Fur Volumetric Sheen -->
+  <radialGradient id="r4-noir-fur" cx="38%" cy="26%" r="72%">
+    <stop offset="0%" stop-color="var(--rk-fur-hi, #323e57)"/>
+    <stop offset="50%" stop-color="var(--rk-fur, #161a24)"/>
+    <stop offset="100%" stop-color="var(--rk-fur-lo, #0a0d14)"/>
+  </radialGradient>
+
+  <!-- Inner Ear Rose Pink -->
+  <linearGradient id="r4-ear-pink" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0%" stop-color="#fecdd3"/>
+    <stop offset="100%" stop-color="var(--rk-pink, #fb7185)"/>
+  </linearGradient>
+
+  <!-- Rim Contact Shadow -->
+  <linearGradient id="r4-rim-shadow" x1="0" y1="0" x2="0" y2="1">
+    <stop offset="0%" stop-color="#081c18" stop-opacity="0.20"/>
+    <stop offset="100%" stop-color="#081c18" stop-opacity="0"/>
+  </linearGradient>
+
+  <!-- Dual-Tone Loading Spinner Gradient (Sky Blue -> Emerald) -->
+  <linearGradient id="r4-spinner-grad" x1="0" y1="0" x2="1" y2="1">
+    <stop offset="0%" stop-color="var(--rk-st-running, #0ea5e9)"/>
+    <stop offset="100%" stop-color="var(--rk-st-unread, #10b981)"/>
+  </linearGradient>
+
+  <!-- Soft Subtask Bottom Status Bar Gradients -->
+  <linearGradient id="r4-bar-grad-idle" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#94a3b8" stop-opacity="0.45"/>
+    <stop offset="50%" stop-color="#cbd5e1" stop-opacity="0.72"/>
+    <stop offset="100%" stop-color="#94a3b8" stop-opacity="0.45"/>
+  </linearGradient>
+  <linearGradient id="r4-bar-grad-running" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#0284c7"/>
+    <stop offset="50%" stop-color="#38bdf8"/>
+    <stop offset="100%" stop-color="#0284c7"/>
+  </linearGradient>
+  <linearGradient id="r4-bar-grad-warning" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#b45309"/>
+    <stop offset="50%" stop-color="#fbbf24"/>
+    <stop offset="100%" stop-color="#b45309"/>
+  </linearGradient>
+  <linearGradient id="r4-bar-grad-error" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#9f1239"/>
+    <stop offset="50%" stop-color="#fb7185"/>
+    <stop offset="100%" stop-color="#9f1239"/>
+  </linearGradient>
+  <linearGradient id="r4-bar-grad-unread" x1="0" y1="0" x2="1" y2="0">
+    <stop offset="0%" stop-color="#047857"/>
+    <stop offset="50%" stop-color="#34d399"/>
+    <stop offset="100%" stop-color="#047857"/>
+  </linearGradient>
+</defs>
+<symbol id="r4-shell-plain-back" viewBox="0 0 32 32">
+<!-- plain: shell-less transparent single-session node -->
+</symbol>
+<symbol id="r4-shell-plain-front" viewBox="0 0 32 32">
+<!-- plain: zero shell overlay -->
+</symbol>
+<symbol id="r4-shell-closed-back" viewBox="0 0 32 32">
+<ellipse cx="16" cy="29.0" rx="12.0" ry="1.8" fill="var(--rk-shadow-color, #0f172a)" fill-opacity="var(--rk-shadow-alpha, 0.16)"/>
+  <path d="M 3.0 9.0 C 3.0 7.4 4.2 6.2 5.8 6.2 L 11.4 6.2 C 12.6 6.2 13.4 7.0 14.2 8.0 L 15.0 8.8 L 26.2 8.8 C 27.8 8.8 29.0 10.0 29.0 11.6 L 29.0 25.4 C 29.0 27.1 27.6 28.4 25.8 28.4 L 6.2 28.4 C 4.4 28.4 3.0 27.1 3.0 25.4 Z"
+        fill="url(#r4-emerald-back)" stroke="var(--rk-emerald-stroke, #072f27)" stroke-width="0.8" stroke-linejoin="round"/>
+  <path d="M 5.4 7.0 L 11.2 7.0 M 15.4 9.6 L 26.2 9.6" fill="none" stroke="#ffffff" stroke-opacity="0.34" stroke-width="0.68" stroke-linecap="round"/>
+  <rect x="4.8" y="9.8" width="22.4" height="12.0" rx="2.0" fill="url(#r4-inner-sheet)" stroke="#0f5c4d" stroke-opacity="0.20" stroke-width="0.55"/>
+</symbol>
+<symbol id="r4-shell-closed-front" viewBox="0 0 32 32">
+<path d="M 3.0 18.6 L 11.8 18.6 C 12.8 18.6 13.4 19.3 14.4 19.3 L 17.6 19.3 C 18.6 19.3 19.2 18.6 20.2 18.6 L 29.0 18.6 L 29.0 25.4 C 29.0 27.1 27.6 28.4 25.8 28.4 L 6.2 28.4 C 4.4 28.4 3.0 27.1 3.0 25.4 Z"
+        fill="url(#r4-porcelain-front)" stroke="var(--rk-shell-stroke, #5b707d)" stroke-width="0.82" stroke-linejoin="round"/>
+  <path d="M 3.9 19.4 L 11.6 19.4 M 20.4 19.4 L 28.1 19.4" fill="none" stroke="#ffffff" stroke-width="0.85" stroke-linecap="round" opacity="0.92"/>
+  <rect x="12.6" y="21.0" width="6.8" height="1.5" rx="0.75" fill="var(--rk-emerald-mid, #0f5c4d)" fill-opacity="0.48"/>
+</symbol>
+<symbol id="r4-shell-open-back" viewBox="0 0 32 32">
+<ellipse cx="16" cy="29.2" rx="12.8" ry="1.8" fill="var(--rk-shadow-color, #0f172a)" fill-opacity="var(--rk-shadow-alpha, 0.18)"/>
+  <path d="M 3.6 7.0 C 3.6 5.5 4.8 4.4 6.3 4.4 L 11.6 4.4 C 12.7 4.4 13.5 5.2 14.2 6.0 L 14.9 6.8 L 25.8 6.8 C 27.3 6.8 28.4 7.9 28.4 9.4 L 28.4 25.6 C 28.4 27.1 27.1 28.4 25.6 28.4 L 6.4 28.4 C 4.9 28.4 3.6 27.1 3.6 25.6 Z"
+        fill="url(#r4-emerald-back)" stroke="var(--rk-emerald-stroke, #072f27)" stroke-width="0.8" stroke-linejoin="round"/>
+  <rect x="5.2" y="8.2" width="21.6" height="14.4" rx="2.4" fill="url(#r4-inner-sheet)" stroke="#0f5c4d" stroke-opacity="0.25" stroke-width="0.6"/>
+</symbol>
+<symbol id="r4-shell-open-front" viewBox="0 0 32 32">
+<path d="M 1.8 21.4 C 1.7 20.6 2.4 19.9 3.3 19.9 L 28.7 19.9 C 29.6 19.9 30.3 20.6 30.2 21.4 L 28.7 26.5 C 28.4 27.7 27.3 28.5 26.0 28.5 L 6.0 28.5 C 4.7 28.5 3.6 27.7 3.3 26.5 Z"
+        fill="url(#r4-porcelain-open)" stroke="var(--rk-shell-stroke, #5b707d)" stroke-width="0.82" stroke-linejoin="round"/>
+  <line x1="3.4" y1="20.75" x2="28.6" y2="20.75" stroke="#ffffff" stroke-width="0.9" stroke-linecap="round" opacity="0.95"/>
+  <rect x="4.6" y="21.2" width="22.8" height="1.6" fill="url(#r4-rim-shadow)" opacity="0.45"/>
+</symbol>
+<symbol id="r4-head-idle" viewBox="0 0 32 32">
+<g transform="translate(0, 1.4) rotate(4, 16, 14)">
+    <path d="M 9.6 11.4 L 6.8 6.8 C 6.4 6.1 7.2 5.4 8.0 5.9 L 12.6 8.8 Z" fill="url(#r4-noir-fur)" stroke="var(--rk-stroke, #475569)" stroke-width="0.72" stroke-linejoin="round"/>
+    <path d="M 9.7 10.6 L 7.9 7.5 L 11.4 9.2 Z" fill="url(#r4-ear-pink)" opacity="0.88"/>
+    <path d="M 22.4 11.4 L 25.2 6.8 C 25.6 6.1 24.8 5.4 24.0 5.9 L 19.4 8.8 Z" fill="url(#r4-noir-fur)" stroke="var(--rk-stroke, #475569)" stroke-width="0.72" stroke-linejoin="round"/>
+    <path d="M 22.3 10.6 L 24.1 7.5 L 20.6 9.2 Z" fill="url(#r4-ear-pink)" opacity="0.88"/>
+    <ellipse cx="16.0" cy="14.2" rx="8.1" ry="6.4" fill="url(#r4-noir-fur)" stroke="var(--rk-stroke, #475569)" stroke-width="0.8"/>
+    <ellipse cx="14.2" cy="10.0" rx="3.2" ry="1.1" fill="#ffffff" fill-opacity="0.14"/>
+    <path d="M 10.7 13.7 Q 12.7 15.6 14.7 13.7" fill="none" stroke="var(--rk-sleep-lid, #cbd5e1)" stroke-width="1.48" stroke-linecap="round"/>
+    <path d="M 17.3 13.7 Q 19.3 15.6 21.3 13.7" fill="none" stroke="var(--rk-sleep-lid, #cbd5e1)" stroke-width="1.48" stroke-linecap="round"/>
+    <ellipse cx="10.0" cy="15.8" rx="1.4" ry="0.75" fill="var(--rk-pink, #fda4af)" fill-opacity="0.65"/>
+    <ellipse cx="22.0" cy="15.8" rx="1.4" ry="0.75" fill="var(--rk-pink, #fda4af)" fill-opacity="0.65"/>
+    <path d="M 15.4 15.3 Q 16.0 15.9 16.6 15.3 Z" fill="var(--rk-pink, #fda4af)"/>
+    <path d="M 14.4 16.3 Q 15.2 17.1 16.0 16.3 Q 16.8 17.1 17.6 16.3" fill="none" stroke="var(--rk-mouth, #f8fafc)" stroke-width="0.95" stroke-linecap="round" stroke-linejoin="round" opacity="0.90"/>
+  </g>
+  <path class="rk-idle-z" d="M 5.6 6.4 L 7.8 6.4 L 5.6 9.0 L 7.8 9.0" fill="none" stroke="var(--rk-st-idle, #64748b)" stroke-width="1.1" stroke-linecap="round" stroke-linejoin="round" opacity="0.86"/>
+</symbol>
+<symbol id="r4-head-running" viewBox="0 0 32 32">
+<g class="rk-icon-running">
+    <circle cx="16.0" cy="13.4" r="6.8" fill="var(--rk-run-bg, #e0f2fe)" fill-opacity="0.88" stroke="var(--rk-st-running, #0284c7)" stroke-opacity="0.34" stroke-width="0.8"/>
+    <circle cx="16.0" cy="13.4" r="4.8" fill="none" stroke="var(--rk-st-running, #0284c7)" stroke-opacity="0.22" stroke-width="2.15"/>
+    <circle class="rk-spinner-arc" cx="16.0" cy="13.4" r="4.8" fill="none" stroke="url(#r4-spinner-grad)" stroke-width="2.4" stroke-linecap="round" stroke-dasharray="21 10" stroke-dashoffset="0"/>
+    <circle cx="16.0" cy="13.4" r="1.2" fill="var(--rk-st-running, #0284c7)" fill-opacity="0.92"/>
+  </g>
+</symbol>
+<symbol id="r4-head-warning" viewBox="0 0 32 32">
+<g class="rk-icon-warning">
+    <circle cx="16.0" cy="13.4" r="6.8" fill="var(--rk-warn-bg, #fef3c7)" stroke="var(--rk-warn-stroke, #d97706)" stroke-width="1.25"/>
+    <path d="M 13.7 11.1 C 13.7 9.5 14.7 8.6 16.0 8.6 C 17.5 8.6 18.4 9.5 18.4 10.9 C 18.4 12.1 17.4 12.6 16.6 13.2 C 16.2 13.5 16.0 13.8 16.0 14.4"
+          fill="none" stroke="var(--rk-warn-ink, #b45309)" stroke-width="2.25" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="16.0" cy="16.9" r="1.28" fill="var(--rk-warn-ink, #b45309)"/>
+  </g>
+</symbol>
+<symbol id="r4-head-error" viewBox="0 0 32 32">
+<g class="rk-icon-error">
+    <circle cx="16.0" cy="13.4" r="6.8" fill="var(--rk-err-bg, #ffe4e6)" stroke="var(--rk-err-stroke, #be123c)" stroke-width="1.25"/>
+    <line x1="16.0" y1="8.7" x2="16.0" y2="14.0" stroke="var(--rk-err-ink, #be123c)" stroke-width="2.55" stroke-linecap="round"/>
+    <circle cx="16.0" cy="16.9" r="1.32" fill="var(--rk-err-ink, #be123c)"/>
+  </g>
+</symbol>
+<symbol id="r4-head-unread" viewBox="0 0 32 32">
+<g class="rk-icon-unread-info">
+    <circle cx="16.0" cy="13.4" r="6.8" fill="var(--rk-info-bg, #d1fae5)" stroke="var(--rk-info-stroke, #059669)" stroke-width="1.25"/>
+    <circle cx="16.0" cy="9.9" r="1.32" fill="var(--rk-info-ink, #047857)"/>
+    <line x1="16.0" y1="12.8" x2="16.0" y2="17.3" stroke="var(--rk-info-ink, #047857)" stroke-width="2.45" stroke-linecap="round"/>
+  </g>
+</symbol>
+<symbol id="r4-bar-idle" viewBox="0 0 32 32">
+<rect class="rk-bar-idle-breath" x="9.0" y="25.0" width="14.0" height="2.4" rx="1.2" fill="url(#r4-bar-grad-idle)"/>
+</symbol>
+<symbol id="r4-bar-running" viewBox="0 0 32 32">
+<rect class="rk-bar-halo" x="6.8" y="24.3" width="18.4" height="3.8" rx="1.9" fill="var(--rk-st-running, #0ea5e9)" fill-opacity="0.28"/>
+  <rect x="7.8" y="24.8" width="16.4" height="2.8" rx="1.4" fill="url(#r4-bar-grad-running)"/>
+  <rect class="rk-bar-shimmer" x="8.2" y="25.2" width="4.8" height="2.0" rx="1.0" fill="#ffffff" fill-opacity="0.88"/>
+</symbol>
+<symbol id="r4-bar-warning" viewBox="0 0 32 32">
+<rect class="rk-bar-halo-warn" x="6.8" y="24.3" width="18.4" height="3.8" rx="1.9" fill="var(--rk-st-waiting, #d97706)" fill-opacity="0.30"/>
+  <rect x="7.8" y="24.8" width="16.4" height="2.8" rx="1.4" fill="url(#r4-bar-grad-warning)"/>
+  <circle cx="11.2" cy="26.2" r="0.82" fill="#fffbeb"/>
+  <circle cx="16.0" cy="26.2" r="0.82" fill="#fffbeb"/>
+  <circle cx="20.8" cy="26.2" r="0.82" fill="#fffbeb"/>
+</symbol>
+<symbol id="r4-bar-error" viewBox="0 0 32 32">
+<rect class="rk-bar-halo-err" x="6.8" y="24.3" width="18.4" height="3.8" rx="1.9" fill="var(--rk-st-error, #be123c)" fill-opacity="0.32"/>
+  <rect x="7.8" y="24.8" width="16.4" height="2.8" rx="1.4" fill="url(#r4-bar-grad-error)"/>
+  <line x1="12.0" y1="25.5" x2="12.0" y2="26.9" stroke="#fff1f2" stroke-width="1.05" stroke-linecap="round"/>
+  <line x1="20.0" y1="25.5" x2="20.0" y2="26.9" stroke="#fff1f2" stroke-width="1.05" stroke-linecap="round"/>
+</symbol>
+<symbol id="r4-bar-unread" viewBox="0 0 32 32">
+<rect class="rk-bar-halo-done" x="6.8" y="24.3" width="18.4" height="3.8" rx="1.9" fill="var(--rk-st-unread, #059669)" fill-opacity="0.30"/>
+  <rect x="7.8" y="24.8" width="16.4" height="2.8" rx="1.4" fill="url(#r4-bar-grad-unread)"/>
+  <rect class="rk-bar-shimmer-slow" x="8.2" y="25.2" width="4.4" height="2.0" rx="1.0" fill="#ecfdf5" fill-opacity="0.82"/>
+</symbol>
+<symbol id="r4-indicator-unread" viewBox="0 0 32 32">
+<g class="rk-unread-micro">
+    <path class="rk-unread-star" d="M 24.8 2.2 L 25.55 4.25 L 27.6 5.0 L 25.55 5.75 L 24.8 7.8 L 24.05 5.75 L 22.0 5.0 L 24.05 4.25 Z"
+          fill="var(--rk-st-unread, #059669)" stroke="#ffffff" stroke-width="0.5" stroke-linejoin="round"/>
+    <circle cx="27.6" cy="8.4" r="1.05" fill="var(--rk-st-unread, #10b981)" stroke="#ffffff" stroke-width="0.4"/>
+  </g>
+</symbol>
+</svg>

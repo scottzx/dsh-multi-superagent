@@ -1,24 +1,34 @@
 /** Live room state: one authoritative snapshot, one SSE stream, and debounced history reads (never polling). */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { RoomMemberView, RoomMessageView, RoomProcessRequestView, RoomSnapshotView } from '../app/api.ts'
+import { notifyRoomActivity } from './room-unread.ts'
 import { mergeRoomMessages } from './room-view.ts'
 
 /** A burst of body-less `room_message` events costs one history request. */
 export const ROOM_HISTORY_DEBOUNCE_MS = 150
 
-/** Bounded in-memory SWR snapshot cache so revisiting a room paints immediately while refreshing in the background. */
+/** Bounded in-memory + sessionStorage SWR snapshot cache so revisiting or reloading a room paints on frame 0. */
 const ROOM_CACHE_LIMIT = 32
+export const ROOM_STORAGE_PREFIX = 'dsh-superagent.room-cache.v1:'
+const ROOM_STORAGE_LIMIT = 16
+const ROOM_STORAGE_MAX_MESSAGES = 80
+const PREFETCH_COOLDOWN_MS = 2000
 const roomSnapshotCache = new Map<string, RoomLiveData>()
+const inflightSnapshots = new Map<string, { promise: Promise<RoomLiveData>; startedAt: number }>()
+const recentSnapshotFetches = new Map<string, number>()
+let storageWriteSeq = 0
 
-function readCachedRoom(roomId: string): RoomLiveData | undefined {
-  const hit = roomSnapshotCache.get(roomId)
-  if (!hit) return undefined
-  roomSnapshotCache.delete(roomId)
-  roomSnapshotCache.set(roomId, hit)
-  return hit
+interface StoredRoomSnapshot {
+  savedAt: number
+  seq?: number
+  snapshot: RoomLiveData
 }
 
-function writeCachedRoom(room: RoomLiveData): void {
+function snapshotKey(roomId: string, includeApprovals: boolean, sessionId?: string): string {
+  return `${roomId}|${includeApprovals ? '1' : '0'}|${sessionId ?? ''}`
+}
+
+function setMemoryCachedRoom(room: RoomLiveData): void {
   if (!room.roomId) return
   roomSnapshotCache.delete(room.roomId)
   roomSnapshotCache.set(room.roomId, room)
@@ -29,9 +39,126 @@ function writeCachedRoom(room: RoomLiveData): void {
   }
 }
 
-/** Clear the in-memory room snapshot cache (used by tests to isolate runs). */
-export function clearRoomLiveCache(): void {
+function readStoredRoom(roomId: string): RoomLiveData | undefined {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return undefined
+    const raw = window.sessionStorage.getItem(`${ROOM_STORAGE_PREFIX}${roomId}`)
+    if (!raw) return undefined
+    const parsed = JSON.parse(raw) as Partial<StoredRoomSnapshot> | null
+    const snap = parsed && typeof parsed === 'object' ? parsed.snapshot : undefined
+    if (!snap || typeof snap !== 'object' || snap.roomId !== roomId
+      || !Array.isArray(snap.messages) || !Array.isArray(snap.members)) {
+      return undefined
+    }
+    return normalizeSnapshot(snap)
+  } catch {
+    return undefined
+  }
+}
+
+function writeStoredRoom(room: RoomLiveData): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage || !room.roomId) return
+    const trimmed: RoomLiveData = room.messages.length > ROOM_STORAGE_MAX_MESSAGES
+      ? { ...room, messages: room.messages.slice(-ROOM_STORAGE_MAX_MESSAGES) }
+      : room
+    const entry: StoredRoomSnapshot = { savedAt: Date.now(), seq: ++storageWriteSeq, snapshot: trimmed }
+    window.sessionStorage.setItem(`${ROOM_STORAGE_PREFIX}${room.roomId}`, JSON.stringify(entry))
+
+    const entries: Array<{ key: string; savedAt: number; seq: number }> = []
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const key = window.sessionStorage.key(i)
+      if (!key || !key.startsWith(ROOM_STORAGE_PREFIX)) continue
+      let savedAt = 0
+      let seq = 0
+      try {
+        const parsed = JSON.parse(window.sessionStorage.getItem(key) ?? '') as Partial<StoredRoomSnapshot> | null
+        if (parsed && typeof parsed === 'object') {
+          if (typeof parsed.savedAt === 'number') savedAt = parsed.savedAt
+          if (typeof parsed.seq === 'number') seq = parsed.seq
+        }
+      } catch {
+        // Corrupt entry gets evicted first.
+      }
+      entries.push({ key, savedAt, seq })
+    }
+    if (entries.length > ROOM_STORAGE_LIMIT) {
+      entries.sort((a, b) => a.savedAt - b.savedAt || a.seq - b.seq)
+      const excess = entries.length - ROOM_STORAGE_LIMIT
+      for (let i = 0; i < excess; i += 1) {
+        window.sessionStorage.removeItem(entries[i]!.key)
+      }
+    }
+  } catch {
+    // Ignore SSR, private-mode, quota, or serialization errors.
+  }
+}
+
+function readCachedRoom(roomId: string): RoomLiveData | undefined {
+  const hit = roomSnapshotCache.get(roomId)
+  if (hit) {
+    roomSnapshotCache.delete(roomId)
+    roomSnapshotCache.set(roomId, hit)
+    return hit
+  }
+  const stored = readStoredRoom(roomId)
+  if (!stored) return undefined
+  setMemoryCachedRoom(stored)
+  return stored
+}
+
+function writeCachedRoom(room: RoomLiveData): void {
+  if (!room.roomId) return
+  setMemoryCachedRoom(room)
+  writeStoredRoom(room)
+}
+
+/** Clear only in-memory caches (simulates a page reload while keeping sessionStorage intact). */
+export function clearRoomLiveMemoryCache(): void {
   roomSnapshotCache.clear()
+  inflightSnapshots.clear()
+  recentSnapshotFetches.clear()
+}
+
+/** Clear the in-memory and sessionStorage room snapshot caches (used by tests to isolate runs). */
+export function clearRoomLiveCache(): void {
+  clearRoomLiveMemoryCache()
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return
+    const keys: string[] = []
+    for (let i = 0; i < window.sessionStorage.length; i += 1) {
+      const key = window.sessionStorage.key(i)
+      if (key && key.startsWith(ROOM_STORAGE_PREFIX)) keys.push(key)
+    }
+    for (const key of keys) window.sessionStorage.removeItem(key)
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+/** Warm the room snapshot cache ahead of navigation, deduplicating in-flight and very recent requests. */
+export function prefetchRoomSnapshot(roomId: string, options?: { includeApprovals?: boolean; sessionId?: string }): void {
+  const id = roomId.trim()
+  if (!id || typeof fetch !== 'function') return
+  const includeApprovals = options?.includeApprovals !== false
+  const sessionId = options?.sessionId?.trim() || undefined
+  const key = snapshotKey(id, includeApprovals, sessionId)
+  if (inflightSnapshots.has(key)) return
+  const now = Date.now()
+  const recent = recentSnapshotFetches.get(key)
+  if (recent !== undefined && now - recent < PREFETCH_COOLDOWN_MS) return
+  const suffix = includeApprovals ? '' : '?includeApprovals=0'
+  const promise = roomRequest<RoomSnapshotView>(id, withSession(suffix, sessionId), { method: 'GET' })
+    .then(snapshot => {
+      const normalized = normalizeSnapshot(snapshot)
+      writeCachedRoom(normalized)
+      recentSnapshotFetches.set(key, Date.now())
+      return normalized
+    })
+  inflightSnapshots.set(key, { promise, startedAt: now })
+  void promise.catch(() => {}).finally(() => {
+    if (inflightSnapshots.get(key)?.promise === promise) inflightSnapshots.delete(key)
+  })
 }
 
 export interface RoomLiveData extends RoomSnapshotView {
@@ -48,22 +175,24 @@ export interface RoomLiveState {
   members: RoomMemberView[]
   processRequests: RoomProcessRequestView[]
   loading: boolean
+  /** True while a snapshot request is in flight, including background SWR revalidation. */
+  refreshing: boolean
   error?: Error
   connected: boolean
   reload: () => void
 }
 
 /** One same-origin room request. The header is accepted by the orchestrator routes but is not needed by SSE. */
-async function roomRequest<T>(roomId: string, suffix: string, init: RequestInit, signal: AbortSignal): Promise<T> {
+async function roomRequest<T>(roomId: string, suffix: string, init: RequestInit, signal?: AbortSignal): Promise<T> {
   let response: Response
   try {
     response = await fetch(`/orchestrator/api/rooms/${encodeURIComponent(roomId)}${suffix}`, {
       ...init,
-      signal,
+      ...(signal ? { signal } : {}),
       headers: { 'x-orchestrator-request': '1', ...init.headers },
     })
   } catch (failure) {
-    if (signal.aborted) throw failure
+    if (signal?.aborted) throw failure
     throw new Error('Room request failed', { cause: failure })
   }
   const text = await response.text()
@@ -177,19 +306,27 @@ function emptyRoom(roomId: string): RoomLiveData {
     memberCount: 0, members: [], messages: [], viewer: { kind: 'person' }, processRequests: [] }
 }
 
+/** Append the mounted Session identity so room routes enforce the same membership gate as the room index. */
+function withSession(suffix: string, sessionId?: string): string {
+  return sessionId ? `${suffix}${suffix.includes('?') ? '&' : '?'}sessionId=${encodeURIComponent(sessionId)}` : suffix
+}
+
 /**
  * Read one room live. A snapshot is read once per subscription/reload; SSE events mutate that last-good state.
  * Every asynchronous completion is fenced by the effect generation and an AbortController, so changing rooms or
  * unmounting cannot let an old response overwrite the new room.
  */
-export function useRoomLive(input: { roomId: string; enabled?: boolean; includeApprovals?: boolean; useCache?: boolean }): RoomLiveState {
+export function useRoomLive(input: { roomId: string; enabled?: boolean; includeApprovals?: boolean; useCache?: boolean;
+  sessionId?: string }): RoomLiveState {
   const roomId = input.roomId.trim()
   const enabled = input.enabled !== false && !!roomId
   const includeApprovals = input.includeApprovals !== false
   const useCache = input.useCache === true
+  const sessionId = input.sessionId?.trim() || undefined
   const initialCached = enabled && useCache ? readCachedRoom(roomId) : undefined
   const [data, setData] = useState<RoomLiveData | undefined>(initialCached)
   const [loading, setLoading] = useState(enabled && !initialCached)
+  const [refreshing, setRefreshing] = useState(enabled)
   const [error, setError] = useState<Error>()
   const [connected, setConnected] = useState(false)
   const lastGood = useRef<RoomLiveData | undefined>(initialCached)
@@ -224,6 +361,7 @@ export function useRoomLive(input: { roomId: string; enabled?: boolean; includeA
     setError(undefined)
     setConnected(false)
     setLoading(enabled && !cached)
+    setRefreshing(enabled)
 
     const current = () => active && generation.current === currentGeneration && !controller.signal.aborted
     const commit = (next: RoomLiveData) => {
@@ -249,10 +387,14 @@ export function useRoomLive(input: { roomId: string; enabled?: boolean; includeA
       const after = afterOverride ?? lastSeq()
       try {
         const history = await roomRequest<{ messages?: RoomMessageView[] } | RoomMessageView[]>(roomId,
-          `/messages?after=${encodeURIComponent(String(after))}`, { method: 'GET' }, controller.signal)
+          withSession(`/messages?after=${encodeURIComponent(String(after))}`, sessionId), { method: 'GET' }, controller.signal)
         if (!current()) return
         const messages = Array.isArray(history) ? history : history.messages
+        const previousLastSeq = lastSeq()
         update(previous => ({ ...previous, messages: mergeRoomMessages(previous.messages, messages) }))
+        if (Array.isArray(messages) && messages.some(message => (numeric(message.seq) ?? 0) > previousLastSeq)) {
+          notifyRoomActivity(roomId)
+        }
         setError(undefined)
       } catch (failure) {
         if (!current()) return
@@ -279,16 +421,21 @@ export function useRoomLive(input: { roomId: string; enabled?: boolean; includeA
       if (!current() || !enabled) return
       if (snapshotInFlight) { snapshotAgain = true; return }
       snapshotInFlight = true
+      setRefreshing(true)
       snapshotReads += 1
       const startedAtRevision = revision
       try {
         const suffix = includeApprovals ? '' : '?includeApprovals=0'
-        const snapshot = await roomRequest<RoomSnapshotView>(roomId, suffix, { method: 'GET' }, controller.signal)
+        const cacheKey = snapshotKey(roomId, includeApprovals, sessionId)
+        const inflight = snapshotReads === 1 ? inflightSnapshots.get(cacheKey) : undefined
+        const normalized = inflight
+          ? await inflight.promise
+          : normalizeSnapshot(await roomRequest<RoomSnapshotView>(roomId, withSession(suffix, sessionId), { method: 'GET' }, controller.signal))
+        if (!inflight) recentSnapshotFetches.set(cacheKey, Date.now())
         if (!current()) return
         // Events accepted during a resync are newer than the snapshot response. Keep them and read once more rather
         // than rolling members/hops/requests back to the older response.
         if (startedAtRevision !== revision) { snapshotAgain = true; return }
-        const normalized = normalizeSnapshot(snapshot)
         const snapshotWatermark = snapshotCursor(normalized)
         const currentCursor = comparableCursor(cursor)
         const nextCursor = comparableCursor(snapshotWatermark)
@@ -315,6 +462,8 @@ export function useRoomLive(input: { roomId: string; enabled?: boolean; includeA
           if (snapshotAgain) {
             snapshotAgain = false
             void loadSnapshot()
+          } else {
+            setRefreshing(false)
           }
         }
       }
@@ -323,7 +472,7 @@ export function useRoomLive(input: { roomId: string; enabled?: boolean; includeA
     const openStream = () => {
       if (!current() || stream || typeof EventSource !== 'function') return
       try {
-        const source = new EventSource(`/orchestrator/api/rooms/${encodeURIComponent(roomId)}/events?afterEventId=${encodeURIComponent(String(cursor))}`)
+        const source = new EventSource(`/orchestrator/api/rooms/${encodeURIComponent(roomId)}/events${withSession(`?afterEventId=${encodeURIComponent(String(cursor))}`, sessionId)}`)
         stream = source
         const accept = (event: Event, initialSnapshot = false) => {
           if (!current()) return false
@@ -405,7 +554,10 @@ export function useRoomLive(input: { roomId: string; enabled?: boolean; includeA
         }
         const applyMessage = (event: Event) => {
           const payload = eventPayload(event)
-          enqueueOrApply(event, messageBusinessKey(payload), () => scheduleHistory())
+          enqueueOrApply(event, messageBusinessKey(payload), () => {
+            notifyRoomActivity(roomId)
+            scheduleHistory()
+          })
         }
         const applyWake = (event: Event) => {
           if (!acceptLive(event)) return
@@ -472,11 +624,11 @@ export function useRoomLive(input: { roomId: string; enabled?: boolean; includeA
       stream = undefined
       setConnected(false)
     }
-  }, [enabled, roomId, includeApprovals, useCache])
+  }, [enabled, roomId, includeApprovals, useCache, sessionId])
 
   // Do not paint the previous room during the render before the new effect has cleared it.
   const visible = enabled && data?.roomId === roomId ? data : undefined
   return { data: visible, room: visible, snapshot: visible, messages: visible?.messages ?? [], members: visible?.members ?? [],
-    processRequests: visible?.processRequests ?? [], loading: enabled && loading, ...error ? { error } : {},
+    processRequests: visible?.processRequests ?? [], loading: enabled && loading, refreshing: enabled && refreshing, ...error ? { error } : {},
     connected: enabled && connected, reload }
 }

@@ -7,7 +7,7 @@ import { isAbsolute } from 'node:path'
 import { Readable } from 'node:stream'
 import { brotliCompressSync, constants as zlibConstants, gzipSync } from 'node:zlib'
 import { z } from 'zod'
-import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type ModelCatalog, type RoomApi, type RouteParams } from './api.ts'
+import { THREAD_FILTERS, TICKET_FILTERS, type Api, type ApiResponse, type ModelCatalog, type RoomApi, type RoomUnreadSummaryRow, type RouteParams } from './api.ts'
 import { WORKBENCH_TASK_FILTERS, WorkbenchHttpError, WorkbenchUnavailableError, workbenchOrigin, type WorkbenchApprovalItem,
   type WorkbenchClient, type WorkbenchPendingRequest, type WorkbenchRequestKind, type WorkbenchTaskDetail, type WorkbenchTaskFilter,
   type WorkbenchTaskSummary } from './workbench-client.ts'
@@ -309,7 +309,8 @@ const DecisionsQuery = z.object({ kind: z.string().default(''), window: z.litera
   limit: limit(30, 200) })
 const ReviewsQuery = z.object({ verdict: z.enum(['all', 'accepted', 'changes_requested', 'stopped']).catch('all'),
   window: z.literal('24h').optional().catch(undefined), offset, limit: limit(30, 200) })
-const RoomHistoryQuery = z.object({ after: z.coerce.number().int().nonnegative().optional(), limit: limit(200, 500) })
+// Upstream 1ACP `room_history` enforces a hard cap of 100 messages per page (higher values fail with 400 Invalid method parameters).
+const RoomHistoryQuery = z.object({ after: z.coerce.number().int().nonnegative().optional(), limit: limit(100, 100) })
 const RoomPostBody = z.object({ text: z.string().trim().min(1).max(4000),
   messageId: z.string().trim().min(1).max(240).optional() }).strict()
 const count = z.coerce.number().int().nonnegative()
@@ -495,8 +496,13 @@ async function syncMemberRooms(runtime: HttpHost, superagentId: string): Promise
   for (const team of teams) await runtime.rooms.sync(team)
 }
 
-/** The local identities whose room membership may unlock a gateway-only room. Order is also viewer preference. */
-function viewerSessionIds(runtime: HttpHost): string[] {
+/**
+ * The local identities whose room membership may unlock a gateway-only room. Order is also viewer preference.
+ * When a page names its mounted Session, membership is checked only for that Session so another local superagent's
+ * room cannot leak into a non-member's switcher or detail view.
+ */
+function viewerSessionIds(runtime: HttpHost, viewerSessionId?: string): string[] {
+  if (viewerSessionId) return [viewerSessionId]
   const superagents = typeof runtime.store.team.superagents.list === 'function'
     ? runtime.store.team.superagents.list() : []
   const ids = [
@@ -514,8 +520,8 @@ function fallbackTeams(runtime: HttpHost): Team[] {
 }
 
 /** The shared 404 gate: a room is served only when at least one local viewer is a member. */
-function requireRoom(runtime: HttpHost, roomId: string): RoomAccess {
-  const access = runtime.rooms.requireVisible(roomId, viewerSessionIds(runtime), fallbackTeams(runtime))
+function requireRoom(runtime: HttpHost, roomId: string, viewerSessionId?: string): RoomAccess {
+  const access = runtime.rooms.requireVisible(roomId, viewerSessionIds(runtime, viewerSessionId), fallbackTeams(runtime))
   if (!access) throw new RouteError(404, 'Room not found')
   return access
 }
@@ -613,10 +619,81 @@ function directEventTarget(runtime: HttpHost, input: TeamDeliveryRequest): boole
     && !!runtime.sessions?.holds && !!runtime.sessions.prompt && !!runtime.sessions.promptedId
 }
 
+/** Whether a room message explicitly mentions any user identity token (person seat, `me`, or human superagent). */
+function roomMessageMentionsUser(message: { text?: string; mentions?: readonly string[] }, userTokens: ReadonlySet<string>): boolean {
+  if (!userTokens.size) return false
+  for (const mention of message.mentions ?? []) {
+    const normalized = mention.trim().replace(/^@+/, '').toLowerCase()
+    if (normalized && userTokens.has(normalized)) return true
+  }
+  const text = message.text ?? ''
+  if (!text.includes('@')) return false
+  for (const token of userTokens) {
+    const escaped = token.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    if (new RegExp(`(?<![A-Za-z0-9._%+-])@${escaped}(?![A-Za-z0-9_-])`, 'i').test(text)) return true
+  }
+  return false
+}
+
+const ROOM_UNREAD_CACHE_MS = 2000
+
 function routes(runtime: HttpHost): Routes {
   const { store } = runtime
   const ticket = (id: string) => { if (!store.tickets.get(id)) throw new RouteError(404, 'Ticket not found'); return id }
   const promptBody = (input: { body: (maxBytes?: number) => Promise<unknown> }) => input.body(4 * runtime.machine.promptMaxChars.get() + 4096)
+  const roomUnreadCache = new Map<string, { at: number; value: { rooms: RoomUnreadSummaryRow[] } }>()
+  const roomUnreadInflight = new Map<string, Promise<{ rooms: RoomUnreadSummaryRow[] }>>()
+  const loadRoomUnread = async (viewerIds: string[]): Promise<{ rooms: RoomUnreadSummaryRow[] }> => {
+    const superagents = typeof store.team.superagents.list === 'function' ? store.team.superagents.list() : []
+    const userTokens = new Set<string>(['me'])
+    if (typeof runtime.personSeatSessionId === 'string' && runtime.personSeatSessionId.trim()) {
+      userTokens.add(runtime.personSeatSessionId.trim().toLowerCase())
+    }
+    for (const member of superagents) {
+      if (member.role !== 'human') continue
+      for (const candidate of [member.id, member.name, member.legacyId, sessionIdOfSuperagent(member)]) {
+        const trimmed = typeof candidate === 'string' ? candidate.trim().toLowerCase() : ''
+        if (trimmed) userTokens.add(trimmed)
+      }
+    }
+    const visible = runtime.rooms.visibleRooms(viewerIds, fallbackTeams(runtime))
+    const settled = await Promise.allSettled(visible.map(async (access): Promise<RoomUnreadSummaryRow> => {
+      const team = localTeamForRoom(runtime, access.roomId)
+      const kind = access.kind ?? team?.kind
+      const isDirect = kind === 'direct' && !team?.observerOnly
+      const directSuperagentId = isDirect
+        ? access.directSuperagentId ?? team?.memberIds.find(id => store.team.superagents.get(id)?.role !== 'human')
+        : undefined
+      const fetchLimit = isDirect ? 5 : 10
+      const page = team && typeof runtime.rooms.historyForViewer === 'function'
+        ? await runtime.rooms.historyForViewer(team.id, fetchLimit)
+        : await runtime.rooms.historyRoom(access, fetchLimit)
+      let latestSeq = 0
+      let latestAgentSeq = 0
+      let latestAgentAt: string | undefined
+      for (const message of page.messages) {
+        if (message.seq > latestSeq) latestSeq = message.seq
+        const isPerson = message.authorKind === 'person' || message.fromSessionId === runtime.personSeatSessionId
+        if (isPerson) continue
+        if (!isDirect && !roomMessageMentionsUser(message, userTokens)) continue
+        if (message.seq > latestAgentSeq) {
+          latestAgentSeq = message.seq
+          latestAgentAt = message.createdAt
+        }
+      }
+      return {
+        roomId: access.roomId,
+        ...kind ? { kind } : {},
+        ...directSuperagentId ? { directSuperagentId } : {},
+        latestSeq,
+        latestAgentSeq,
+        ...latestAgentAt ? { latestAgentAt } : {},
+        addressedToUser: latestAgentSeq > 0,
+      }
+    }))
+    const rooms = settled.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
+    return { rooms }
+  }
   return {
     'GET state': () => stateView(runtime),
     'GET overview': () => overview(views(runtime), runtime.health, policyVersion(store.settings()),
@@ -797,8 +874,8 @@ function routes(runtime: HttpHost): Routes {
       }).strict().parse(await body())
       return runtime.workspaceRoster.decide(params.id, request.choice, request.silenceMs, request.note)
     },
-    'GET rooms': () => ({
-      rooms: runtime.rooms.visibleRooms(viewerSessionIds(runtime), fallbackTeams(runtime)).map(access => ({
+    'GET rooms': ({ query }) => ({
+      rooms: runtime.rooms.visibleRooms(viewerSessionIds(runtime, query.sessionId), fallbackTeams(runtime)).map(access => ({
         roomId: access.roomId,
         title: access.title,
         source: access.source,
@@ -808,8 +885,24 @@ function routes(runtime: HttpHost): Routes {
         ...access.createdBySessionId ? { createdBySessionId: access.createdBySessionId } : {},
       })),
     }),
+    'GET rooms/unread': async ({ query }) => {
+      const viewerIds = viewerSessionIds(runtime, query.sessionId)
+      const cacheKey = viewerIds.join('\0')
+      const cached = roomUnreadCache.get(cacheKey)
+      if (cached && Date.now() - cached.at < ROOM_UNREAD_CACHE_MS) return cached.value
+      const existing = roomUnreadInflight.get(cacheKey)
+      if (existing) return existing
+      const promise = loadRoomUnread(viewerIds).then(value => {
+        roomUnreadCache.set(cacheKey, { at: Date.now(), value })
+        return value
+      }).finally(() => {
+        if (roomUnreadInflight.get(cacheKey) === promise) roomUnreadInflight.delete(cacheKey)
+      })
+      roomUnreadInflight.set(cacheKey, promise)
+      return promise
+    },
     'GET rooms/:roomId': async ({ params, query }) => {
-      const access = requireRoom(runtime, params.roomId)
+      const access = requireRoom(runtime, params.roomId, query.sessionId)
       const roster = roomRoster(runtime, access.roomId)
       const team = localTeamForRoom(runtime, access.roomId)
       const includeApprovals = query?.includeApprovals !== '0'
@@ -854,7 +947,7 @@ function routes(runtime: HttpHost): Routes {
       return approvalsUnavailable ? { ...view, approvalsUnavailable: true } : view
     },
     'GET rooms/:roomId/messages': async ({ params, query }) => {
-      const access = requireRoom(runtime, params.roomId)
+      const access = requireRoom(runtime, params.roomId, query.sessionId)
       const { after, limit } = RoomHistoryQuery.parse(query)
       const team = localTeamForRoom(runtime, access.roomId)
       const page = team
@@ -865,8 +958,8 @@ function routes(runtime: HttpHost): Routes {
         .map(message => roomMessageView(message, params.roomId, runtime.personSeatSessionId, roster))
       return { messages }
     },
-    'POST rooms/:roomId/posts': async ({ params, body }) => {
-      const access = requireRoom(runtime, params.roomId)
+    'POST rooms/:roomId/posts': async ({ params, query, body }) => {
+      const access = requireRoom(runtime, params.roomId, query.sessionId)
       const args = RoomPostBody.parse(await body())
       const team = localTeamForRoom(runtime, access.roomId)
       const posted = team
@@ -1532,14 +1625,14 @@ async function roomEvents(runtime: HttpHost, req: IncomingMessage, res: ServerRe
   if (req.method !== 'GET') { json(res, 405, { error: 'The room event stream is a GET' }); return }
   if (!samePageOrigin(req, port)) { json(res, 403, { error: 'Same-origin event request required' }); return }
   for (const key of url.searchParams.keys()) {
-    if (key !== 'afterEventId') { json(res, 400, { error: `Unknown room event query parameter: ${key}` }); return }
+    if (key !== 'afterEventId' && key !== 'sessionId') { json(res, 400, { error: `Unknown room event query parameter: ${key}` }); return }
   }
   const afterEventId = url.searchParams.get('afterEventId')
   if (afterEventId !== null && !/^\d+$/.test(afterEventId)) {
     json(res, 400, { error: 'afterEventId must be a non-negative integer' }); return
   }
   // Never proxy a room no local viewer may see. An unknown or non-member id is the same 404 as the JSON room routes.
-  try { requireRoom(runtime, roomId) }
+  try { requireRoom(runtime, roomId, url.searchParams.get('sessionId') ?? undefined) }
   catch (error) { json(res, ...failure(error)); return }
   await proxyEventStream(runtime, req, res, aborters, signal => runtime.workbench.openRoomEventStream({
     roomId,

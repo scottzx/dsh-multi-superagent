@@ -1,5 +1,5 @@
 /** Dedicated full-height Group Chat workspace backed by one room snapshot and its SSE stream. */
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { ApiResponse, RoomMessageView, RoomProcessRequestView, RoomSummaryView } from '../app/api.ts'
 import type { RosterWorkerRow, SuperagentRow, TeamDetailView, TeamListView, TeamSummary } from '../app/views/teams.ts'
@@ -8,23 +8,92 @@ import { ALL_HANDS_ID } from '../core/model.ts'
 import { SessionNavigationError } from '../navigation.ts'
 import { useA2ALive } from './a2a-live.ts'
 import { ProfileForm } from './chat.tsx'
-import { Button, Icon, Tag } from './controls.tsx'
+import { Icon } from './controls.tsx'
+import { DshButton, DshDisclosureRow, DshIcon, DshMarkdown, DshScrollToBottomButton, DshStateDot, DshTag, DshTextShimmer, DshUserBubble, DshUserText } from './dsh-primitives.tsx'
+import { KittenSquareAvatar } from './office/index.ts'
 import { clearViewing, viewing } from './presence.ts'
 import { requestGroupChat } from './route.ts'
 import { PendingRequestList } from './pending-request-card.tsx'
-import { useAction, usePanel, usePanelData } from './provider.tsx'
+import { usePanel, usePanelData } from './provider.tsx'
+import { RoomComposer } from './room-composer.tsx'
 import { useRoomLive } from './room-live.ts'
+import { RoomTurnNavigator, useTurnNavigation } from './room-turn-nav.tsx'
+import { markRoomRead } from './room-unread.ts'
 import { mergeRoomMessages, roomMembersToRoster, roomMessageToRow } from './room-view.ts'
 import { ConversationRightSidebar, liveSidebarOutcomes, liveSidebarTasks, partitionA2ATasks, partitionSidebarTasks,
   sidebarStyles, type SidebarBucketKey, type SidebarFocusBucket, type SidebarTask } from './right-sidebar.tsx'
 import { errorText, teamName } from './text.ts'
-import { MarkdownLite, When } from './widgets.tsx'
+import { When } from './widgets.tsx'
 import groupChatStyles from './group-chat.css?raw'
 
 type MessageRow = { id: string; from: string; fromName: string; text: string; at: string; kind: 'discussion'; mentions?: string[] }
 
 const AVATAR_COLORS = ['#3b6ea5', '#2f7d6d', '#8a5a2b', '#7a4e8a', '#3f6f4e', '#8a4a4a', '#3e5f8a', '#6e6a32']
 const HUMAN = 'me'
+const GROUP_TEAM_STORAGE_KEY = 'dsh-superagent.group-teams.v1'
+const groupTeamCache = new Map<string, TeamSummary>()
+
+function readStoredGroupTeams(): TeamSummary[] {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return []
+    const raw = window.sessionStorage.getItem(GROUP_TEAM_STORAGE_KEY)
+    if (!raw) return []
+    const parsed = JSON.parse(raw) as unknown
+    return Array.isArray(parsed)
+      ? parsed.filter((item): item is TeamSummary =>
+        !!item && typeof item === 'object' && typeof (item as TeamSummary).id === 'string')
+      : []
+  } catch {
+    return []
+  }
+}
+
+function persistGroupTeams(): void {
+  try {
+    if (typeof window === 'undefined' || !window.sessionStorage) return
+    window.sessionStorage.setItem(GROUP_TEAM_STORAGE_KEY, JSON.stringify([...groupTeamCache.values()]))
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+/** Synchronously seed the group team cache so opening a group chat knows its `roomId` on frame 0. */
+export function primeGroupTeam(team: TeamSummary | undefined): void {
+  if (!team?.id) return
+  groupTeamCache.set(team.id, team)
+  persistGroupTeams()
+}
+
+/** Seed multiple group team summaries at once. */
+export function primeGroupTeams(teams: readonly TeamSummary[]): void {
+  let changed = false
+  for (const team of teams) {
+    if (!team?.id) continue
+    groupTeamCache.set(team.id, team)
+    changed = true
+  }
+  if (changed) persistGroupTeams()
+}
+
+/** Clear cached group team summaries (used by tests to isolate runs). */
+export function clearGroupTeamCache(): void {
+  groupTeamCache.clear()
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.removeItem(GROUP_TEAM_STORAGE_KEY)
+    }
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+function cachedGroupTeams(): TeamSummary[] {
+  if (groupTeamCache.size === 0) {
+    for (const team of readStoredGroupTeams()) groupTeamCache.set(team.id, team)
+  }
+  return [...groupTeamCache.values()]
+}
+
 const isBotMember = (member: SuperagentRow): boolean =>
   member.role !== 'human' && member.id !== HUMAN && !member.id.startsWith('person-') && !member.sessionId?.startsWith('person-')
 
@@ -223,239 +292,88 @@ export function Avatar({ id, name, human, working, className = 'dt-gc-avatar' }:
     style={{ background: human ? '#5a6473' : color(id) }} aria-hidden>{letter(name)}</span>
 }
 
-function MentionChip({ name, onRemove }: { name: string; onRemove?: () => void }) {
-  return <span className="dt-gc-at-chip">@{name}
-    {onRemove && <button type="button" className="dt-gc-at-x" aria-label={`remove @${name}`} onClick={onRemove}>×</button>}
-  </span>
+const LONG_MESSAGE_LINE_THRESHOLD = 35
+const LONG_MESSAGE_CHAR_THRESHOLD = 2500
+const DISCLOSURE_TITLE_MAX_CHARS = 72
+
+function stripInlineMarkdown(line: string): string {
+  return line
+    .trim()
+    .replace(/^#+\s*/, '')
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, '$1')
+    .replace(/`([^`]+)`/g, '$1')
+    .replace(/\*\*([^*]+)\*\*/g, '$1')
+    .replace(/__([^_]+)__/g, '$1')
+    .replace(/\*([^*]+)\*/g, '$1')
+    .replace(/^\*\*|\*\*$/g, '')
+    .trim()
+}
+
+/**
+ * Determine whether a message is an ultra-long dump that should collapse into a `DshDisclosureRow` with a clean
+ * plain-text first-line preview title, keeping normal PM status updates and reports directly visible.
+ */
+export function collapsibleMessageMeta(text: string): { title: string } | undefined {
+  const trimmed = text.trim()
+  if (!trimmed) return undefined
+  const lines = trimmed.split(/\r?\n/)
+  const veryLong = lines.length > LONG_MESSAGE_LINE_THRESHOLD || trimmed.length > LONG_MESSAGE_CHAR_THRESHOLD
+  if (!veryLong) return undefined
+  const firstLine = stripInlineMarkdown(lines.find(line => line.trim().length > 0) ?? trimmed)
+  const title = firstLine.length > DISCLOSURE_TITLE_MAX_CHARS
+    ? `${firstLine.slice(0, DISCLOSURE_TITLE_MAX_CHARS - 1).trimEnd()}…`
+    : firstLine
+  return { title }
 }
 
 /** Room traffic is discussion only. Reply, task, report and decision cards have no room contract. */
-export function MessageTurn({ message, members, ownerId, workingMemberIds }: {
+export function MessageTurn({ message, members, ownerId, workingMemberIds, showAvatar = true, direct = false, turnRef }: {
   message: MessageRow; members: SuperagentRow[]; ownerId?: string; workingMemberIds?: ReadonlySet<string>
+  /** 1:1 Direct Room hides the assistant avatar so the body can use the full narrow width. Group turns keep it. */
+  showAvatar?: boolean
+  /** 1:1 Direct Room suppresses the redundant per-message header and places a subtle timestamp below assistant prose. */
+  direct?: boolean
+  /** Optional ref callback for the turn root element (used by Direct Room's Turn Navigator). */
+  turnRef?: (node: HTMLDivElement | null) => void
 }) {
   const { t } = usePanel()
+  const [expanded, setExpanded] = useState(false)
   const own = message.from === HUMAN
   const member = members.find(item => item.id === message.from)
   const working = !own && (member ? isBotMember(member) && !!workingMemberIds?.has(member.id) : !!workingMemberIds?.has(message.from))
-  return <li className={`dt-gc-turn${own ? ' dt-gc-turn-own' : ''}`}>
-    {!own && <Avatar id={member?.id ?? message.from} name={member?.name ?? message.fromName} human={member?.role === 'human'} working={working} />}
+  const hideAssistantHeader = !own && (direct || !showAvatar)
+  const avatar = !own && showAvatar && !direct
+  const disclosure = useMemo(() => collapsibleMessageMeta(message.text), [message.text])
+  const disclosureIcon = disclosure ? <DshIcon name={expanded ? 'chevron-down' : 'chevron-right'} size={14} /> : undefined
+
+  return <div ref={turnRef} role="listitem" data-turn-id={message.id} data-direct-turn-id={direct ? message.id : undefined} className={`dt-gc-turn${own ? ' dt-gc-turn-own' : ''}${!own && !avatar ? ' dt-gc-turn-no-avatar' : ''}`}>
+    {avatar && <Avatar id={member?.id ?? message.from} name={member?.name ?? message.fromName} human={member?.role === 'human'} working={working} />}
     <div className="dt-gc-turn-body">
-      <div className="dt-gc-turn-head">
-        {!own && <span className="dt-gc-who">{message.fromName}</span>}
-        {!own && ownerId === message.from && <span className="dt-gc-owner-pill">{t('rosterOwner')}</span>}
+      {!direct && <div className={hideAssistantHeader ? 'dt-gc-turn-head dt-gc-turn-head-subtle' : 'dt-gc-turn-head'}>
+        {!own && !hideAssistantHeader && <span className="dt-gc-who">{message.fromName}</span>}
+        {!own && !hideAssistantHeader && ownerId === message.from && <span className="dt-gc-owner-pill">{t('rosterOwner')}</span>}
         <When at={message.at} />
-      </div>
-      <div className={own ? 'dt-gc-bubble-own' : 'dt-gc-prose'}>
-        {message.text ? <MarkdownLite text={message.text} /> : null}
-      </div>
-    </div>
-  </li>
-}
-
-/** Detect an inline `@query` trigger at the cursor position (at start or after whitespace). */
-function inlineMentionAt(text: string, caret: number): { start: number; query: string } | undefined {
-  const before = text.slice(0, caret)
-  const match = /(?:^|\s)@([^\s@]{0,40})$/.exec(before)
-  if (!match) return undefined
-  const atIndex = before.lastIndexOf('@')
-  return atIndex >= 0 ? { start: atIndex, query: match[1] ?? '' } : undefined
-}
-
-function mentionToken(sessionId: string): string {
-  return `@${sessionId}`
-}
-
-/** True when the body already contains this Session mention as its own token, not a longer id. */
-function hasMentionToken(text: string, sessionId: string): boolean {
-  const token = mentionToken(sessionId)
-  let from = 0
-  while (from < text.length) {
-    const at = text.indexOf(token, from)
-    if (at < 0) return false
-    const next = text[at + token.length]
-    if (next === undefined || /\s/.test(next)) return true
-    from = at + token.length
-  }
-  return false
-}
-
-function removeMentionToken(text: string, sessionId: string): string {
-  const token = mentionToken(sessionId)
-  let from = 0
-  while (from < text.length) {
-    const at = text.indexOf(token, from)
-    if (at < 0) return text
-    const next = text[at + token.length]
-    if (next === undefined || /\s/.test(next)) {
-      const drop = next !== undefined && /\s/.test(next) ? token.length + 1 : token.length
-      return `${text.slice(0, at)}${text.slice(at + drop)}`
-    }
-    from = at + token.length
-  }
-  return text
-}
-
-/** The room route is intentionally separate from the management `Api` union. */
-type RoomPost = (route: 'POST rooms/:roomId/posts', request: { roomId: string; body: { text: string; messageId: string } }) => Promise<RoomMessageView>
-
-function GroupComposer({ team, members, roomId, pendingMention, onConsumeMention, onPosted }: {
-  team: TeamSummary
-  members: SuperagentRow[]
-  roomId: string
-  pendingMention?: { sessionId: string; nonce: number }
-  onConsumeMention: () => void
-  onPosted: (message: RoomMessageView) => void
-}) {
-  const { t, call, notify } = usePanel()
-  const [text, setText] = useState('')
-  const [at, setAt] = useState<string[]>([])
-  const [pickerMode, setPickerMode] = useState<'closed' | 'button' | 'inline'>('closed')
-  const [filter, setFilter] = useState('')
-  const [inlineRange, setInlineRange] = useState<{ start: number; end: number }>()
-  const [activeIndex, setActiveIndex] = useState(0)
-  const messageId = useRef<string>()
-  const field = useRef<HTMLTextAreaElement>(null)
-  const nameOf = (sessionId: string) => members.find(member => member.sessionId === sessionId)?.name ?? sessionId
-  const run = useAction(async () => {
-    // Keep the id across a failed attempt so a retry cannot create a second durable message.
-    messageId.current ??= globalThis.crypto?.randomUUID?.() ?? `room-message-${Date.now()}-${Math.random().toString(36).slice(2)}`
-    const posted = await (call as unknown as RoomPost)('POST rooms/:roomId/posts', { roomId,
-      body: { text: text.trim(), messageId: messageId.current } })
-    onPosted(posted)
-    messageId.current = undefined
-  })
-
-  // A quick-mention chip inserts the room identity into the body; the chip itself remains a display name.
-  useEffect(() => {
-    if (!pendingMention) return
-    const sessionId = pendingMention.sessionId
-    setAt(previous => previous.includes(sessionId) ? previous : [...previous, sessionId])
-    setText(previous => hasMentionToken(previous, sessionId) ? previous
-      : `${previous}${previous && !/\s$/.test(previous) ? ' ' : ''}${mentionToken(sessionId)} `)
-    onConsumeMention()
-    field.current?.focus()
-  }, [pendingMention, onConsumeMention])
-
-  useEffect(() => {
-    const el = field.current
-    if (!el) return
-    el.style.height = 'auto'
-    el.style.height = `${Math.min(Math.max(el.scrollHeight, 40), 180)}px`
-  }, [text])
-
-  const candidates = useMemo(() => members.filter(member => isBotMember(member) && !!member.sessionId
-    && !at.includes(member.sessionId) && !member.disabled
-    && (!filter || member.name.toLowerCase().includes(filter.toLowerCase()) || member.sessionId.toLowerCase().includes(filter.toLowerCase()))),
-  [members, at, filter])
-
-  useEffect(() => { setActiveIndex(0) }, [filter, pickerMode, candidates.length])
-
-  const pickMember = useCallback((member: SuperagentRow) => {
-    const sessionId = member.sessionId
-    if (!sessionId) return
-    const start = pickerMode === 'inline' && inlineRange ? inlineRange.start : field.current?.selectionStart ?? text.length
-    const end = pickerMode === 'inline' && inlineRange ? inlineRange.end : field.current?.selectionEnd ?? start
-    const before = text.slice(0, start)
-    const after = text.slice(end)
-    const token = mentionToken(sessionId)
-    const next = `${before}${before && !/\s$/.test(before) ? ' ' : ''}${token}${after ? (after.startsWith(' ') ? '' : ' ') : ' '}${after}`
-    setText(next)
-    setAt(previous => previous.includes(sessionId) ? previous : [...previous, sessionId])
-    setFilter('')
-    setInlineRange(undefined)
-    setPickerMode('closed')
-    requestAnimationFrame(() => {
-      field.current?.focus()
-      field.current?.setSelectionRange(before.length + token.length + 1, before.length + token.length + 1)
-    })
-  }, [at, pickerMode, inlineRange, text])
-
-  const submit = () => {
-    if (!text.trim()) { notify(t('chatMessageRequired')); return }
-    void run.run().then(done => {
-      if (!done) return
-      setText(''); setAt([]); setFilter(''); setInlineRange(undefined); setPickerMode('closed')
-    })
-  }
-
-  const onTextChange = (value: string, caret: number) => {
-    setText(value)
-    const trigger = inlineMentionAt(value, caret)
-    if (trigger) {
-      setPickerMode('inline')
-      setFilter(trigger.query)
-      setInlineRange({ start: trigger.start, end: caret })
-    } else if (pickerMode === 'inline') {
-      setPickerMode('closed')
-      setFilter('')
-      setInlineRange(undefined)
-    }
-  }
-
-  const onKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
-    if (event.nativeEvent.isComposing) return
-    if (pickerMode !== 'closed' && candidates.length > 0) {
-      if (event.key === 'ArrowDown') { event.preventDefault(); setActiveIndex(index => (index + 1) % candidates.length); return }
-      if (event.key === 'ArrowUp') { event.preventDefault(); setActiveIndex(index => (index - 1 + candidates.length) % candidates.length); return }
-      if (event.key === 'Enter' || event.key === 'Tab') { event.preventDefault(); pickMember(candidates[activeIndex]!); return }
-      if (event.key === 'Escape') { event.preventDefault(); setPickerMode('closed'); setFilter(''); return }
-    } else if (pickerMode !== 'closed' && event.key === 'Escape') {
-      event.preventDefault(); setPickerMode('closed'); setFilter(''); return
-    }
-    if (event.key === 'Enter' && !event.shiftKey) {
-      event.preventDefault()
-      submit()
-    }
-  }
-
-  if (team.closed) {
-    return <div className="dt-gc-composer-wrap"><div className="dt-gc-closed-bar">{t('groupClosedNotice')}</div></div>
-  }
-  if (team.observerOnly) {
-    return <div className="dt-gc-composer-wrap"><div className="dt-gc-closed-bar">{t('groupObserverNotice')}</div></div>
-  }
-
-  const canSend = !run.busy && !!text.trim()
-  return <div className="dt-gc-composer-wrap">
-    <div className="dt-gc-composer">
-      {pickerMode !== 'closed' && <div className="dt-gc-picker" role="listbox" aria-label={t('chatMention')}>
-        {pickerMode === 'button' && <input className="dt-gc-picker-filter" autoFocus value={filter} placeholder={t('chatMentionFilter')}
-          aria-label={t('chatMentionFilter')} onChange={event => setFilter(event.target.value)}
-          onKeyDown={event => {
-            if (event.key === 'Escape') { event.preventDefault(); setPickerMode('closed'); field.current?.focus() }
-            else if (event.key === 'Enter' && candidates[activeIndex]) { event.preventDefault(); pickMember(candidates[activeIndex]!) }
-          }} />}
-        {candidates.length ? candidates.map((member, index) => <button key={member.id} type="button" role="option"
-          aria-selected={index === activeIndex} className="dt-gc-picker-row"
-          onMouseEnter={() => setActiveIndex(index)} onClick={() => pickMember(member)}>
-          <Avatar id={member.id} name={member.name} className="dt-gc-avatar-mini" />
-          <span>{member.name}</span>
-          {team.leadId === member.id && <Tag tone="quiet">{t('rosterOwner')}</Tag>}
-        </button>) : <p className="dt-hint" style={{ padding: '4px 8px' }}>{t('chatNoCandidates')}</p>}
       </div>}
-      {at.length > 0 && <div className="dt-gc-compose-top">
-        {at.map(sessionId => <MentionChip key={sessionId} name={nameOf(sessionId)} onRemove={() => {
-          setAt(previous => previous.filter(item => item !== sessionId))
-          setText(previous => removeMentionToken(previous, sessionId))
-        }} />)}
-      </div>}
-      <textarea ref={field} className="dt-gc-textarea" rows={1} maxLength={4000} value={text} spellCheck={false}
-        aria-label={t('chatMessage')} placeholder={t('chatPlaceholder')}
-        onChange={event => onTextChange(event.target.value, event.target.selectionStart ?? event.target.value.length)}
-        onKeyDown={onKeyDown} />
-      <div className="dt-gc-composer-bar">
-        <div className="dt-gc-composer-tools">
-          <button type="button" className="dt-gc-tool-btn" aria-expanded={pickerMode !== 'closed'}
-            onClick={() => { setPickerMode(mode => mode === 'button' ? 'closed' : 'button'); setFilter(''); setInlineRange(undefined) }}>
-            <span>@</span><span>{t('groupMentionAction')}</span>
-          </button>
-          <span className="dt-gc-composer-hint">{t('groupComposerHint')}</span>
+      {message.text ? (own
+        ? <div className="dt-gc-user-stack">
+          <DshUserBubble className="dt-gc-bubble-own">
+            {disclosure
+              ? <DshDisclosureRow title={disclosure.title} open={expanded} expandable expandOnRowClick previewChevron
+                icon={disclosureIcon} onToggle={setExpanded} className="dt-gc-receipt-disclosure">
+                <DshUserText text={message.text} />
+              </DshDisclosureRow>
+              : <DshUserText text={message.text} />}
+          </DshUserBubble>
         </div>
-        <button type="button" className="dt-gc-send" data-active={canSend ? 'true' : undefined}
-          aria-label={t('chatSend')} title={t('chatSend')} disabled={!canSend} onClick={submit}>
-          <Icon name="arrow-up" size={16} />
-        </button>
-      </div>
+        : <div className="dt-gc-prose">
+          {disclosure
+            ? <DshDisclosureRow title={disclosure.title} open={expanded} expandable expandOnRowClick previewChevron
+              icon={disclosureIcon} onToggle={setExpanded} className="dt-gc-receipt-disclosure">
+              <DshMarkdown text={message.text} />
+            </DshDisclosureRow>
+            : <DshMarkdown text={message.text} />}
+        </div>) : null}
+      {direct && !own && <div className="dt-gc-turn-foot"><When at={message.at} /></div>}
     </div>
   </div>
 }
@@ -487,13 +405,13 @@ function InfoDrawer({ team, members, workingMemberIds, onOpenProfile, onOpenMana
             <div className="dt-gc-member-top">
               <Avatar id={member.id} name={member.name} className="dt-gc-avatar-mini" working={working} />
               <span className="dt-gc-member-name">{member.name}</span>
-              {team.leadId === member.id && <Tag tone="quiet">{t('rosterOwner')}</Tag>}
+              {team.leadId === member.id && <DshTag tone="quiet">{t('rosterOwner')}</DshTag>}
               {working && <span className="dt-gc-member-status" data-state="working">{t('chatStatus.working')}</span>}
             </div>
             <div className="dt-gc-member-btns">
-              <Button variant="ghost" size="sm" icon={<Icon name="session" size={13} />} disabled={!!member.disabled}
-                onClick={() => openDirect(member)}>{t('groupDirectChat')}</Button>
-              <Button variant="ghost" size="sm" onClick={() => onOpenProfile(member)}>{t('superagentProfile')}</Button>
+              <DshButton variant="ghost" size="sm" icon={<Icon name="session" size={13} />} disabled={!!member.disabled}
+                onClick={() => openDirect(member)}>{t('groupDirectChat')}</DshButton>
+              <DshButton variant="ghost" size="sm" onClick={() => onOpenProfile(member)}>{t('superagentProfile')}</DshButton>
             </div>
           </li>
         })}
@@ -502,9 +420,9 @@ function InfoDrawer({ team, members, workingMemberIds, onOpenProfile, onOpenMana
     {onOpenManage && <section className="dt-gc-drawer-sec">
       <div className="dt-gc-drawer-head"><span>{t('groupActions')}</span></div>
       <div className="dt-gc-drawer-actions">
-        <Button variant="ghost" size="sm" icon={<Icon name="settings" size={13} />} onClick={onOpenManage}>
+        <DshButton variant="ghost" size="sm" icon={<Icon name="settings" size={13} />} onClick={onOpenManage}>
           {t('groupOpenSettings')}
-        </Button>
+        </DshButton>
       </div>
     </section>}
   </aside>
@@ -524,8 +442,9 @@ export function approvalKey(approval: WorkbenchApprovalItem): string {
 }
 
 /** Dedicated Group Chat page: team metadata is read once; messages, members and requests come from the room live hook. */
-export function GroupChatPage({ teamId, sessions, onOpenManage }: {
+export function GroupChatPage({ teamId, sessionId, sessions, onOpenManage }: {
   teamId?: string
+  sessionId?: string
   sessions?: Pick<ISessions, 'list'>
   onOpenManage?: () => void
 }) {
@@ -533,7 +452,7 @@ export function GroupChatPage({ teamId, sessions, onOpenManage }: {
   const { state, error: stateError } = usePanelData()
   useTick(sessions?.list)
   const list = useOnce<TeamListView>(() => call('GET teams'), [])
-  const rooms = useOnce<ApiResponse<'GET rooms'>>(() => call('GET rooms'), [])
+  const rooms = useOnce<ApiResponse<'GET rooms'>>(() => call('GET rooms', sessionId ? { query: { sessionId } } : undefined), [sessionId])
   const [selectedRoomId, setSelectedRoomId] = useState<string>()
   useEffect(() => setSelectedRoomId(undefined), [teamId])
   const hasStateSuperagents = (state?.superagents?.length ?? 0) > 0
@@ -542,13 +461,51 @@ export function GroupChatPage({ teamId, sessions, onOpenManage }: {
     () => needDirectory ? call('GET superagents') : Promise.resolve(undefined),
     [needDirectory],
   )
-  const summaries = rooms.data?.rooms ?? []
-  const groupSummaries = useMemo(() => summaries.filter(room => room.kind !== 'direct'), [summaries])
-  const teams = list.data?.teams ?? []
-  const requestedRoom = useMemo(() => roomForId(summaries, teams, teamId) ?? fallbackRoom(groupSummaries, teams),
-    [summaries, groupSummaries, teams, teamId])
-  const activeRoom = useMemo(() => roomForId(summaries, teams, selectedRoomId) ?? requestedRoom,
-    [summaries, teams, selectedRoomId, requestedRoom])
+  const stateTeams = (state as { teams?: TeamSummary[] } | undefined)?.teams
+  useEffect(() => {
+    if (list.data?.teams?.length) primeGroupTeams(list.data.teams)
+  }, [list.data?.teams])
+  const teams = useMemo(
+    () => list.data?.teams ?? stateTeams ?? cachedGroupTeams(),
+    [list.data?.teams, stateTeams],
+  )
+  const scopedSummaries = rooms.data?.rooms ?? []
+  const needUnscopedFallback = !!sessionId && rooms.settled === true
+    && (scopedSummaries.length === 0 || (!!teamId && !roomForId(scopedSummaries, teams, teamId)))
+  const fallbackRooms = useOnce<ApiResponse<'GET rooms'> | undefined>(
+    () => needUnscopedFallback ? call('GET rooms') : Promise.resolve(undefined),
+    [needUnscopedFallback],
+  )
+  const useUnscoped = needUnscopedFallback && (fallbackRooms.data?.rooms.length ?? 0) > 0
+  const effectiveSummaries = useUnscoped ? fallbackRooms.data!.rooms : scopedSummaries
+  const effectiveSessionId = useUnscoped ? undefined : sessionId
+  const groupSummaries = useMemo(() => effectiveSummaries.filter(room => room.kind !== 'direct'), [effectiveSummaries])
+  const requestedRoom = useMemo(() => roomForId(effectiveSummaries, teams, teamId) ?? fallbackRoom(groupSummaries, teams),
+    [effectiveSummaries, groupSummaries, teams, teamId])
+  const optimisticRoom = useMemo<RoomSummaryView | undefined>(() => {
+    // Allow frame-0 SWR cache paint while `GET rooms` is still in flight, without masking a `GET rooms` failure.
+    if (rooms.settled || rooms.error) return undefined
+    const targetId = selectedRoomId ?? teamId
+    if (!targetId) return undefined
+    const matchedTeam = teams.find(team => team.id === targetId || team.roomId === targetId)
+    if (matchedTeam?.roomId) {
+      return {
+        roomId: matchedTeam.roomId,
+        title: matchedTeam.name,
+        kind: matchedTeam.kind,
+        teamId: matchedTeam.id,
+        teamName: matchedTeam.name,
+        ...matchedTeam.leadId ? { createdBySessionId: matchedTeam.leadId } : {},
+        source: 'local',
+      }
+    }
+    if (targetId.startsWith('room-')) {
+      return { roomId: targetId, title: targetId, kind: 'group', source: 'gateway' }
+    }
+    return undefined
+  }, [rooms.settled, rooms.error, selectedRoomId, teamId, teams])
+  const activeRoom = useMemo(() => roomForId(effectiveSummaries, teams, selectedRoomId) ?? requestedRoom ?? optimisticRoom,
+    [effectiveSummaries, teams, selectedRoomId, requestedRoom, optimisticRoom])
   const switchableRooms = activeRoom?.kind === 'direct' ? [activeRoom] : groupSummaries
   const localTeamId = activeRoom?.teamId ?? teams.find(team => team.roomId === activeRoom?.roomId)?.id
   const detail = useOnce<TeamDetailView | undefined>(() => localTeamId ? call('GET teams/:id', { id: localTeamId }) : Promise.resolve(undefined),
@@ -557,7 +514,8 @@ export function GroupChatPage({ teamId, sessions, onOpenManage }: {
   const activeSummary = teams.find(team => team.id === localTeamId)
   const activeId = activeRoom?.roomId ?? localTeamId
   const roomId = activeRoom?.roomId ?? ''
-  const room = useRoomLive({ roomId, enabled: !!roomId })
+  // Skip slow serial `listApprovals` in the room snapshot; GroupChatPage already loads approvals via `useA2ALive` + SSE.
+  const room = useRoomLive({ roomId, enabled: !!roomId, includeApprovals: false, sessionId: effectiveSessionId, useCache: true })
   const metadataRoster = useMemo(
     () => [...(activeDetail?.team.members ?? []), ...(hasStateSuperagents ? state!.superagents : directory.data?.superagents ?? [])],
     [activeDetail, hasStateSuperagents, state, directory.data],
@@ -610,9 +568,33 @@ export function GroupChatPage({ teamId, sessions, onOpenManage }: {
   const messages = useMemo<MessageRow[]>(() => mergeRoomMessages(room.messages, postedMessages.filter(message => message.roomId === roomId))
     .map(message => ({ ...roomMessageToRow(message, members), kind: 'discussion' })), [room.messages, postedMessages, roomId, members])
   const messageCount = messages.length
+  const maxSeq = useMemo(() => {
+    let max = 0
+    for (const msg of room.messages) {
+      if (typeof msg.seq === 'number' && msg.seq > max) max = msg.seq
+    }
+    for (const msg of postedMessages) {
+      if (msg.roomId === roomId && typeof msg.seq === 'number' && msg.seq > max) max = msg.seq
+    }
+    return max
+  }, [room.messages, postedMessages, roomId])
+
+  useEffect(() => {
+    if (activeRoom?.roomId && maxSeq > 0) {
+      markRoomRead(activeRoom.roomId, maxSeq)
+    }
+  }, [activeRoom?.roomId, maxSeq])
+
   useEffect(() => {
     if (stick.current && typeof bottom.current?.scrollIntoView === 'function') bottom.current.scrollIntoView({ block: 'end' })
   }, [messageCount, activeId])
+
+  const { activeIndex, setActiveIndex, registerTurnEl, updateActiveTurnFromScroll, jumpToTurn } = useTurnNavigation(
+    messages,
+    roomId,
+    stick,
+    setScrolledUp,
+  )
 
   const consumeMention = useCallback(() => setPendingMention(undefined), [])
   const onPosted = useCallback((message: RoomMessageView) => {
@@ -637,16 +619,27 @@ export function GroupChatPage({ teamId, sessions, onOpenManage }: {
   }, [roomRequestKeys])
 
   if (!activeRoom) {
+    const roomsError = fallbackRooms.error ?? rooms.error
     return <div className="dt-gc-shell">
       <style>{groupChatStyles}</style>
       <div className="dt-gc-empty-wrap">
         <Icon name="users" size={32} />
-        <p className="dt-gc-empty-hint">{rooms.data ? t('groupSelectHint') : t('loading')}</p>
+        {needUnscopedFallback && fallbackRooms.loading
+          ? <p className="dt-gc-empty-hint">{t('loading')}</p>
+          : roomsError
+            ? <>
+              <p className="dt-error" role="alert">{roomsError.message}</p>
+              <DshButton variant="outline" size="sm" onClick={() => {
+                void rooms.reload()
+                if (needUnscopedFallback) void fallbackRooms.reload()
+              }}>{t('directRetry')}</DshButton>
+            </>
+            : <p className="dt-gc-empty-hint">{rooms.data ? t('groupSelectHint') : t('loading')}</p>}
       </div>
     </div>
   }
 
-  if (localTeamId && !activeDetail) {
+  if (localTeamId && !activeDetail && !room.data && !activeSummary) {
     return <div className="dt-gc-shell">
       <style>{groupChatStyles}</style>
       <div className="dt-gc-empty-wrap">
@@ -698,6 +691,7 @@ export function GroupChatPage({ teamId, sessions, onOpenManage }: {
   const jumpToBottom = () => {
     stick.current = true
     setScrolledUp(false)
+    if (messages.length > 0) setActiveIndex(messages.length - 1)
     if (typeof bottom.current?.scrollIntoView === 'function') bottom.current.scrollIntoView({ behavior: 'smooth', block: 'end' })
   }
 
@@ -705,9 +699,22 @@ export function GroupChatPage({ teamId, sessions, onOpenManage }: {
     <style>{groupChatStyles}</style>
     <header className="dt-gc-header">
       <div className="dt-gc-header-left">
-        <div className="dt-gc-breadcrumb">
-          <button type="button" className="dt-textlink" onClick={onOpenManage}>‹ {t('groupBreadcrumbBack')}</button>
-          <span aria-hidden="true">/</span><span className="dt-gc-breadcrumb-current">{title}</span>
+        <div className="dt-gc-header-identity">
+          <KittenSquareAvatar role="group" size={30} presence={pulse.workingMembers.length > 0 ? 'working' : 'idle'} showCornerDot={false} label={title} />
+          <div className="dt-gc-header-copy">
+            <div className="dt-gc-title-row">
+              <h1 className="dt-gc-title">{title}</h1>
+              {standing && <DshTag tone="info">{t('teamStanding')}</DshTag>}
+              {team.closed && <DshTag tone="quiet">{t('teamClosed')}</DshTag>}
+            </div>
+            <span className="dt-gc-subtitle">
+              {ownerName ? `${t('teamOwnerLabel', { name: ownerName })} · ` : ''}
+              {t('groupMembersCount', { count: bots.length })}
+              {pulse.workingMembers.length > 0 && <span className="dt-gc-subtitle-working">
+                {' · '}{t('groupWorkingShort', { count: pulse.workingMembers.length })}
+              </span>}
+            </span>
+          </div>
         </div>
         {switchableRooms.length > 1 && <select className="dt-gc-room-switch" data-testid="dt-gc-room-switch"
           aria-label={t('teamName')} value={activeRoom.roomId} onChange={event => {
@@ -719,23 +726,6 @@ export function GroupChatPage({ teamId, sessions, onOpenManage }: {
             {room.teamId === ALL_HANDS_ID ? teamName(t, { id: room.teamId, name: room.teamName ?? room.title }) : room.title}
           </option>)}
         </select>}
-        <div className="dt-gc-header-identity">
-          <Avatar id={team.id} name={title} />
-          <div className="dt-gc-header-copy">
-            <div className="dt-gc-title-row">
-              <h1 className="dt-gc-title">{title}</h1>
-              {standing && <Tag tone="info">{t('teamStanding')}</Tag>}
-              {team.closed && <Tag tone="quiet">{t('teamClosed')}</Tag>}
-            </div>
-            <span className="dt-gc-subtitle">
-              {ownerName ? `${t('teamOwnerLabel', { name: ownerName })} · ` : ''}
-              {t('groupMembersCount', { count: bots.length })}
-              {pulse.workingMembers.length > 0 && <span className="dt-gc-subtitle-working">
-                {' · '}{t('groupWorkingShort', { count: pulse.workingMembers.length })}
-              </span>}
-            </span>
-          </div>
-        </div>
       </div>
       <div className="dt-gc-header-right">
         {pulse.workingMembers.length > 0 && <button type="button" className="dt-gc-busy-pill"
@@ -764,7 +754,7 @@ export function GroupChatPage({ teamId, sessions, onOpenManage }: {
           {pulse.runningTaskCount > 0 && <span className="dt-gc-badge-count">{pulse.runningTaskCount}</span>}
           <Icon name="sidebar" size={15} />
         </button>
-        {onOpenManage && <Button variant="ghost" size="sm" icon={<Icon name="settings" size={15} />}
+        {onOpenManage && <DshButton variant="ghost" size="sm" icon={<Icon name="settings" size={15} />}
           aria-label={t('groupOpenSettings')} title={t('groupOpenSettings')} onClick={onOpenManage} />}
       </div>
     </header>
@@ -772,17 +762,26 @@ export function GroupChatPage({ teamId, sessions, onOpenManage }: {
     <div className="dt-gc-body">
       <div className="dt-gc-main">
         <div className="dt-gc-viewport">
+          {room.refreshing && pulse.workingMembers.length === 0 && <div className="dt-dr-syncing-pill" role="status" data-testid="dt-group-syncing">
+            <DshStateDot state="ongoing" size={11} />
+            <span>{t('directSyncing')}</span>
+          </div>}
           <div className="dt-gc-scroll" onScroll={event => {
             const el = event.currentTarget
             const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60
             stick.current = nearBottom
             setScrolledUp(!nearBottom)
+            updateActiveTurnFromScroll(el, nearBottom)
           }}>
-            {messages.length ? <ul className="dt-gc-track">
+            {messages.length ? <div role="list" className="dt-gc-track">
               {messages.map(message => <MessageTurn key={message.id} message={message} members={members}
-                ownerId={team.leadId} workingMemberIds={pulse.workingMemberIds} />)}
+                ownerId={team.leadId} workingMemberIds={pulse.workingMemberIds} turnRef={registerTurnEl(message.id)} />)}
+              {pulse.workingMembers.length > 0 && <div role="listitem" className="dt-dr-running" aria-live="polite" data-testid="dt-group-running">
+                <DshStateDot state="ongoing" size={14} />
+                <DshTextShimmer active>{t('groupWorkingMembers', { count: pulse.workingMembers.length })}</DshTextShimmer>
+              </div>}
               <div ref={bottom} />
-            </ul> : <div className="dt-gc-empty-wrap">
+            </div> : <div className="dt-gc-empty-wrap">
               <Avatar id={team.id} name={title} className="dt-gc-empty-avatar" />
               <h2 className="dt-gc-empty-title">{title}</h2>
               <p className="dt-gc-empty-hint">{observer ? t('groupObserverNotice') : t('groupQuickMention')}</p>
@@ -794,13 +793,25 @@ export function GroupChatPage({ teamId, sessions, onOpenManage }: {
                   <span>@{member.name}</span>
                 </button>)}
               </div>}
+              {pulse.workingMembers.length > 0 && <div className="dt-dr-running dt-dr-empty-running" role="status" aria-live="polite" data-testid="dt-group-running">
+                <DshStateDot state="ongoing" size={14} />
+                <DshTextShimmer active>{t('groupWorkingMembers', { count: pulse.workingMembers.length })}</DshTextShimmer>
+              </div>}
               <div ref={bottom} />
             </div>}
           </div>
 
-          {scrolledUp && <button type="button" className="dt-gc-jump" onClick={jumpToBottom}>
-            <Icon name="arrow-down" size={13} /><span>{t('groupScrollBottom')}</span>
-          </button>}
+          <RoomTurnNavigator
+            messages={messages}
+            activeIndex={activeIndex}
+            onJump={jumpToTurn}
+            ariaLabel={t('directTurnNav')}
+            navTestId="dt-group-turn-nav"
+            previewTestId="dt-group-turn-preview"
+            resetKey={roomId}
+          />
+
+          {scrolledUp && <DshScrollToBottomButton onClick={jumpToBottom} label={t('groupScrollBottom')} />}
         </div>
 
         <PendingRequestList className="dt-gc-requests" approvals={approvals}
@@ -836,8 +847,9 @@ export function GroupChatPage({ teamId, sessions, onOpenManage }: {
           })}>{t('groupPulseSidebar')}</button>
         </div>}
 
-        <GroupComposer team={team} members={members} roomId={roomId} pendingMention={pendingMention}
-          onConsumeMention={consumeMention} onPosted={onPosted} />
+        <RoomComposer mode="group" team={team} members={members} roomId={roomId} pendingMention={pendingMention}
+          sessionId={effectiveSessionId} onConsumeMention={consumeMention} onPosted={onPosted}
+          renderAvatar={member => <Avatar id={member.id} name={member.name} className="dt-gc-avatar-mini" />} />
       </div>
 
       {inspectorOpen && <button type="button" className="dt-gc-sidebar-backdrop" aria-label={t('sidebarHide')}

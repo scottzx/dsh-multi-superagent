@@ -2,6 +2,7 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import type { RosterWorkerRow, SuperagentRow } from '../app/views/teams.ts'
 import type { WorkbenchTaskDetail, WorkbenchTaskSummary } from '../app/workbench-client.ts'
+import { workbenchTaskHref } from '../core/workbench-link.ts'
 import { usePoll } from './api.ts'
 import { notifyWorkspaceChanged } from './a2a-live.ts'
 import { Button, Dot, Icon, Modal, Tag } from './controls.tsx'
@@ -126,11 +127,7 @@ type TabKey = 'tasks' | 'status' | 'memory'
 
 /** Build the gateway workbench link for a remote job. Only an http(s) gateway base makes a usable link. */
 export function a2aWorkbenchUrl(gatewayUrl: string | undefined, jobId: string | undefined): string | undefined {
-  if (!gatewayUrl?.trim() || !jobId?.trim()) return undefined
-  let url: URL
-  try { url = new URL(gatewayUrl) } catch { return undefined }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
-  return `${gatewayUrl.replace(/\/+$/, '')}/workbench?job=${encodeURIComponent(jobId)}`
+  return workbenchTaskHref(gatewayUrl, jobId)
 }
 /**
  * A ticket row's Workbench link: the delegation's own URL first, then the host's configured gateway. A row without a job

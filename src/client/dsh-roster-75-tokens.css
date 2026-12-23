@@ -1,0 +1,156 @@
+/* DSH Roster 75-State Orthogonal Icon Kit — Dual-Theme Tokens & Animations (r4 v4)
+ * Architecture: 3 Shells (plain=shell-less, closed, open) x 5 Main States x 5 Subtask Bars = 75
+ *   + Decoupled `hasUnread` emerald star micro-indicator
+ * Cleanliness: ZERO bell, ZERO collar, ZERO white paws, ZERO outer disc on `plain`
+ * Session: [SID-20261223-SCOTT-MAC-02]
+ */
+
+:root,
+[data-theme="light"] {
+  --rk-fur: #161a24;
+  --rk-fur-hi: #323e57;
+  --rk-fur-lo: #0a0d14;
+  --rk-stroke: #475569;
+  --rk-pink: #fda4af;
+  --rk-mouth: #f8fafc;
+  --rk-sleep-lid: #cbd5e1;
+  --rk-shadow-color: #0f172a;
+  --rk-shadow-alpha: 0.16;
+
+  /* Deep Emerald + Porcelain Folder Shell (closed / open only) */
+  --rk-emerald-hi: #1a836f;
+  --rk-emerald-mid: #0f5c4d;
+  --rk-emerald-lo: #083930;
+  --rk-emerald-stroke: #072f27;
+  --rk-shell-hi: #ffffff;
+  --rk-shell-mid: #f3f7f8;
+  --rk-shell-lo: #d7e2e6;
+  --rk-shell-stroke: #5b707d;
+  --rk-inner-hi: #f2faf8;
+  --rk-inner-lo: #d6eae5;
+
+  /* 5 Semantic State Accents (Priority: error > warning > running > unread > idle) */
+  --rk-st-idle: #64748b;
+  --rk-st-running: #0284c7;
+  --rk-st-waiting: #d97706;
+  --rk-st-error: #be123c;
+  --rk-st-unread: #059669;
+
+  /* 4 Icon Badges (running / warning / error / unread info 'i') */
+  --rk-run-bg: #e0f2fe;
+  --rk-warn-bg: #fef3c7;
+  --rk-warn-stroke: #d97706;
+  --rk-warn-ink: #b45309;
+  --rk-err-bg: #ffe4e6;
+  --rk-err-stroke: #be123c;
+  --rk-err-ink: #be123c;
+  --rk-info-bg: #d1fae5;
+  --rk-info-stroke: #059669;
+  --rk-info-ink: #047857;
+
+  --rk-anim-play: running;
+}
+
+[data-theme="dark"] {
+  --rk-fur: #141923;
+  --rk-fur-hi: #34415c;
+  --rk-fur-lo: #090c12;
+  --rk-stroke: #64748b;
+  --rk-pink: #fb7185;
+  --rk-mouth: #f8fafc;
+  --rk-sleep-lid: #cbd5e1;
+  --rk-shadow-color: #020617;
+  --rk-shadow-alpha: 0.52;
+
+  --rk-emerald-hi: #229c84;
+  --rk-emerald-mid: #14705e;
+  --rk-emerald-lo: #0b463b;
+  --rk-emerald-stroke: #34b59c;
+  --rk-shell-hi: #f2f6f8;
+  --rk-shell-mid: #dde7eb;
+  --rk-shell-lo: #bdc9d1;
+  --rk-shell-stroke: #7a91a1;
+  --rk-inner-hi: #e8f3f0;
+  --rk-inner-lo: #cde0db;
+
+  --rk-st-idle: #94a3b8;
+  --rk-st-running: #38bdf8;
+  --rk-st-waiting: #fbbf24;
+  --rk-st-error: #fb7185;
+  --rk-st-unread: #34d399;
+
+  --rk-run-bg: #0c2c42;
+  --rk-warn-bg: #452405;
+  --rk-warn-stroke: #fbbf24;
+  --rk-warn-ink: #fcd34d;
+  --rk-err-bg: #4c0a1d;
+  --rk-err-stroke: #fb7185;
+  --rk-err-ink: #fda4af;
+  --rk-info-bg: #05382a;
+  --rk-info-stroke: #34d399;
+  --rk-info-ink: #6ee7b7;
+}
+
+.rk-spinner-arc,
+.rk-bar-halo,
+.rk-bar-halo-warn,
+.rk-bar-halo-err,
+.rk-bar-halo-done,
+.rk-bar-shimmer,
+.rk-bar-shimmer-slow,
+.rk-bar-idle-breath,
+.rk-unread-star {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+@keyframes rkSpin {
+  to { transform: rotate(360deg); }
+}
+@keyframes rkBarIdleBreath {
+  0%, 100% { opacity: 0.30; }
+  50% { opacity: 0.54; }
+}
+@keyframes rkBarHaloPulse {
+  0%, 100% { opacity: 0.52; transform: scaleX(0.92); }
+  50% { opacity: 1; transform: scaleX(1.06); }
+}
+@keyframes rkBarShimmer {
+  0% { transform: translateX(-2px); opacity: 0; }
+  18% { opacity: 0.92; }
+  82% { opacity: 0.92; }
+  100% { transform: translateX(14px); opacity: 0; }
+}
+@keyframes rkUnreadStarTwinkle {
+  0%, 100% { opacity: 0.78; transform: scale(0.92); }
+  50% { opacity: 1; transform: scale(1.12); }
+}
+
+.rk-spinner-arc { animation: rkSpin 1.15s linear infinite; animation-play-state: var(--rk-anim-play); }
+.rk-bar-idle-breath { animation: rkBarIdleBreath 3.4s ease-in-out infinite; animation-play-state: var(--rk-anim-play); }
+.rk-bar-halo { animation: rkBarHaloPulse 1.8s ease-in-out infinite; animation-play-state: var(--rk-anim-play); }
+.rk-bar-halo-warn { animation: rkBarHaloPulse 1.4s ease-in-out infinite; animation-play-state: var(--rk-anim-play); }
+.rk-bar-halo-err { animation: rkBarHaloPulse 1.1s ease-in-out infinite; animation-play-state: var(--rk-anim-play); }
+.rk-bar-halo-done { animation: rkBarHaloPulse 2.3s ease-in-out infinite; animation-play-state: var(--rk-anim-play); }
+.rk-bar-shimmer { animation: rkBarShimmer 1.5s cubic-bezier(0.4, 0, 0.2, 1) infinite; animation-play-state: var(--rk-anim-play); }
+.rk-bar-shimmer-slow { animation: rkBarShimmer 2.4s cubic-bezier(0.4, 0, 0.2, 1) infinite; animation-play-state: var(--rk-anim-play); }
+.rk-unread-star { animation: rkUnreadStarTwinkle 2.2s ease-in-out infinite; animation-play-state: var(--rk-anim-play); }
+
+@media (prefers-reduced-motion: reduce) {
+  :root { --rk-anim-play: paused; }
+  .rk-bar-shimmer, .rk-bar-shimmer-slow { opacity: 0 !important; }
+}
+.motion-reduced { --rk-anim-play: paused; }
+.motion-reduced .rk-bar-shimmer,
+.motion-reduced .rk-bar-shimmer-slow { opacity: 0 !important; }
+
+.layer-shell-only .rk-layer-head,
+.layer-shell-only .rk-layer-bar,
+.layer-shell-only .rk-layer-unread { opacity: 0.08; }
+.layer-head-only .rk-layer-shell-back,
+.layer-head-only .rk-layer-shell-front,
+.layer-head-only .rk-layer-bar,
+.layer-head-only .rk-layer-unread { opacity: 0.08; }
+.layer-bar-only .rk-layer-shell-back,
+.layer-bar-only .rk-layer-shell-front,
+.layer-bar-only .rk-layer-head { opacity: 0.14; }

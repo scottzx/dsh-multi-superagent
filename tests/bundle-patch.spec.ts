@@ -54,7 +54,7 @@ it('defines the worker preset Executor Sessions run under, with a shell that mov
 it('defines the router preset Bob runs under: bounded organization file tools only, with no shell, job, web, or skill execution tools', async () => {
   const rows = await patched()
   const router = presetOf(rows, ROUTER_PRESET), superagent = presetOf(rows, SUPERAGENT_PRESET)
-  expect(router.order).toBe(91)
+  expect(router.order).toBe(901)
   const plugins = flat(router.plugins)
   const named = (preset: Row[], name: string) => preset.filter(row => row.name === name).map(row => row.config)
   // ROUTER_PRESET includes `@deepseek-ai/dsh-tool-fs` and `@deepseek-ai/dsh-tool-fs-search` so Bob can read and maintain
@@ -80,6 +80,6 @@ it('defines the router preset Bob runs under: bounded organization file tools on
 it('defines the inert person preset with only baseline instructions and time context', async () => {
   const rows = await patched()
   const person = presetOf(rows, PERSON_PRESET)
-  expect(person.order).toBe(93)
+  expect(person.order).toBe(903)
   expect(person.plugins.map(row => row.name)).toEqual(['@deepseek-ai/dsh-agent-instructions', '@deepseek-ai/dsh-time-context'])
 })

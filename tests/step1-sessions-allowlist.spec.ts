@@ -212,14 +212,14 @@ describe('Bob, Alice, PM, and non-PM Session surfaces', () => {
   it('gives Alice PM coordination and business tools, but no spawn/hiring or local execution', async () => {
     const { sessions, stateDir, allows, guards, registered, bindSession } = harness()
     await sessions.ensure('superagent-alice', sessionWorkingDirectory(alice, stateDir), 'Alice', 'superagent')
-    expect(new Set(allows.get('superagent-alice'))).toEqual(new Set([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]))
+    expect(new Set(allows.get('superagent-alice'))).toEqual(new Set([...MEMORY_TOOLS, 'web_fetch', 'skill', ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]))
     expect(registered.get('superagent-alice')).toEqual([...ALICE_GROUP_TOOLS, 'orchestrator_route'])
     const guard = guards.get('superagent-alice')!
-    for (const name of [...ALICE_GROUP_TOOLS, 'orchestrator_route', ...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
+    for (const name of [...ALICE_GROUP_TOOLS, 'orchestrator_route', ...MEMORY_TOOLS, 'web_fetch', 'skill', ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
       expect(guard({ name }), name).toBeUndefined()
     }
     expect(guard({ name: 'superagent_team_spawn_subagent' })).toMatch(/Bob handles hiring/)
-    for (const name of LOCAL_TOOLS) expect(guard({ name }), name).toContain('capability-pack')
+    for (const name of LOCAL_TOOLS.filter(tool => tool !== 'web_fetch' && tool !== 'skill')) expect(guard({ name }), name).toContain('capability-pack')
     expect(bindSession).toHaveBeenCalledWith('superagent-alice', superagentSessionCapabilities(alice, stateDir))
     sessions.dispose()
   })
@@ -227,10 +227,10 @@ describe('Bob, Alice, PM, and non-PM Session surfaces', () => {
   it('gives an ordinary PM memory plus both coordinator layers and the spawning organization tool, with no local execution', async () => {
     const { sessions, stateDir, allows, guards, registered } = harness({ roster: [{ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' }] })
     await sessions.ensure('superagent-pm', sessionWorkingDirectory({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' }, stateDir), 'PM', 'superagent')
-    expect(new Set(allows.get('superagent-pm'))).toEqual(new Set([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]))
+    expect(new Set(allows.get('superagent-pm'))).toEqual(new Set([...MEMORY_TOOLS, 'web_fetch', 'skill', ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]))
     expect(registered.get('superagent-pm')).toEqual(['superagent_team_add_member', 'superagent_team_spawn_subagent', 'superagent_team_remove_member'])
     const guard = guards.get('superagent-pm')!
-    for (const name of [...GROUP_TOOLS, ...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
+    for (const name of [...GROUP_TOOLS, ...MEMORY_TOOLS, 'web_fetch', 'skill', 'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit', ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
       expect(guard({ name }), name).toBeUndefined()
     }
     sessions.dispose()

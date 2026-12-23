@@ -93,12 +93,15 @@ it('pins the AA-safe light and dark palette, including glossary headers and succ
   expect(roster).not.toContain('#1f8a4c')
 })
 
-it('registers the session fallback plus the inspector tab body/title, never the guide chain, and disposes them together', () => {
-  const disposers = { rightbar: vi.fn(), body: vi.fn(), title: vi.fn() }
+it('registers the session fallback plus the inspector tab body/title, direct-mode header toggle, and composer chain slot, never the guide chain, and disposes them together', () => {
+  const disposers = { rightbar: vi.fn(), body: vi.fn(), title: vi.fn(), headerToggle: vi.fn(), composer: vi.fn() }
   const inject = vi.fn((name: string, callback: () => void) => {
     callback()
     return name === 'rightbar.session' ? disposers.rightbar
-      : name === 'sidebar.right.pane.tab' ? disposers.body : disposers.title
+      : name === 'sidebar.right.pane.tab' ? disposers.body
+      : name === 'sidebar.right.pane.tab.title' ? disposers.title
+      : name === 'conversation.composer' ? disposers.composer
+      : disposers.headerToggle
   })
   const registered: { options: Record<string, unknown>; component: (props: Record<string, unknown>) => ReactNode }[] = []
   const register = vi.fn((options: Record<string, unknown>, component: (props: Record<string, unknown>) => ReactNode) => {
@@ -106,7 +109,7 @@ it('registers the session fallback plus the inspector tab body/title, never the 
     return () => {}
   })
   const dispose = registerSessionSidebar({ slots: { inject, register } } as never, t)
-  expect(inject.mock.calls.map(call => call[0])).toEqual(['rightbar.session', 'sidebar.right.pane.tab', 'sidebar.right.pane.tab.title'])
+  expect(inject.mock.calls.map(call => call[0])).toEqual(['rightbar.session', 'sidebar.right.pane.tab', 'sidebar.right.pane.tab.title', 'conversation.session.header.actions', 'conversation.composer'])
   expect(inject.mock.calls.some(call => call[0] === 'sidebar.right.tab.guide')).toBe(false)
   const fallback = registered.find(entry => entry.options.name === 'rightbar.session')!
   expect(fallback.options).toMatchObject({ name: 'rightbar.session', priority: 1_000_000, locale: 'dshSuperagent' })
@@ -115,10 +118,16 @@ it('registers the session fallback plus the inspector tab body/title, never the 
   expect(body.options.select).toBeUndefined()
   const title = registered.find(entry => entry.options.name === 'sidebar.right.pane.tab.title')!
   expect(title.options).toMatchObject({ name: 'sidebar.right.pane.tab.title', key: INSPECTOR_TAB_ID, locale: 'dshSuperagent' })
+  const headerToggle = registered.find(entry => entry.options.name === 'conversation.session.header.actions')!
+  expect(headerToggle.options).toMatchObject({ name: 'conversation.session.header.actions', id: 'dsh-superagent-direct-toggle', locale: 'dshSuperagent' })
+  const composer = registered.find(entry => entry.options.name === 'conversation.composer')!
+  expect(composer.options).toMatchObject({ name: 'conversation.composer', id: 'dsh-superagent-direct-composer', priority: 10, locale: 'dshSuperagent' })
   dispose()
   expect(disposers.rightbar).toHaveBeenCalledTimes(1)
   expect(disposers.body).toHaveBeenCalledTimes(1)
   expect(disposers.title).toHaveBeenCalledTimes(1)
+  expect(disposers.headerToggle).toHaveBeenCalledTimes(1)
+  expect(disposers.composer).toHaveBeenCalledTimes(1)
   expect(() => registerSessionSidebar({ slots: {} } as never, t)).not.toThrow()
 })
 

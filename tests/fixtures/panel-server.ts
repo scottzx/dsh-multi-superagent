@@ -126,6 +126,8 @@ export interface PanelServer {
   teams: ApiResponse<'GET teams'>; teamDetails: Record<string, ApiResponse<'GET teams/:id'>>
   /** Membership-scoped room index served by `GET rooms`, including gateway-only rooms. */
   roomList: ApiResponse<'GET rooms'>
+  /** Optional unread summary override served by `GET rooms/unread`. */
+  roomUnread?: ApiResponse<'GET rooms/unread'>
   /** Durable room snapshots and history read by the room-live hook and POST route. */
   rooms: Record<string, RoomSnapshotView>
   superagents: ApiResponse<'GET superagents'>
@@ -441,7 +443,8 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     return { ok: true as const, requestId: params.requestId, alreadyDecided: server.alreadyDecided }
   } },
   'GET teams': { answer: () => server.teams },
-  'GET rooms': { answer: () => server.roomList },
+  'GET rooms': { query: ['sessionId'], answer: () => server.roomList },
+  'GET rooms/unread': { query: ['sessionId'], answer: () => server.roomUnread ?? { rooms: [] } },
   'GET teams/:id': { answer: ({ params }) => server.teamDetails[params.id] ?? refuse(404, 'Team not found') },
   'POST teams/:id/close': { body: true, answer: ({ params, body }) => {
     const detail = server.teamDetails[params.id]
@@ -763,7 +766,7 @@ export function usePanelServer(cleanup: () => void) {
       const body: unknown = init?.body ? JSON.parse(String(init.body)) : undefined
       server.requests.push({ path: decodeURIComponent(`${path}${address.search}`), method, ...body === undefined ? {} : { body } })
       if (path === 'client-diagnostics' && method === 'POST') return new Response(null, { status: 204 })
-      if (path.startsWith('rooms/')) {
+      if (path.startsWith('rooms/') && path !== 'rooms/unread') {
         const [, encodedRoomId, operation] = path.split('/')
         const roomId = decodeURIComponent(encodedRoomId ?? '')
         const snapshot = server.rooms[roomId]

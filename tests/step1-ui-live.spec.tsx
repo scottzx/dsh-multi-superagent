@@ -237,7 +237,7 @@ for (const [locale, dictionary] of DICTIONARIES) {
     it('links to the Workbench over http(s) only, in a new tab', async () => {
       const linked = await render(<PendingRequestCard approval={ask()} workbenchBase={WORKBENCH} />, dictionary)
       const link = linked.host.querySelector<HTMLAnchorElement>('a')!
-      expect(link.getAttribute('href')).toBe(`${WORKBENCH}/workbench?job=job-1`)
+      expect(link.getAttribute('href')).toBe(`${WORKBENCH}/workbench/ui/#acp/tasks/job-1`)
       expect(link.getAttribute('target')).toBe('_blank')
       expect(link.getAttribute('rel')).toBe('noopener noreferrer')
       expect(link.textContent).toBe(copy(dictionary, 'pendingRequestOpenWorkbench'))
@@ -301,8 +301,8 @@ for (const [locale, dictionary] of DICTIONARIES) {
         expect(answerRow!.textContent).toContain(copy(dictionary, 'a2aTaskNeedsAnswer'))
         expect(answerRow!.textContent).not.toContain(copy(dictionary, 'a2aTaskPendingApproval'))
         expect(approvalRow!.textContent).toContain(copy(dictionary, 'a2aTaskPendingApproval'))
-        expect(host.querySelector(`a[href="${WORKBENCH}/workbench?job=job-1"]`)).not.toBeNull()
-        expect(host.querySelector(`a[href="${WORKBENCH}/workbench?job=job-2"]`)).not.toBeNull()
+        expect(host.querySelector(`a[href="${WORKBENCH}/workbench/ui/#acp/tasks/job-1"]`)).not.toBeNull()
+        expect(host.querySelector(`a[href="${WORKBENCH}/workbench/ui/#acp/tasks/job-2"]`)).not.toBeNull()
       }
     })
 
@@ -480,7 +480,7 @@ for (const [locale, dictionary] of DICTIONARIES) {
       const room = FakeSource.all.find(item => item.url.includes('/rooms/'))!
       expect(source.url).toBe('/orchestrator/api/a2a/events?originSessionIds=superagent-lead,superagent-writer&includeSnapshot=1')
       expect(room.url).toBe('/orchestrator/api/rooms/room-team1/events?afterEventId=0')
-      expect(server.requests.filter(request => request.path === 'rooms/room-team1')).toHaveLength(1)
+      expect(server.requests.filter(request => request.path === 'rooms/room-team1?includeApprovals=0')).toHaveLength(1)
       const reads = (path: string) => server.requests.filter(request => request.path.startsWith(`${path}?`)).length
       expect([reads('a2a/tasks'), reads('a2a/approvals')]).toEqual([1, 1])
       // A burst of four events collapses into exactly one refresh pair.
@@ -498,7 +498,7 @@ for (const [locale, dictionary] of DICTIONARIES) {
       await settle()
       expect([reads('a2a/tasks'), reads('a2a/approvals')]).toEqual([3, 3])
       // Several seconds of a live stream with no change cost nothing: neither the room nor A2A hook polls.
-      const stablePaths = ['rooms/room-team1', 'teams', 'teams/team1', 'superagents']
+      const stablePaths = ['rooms/room-team1?includeApprovals=0', 'teams', 'teams/team1', 'superagents']
       const stableCounts = stablePaths.map(path => server.requests.filter(request => request.path === path).length)
       await act(async () => { await vi.advanceTimersByTimeAsync(6000) })
       await settle()

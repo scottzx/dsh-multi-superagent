@@ -1,22 +1,32 @@
-/** Left sidebar: HR-orchestrator (Bob), business specialists, and group chats, each with a presence dot and avatar. */
-import { useEffect, useState } from 'react'
+/** Left sidebar: HR-orchestrator (Bob), business specialists, and group chats, each with the v4 75-state orthogonal icon kit. */
+import { useEffect, useState, type DragEvent } from 'react'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
+import type { RoomUnreadSummaryRow } from '../app/api.ts'
 import type { SuperagentRow, TeamListView, TeamSummary } from '../app/views/teams.ts'
 import { ALL_HANDS_ID, type ResidentRoleKind } from '../core/model.ts'
 import { SessionNavigationError } from '../navigation.ts'
 import { usePoll } from './api.ts'
 import { ProfileForm } from './chat.tsx'
 import { Icon, Input } from './controls.tsx'
-import { KittenSquareAvatar, type KittenAvatarRole, type KittenFolderState } from './office/index.ts'
-import { isViewing, presenceShape, usePresence, type Presence } from './presence.ts'
+import type { KittenAvatarRole } from './office/index.ts'
+import { isViewing, usePresence, type Presence } from './presence.ts'
+import { prefetchRoomSnapshot } from './room-live.ts'
+import { isRoomExplicitUnread, markRoomRead, seedRoomBaselines, subscribeRoomActivity, subscribeRoomUnread } from './room-unread.ts'
+import { RosterKittenAvatar, RosterKittenSprite, useRosterChrome } from './roster-kitten.tsx'
+import { rosterKittenVisual, type RosterKittenShell } from './roster-kitten-state.ts'
+import {
+  applyCustomOrder, clearRosterOrder, mergeSiblingOrder, readRosterOrder, reorderIds,
+  ROSTER_ORDER_STORAGE_KEY, writeRosterOrder, type RosterOrderState,
+} from './roster-order.ts'
 import { usePanel, usePanelData } from './provider.tsx'
 import { isRootRow, ResidentCreateModal, residentSessionId } from './resident-form.tsx'
 import { primeDirectRoom } from './direct-room.tsx'
-import { requestDirectChat, requestGroupChat, requestTeam } from './route.ts'
+import { primeGroupTeam, primeGroupTeams } from './group-chat.tsx'
+import { requestGroupChat, requestTeam } from './route.ts'
 import {
-  composeRosterLamp, NativeStatusSlot, nativeStateToAvatarPresence, resolveA2ASubtaskStatus, resolveNativeSessionStatus, runningSubagentCountFor,
-  type ResolvedNativeStatus, type SessionCatalogLike, type SessionListRowLike, type SessionStatusEntry,
+  resolveA2ASubtaskStatus, resolveNativeSessionStatus, runningSubagentCountFor,
+  type A2ATaskSignal, type A2AWorkerSignal, type ResolvedNativeStatus, type SessionCatalogLike, type SessionListRowLike, type SessionStatusEntry,
 } from './session-status-dot.tsx'
 import { errorText, teamName } from './text.ts'
 import type { T } from './text.ts'
@@ -34,6 +44,7 @@ const ROLE_KIND_ACCENT: Partial<Record<ResidentRoleKind, string>> = {
   deployer: '#f97316',
   tester: '#10b981',
 }
+export { ROSTER_ORDER_STORAGE_KEY, applyCustomOrder, clearRosterOrder, reorderIds }
 export const ROSTER_COLLAPSE_STORAGE_KEY = 'dsh-superagent.roster.collapse.v1'
 
 interface RosterCollapseState {
@@ -106,9 +117,15 @@ function Create({ members, onDone }: { members: readonly SuperagentRow[]; onDone
 
 function ViewSwitchButton({ wide, t, onSwitch }: { wide: boolean; t: T; onSwitch?: () => void }) {
   if (!onSwitch) return null
+  const label = t('sidebarSwitchToNative')
+  const caption = wide ? label : t('sidebarSwitchToNativeShort')
   return <button type="button" className="dt-roster-view-switch" data-sidebar-view-switch=""
-    title={t('sidebarSwitchToNative')} aria-label={t('sidebarSwitchToNative')} onClick={onSwitch}>
-    {wide ? t('sidebarSwitchToNative') : t('sidebarSwitchToNativeShort')}
+    title={label} aria-label={label} onClick={onSwitch}>
+    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.5"
+      strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M3 4.25h10M3 8h10M3 11.75h6.5" />
+    </svg>
+    <span className="dt-roster-sr">{caption}</span>
   </button>
 }
 
@@ -121,35 +138,41 @@ function kittenRoleForNode(node: WorkspaceTreeNode, member?: SuperagentRow): { r
   return { role: 'pm' }
 }
 
-function Avatar({ role, presence, label, active, size = 22, accent, shape, folderState, nativeStatus, a2aStatus, showCornerDot = false }: {
+function Avatar({ role, shell = 'plain', label, active, size = 24, nativeStatus, a2aStatus, parentRunning, entry, runningSubagentCount, workers, tasks, explicitUnread, hasUnread }: {
   role: KittenAvatarRole
-  presence: Presence
+  shell?: RosterKittenShell
   label: string
   active?: boolean
   size?: number
-  accent?: string
-  shape?: string
-  folderState?: KittenFolderState
   nativeStatus?: ResolvedNativeStatus
   a2aStatus?: ResolvedNativeStatus
-  showCornerDot?: boolean
+  /** The parent session's own turn, distinct from a running child. */
+  parentRunning?: boolean
+  entry?: SessionStatusEntry
+  runningSubagentCount?: number
+  workers?: readonly A2AWorkerSignal[]
+  tasks?: readonly A2ATaskSignal[]
+  explicitUnread?: boolean
+  hasUnread?: boolean
 }) {
-  const signaled = composeRosterLamp(nativeStatus, a2aStatus)
-  // An idle parent stays idle on the avatar. The single lamp carries the child, so the folder does not turn "working".
-  const avatarBasis = nativeStatus?.state === 'idle' ? nativeStatus : (signaled?.status ?? nativeStatus)
-  const avatarPresence = avatarBasis ? nativeStateToAvatarPresence(avatarBasis.state) : presence
-  return <KittenSquareAvatar role={role} presence={avatarPresence} dotState={presence} nativeStatus={nativeStatus}
-    a2aStatus={a2aStatus} showCornerDot={showCornerDot} folderState={folderState} size={size} label={nativeStatus?.label ?? label}
-    shape={shape ?? presenceShape(presence)} accentColor={accent} active={active} />
+  const visual = rosterKittenVisual({
+    shell,
+    parent: nativeStatus,
+    a2a: a2aStatus,
+    parentRunning,
+    entry,
+    runningSubagentCount,
+    workers,
+    tasks,
+    explicitUnread,
+    hasUnread,
+  })
+  return <RosterKittenAvatar role={role} shell={visual.shell} main={visual.main} sub={visual.sub}
+    hasUnread={visual.hasUnread} size={size} label={label} active={active} />
 }
 
 function statusPhrase(parent: ResolvedNativeStatus, a2a?: ResolvedNativeStatus): string {
   return a2a && a2a.state !== 'idle' ? `${parent.label} · ${a2a.label}` : parent.label
-}
-
-/** One trailing lamp. Idle parent + ongoing work stays on that lamp as quiet ring + breathing arc. */
-function rosterSlot(parent: ResolvedNativeStatus, a2a?: ResolvedNativeStatus): { status: ResolvedNativeStatus; detail?: string; rest?: 'idle' } {
-  return composeRosterLamp(parent, a2a) ?? { status: parent }
 }
 
 function rowOf(catalog: SessionCatalogLike | undefined, id: string | undefined): SessionListRowLike | undefined {
@@ -208,14 +231,26 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
   bindScrollerRef?: (el: HTMLElement | null) => void; onSwitchToNative?: () => void
 }) {
   const { t, call, openSession, notify } = usePanel()
+  const chrome = useRosterChrome()
+  const rosterClass = (extra?: string) => ['dt-roster', extra, chrome.motionReduced ? 'motion-reduced' : ''].filter(Boolean).join(' ')
   const [filter, setFilter] = useState('')
   const [profile, setProfile] = useState<SuperagentRow>()
   const [showFoldedGroups, setShowFoldedGroups] = useState(false)
   const [collapse, setCollapse] = useState<RosterCollapseState>(() => readCollapseState())
+  const [order, setOrder] = useState<RosterOrderState>(() => readRosterOrder())
+  const [draggingGroupId, setDraggingGroupId] = useState<string | null>(null)
+  const [groupDrop, setGroupDrop] = useState<{ id: string; position: 'before' | 'after' } | null>(null)
   const updateCollapse = (updater: (previous: RosterCollapseState) => RosterCollapseState) => {
     setCollapse(previous => {
       const next = updater(previous)
       writeCollapseState(next)
+      return next
+    })
+  }
+  const updateOrder = (updater: (previous: RosterOrderState) => RosterOrderState) => {
+    setOrder(previous => {
+      const next = updater(previous)
+      writeRosterOrder(next)
       return next
     })
   }
@@ -229,6 +264,20 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
   const needSuperagents = (state !== undefined || stateError !== undefined) && !hasStateSuperagents
   const list = usePoll(() => call('GET superagents'), [needSuperagents], needSuperagents ? 5000 : 0)
   const teams = usePoll(() => call('GET teams'), [], 15_000)
+  const unread = usePoll(() => call('GET rooms/unread').catch(() => ({ rooms: [] as RoomUnreadSummaryRow[] })), [], 10_000)
+  const [, bumpUnread] = useState(0)
+  useEffect(() => subscribeRoomUnread(() => bumpUnread(value => value + 1)), [])
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const unsubscribe = subscribeRoomActivity(() => {
+      if (timer !== undefined) clearTimeout(timer)
+      timer = setTimeout(() => { timer = undefined; void unread.reload() }, 150)
+    })
+    return () => {
+      if (timer !== undefined) clearTimeout(timer)
+      unsubscribe()
+    }
+  }, [unread.reload])
   const workspace = useWorkspaceQuery('workspace-roster', fetchWorkspaceRoster)
   const masterId = state?.masterId
   const members = state?.superagents ?? list.data?.superagents ?? []
@@ -239,7 +288,12 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
     .sort((a, b) => Number(b.id === ALL_HANDS_ID) - Number(a.id === ALL_HANDS_ID) || Number(!!a.closed) - Number(!!b.closed))
     .filter(team => !effectiveFilter || matchesFilter(`${team.name} ${teamName(t, team)} ${team.members.map(member => member.name).join(' ')} ${team.closed ? 'closed' : ''}`,
       effectiveFilter))
-  const primaryGroups = groups.filter(team => !isFoldedGroup(team, teamName(t, team)))
+  useEffect(() => {
+    const allTeams = (teams.data as TeamListView | undefined)?.teams
+    if (allTeams?.length) primeGroupTeams(allTeams)
+  }, [teams.data])
+  const rawPrimaryGroups = groups.filter(team => !isFoldedGroup(team, teamName(t, team)))
+  const primaryGroups = applyCustomOrder(rawPrimaryGroups, team => team.id, order.groups)
   const foldedGroups = groups.filter(team => isFoldedGroup(team, teamName(t, team)))
   const ranked = members
     .filter(member => member.role !== 'human' && member.resident !== false)
@@ -272,6 +326,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
     && !representedIds.has(member.id)
     && !representedIds.has(residentSessionId(member)))
   const sourceNodes = [...treeNodes, ...fallbackNodes(unboundMembers, rootId)]
+  const orderedSourceNodes = applyCustomOrder(sourceNodes, node => node.id, order.pm)
   const memberOf = (node: WorkspaceTreeNode) => ranked.find(member =>
     member.id === (node.superagentId || node.id)
     || (!!node.sessionId && residentSessionId(member) === node.sessionId))
@@ -315,34 +370,123 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
       open: isViewing(`team:${team.id}`) })),
   ]
   const presence = usePresence(entries)
-  const nativeOf = (id: string | undefined, fallback: Presence): ResolvedNativeStatus => resolveNativeSessionStatus({
+  const unreadRows = unread.data?.rooms ?? []
+  const rowByRoomId = new Map<string, RoomUnreadSummaryRow>()
+  const rowByDirectSuperagentId = new Map<string, RoomUnreadSummaryRow>()
+  for (const row of unreadRows) {
+    rowByRoomId.set(row.roomId, row)
+    if (row.kind === 'direct' && row.directSuperagentId) {
+      rowByDirectSuperagentId.set(row.directSuperagentId, row)
+    }
+  }
+  const isDirectActive = (member?: SuperagentRow, node?: WorkspaceTreeNode, fallbackId?: string, sid?: string) =>
+    activeDirectId !== undefined && (
+      (member?.id !== undefined && activeDirectId === member.id)
+      || (node?.superagentId !== undefined && activeDirectId === node.superagentId)
+      || (node?.id !== undefined && activeDirectId === node.id)
+      || (fallbackId !== undefined && activeDirectId === fallbackId)
+      || (sid !== undefined && activeDirectId === sid)
+    )
+  const directRowForMember = (member?: SuperagentRow, node?: WorkspaceTreeNode): RoomUnreadSummaryRow | undefined => {
+    if (!isDirectRoomPm(member, node)) return undefined
+    if (member?.directRoomId) {
+      const byRoom = rowByRoomId.get(member.directRoomId)
+      if (byRoom) return byRoom
+    }
+    if (member?.id) {
+      const byDirect = rowByDirectSuperagentId.get(member.id)
+      if (byDirect) return byDirect
+    }
+    if (node?.superagentId) return rowByDirectSuperagentId.get(node.superagentId)
+    return node?.id ? rowByDirectSuperagentId.get(node.id) : undefined
+  }
+  const isDirectViewing = (member?: SuperagentRow, node?: WorkspaceTreeNode, row?: RoomUnreadSummaryRow, fallbackId?: string, sid?: string): boolean => (
+    isDirectActive(member, node, fallbackId, sid)
+    || (!!member?.id && isViewing(`direct:${member.id}`))
+    || (!!node?.superagentId && isViewing(`direct:${node.superagentId}`))
+    || (!!node?.id && isViewing(`direct:${node.id}`))
+    || (!!row?.directSuperagentId && isViewing(`direct:${row.directSuperagentId}`))
+    || (!!row?.roomId && isViewing(`room:${row.roomId}`))
+  )
+  const explicitUnreadForMember = (member?: SuperagentRow, node?: WorkspaceTreeNode, fallbackId?: string, sid?: string): boolean => {
+    const row = directRowForMember(member, node)
+    const roomId = row?.roomId ?? member?.directRoomId
+    if (!roomId || !row) return false
+    return isRoomExplicitUnread(roomId, row, isDirectViewing(member, node, row, fallbackId, sid))
+  }
+  const isGroupViewing = (team: TeamSummary): boolean => (
+    activeGroupId === team.id
+    || isViewing(`team:${team.id}`)
+    || (!!team.roomId && isViewing(`room:${team.roomId}`))
+  )
+  const isGroupExplicitUnread = (team: TeamSummary): boolean => (
+    !!team.roomId && isRoomExplicitUnread(team.roomId, rowByRoomId.get(team.roomId), isGroupViewing(team))
+  )
+  useEffect(() => {
+    if (!unreadRows.length) return
+    seedRoomBaselines(unreadRows)
+    const aliceDirectRow = directRowForMember(aliceMember, aliceRoot)
+    if (aliceDirectRow?.addressedToUser && aliceDirectRow.latestAgentSeq > 0
+      && isDirectViewing(aliceMember, aliceRoot, aliceDirectRow, rootId, aliceSessionId)) {
+      markRoomRead(aliceDirectRow.roomId, aliceDirectRow.latestAgentSeq)
+    }
+    for (const node of sourceNodes) {
+      const member = memberOf(node)
+      const sid = nodeSession(node)
+      const row = directRowForMember(member, node)
+      if (row?.addressedToUser && row.latestAgentSeq > 0
+        && isDirectViewing(member, node, row, node.id, sid)) {
+        markRoomRead(row.roomId, row.latestAgentSeq)
+      }
+    }
+    for (const team of groups) {
+      if (!team.roomId) continue
+      const row = rowByRoomId.get(team.roomId)
+      if (row?.addressedToUser && row.latestAgentSeq > 0 && isGroupViewing(team)) {
+        markRoomRead(team.roomId, row.latestAgentSeq)
+      }
+    }
+  }, [unread.data, activeDirectId, activeGroupId, groups.length, sourceNodes.length, aliceSessionId, rootId])
+  const effectivePresence = (raw: Presence, explicitUnread: boolean): Presence => (
+    raw === 'request' || raw === 'working' ? raw : explicitUnread ? 'done' : 'idle'
+  )
+  const nativeOf = (id: string | undefined, explicitUnread: boolean): ResolvedNativeStatus => resolveNativeSessionStatus({
     entry: id ? statusMap?.get?.(id) : undefined,
     row: rowOf(catalog, id),
     runningSubagentCount: runningSubagentCountFor(catalog, id, statusMap),
-    fallbackPresence: fallback,
+    explicitUnread,
     t,
   })
-  const groupNativeOf = (value: Presence): ResolvedNativeStatus => (
-    value === 'idle'
-      ? { state: 'idle', label: t('nativeStatus.idle') }
-      : { state: 'done', label: t('nativeStatus.unread') }
+  const selfRunning = (id: string | undefined): boolean => {
+    if (!id) return false
+    const entry = statusMap?.get?.(id)
+    return (entry?.running ?? rowOf(catalog, id)?.running) === true
+  }
+  const entryOf = (id: string | undefined): SessionStatusEntry | undefined => id ? statusMap?.get?.(id) : undefined
+  const childCountOf = (id: string | undefined): number => runningSubagentCountFor(catalog, id, statusMap)
+  const tasksFor = (id: string | undefined): A2ATaskSignal[] => id ? liveA2A.tasks.filter(task => task.originSessionId === id) : []
+  const workersFor = (id: string | undefined, member?: SuperagentRow): readonly A2AWorkerSignal[] | undefined => (member ?? memberFor(id))?.workers
+  const groupNativeOf = (isUnread: boolean): ResolvedNativeStatus => (
+    isUnread
+      ? { state: 'done', label: t('nativeStatus.unread') }
+      : { state: 'idle', label: t('nativeStatus.idle') }
   )
   const memberFor = (id: string | undefined) => id
     ? ranked.find(member => member.id === id || residentSessionId(member) === id)
     : undefined
   const a2aOf = (id: string | undefined, member?: SuperagentRow): ResolvedNativeStatus => resolveA2ASubtaskStatus({
-    workers: (member ?? memberFor(id))?.workers,
-    tasks: id ? liveA2A.tasks.filter(task => task.originSessionId === id) : [],
+    workers: workersFor(id, member),
+    tasks: tasksFor(id),
     t,
   })
-  const bobPresence = presence[bobKey] ?? 'idle'
-  const alicePresence = presence[aliceSessionId] ?? 'idle'
-  const bobNative = nativeOf(masterId, bobPresence)
-  const aliceNative = nativeOf(aliceSessionId, alicePresence)
+  const groupsHaveUnread = groups.some(team => isGroupExplicitUnread(team))
+  const bobExplicitUnread = false
+  const aliceExplicitUnread = explicitUnreadForMember(aliceMember, aliceRoot, rootId, aliceSessionId)
+  const alicePresence = effectivePresence(presence[aliceSessionId] ?? 'idle', aliceExplicitUnread)
+  const bobNative = nativeOf(masterId, bobExplicitUnread)
+  const aliceNative = nativeOf(aliceSessionId, aliceExplicitUnread)
   const bobA2A = a2aOf(masterId)
   const aliceA2A = a2aOf(aliceSessionId, aliceMember)
-  const bobSlot = rosterSlot(bobNative, bobA2A)
-  const aliceSlot = rosterSlot(aliceNative, aliceA2A)
   const bobPhrase = statusPhrase(bobNative, bobA2A)
   const alicePhrase = statusPhrase(aliceNative, aliceA2A)
   const openBob = () => {
@@ -360,11 +504,20 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
     })
   }
   const openAny = (id: string) => openMember({ id, name: id, role: 'specialist', sessionId: id }, id)
+  const prefetchDirectMember = (member?: SuperagentRow, node?: WorkspaceTreeNode) => {
+    if (!isDirectRoomPm(member, node)) return
+    const roomId = member?.directRoomId ?? directRowForMember(member, node)?.roomId
+    if (roomId) prefetchRoomSnapshot(roomId, { includeApprovals: false })
+  }
+  const prefetchGroupTeam = (team: TeamSummary) => {
+    primeGroupTeam(team)
+    if (team.roomId) prefetchRoomSnapshot(team.roomId, { includeApprovals: false })
+  }
   const openRoot = () => {
     if (openDirect && isDirectRoomPm(aliceMember, aliceRoot)) {
       const target = aliceMember?.id ?? rootId
       primeDirectRoom(aliceMember, target)
-      requestDirectChat(target)
+      prefetchDirectMember(aliceMember, aliceRoot)
       openDirect(target)
       return
     }
@@ -375,7 +528,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
     if (openDirect && isDirectRoomPm(member, node)) {
       const target = member?.id ?? node.superagentId ?? node.id
       primeDirectRoom(member, target)
-      requestDirectChat(target)
+      prefetchDirectMember(member, node)
       openDirect(target)
       return
     }
@@ -390,17 +543,11 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
     } catch (error) { notify(errorText(error)) }
   }
   const openGroupChat = (teamId: string) => {
+    const team = groups.find(item => item.id === teamId)
+    if (team) prefetchGroupTeam(team)
     if (openGroup) { requestGroupChat(teamId); openGroup(teamId) }
     else { requestTeam(teamId); openTeam?.() }
   }
-  const isDirectActive = (member?: SuperagentRow, node?: WorkspaceTreeNode, fallbackId?: string, sid?: string) =>
-    activeDirectId !== undefined && (
-      (member?.id !== undefined && activeDirectId === member.id)
-      || (node?.superagentId !== undefined && activeDirectId === node.superagentId)
-      || (node?.id !== undefined && activeDirectId === node.id)
-      || (fallbackId !== undefined && activeDirectId === fallbackId)
-      || (sid !== undefined && activeDirectId === sid)
-    )
   const bobActive = inConversation && (bobRow?.retainedBy?.mainView ?? 0) > 0
   const aliceActive = isDirectActive(aliceMember, aliceRoot, rootId, aliceSessionId)
     || (inConversation && (aliceRow?.retainedBy?.mainView ?? 0) > 0)
@@ -409,41 +556,98 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
   const groupsCountTitle = foldedGroups.length > 0
     ? t('rosterGroupsCountFoldedTitle', { active: primaryGroups.length, folded: foldedGroups.length })
     : t('rosterGroupsCountTitle', { active: primaryGroups.length })
-  const renderGroupRow = (team: TeamSummary) => {
-    const value = presence[`team:${team.id}`] ?? 'idle'
-    const groupNative = groupNativeOf(value)
+  const groupDropPosition = (event: DragEvent<HTMLLIElement>): 'before' | 'after' => {
+    const rect = event.currentTarget.getBoundingClientRect()
+    return (event.clientY - rect.top) < rect.height / 2 ? 'before' : 'after'
+  }
+  const renderGroupRow = (team: TeamSummary, draggable = false) => {
+    const groupUnread = isGroupExplicitUnread(team)
+    const groupNative = groupNativeOf(groupUnread)
     const name = teamName(t, team)
     const bots = team.members.filter(member => member.role !== 'human')
     const membersLabel = bots.map(member => member.name).join(t('listSeparator'))
     const rowTitle = [name, groupNative.state !== 'idle' ? groupNative.label : undefined, membersLabel].filter(Boolean).join('\n')
     const active = activeGroupId === team.id
-    return <li key={team.id}>
+    const isDragging = draggable && draggingGroupId === team.id
+    const dropPosition = draggable && groupDrop?.id === team.id ? groupDrop.position : undefined
+    return <li key={team.id}
+      draggable={draggable}
+      data-draggable-kind={draggable ? 'group' : undefined}
+      data-draggable-id={draggable ? team.id : undefined}
+      data-dragging={isDragging ? 'true' : undefined}
+      data-drop-position={dropPosition}
+      onDragStart={draggable ? event => {
+        setDraggingGroupId(team.id)
+        setGroupDrop(null)
+        if (event.dataTransfer) {
+          event.dataTransfer.effectAllowed = 'move'
+          event.dataTransfer.setData('text/plain', team.id)
+        }
+      } : undefined}
+      onDragOver={draggable ? event => {
+        if (!draggingGroupId || draggingGroupId === team.id) return
+        event.preventDefault()
+        if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+        const position = groupDropPosition(event)
+        setGroupDrop(prev => (prev?.id === team.id && prev.position === position ? prev : { id: team.id, position }))
+      } : undefined}
+      onDragLeave={draggable ? event => {
+        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return
+        setGroupDrop(prev => (prev?.id === team.id ? null : prev))
+      } : undefined}
+      onDrop={draggable ? event => {
+        event.preventDefault()
+        const draggedId = draggingGroupId
+        if (draggedId && draggedId !== team.id) {
+          const position = groupDrop?.id === team.id ? groupDrop.position : groupDropPosition(event)
+          const currentIds = primaryGroups.map(item => item.id)
+          updateOrder(prev => ({
+            ...prev,
+            groups: mergeSiblingOrder(prev.groups, currentIds, draggedId, team.id, position),
+          }))
+        }
+        setDraggingGroupId(null)
+        setGroupDrop(null)
+      } : undefined}
+      onDragEnd={draggable ? () => {
+        setDraggingGroupId(null)
+        setGroupDrop(null)
+      } : undefined}>
       <button type="button" className="dt-roster-row" data-active={active ? 'true' : undefined}
-        aria-label={`${name} · ${groupNative.label}`} title={rowTitle} onClick={() => openGroupChat(team.id)}>
-        <Avatar role="group" presence={value} nativeStatus={groupNative} showCornerDot={false} label={groupNative.label} active={active} />
+        aria-label={`${name} · ${groupNative.label}`} title={rowTitle}
+        onPointerEnter={() => prefetchGroupTeam(team)} onFocus={() => prefetchGroupTeam(team)}
+        onClick={() => openGroupChat(team.id)}>
+        <Avatar role="group" nativeStatus={groupNative} explicitUnread={groupUnread} label={groupNative.label} active={active} />
         <span className="dt-roster-name" title={name}>{name}</span>
-        <NativeStatusSlot status={groupNative} />
       </button>
     </li>
   }
-  if (!wide) return <div className="dt-roster dt-roster-rail" aria-label={t('superagentsTitle')}>
+  if (!wide) return <div className={rosterClass('dt-roster-rail')} data-theme={chrome.theme} aria-label={t('superagentsTitle')}>
+    <RosterKittenSprite />
     <ViewSwitchButton wide={false} t={t} onSwitch={onSwitchToNative} />
     <button type="button" className="dt-roster-mark dt-roster-mark-bob" title={`${t('bobName')} · ${t('bobRole')}`}
       aria-label={`${t('bobName')} · ${bobPhrase}`}
       data-active={bobActive ? 'true' : undefined} disabled={!masterId} onClick={openBob}>
-      <Avatar role="bob" presence={bobPresence} nativeStatus={bobNative} a2aStatus={bobA2A} showCornerDot label={bobPhrase} active={bobActive} size={26} />
+      <Avatar role="bob" shell="plain" nativeStatus={bobNative} a2aStatus={bobA2A} parentRunning={selfRunning(masterId)}
+        entry={entryOf(masterId)} runningSubagentCount={childCountOf(masterId)} workers={workersFor(masterId)} tasks={tasksFor(masterId)}
+        explicitUnread={bobExplicitUnread} label={bobPhrase} active={bobActive} />
     </button>
     <span className="dt-roster-rail-sep" aria-hidden />
     <button type="button" className="dt-roster-mark dt-roster-mark-alice" title={`${aliceName} · ${t('workspaceAliceRole')}`}
       aria-label={`${aliceName} · ${alicePhrase}`}
-      data-active={aliceActive ? 'true' : undefined} onClick={openRoot}>
-      <Avatar role="alice" presence={alicePresence} nativeStatus={aliceNative} a2aStatus={aliceA2A} showCornerDot label={alicePhrase} active={aliceActive} size={26} />
+      data-active={aliceActive ? 'true' : undefined}
+      onPointerEnter={() => prefetchDirectMember(aliceMember, aliceRoot)}
+      onFocus={() => prefetchDirectMember(aliceMember, aliceRoot)}
+      onClick={openRoot}>
+      <Avatar role="alice" shell="plain" nativeStatus={aliceNative} a2aStatus={aliceA2A} parentRunning={selfRunning(aliceSessionId)}
+        entry={entryOf(aliceSessionId)} runningSubagentCount={childCountOf(aliceSessionId)} workers={workersFor(aliceSessionId, aliceMember)} tasks={tasksFor(aliceSessionId)}
+        explicitUnread={aliceExplicitUnread} label={alicePhrase} active={aliceActive} />
     </button>
-    {sourceNodes.map(node => {
+    {orderedSourceNodes.map(node => {
       const id = nodeSession(node)
       const member = memberOf(node)
-      const nodePresence = id ? presence[id] ?? 'idle' : 'idle'
-      const nodeNative = nativeOf(id, nodePresence)
+      const nodeExplicitUnread = explicitUnreadForMember(member, node, node.id, id)
+      const nodeNative = nativeOf(id, nodeExplicitUnread)
       const nodeA2A = a2aOf(id, member)
       const nodePhrase = statusPhrase(nodeNative, nodeA2A)
       const active = isDirectActive(member, node, node.id, id)
@@ -451,28 +655,38 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
       const kitten = kittenRoleForNode(node, member)
       return <button key={node.id} type="button" className="dt-roster-mark" title={node.name}
         aria-label={`${node.name} · ${nodePhrase}`}
-        data-active={active ? 'true' : undefined} disabled={!!member?.disabled || node.status === 'archived'} onClick={() => openNode(node)}>
-        <Avatar role={kitten.role} accent={kitten.accent} presence={nodePresence} nativeStatus={nodeNative} a2aStatus={nodeA2A} showCornerDot label={nodePhrase} active={active} size={26} />
+        data-active={active ? 'true' : undefined} disabled={!!member?.disabled || node.status === 'archived'}
+        onPointerEnter={() => prefetchDirectMember(member, node)}
+        onFocus={() => prefetchDirectMember(member, node)}
+        onClick={() => openNode(node)}>
+        <Avatar role={kitten.role} shell="plain" nativeStatus={nodeNative} a2aStatus={nodeA2A} parentRunning={selfRunning(id)}
+          entry={entryOf(id)} runningSubagentCount={childCountOf(id)} workers={workersFor(id, member)} tasks={tasksFor(id)}
+          explicitUnread={nodeExplicitUnread} label={nodePhrase} active={active} />
       </button>
     })}
     {primaryGroups.length > 0 && <span className="dt-roster-rail-sep" aria-hidden />}
     {primaryGroups.map(team => {
       const name = teamName(t, team)
-      const value = presence[`team:${team.id}`] ?? 'idle'
-      const groupNative = groupNativeOf(value)
+      const groupUnread = isGroupExplicitUnread(team)
+      const groupNative = groupNativeOf(groupUnread)
       const active = activeGroupId === team.id
       return <button key={team.id} type="button" className="dt-roster-mark" title={name}
         aria-label={`${name} · ${groupNative.label}`}
-        data-active={active ? 'true' : undefined} onClick={() => openGroupChat(team.id)}>
-        <Avatar role="group" presence={value} nativeStatus={groupNative} showCornerDot label={groupNative.label} active={active} size={26} />
+        data-active={active ? 'true' : undefined}
+        onPointerEnter={() => prefetchGroupTeam(team)}
+        onFocus={() => prefetchGroupTeam(team)}
+        onClick={() => openGroupChat(team.id)}>
+        <Avatar role="group" shell="plain" nativeStatus={groupNative} explicitUnread={groupUnread} label={groupNative.label} active={active} />
       </button>
     })}
   </div>
   // Never show counts or empty copy before the first roster read settles; an empty array is a real empty state.
-  if (membersLoading || teams.loading || workspace.loading) return <div className="dt-roster" aria-busy="true" aria-label={t('superagentsTitle')}>
+  if (membersLoading || teams.loading || workspace.loading) return <div className={rosterClass()} data-theme={chrome.theme} aria-busy="true" aria-label={t('superagentsTitle')}>
     <div className="dt-roster-top">
-      <ViewSwitchButton wide t={t} onSwitch={onSwitchToNative} />
-      <div className="dt-roster-head"><span>{t('rosterOrchestrator')}</span></div>
+      <div className="dt-roster-head">
+        <ViewSwitchButton wide t={t} onSwitch={onSwitchToNative} />
+        <span>{t('rosterOrchestrator')}</span>
+      </div>
     </div>
     <div ref={bindScrollerRef} className="dt-roster-scroll">
       <div className="dt-roster-skeleton" aria-hidden><span /><span /><span /></div>
@@ -481,10 +695,13 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
   </div>
   const bobStatusText = [bobNative.state === 'idle' ? t('bobRole') : `${t('bobRole')} · ${bobNative.label}`,
     bobA2A.state === 'idle' ? undefined : bobA2A.label].filter(Boolean).join(' · ')
-  return <div className="dt-roster">
+  return <div className={rosterClass()} data-theme={chrome.theme}>
+    <RosterKittenSprite />
     <div className="dt-roster-top">
-      <ViewSwitchButton wide t={t} onSwitch={onSwitchToNative} />
-      <div className="dt-roster-head"><span>{t('rosterOrchestrator')}</span></div>
+      <div className="dt-roster-head">
+        <ViewSwitchButton wide t={t} onSwitch={onSwitchToNative} />
+        <span>{t('rosterOrchestrator')}</span>
+      </div>
       <div className="dt-roster-filter">
         <Icon name="search" size={12} />
         <Input value={filter} onChange={event => setFilter(event.target.value)} placeholder={t('rosterFilterPlaceholder')}
@@ -495,13 +712,14 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
       <button type="button" className="dt-roster-row dt-roster-bob" data-active={bobActive ? 'true' : undefined}
         aria-label={`${t('bobName')} · ${bobPhrase}`}
         disabled={!masterId} title={`${t('bobName')} · ${bobStatusText}\n${t('bobSessionHint')}`} onClick={openBob}>
-        <Avatar role="bob" presence={bobPresence} nativeStatus={bobNative} a2aStatus={bobA2A} showCornerDot={false} label={bobPhrase} active={bobActive} />
+        <Avatar role="bob" shell="plain" nativeStatus={bobNative} a2aStatus={bobA2A} parentRunning={selfRunning(masterId)}
+          entry={entryOf(masterId)} runningSubagentCount={childCountOf(masterId)} workers={workersFor(masterId)} tasks={tasksFor(masterId)}
+          explicitUnread={bobExplicitUnread} label={bobPhrase} active={bobActive} />
         <span className="dt-roster-name">
           <span title={t('bobName')}>{t('bobName')}</span>
           <span className="dt-roster-badge" title={t('bobBadge')}>{t('bobBadge')}</span>
         </span>
         <span className="dt-roster-status dt-roster-sr">{bobStatusText}</span>
-        <NativeStatusSlot status={bobSlot.status} detail={bobSlot.detail} rest={bobSlot.rest} />
       </button>
       <div className="dt-roster-sep" aria-hidden />
       <div className="dt-roster-head">
@@ -511,30 +729,51 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
       {visibleNodes.length === 0 && <p className="dt-roster-empty">{normalized ? t('rosterNoMatch') : t('rosterEmpty')}</p>}
       <WorkspaceTree root={{ id: rootId, name: aliceName }} rootActive={aliceActive} rootPresence={alicePresence}
         rootPresenceLabel={alicePhrase}
-        rootAvatar={<Avatar role="alice" presence={alicePresence} nativeStatus={aliceNative} a2aStatus={aliceA2A} showCornerDot={false} label={alicePhrase} active={aliceActive} />}
-        renderRootAvatar={open => <Avatar role="alice" folderState={open ? 'open' : 'closed'} presence={alicePresence} nativeStatus={aliceNative} a2aStatus={aliceA2A} showCornerDot={false} label={alicePhrase} active={aliceActive} />}
-        rootTrailing={<NativeStatusSlot status={aliceSlot.status} detail={aliceSlot.detail} rest={aliceSlot.rest} />}
+        rootAvatar={<Avatar role="alice" shell="plain" nativeStatus={aliceNative} a2aStatus={aliceA2A} parentRunning={selfRunning(aliceSessionId)}
+          entry={entryOf(aliceSessionId)} runningSubagentCount={childCountOf(aliceSessionId)} workers={workersFor(aliceSessionId, aliceMember)} tasks={tasksFor(aliceSessionId)}
+          explicitUnread={aliceExplicitUnread} label={alicePhrase} active={aliceActive} />}
+        renderRootAvatar={open => <Avatar role="alice" shell={open ? 'open' : 'closed'} nativeStatus={aliceNative} a2aStatus={aliceA2A} parentRunning={selfRunning(aliceSessionId)}
+          entry={entryOf(aliceSessionId)} runningSubagentCount={childCountOf(aliceSessionId)} workers={workersFor(aliceSessionId, aliceMember)} tasks={tasksFor(aliceSessionId)}
+          explicitUnread={aliceExplicitUnread} label={alicePhrase} active={aliceActive} />}
         rootOpen={collapse.aliceOpen}
         onToggleRoot={() => updateCollapse(prev => ({ ...prev, aliceOpen: !prev.aliceOpen }))}
         forceExpandTree={!!effectiveFilter}
-        nodes={visibleNodes} archived={archivedRows} onOpenRoot={openRoot} onOpenNode={openNode} onActivate={activate}
+        nodes={visibleNodes} archived={archivedRows} onOpenRoot={openRoot} onOpenNode={openNode}
+        onPrefetchRoot={() => prefetchDirectMember(aliceMember, aliceRoot)}
+        onPrefetchNode={node => prefetchDirectMember(memberOf(node), node)}
+        onActivate={activate}
         isNodeExpanded={(nodeId, defaultOpen) => collapse.nodes[nodeId] ?? defaultOpen}
         onToggleNode={(nodeId, nextOpen) => updateCollapse(prev => ({ ...prev, nodes: { ...prev.nodes, [nodeId]: nextOpen } }))}
+        pmOrder={order.pm}
+        onReorderPm={(draggedId, targetId, position, siblingIds) => {
+          updateOrder(prev => ({
+            ...prev,
+            pm: mergeSiblingOrder(prev.pm, siblingIds, draggedId, targetId, position),
+          }))
+        }}
         nodeMeta={node => {
           const member = memberOf(node)
           const id = nodeSession(node)
-          const nodePresence = id ? presence[id] ?? 'idle' : 'idle'
-          const nodeNative = nativeOf(id, nodePresence)
+          const nodeExplicitUnread = explicitUnreadForMember(member, node, node.id, id)
+          const nodePresence = effectivePresence(id ? presence[id] ?? 'idle' : 'idle', nodeExplicitUnread)
+          const nodeNative = nativeOf(id, nodeExplicitUnread)
           const nodeA2A = a2aOf(id, member)
           const nodePhrase = statusPhrase(nodeNative, nodeA2A)
-          const nodeSlot = rosterSlot(nodeNative, nodeA2A)
           const active = isDirectActive(member, node, node.id, id)
             || (!!id && inConversation && (rowOf(catalog, id)?.retainedBy?.mainView ?? 0) > 0)
           const kitten = kittenRoleForNode(node, member)
+          const nodeEntry = entryOf(id)
+          const nodeChildCount = childCountOf(id)
+          const nodeWorkers = workersFor(id, member)
+          const nodeTasks = tasksFor(id)
+          const nodeParentRunning = selfRunning(id)
           return {
-            avatar: <Avatar role={kitten.role} accent={kitten.accent} presence={nodePresence} nativeStatus={nodeNative} a2aStatus={nodeA2A} showCornerDot={false} label={nodePhrase} active={active} />,
-            renderAvatar: open => <Avatar role={kitten.role} accent={kitten.accent} folderState={open ? 'open' : 'closed'} presence={nodePresence} nativeStatus={nodeNative} a2aStatus={nodeA2A} showCornerDot={false} label={nodePhrase} active={active} />,
-            trailing: <NativeStatusSlot status={nodeSlot.status} detail={nodeSlot.detail} rest={nodeSlot.rest} />,
+            avatar: <Avatar role={kitten.role} shell="plain" nativeStatus={nodeNative} a2aStatus={nodeA2A} parentRunning={nodeParentRunning}
+              entry={nodeEntry} runningSubagentCount={nodeChildCount} workers={nodeWorkers} tasks={nodeTasks}
+              explicitUnread={nodeExplicitUnread} label={nodePhrase} active={active} />,
+            renderAvatar: open => <Avatar role={kitten.role} shell={open ? 'open' : 'closed'} nativeStatus={nodeNative} a2aStatus={nodeA2A} parentRunning={nodeParentRunning}
+              entry={nodeEntry} runningSubagentCount={nodeChildCount} workers={nodeWorkers} tasks={nodeTasks}
+              explicitUnread={nodeExplicitUnread} label={nodePhrase} active={active} />,
             active,
             presence: nodePresence,
             presenceLabel: nodePhrase,
@@ -546,12 +785,13 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
         <button type="button" className="dt-roster-section-toggle" aria-expanded={effectiveGroupsOpen}
           data-folder-state={effectiveGroupsOpen ? 'open' : 'closed'}
           onClick={() => updateCollapse(prev => ({ ...prev, groupsOpen: !prev.groupsOpen }))}>
-          <KittenSquareAvatar role="group" folderState={effectiveGroupsOpen ? 'open' : 'closed'} size={22} />
+          <RosterKittenAvatar role="group" shell={effectiveGroupsOpen ? 'open' : 'closed'} main="idle"
+            sub={groupsHaveUnread ? 'unread' : 'idle'} hasUnread={groupsHaveUnread} size={24} />
           <span className="dt-roster-head-title">{t('rosterGroups')}<span className="dt-roster-count" title={groupsCountTitle}>{primaryGroups.length}</span></span>
         </button>
       </div>
       {effectiveGroupsOpen && (groups.length ? <>
-        {primaryGroups.length > 0 && <ul className="dt-roster-list">{primaryGroups.map(renderGroupRow)}</ul>}
+        {primaryGroups.length > 0 && <ul className="dt-roster-list">{primaryGroups.map(team => renderGroupRow(team, true))}</ul>}
         {foldedGroups.length > 0 && <div className="dt-roster-folded-groups">
           <button type="button" className="dt-roster-archived dt-roster-folded-groups-toggle"
             aria-expanded={effectiveShowFoldedGroups}
@@ -559,7 +799,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
             <span aria-hidden>{effectiveShowFoldedGroups ? '▾' : '▸'}</span>
             <span>{t('rosterFoldedGroups', { count: foldedGroups.length })}</span>
           </button>
-          {effectiveShowFoldedGroups && <ul className="dt-roster-list dt-roster-folded-groups-list">{foldedGroups.map(renderGroupRow)}</ul>}
+          {effectiveShowFoldedGroups && <ul className="dt-roster-list dt-roster-folded-groups-list">{foldedGroups.map(team => renderGroupRow(team, false))}</ul>}
         </div>}
       </> : <p className="dt-roster-empty">{normalized && teams.data ? t('rosterNoMatch') : t('rosterGroupsEmpty')}</p>)}
     </div>

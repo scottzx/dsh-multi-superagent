@@ -78,7 +78,7 @@ it('ticket list and detail carry compact A2A delegation facts and a workbench li
     executor: 'a2a' as const, delegation }])
   const row = ticketRow(snapshot(withHost), store.tickets.get('t-a2a')!)
   expect(row.delegation).toEqual({ targetId: 'legacy:dsh', jobId: 'job-42/alpha', status: 'running', pendingApprovalId: 'appr-7',
-    sessionId: 'sess-remote', executor: 'a2a', workbenchUrl: 'https://workbench.example/workbench?job=job-42%2Falpha' })
+    sessionId: 'sess-remote', executor: 'a2a', workbenchUrl: 'https://workbench.example/workbench/ui/#acp/tasks/job-42%2Falpha' })
   expect(ticketDetail(withHost, 't-a2a')!.delegation).toEqual(row.delegation)
   expect(ticketRow(snapshot(local), store.tickets.get('t-a2a')!).delegation).not.toHaveProperty('workbenchUrl')
   // A local assignment has no delegation block at all.
@@ -106,7 +106,7 @@ it('roster worker rows carry a brief summary plus the A2A job id and workbench l
       delegation: { job_id: 'job-7', session_id: 'sess-7', target_id: 'legacy:dsh', updated_at: at } }], inputs: [] })
   const worker = superagentList(store, 'https://workbench.example').superagents[0]!.workers![0]!
   expect(worker).toMatchObject({ ticketId: 'w1', title, summary: '修复登录页在 Safari 上的崩溃', jobId: 'job-7',
-    sessionId: 'sess-7', executor: 'a2a', workbenchUrl: 'https://workbench.example/workbench?job=job-7' })
+    sessionId: 'sess-7', executor: 'a2a', workbenchUrl: 'https://workbench.example/workbench/ui/#acp/tasks/job-7' })
   expect(superagentList(store).superagents[0]!.workers![0]!.workbenchUrl).toBeUndefined()
 })
 

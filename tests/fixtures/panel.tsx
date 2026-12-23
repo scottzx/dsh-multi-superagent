@@ -3,6 +3,8 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { expect, vi } from 'vitest'
 import { clearSharedEtagCache } from '../../src/client/api.ts'
+import { clearGroupTeamCache } from '../../src/client/group-chat.tsx'
+import { clearRoomLiveCache } from '../../src/client/room-live.ts'
 import { App } from '../../src/client/app.tsx'
 import { usePageForm } from '../../src/client/deployment.tsx'
 import { zh } from '../../src/client/locales.ts'
@@ -26,6 +28,8 @@ function unmount() {
   root = undefined
   container?.remove()
   clearSharedEtagCache()
+  clearGroupTeamCache()
+  clearRoomLiveCache()
 }
 export const usePanel = () => usePanelServer(unmount)
 

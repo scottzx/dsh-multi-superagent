@@ -5,11 +5,16 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { zh } from '../src/client/locales.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
 import { ROSTER_COLLAPSE_STORAGE_KEY, Roster } from '../src/client/roster.tsx'
+import { resetRoomUnreadMemory, roomUnreadStore, seedRoomBaselines } from '../src/client/room-unread.ts'
 import { settle, translator, type, usePanel } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
 
 usePanel()
-afterEach(() => { window.localStorage.removeItem(ROSTER_COLLAPSE_STORAGE_KEY) })
+afterEach(() => {
+  window.localStorage.removeItem(ROSTER_COLLAPSE_STORAGE_KEY)
+  resetRoomUnreadMemory()
+  roomUnreadStore(undefined)
+})
 
 function pm() {
   server.superagents = { superagents: [
@@ -71,49 +76,55 @@ it('hides temporary DSH workers and A2A subtasks from the left sidebar while exp
   expect(view.host.textContent).not.toContain('Remote A2A job')
   expect(view.host.textContent).not.toContain('Old draft')
   expect(view.host.textContent).not.toContain('Solo temp task')
-  // Leaf resident node with only workers has no expand twistie and renders a single pure-kitten icon without folderState.
+  // Leaf resident node with only workers has no expand twistie and renders one shell-less v4 icon.
   expect(view.host.querySelector('[data-node-id="solo"] .dt-roster-twist')).toBeNull()
   const soloIcons = view.host.querySelectorAll<HTMLElement>('[data-node-id="solo"] > .dt-roster-line [data-kitten-avatar]')
   expect(soloIcons).toHaveLength(1)
   expect(soloIcons[0]!.dataset.folderState).toBeUndefined()
-  expect(soloIcons[0]!.querySelector('[data-kitten-head="true"]')).not.toBeNull()
-  // Resident parent -> resident child hierarchy merges folder + kitten into 1 single icon (no dual logos).
+  expect(soloIcons[0]!.dataset.shell).toBe('plain')
+  expect(soloIcons[0]!.querySelector('.rk75.is-folder-plain.is-main-idle.is-sub-idle')).not.toBeNull()
+  // Shared zero-size sprite defs mount once without display:none so url(#r4-...) works across engines.
+  const sprite = view.host.querySelector<SVGElement>('[data-rk75-sprite="true"]')!
+  expect(sprite).not.toBeNull()
+  expect(sprite.style.display).not.toBe('none')
+  // Expandable rows unify folder shell + status icon inside the twist button (one icon per row).
   const pmLine = view.host.querySelector<HTMLElement>('[data-node-id="pm"] > .dt-roster-line')!
   expect(pmLine.querySelectorAll('[data-kitten-avatar]')).toHaveLength(1)
   const pmTwist = pmLine.querySelector<HTMLButtonElement>('.dt-roster-twist')!
   expect(pmTwist.getAttribute('aria-expanded')).toBe('true')
   expect(pmTwist.getAttribute('data-folder-state')).toBe('open')
-  expect(pmTwist.querySelector('[data-kitten-avatar="pm"]')?.getAttribute('data-folder-state')).toBe('open')
-  expect(pmTwist.querySelector('[data-kitten-head="true"]')).not.toBeNull()
-  expect(pmLine.querySelector('.dt-ws-node-row [data-kitten-avatar]')).toBeNull()
+  const pmIcon = pmTwist.querySelector<HTMLElement>('[data-kitten-avatar="pm"]')!
+  expect(pmIcon.dataset.shell).toBe('open')
+  expect(pmIcon.dataset.folderState).toBeUndefined()
+  expect(pmIcon.querySelector('.rk75.is-folder-open.is-main-idle.is-sub-running')).not.toBeNull()
   expect(view.host.querySelector('[data-node-id="pm"] [data-node-id="sub-dev"]')).not.toBeNull()
   await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-node-id="sub-dev"] .dt-ws-node-row')!.click() })
   expect(opened).toEqual(['session-sub-dev'])
   await act(async () => { pmTwist.click() })
   expect(pmTwist.getAttribute('aria-expanded')).toBe('false')
   expect(pmTwist.getAttribute('data-folder-state')).toBe('closed')
-  expect(pmTwist.querySelector('[data-kitten-avatar="pm"]')?.getAttribute('data-folder-state')).toBe('closed')
-  expect(pmTwist.querySelector('[data-kitten-head="true"]')).toBeNull()
+  expect(pmTwist.querySelector('.rk75.is-folder-closed.is-main-idle.is-sub-running')).not.toBeNull()
   expect(view.host.querySelector('[data-node-id="sub-dev"]')).toBeNull()
-  // Alice root and Groups header both render a single unified folder+kitten icon.
+  // Alice's unified folder-kitten lives inside the root twist when Alice has children.
   const aliceLine = view.host.querySelector<HTMLElement>('.dt-ws-root > .dt-roster-line')!
   expect(aliceLine.querySelectorAll('[data-kitten-avatar]')).toHaveLength(1)
   const aliceTwist = aliceLine.querySelector<HTMLButtonElement>('.dt-ws-root-twist')!
   expect(aliceTwist.getAttribute('data-folder-state')).toBe('open')
-  expect(aliceTwist.querySelector('[data-kitten-head="true"]')).not.toBeNull()
+  expect(aliceTwist.querySelector('.rk75.is-folder-open.is-main-idle.is-sub-idle')).not.toBeNull()
   await act(async () => { aliceTwist.click() })
   expect(aliceTwist.getAttribute('data-folder-state')).toBe('closed')
-  expect(aliceTwist.querySelector('[data-kitten-head="true"]')).toBeNull()
+  expect(aliceTwist.querySelector('.rk75.is-folder-closed.is-main-idle.is-sub-idle')).not.toBeNull()
   await act(async () => { aliceTwist.click() })
   expect(aliceTwist.getAttribute('data-folder-state')).toBe('open')
   const groupsToggle = view.host.querySelector<HTMLButtonElement>('.dt-roster-section-toggle')!
   expect(groupsToggle.querySelectorAll('[data-kitten-avatar]')).toHaveLength(1)
   expect(groupsToggle.getAttribute('data-folder-state')).toBe('open')
-  expect(groupsToggle.querySelector('[data-kitten-avatar="group"]')?.getAttribute('data-folder-state')).toBe('open')
-  expect(groupsToggle.querySelector('[data-kitten-head="true"]')).not.toBeNull()
+  expect(groupsToggle.querySelector('[data-kitten-avatar="group"]')?.getAttribute('data-shell')).toBe('open')
+  expect(groupsToggle.querySelector('.rk75.is-folder-open.is-main-idle')).not.toBeNull()
   await act(async () => { groupsToggle.click() })
   expect(groupsToggle.getAttribute('data-folder-state')).toBe('closed')
-  expect(groupsToggle.querySelector('[data-kitten-head="true"]')).toBeNull()
+  expect(groupsToggle.querySelector('[data-kitten-avatar="group"]')?.getAttribute('data-shell')).toBe('closed')
+  expect(groupsToggle.querySelector('.rk75.is-folder-closed.is-main-idle')).not.toBeNull()
   await act(async () => { groupsToggle.click() })
   expect(groupsToggle.getAttribute('data-folder-state')).toBe('open')
   // Standing group chats remain visible.
@@ -121,7 +132,7 @@ it('hides temporary DSH workers and A2A subtasks from the left sidebar while exp
   view.dispose()
 })
 
-it('renders unified folder+kitten icons for expandable rows and pure square kittens for leaves in wide and rail modes', async () => {
+it('renders v4 75-state icons on rows and rail marks, and keeps the groups folder toggle', async () => {
   server.superagents = { superagents: [
     { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
     { id: 'alice', name: 'Alice', role: 'specialist', sessionId: 'superagent-alice', builtin: true },
@@ -169,49 +180,56 @@ it('renders unified folder+kitten icons for expandable rows and pure square kitt
     const bobAvatar = host.querySelector<HTMLElement>('.dt-roster-bob [data-kitten-avatar]')!
     expect(bobAvatar.dataset.kittenAvatar).toBe('bob')
     expect(bobAvatar.dataset.folderState).toBeUndefined()
-    expect(bobAvatar.dataset.state).toBe('open')
-    expect(bobAvatar.querySelector('svg.dt-kitten-sq-svg')).not.toBeNull()
+    expect(bobAvatar.dataset.shell).toBe('plain')
+    expect(bobAvatar.dataset.main).toBe('idle')
+    expect(bobAvatar.dataset.sub).toBe('idle')
+    expect(bobAvatar.querySelector('.rk75.is-folder-plain.is-main-idle.is-sub-idle')).not.toBeNull()
+    expect(bobAvatar.querySelector('.dt-roster-corner-dot, .dt-roster-lamp, .dt-statedot')).toBeNull()
 
     const aliceLine = host.querySelector<HTMLElement>('.dt-ws-root > .dt-roster-line')!
     expect(aliceLine.querySelectorAll('[data-kitten-avatar]')).toHaveLength(1)
-    const aliceAvatar = aliceLine.querySelector<HTMLElement>('[data-kitten-avatar]')!
+    const aliceAvatar = aliceLine.querySelector<HTMLElement>('.dt-ws-root-twist [data-kitten-avatar]')!
     expect(aliceAvatar.dataset.kittenAvatar).toBe('alice')
-    expect(aliceAvatar.dataset.folderState).toBe('open')
-    expect(aliceAvatar.dataset.state).toBe('working')
+    expect(aliceAvatar.dataset.shell).toBe('open')
+    expect(aliceAvatar.dataset.main).toBe('running')
+    expect(aliceAvatar.querySelector('.rk75.is-folder-open.is-main-running.is-sub-idle')).not.toBeNull()
 
     const pmLine = host.querySelector<HTMLElement>('[data-node-id="pm"] > .dt-roster-line')!
     expect(pmLine.querySelectorAll('[data-kitten-avatar]')).toHaveLength(1)
-    const pmAvatar = pmLine.querySelector<HTMLElement>('[data-kitten-avatar]')!
+    const pmAvatar = pmLine.querySelector<HTMLElement>('.dt-roster-twist [data-kitten-avatar]')!
     expect(pmAvatar.dataset.kittenAvatar).toBe('pm')
-    expect(pmAvatar.dataset.folderState).toBe('open')
-    expect(pmAvatar.dataset.state).toBe('idle')
+    expect(pmAvatar.dataset.shell).toBe('open')
+    expect(pmAvatar.dataset.main).toBe('idle')
+    expect(pmLine.querySelector('.dt-roster-twist')?.getAttribute('data-folder-state')).toBe('open')
 
     const devLine = host.querySelector<HTMLElement>('[data-node-id="dev"] > .dt-roster-line')!
     expect(devLine.querySelectorAll('[data-kitten-avatar]')).toHaveLength(1)
     const devAvatar = devLine.querySelector<HTMLElement>('[data-kitten-avatar]')!
     expect(devAvatar.dataset.kittenAvatar).toBe('assistant')
-    expect(devAvatar.dataset.folderState).toBeUndefined()
-    expect(devAvatar.dataset.state).toBe('request')
-    expect(devAvatar.querySelector('.dt-roster-corner-dot, .dt-roster-dual-lamps')).toBeNull()
-    expect(devLine.querySelectorAll('.dt-statedot, .dt-statedot-spinner')).toHaveLength(1)
-    expect(devLine.querySelector('.dt-roster-state [data-native-state]')?.getAttribute('data-native-state')).toBe('warning')
-    expect(devLine.querySelector('.dt-roster-state-text')?.textContent).toBe(zh['nativeStatus.compactApproval'])
+    expect(devAvatar.dataset.shell).toBe('plain')
+    expect(devAvatar.dataset.main).toBe('warning')
+    expect(devAvatar.querySelector('.rk75.is-folder-plain.is-main-warning.is-sub-idle')).not.toBeNull()
+    expect(devAvatar.querySelector('.dt-roster-corner-dot, .dt-roster-dual-lamps, .dt-roster-lamp')).toBeNull()
+    expect(devLine.querySelectorAll('.dt-statedot, .dt-statedot-spinner, .dt-roster-state')).toHaveLength(0)
+    expect(devLine.querySelector('.dt-ws-node-row')?.getAttribute('aria-label')).toContain(zh['nativeStatus.waitingApproval'])
 
     const groupRowAvatar = host.querySelector<HTMLElement>('.dt-roster-list [data-kitten-avatar="group"]')!
     expect(groupRowAvatar).not.toBeNull()
-    expect(groupRowAvatar.dataset.folderState).toBeUndefined()
-    expect(groupRowAvatar.querySelector('svg.dt-kitten-sq-svg')).not.toBeNull()
+    expect(groupRowAvatar.dataset.shell).toBe('plain')
+    expect(groupRowAvatar.dataset.main).toBe('idle')
+    expect(groupRowAvatar.querySelector('.rk75.is-folder-plain.is-main-idle.is-sub-idle')).not.toBeNull()
 
-    // Narrow rail also renders 26px rounded-square kitten badges without folders.
     await act(async () => {
       root.render(<PanelProvider t={translator(zh)}>
         <Roster wide={false} sessions={sessions} status={status} />
       </PanelProvider>)
     })
     await settle()
-    const railBob = host.querySelector<HTMLElement>('.dt-roster-mark-bob [data-kitten-avatar="bob"] .dt-kitten-sq')!
-    expect(railBob.style.width).toBe('26px')
-    expect(host.querySelector('.dt-roster-mark-alice [data-kitten-avatar="alice"]')).not.toBeNull()
+    const railBob = host.querySelector<HTMLElement>('.dt-roster-mark-bob [data-kitten-avatar="bob"]')!
+    expect(railBob.style.width).toBe('24px')
+    expect(railBob.querySelector('.rk75.is-folder-plain.is-main-idle.is-sub-idle')).not.toBeNull()
+    expect(host.querySelector('.dt-roster-mark-alice [data-kitten-avatar="alice"] .rk75.is-folder-plain.is-main-running.is-sub-idle')).not.toBeNull()
+    expect(host.querySelector('.dt-roster-corner-dot, .dt-roster-lamp, .dt-statedot, .dt-statedot-spinner')).toBeNull()
   } finally {
     act(() => { root.unmount() })
     host.remove()
@@ -321,7 +339,8 @@ it('shows Alice presence and active state in both wide tree root and narrow rail
     expect(rootBtn.textContent).toContain('总助理阿丽丝')
     expect(rootBtn.dataset.active).toBe('true')
     expect(rootBtn.dataset.presence).toBe('working')
-    expect(rootBtn.querySelector('.dt-roster-state .dt-statedot-spinner[data-native-state="ongoing"]')).not.toBeNull()
+    expect(rootBtn.querySelector('.rk75.is-folder-plain.is-main-running.is-sub-idle')).not.toBeNull()
+    expect(rootBtn.querySelector('.dt-roster-corner-dot, .dt-roster-lamp, .dt-statedot, .dt-statedot-spinner')).toBeNull()
 
     await act(async () => {
       root.render(<PanelProvider t={translator(zh)} openSession={async id => { opened.push(id) }}>
@@ -333,7 +352,8 @@ it('shows Alice presence and active state in both wide tree root and narrow rail
     expect(railAlice.title).toContain('总助理阿丽丝')
     expect(railAlice.getAttribute('aria-label')).toContain(zh['nativeStatus.running'])
     expect(railAlice.dataset.active).toBe('true')
-    expect(railAlice.querySelector('.dt-roster-corner-dot .dt-statedot-spinner[data-native-state="ongoing"]')).not.toBeNull()
+    expect(railAlice.querySelector('.rk75.is-folder-plain.is-main-running.is-sub-idle')).not.toBeNull()
+    expect(railAlice.querySelector('.dt-roster-corner-dot, .dt-roster-lamp, .dt-statedot')).toBeNull()
     await act(async () => { railAlice.click() })
     expect(opened).toEqual(['superagent-alice'])
   } finally {
@@ -352,7 +372,8 @@ it('renders DSH 0.3 native SessionStatusDots across all states, priorities, suba
     { id: 'n-running', name: 'Running PM', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 's-running' },
     { id: 'n-subagent', name: 'Subagent PM', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 's-subagent' },
     { id: 'n-error', name: 'Error PM', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 's-error' },
-    { id: 'n-done', name: 'Done PM', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 's-done' },
+    { id: 'n-done', name: 'Done PM', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 's-done', directRoomId: 'room-direct-done' },
+    { id: 'n-plain', name: 'Plain PM', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 's-plain' },
     { id: 'n-idle', name: 'Idle PM', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 's-idle' },
   ] }
   server.workspaceRoster = {
@@ -366,11 +387,22 @@ it('renders DSH 0.3 native SessionStatusDots across all states, priorities, suba
         { id: 'n-subagent', name: 'Subagent PM', cwd: '/w/5', level: 1, status: 'active', updatedAt: '', parentId: 'alice', compressed: false, depth: 1, superagentId: 'n-subagent', sessionId: 's-subagent' },
         { id: 'n-error', name: 'Error PM', cwd: '/w/6', level: 1, status: 'active', updatedAt: '', parentId: 'alice', compressed: false, depth: 1, superagentId: 'n-error', sessionId: 's-error' },
         { id: 'n-done', name: 'Done PM', cwd: '/w/7', level: 1, status: 'active', updatedAt: '', parentId: 'alice', compressed: false, depth: 1, superagentId: 'n-done', sessionId: 's-done' },
+        { id: 'n-plain', name: 'Plain PM', cwd: '/w/9', level: 1, status: 'active', updatedAt: '', parentId: 'alice', compressed: false, depth: 1, superagentId: 'n-plain', sessionId: 's-plain' },
         { id: 'n-idle', name: 'Idle PM', cwd: '/w/8', level: 1, status: 'active', updatedAt: '', parentId: 'alice', compressed: false, depth: 1, superagentId: 'n-idle', sessionId: 's-idle' },
       ],
     },
     active: [],
     archived: [],
+  }
+  seedRoomBaselines([
+    { roomId: 'room-direct-done', kind: 'direct', directSuperagentId: 'n-done', latestSeq: 1, latestAgentSeq: 1, addressedToUser: true },
+    { roomId: 'room-team1', kind: 'group', latestSeq: 1, latestAgentSeq: 0, addressedToUser: false },
+  ])
+  server.roomUnread = {
+    rooms: [
+      { roomId: 'room-direct-done', kind: 'direct', directSuperagentId: 'n-done', latestSeq: 2, latestAgentSeq: 2, addressedToUser: true },
+      { roomId: 'room-team1', kind: 'group', latestSeq: 2, latestAgentSeq: 2, addressedToUser: true },
+    ],
   }
   const sessions = {
     list: {
@@ -393,7 +425,8 @@ it('renders DSH 0.3 native SessionStatusDots across all states, priorities, suba
       ['s-question', { pendingInteraction: { kind: 'question' } }],
       ['s-running', { running: true, completionUnread: true }],
       ['s-error', { completionUnread: true, completionFailed: true }],
-      ['s-done', { completionUnread: true, completionFailed: false }],
+      ['s-done', { completionUnread: false, completionFailed: false }],
+      ['s-plain', { completionUnread: true, completionFailed: false }],
       ['s-idle', { running: false, completionUnread: false }],
     ]),
     subscribe: () => () => {},
@@ -409,54 +442,72 @@ it('renders DSH 0.3 native SessionStatusDots across all states, priorities, suba
     })
     await settle()
 
-    // 1. approval (highest priority over running & unread)
+    const icon = (row: HTMLElement, main: string, sub: string = 'idle', shell: string = 'plain') => {
+      const mark = row.querySelector<HTMLElement>(`[data-shell="${shell}"][data-main="${main}"][data-sub="${sub}"]`)
+      expect(mark).not.toBeNull()
+      expect(mark!.querySelector(`.rk75.is-folder-${shell}.is-main-${main}.is-sub-${sub}`)).not.toBeNull()
+      expect(row.querySelector('.dt-roster-corner-dot, .dt-roster-lamp, .dt-statedot, .dt-statedot-spinner, .dt-roster-state')).toBeNull()
+      return mark!
+    }
+
+    // 1. approval (highest priority over running & plain completionUnread) shows warning icon with NO false unread sparkle.
     const approvalRow = host.querySelector<HTMLElement>('[data-node-id="n-approval"] .dt-ws-node-row')!
-    expect(approvalRow.querySelector('.dt-roster-state .dt-statedot[data-native-state="warning"]')?.getAttribute('aria-label')).toBe(zh['nativeStatus.waitingApproval'])
-    expect(approvalRow.querySelector('.dt-roster-state-text')?.textContent).toBe(zh['nativeStatus.compactApproval'])
-    expect(approvalRow.querySelectorAll('.dt-statedot, .dt-statedot-spinner')).toHaveLength(1)
-    expect(approvalRow.querySelector('.dt-roster-corner-dot, [data-lamp]')).toBeNull()
+    const approvalMark = icon(approvalRow, 'warning')
+    expect(approvalMark.getAttribute('data-has-unread')).toBe('false')
+    expect(approvalMark.querySelector('.rk-layer-unread .rk-unread-star')).toBeNull()
+    expect(approvalRow.getAttribute('aria-label')).toContain(zh['nativeStatus.waitingApproval'])
 
     // 2. plan-review
     const planRow = host.querySelector<HTMLElement>('[data-node-id="n-plan"] .dt-ws-node-row')!
-    expect(planRow.querySelector('.dt-roster-state .dt-statedot[data-native-state="warning"]')?.getAttribute('aria-label')).toBe(zh['nativeStatus.planReview'])
-    expect(planRow.querySelector('.dt-roster-state-text')?.textContent).toBe(zh['nativeStatus.compactPlanReview'])
+    icon(planRow, 'warning')
+    expect(planRow.getAttribute('aria-label')).toContain(zh['nativeStatus.planReview'])
 
     // 3. question
     const questionRow = host.querySelector<HTMLElement>('[data-node-id="n-question"] .dt-ws-node-row')!
-    expect(questionRow.querySelector('.dt-roster-state .dt-statedot[data-native-state="warning"]')?.getAttribute('aria-label')).toBe(zh['nativeStatus.waitingAnswer'])
-    expect(questionRow.querySelector('.dt-roster-state-text')?.textContent).toBe(zh['nativeStatus.compactAnswer'])
+    icon(questionRow, 'warning')
+    expect(questionRow.getAttribute('aria-label')).toContain(zh['nativeStatus.waitingAnswer'])
 
-    // 4a. running -> breathing dual-arc spinner DOM
+    // 4a. the parent session itself is running (plain completionUnread does NOT raise hasUnread)
     const runningRow = host.querySelector<HTMLElement>('[data-node-id="n-running"] .dt-ws-node-row')!
-    const spinner = runningRow.querySelector('.dt-roster-state .dt-statedot-spinner[data-native-state="ongoing"]')!
-    expect(spinner).not.toBeNull()
-    expect(spinner.getAttribute('aria-label')).toBe(zh['nativeStatus.running'])
-    expect(spinner.querySelector('.dt-statedot-track')).not.toBeNull()
-    expect(spinner.querySelector('.dt-statedot-rotor')).not.toBeNull()
-    expect(spinner.querySelectorAll('.dt-statedot-clip .dt-statedot-arc')).toHaveLength(2)
+    const runningMark = icon(runningRow, 'running')
+    expect(runningMark.getAttribute('data-has-unread')).toBe('false')
+    expect(runningRow.getAttribute('aria-label')).toContain(zh['nativeStatus.running'])
 
-    // 4b. running subagent -> ongoing spinner with subagent count label
+    // 4b. parent idle + a running child keeps main=idle and lights sub=running
     const subagentRow = host.querySelector<HTMLElement>('[data-node-id="n-subagent"] .dt-ws-node-row')!
-    const subSpinner = subagentRow.querySelector('.dt-roster-state .dt-statedot-spinner[data-native-state="ongoing"]')!
-    expect(subSpinner).not.toBeNull()
-    expect(subSpinner.getAttribute('aria-label')).toBe('1 个子智能体运行中')
+    icon(subagentRow, 'idle', 'running')
+    expect(subagentRow.getAttribute('aria-label')).toContain('1 个子智能体运行中')
 
     // 5. error (unread + failed)
     const errorRow = host.querySelector<HTMLElement>('[data-node-id="n-error"] .dt-ws-node-row')!
-    expect(errorRow.querySelector('.dt-roster-state .dt-statedot[data-native-state="error"]')?.getAttribute('aria-label')).toBe(zh['nativeStatus.failed'])
+    icon(errorRow, 'error')
     expect(errorRow.title).toContain(zh['nativeStatus.failed'])
 
-    // 6. done (unread + succeeded)
+    // 6a. explicit direct room unread message shows unread
     const doneRow = host.querySelector<HTMLElement>('[data-node-id="n-done"] .dt-ws-node-row')!
-    expect(doneRow.querySelector('.dt-roster-state .dt-statedot[data-native-state="done"]')?.getAttribute('aria-label')).toBe(zh['nativeStatus.unread'])
+    icon(doneRow, 'unread')
+    expect(doneRow.getAttribute('aria-label')).toContain(zh['nativeStatus.unread'])
 
-    // 7. idle -> quiet in wide mode (no trailing dot), semantics retained in title / aria-label
+    // 6b. native plain-text completionUnread without explicit room message stays idle
+    const plainRow = host.querySelector<HTMLElement>('[data-node-id="n-plain"] .dt-ws-node-row')!
+    const plainMark = icon(plainRow, 'idle')
+    expect(plainMark.getAttribute('data-has-unread')).toBe('false')
+    expect(plainRow.getAttribute('aria-label')).toContain(zh['nativeStatus.idle'])
+
+    // 6c. explicit group unread message lights the group row and the groups folder toggle
+    const groupRow = [...host.querySelectorAll<HTMLButtonElement>('.dt-roster-list .dt-roster-row')]
+      .find(row => row.textContent?.includes('文案团队'))!
+    expect(groupRow.getAttribute('aria-label')).toContain(zh['nativeStatus.unread'])
+    expect(groupRow.querySelector('.rk75.is-folder-plain.is-main-unread.is-sub-idle')).not.toBeNull()
+    expect(host.querySelector('.dt-roster-section-toggle [data-kitten-avatar="group"]')?.getAttribute('data-has-unread')).toBe('true')
+
+    // 7. idle stays the sleepy kitten; the name still says idle
     const idleRow = host.querySelector<HTMLElement>('[data-node-id="n-idle"] .dt-ws-node-row')!
-    expect(idleRow.querySelector('.dt-roster-state')).toBeNull()
+    icon(idleRow, 'idle')
     expect(idleRow.title).toContain(zh['nativeStatus.idle'])
     expect(idleRow.getAttribute('aria-label')).toContain(zh['nativeStatus.idle'])
 
-    // 8. Rail mode shows NativeStateDot in the corner for non-idle states and stays quiet on idle.
+    // 8. Rail uses the same orthogonal states with plain shell and never a corner lamp.
     await act(async () => {
       root.render(<PanelProvider t={translator(zh)}>
         <Roster wide={false} sessions={sessions} status={status} />
@@ -465,11 +516,17 @@ it('renders DSH 0.3 native SessionStatusDots across all states, priorities, suba
     await settle()
     const railMarks = [...host.querySelectorAll<HTMLButtonElement>('.dt-roster-mark')]
     const markByTitle = (title: string) => railMarks.find(item => item.title === title || item.title?.startsWith(`${title} ·`))!
-    expect(markByTitle('Approval PM').querySelector('.dt-roster-corner-dot .dt-statedot[data-native-state="warning"]')).not.toBeNull()
-    expect(markByTitle('Running PM').querySelector('.dt-roster-corner-dot .dt-statedot-spinner[data-native-state="ongoing"]')).not.toBeNull()
-    expect(markByTitle('Error PM').querySelector('.dt-roster-corner-dot .dt-statedot[data-native-state="error"]')).not.toBeNull()
-    expect(markByTitle('Done PM').querySelector('.dt-roster-corner-dot .dt-statedot[data-native-state="done"]')).not.toBeNull()
-    expect(markByTitle('Idle PM').querySelector('.dt-roster-corner-dot')).toBeNull()
+    expect(markByTitle('Approval PM').querySelector('.rk75.is-folder-plain.is-main-warning.is-sub-idle')).not.toBeNull()
+    expect(markByTitle('Approval PM').querySelector('.has-unread')).toBeNull()
+    expect(markByTitle('Running PM').querySelector('.rk75.is-folder-plain.is-main-running.is-sub-idle')).not.toBeNull()
+    expect(markByTitle('Running PM').querySelector('.has-unread')).toBeNull()
+    expect(markByTitle('Subagent PM').querySelector('.rk75.is-folder-plain.is-main-idle.is-sub-running')).not.toBeNull()
+    expect(markByTitle('Error PM').querySelector('.rk75.is-folder-plain.is-main-error.is-sub-idle')).not.toBeNull()
+    expect(markByTitle('Done PM').querySelector('.rk75.is-folder-plain.is-main-unread.is-sub-idle')).not.toBeNull()
+    expect(markByTitle('Plain PM').querySelector('.rk75.is-folder-plain.is-main-idle.is-sub-idle')).not.toBeNull()
+    expect(markByTitle('Idle PM').querySelector('.rk75.is-folder-plain.is-main-idle.is-sub-idle')).not.toBeNull()
+    expect(markByTitle('文案团队').querySelector('.rk75.is-folder-plain.is-main-unread.is-sub-idle')).not.toBeNull()
+    expect(host.querySelector('.dt-roster-corner-dot, .dt-roster-lamp, .dt-statedot, .dt-statedot-spinner')).toBeNull()
   } finally {
     act(() => { root.unmount() })
     host.remove()
@@ -525,40 +582,32 @@ it('reflects the parent session and the A2A subtask on one lamp', async () => {
     const running = host.querySelector<HTMLElement>('[data-node-id="n-running"]')!
     const runningRow = running.querySelector<HTMLElement>('.dt-ws-node-row')!
     const a2aRunning = zh['nativeStatus.a2aRunning'].replace('{n}', '1')
-    expect(running.querySelector('.dt-roster-corner-dot, .dt-roster-dual-lamps, [data-lamp]')).toBeNull()
-    expect(running.querySelectorAll('.dt-statedot, .dt-statedot-spinner')).toHaveLength(1)
-    expect(runningRow.querySelector('.dt-roster-state .dt-statedot-spinner')?.getAttribute('aria-label')).toBe(zh['nativeStatus.running'])
-    expect(runningRow.querySelector('.dt-roster-state .dt-statedot-spinner')?.getAttribute('data-rest')).toBeNull()
-    expect(runningRow.querySelector('.dt-roster-sr')?.textContent).toBe(a2aRunning)
+    expect(running.querySelector('.dt-roster-corner-dot, .dt-roster-lamp, .dt-statedot, .dt-statedot-spinner')).toBeNull()
+    expect(runningRow.querySelector('.rk75.is-folder-plain.is-main-running.is-sub-running')).not.toBeNull()
+    expect(runningRow.querySelector('.dt-roster-sr')?.textContent).toContain(a2aRunning)
+    expect(runningRow.getAttribute('aria-label')).toContain(zh['nativeStatus.running'])
     expect(runningRow.getAttribute('aria-label')).toContain(a2aRunning)
     const idle = host.querySelector<HTMLElement>('[data-node-id="n-idle"]')!
     const idleRow = idle.querySelector<HTMLElement>('.dt-ws-node-row')!
     const a2aFailed = zh['nativeStatus.a2aFailed'].replace('{n}', '1')
-    expect(idle.querySelector('.dt-roster-corner-dot, [data-lamp]')).toBeNull()
-    expect(idle.querySelectorAll('.dt-statedot, .dt-statedot-spinner')).toHaveLength(1)
-    expect(idleRow.querySelector('.dt-roster-state .dt-statedot')?.getAttribute('aria-label')).toBe(a2aFailed)
+    expect(idle.querySelector('.dt-roster-corner-dot, .dt-roster-lamp, [data-lamp]')).toBeNull()
+    expect(idleRow.querySelector('.rk75.is-folder-plain.is-main-idle.is-sub-error')).not.toBeNull()
     expect(idleRow.getAttribute('aria-label')).toContain(zh['nativeStatus.idle'])
+    expect(idleRow.getAttribute('aria-label')).toContain(a2aFailed)
     const child = host.querySelector<HTMLElement>('[data-node-id="n-child"]')!
     const childRow = child.querySelector<HTMLElement>('.dt-ws-node-row')!
     const idleAndRunning = `${zh['nativeStatus.idle']} · ${a2aRunning}`
-    expect(child.querySelector('.dt-roster-corner-dot, .dt-roster-dual-lamps, [data-lamp]')).toBeNull()
-    expect(child.querySelectorAll('.dt-statedot, .dt-statedot-spinner')).toHaveLength(1)
-    const childLamp = childRow.querySelector('.dt-roster-state .dt-statedot-spinner')!
-    expect(childLamp.getAttribute('data-native-state')).toBe('ongoing')
-    expect(childLamp.getAttribute('data-rest')).toBe('idle')
-    expect(childLamp.getAttribute('aria-label')).toBe(idleAndRunning)
-    expect(childLamp.querySelector('.dt-statedot-track')).not.toBeNull()
-    expect(childLamp.querySelectorAll('.dt-statedot-arc')).toHaveLength(2)
-    expect(child.querySelector('[data-kitten-avatar]')?.getAttribute('data-state')).toBe('idle')
+    expect(child.querySelector('.dt-roster-corner-dot, .dt-roster-lamp, .dt-statedot')).toBeNull()
+    expect(childRow.querySelector('.rk75.is-folder-plain.is-main-idle.is-sub-running')).not.toBeNull()
     expect(childRow.getAttribute('aria-label')).toContain(idleAndRunning)
     const attention = host.querySelector<HTMLElement>('[data-node-id="n-attention"]')!
     const attentionRow = attention.querySelector<HTMLElement>('.dt-ws-node-row')!
     const a2aAttention = zh['nativeStatus.a2aAttention'].replace('{n}', '1')
-    expect(attention.querySelector('.dt-roster-corner-dot, [data-lamp]')).toBeNull()
-    expect(attention.querySelectorAll('.dt-statedot, .dt-statedot-spinner')).toHaveLength(1)
-    expect(attentionRow.querySelector('.dt-roster-state .dt-statedot')?.getAttribute('data-native-state')).toBe('warning')
-    expect(attentionRow.querySelector('.dt-roster-state .dt-statedot')?.getAttribute('aria-label')).toBe(a2aAttention)
-    expect(attentionRow.querySelector('.dt-roster-sr')?.textContent).toBe(zh['nativeStatus.running'])
+    expect(attention.querySelector('.dt-roster-corner-dot, .dt-roster-lamp, .dt-statedot')).toBeNull()
+    // Orthogonal v4: running parent keeps main=running while child waiting_for_user drives sub=warning.
+    expect(attentionRow.querySelector('.rk75.is-folder-plain.is-main-running.is-sub-warning')).not.toBeNull()
+    expect(attentionRow.getAttribute('aria-label')).toContain(a2aAttention)
+    expect(attentionRow.getAttribute('aria-label')).toContain(zh['nativeStatus.running'])
     await act(async () => {
       root.render(<PanelProvider t={translator(zh)}>
         <Roster wide={false} sessions={sessions} status={status} />
@@ -567,22 +616,11 @@ it('reflects the parent session and the A2A subtask on one lamp', async () => {
     await settle()
     const railMarks = [...host.querySelectorAll<HTMLButtonElement>('.dt-roster-mark')]
     const markByTitle = (title: string) => railMarks.find(item => item.title === title || item.title?.startsWith(`${title} ·`))!
-    for (const title of ['Running PM', 'Idle PM', 'Child PM', 'Attention PM']) {
-      const mark = markByTitle(title)
-      expect(mark.querySelectorAll('.dt-statedot, .dt-statedot-spinner')).toHaveLength(1)
-      expect(mark.querySelector('.dt-roster-state, .dt-roster-dual-lamps, [data-lamp]')).toBeNull()
-    }
-    expect(markByTitle('Running PM').querySelector('.dt-roster-corner-dot .dt-statedot-spinner')?.getAttribute('aria-label')).toBe(zh['nativeStatus.running'])
-    expect(markByTitle('Idle PM').querySelector('.dt-roster-corner-dot .dt-statedot')?.getAttribute('aria-label')).toBe(a2aFailed)
-    const childMark = markByTitle('Child PM')
-    const childCorner = childMark.querySelector('.dt-roster-corner-dot .dt-statedot-spinner')!
-    expect(childCorner.getAttribute('data-rest')).toBe('idle')
-    expect(childCorner.getAttribute('aria-label')).toBe(idleAndRunning)
-    expect(childCorner.querySelector('.dt-statedot-track')).not.toBeNull()
-    expect(childCorner.querySelectorAll('.dt-statedot-arc')).toHaveLength(2)
-    expect(childMark.querySelector('[data-kitten-avatar]')?.getAttribute('data-state')).toBe('idle')
-    expect(childMark.querySelectorAll('.dt-statedot, .dt-statedot-spinner')).toHaveLength(1)
-    expect(markByTitle('Attention PM').querySelector('.dt-roster-corner-dot .dt-statedot')?.getAttribute('aria-label')).toBe(a2aAttention)
+    expect(markByTitle('Running PM').querySelector('.rk75.is-folder-plain.is-main-running.is-sub-running')).not.toBeNull()
+    expect(markByTitle('Idle PM').querySelector('.rk75.is-folder-plain.is-main-idle.is-sub-error')).not.toBeNull()
+    expect(markByTitle('Child PM').querySelector('.rk75.is-folder-plain.is-main-idle.is-sub-running')).not.toBeNull()
+    expect(markByTitle('Attention PM').querySelector('.rk75.is-folder-plain.is-main-running.is-sub-warning')).not.toBeNull()
+    expect(host.querySelector('.dt-roster-corner-dot, .dt-roster-lamp, .dt-statedot, .dt-statedot-spinner')).toBeNull()
   } finally {
     act(() => { root.unmount() })
     host.remove()

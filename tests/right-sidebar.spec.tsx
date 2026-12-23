@@ -197,7 +197,9 @@ it('builds A2A workbench links only from a gateway and a job id', () => {
   expect(a2aWorkbenchUrl('   ', 'job-1')).toBeUndefined()
   expect(a2aWorkbenchUrl('https://gw.example', undefined)).toBeUndefined()
   expect(a2aWorkbenchUrl('https://gw.example', '  ')).toBeUndefined()
-  expect(a2aWorkbenchUrl('https://gw.example///', 'job 1')).toBe('https://gw.example/workbench?job=job%201')
+  expect(a2aWorkbenchUrl('https://gw.example///', 'job 1')).toBe('https://gw.example/workbench/ui/#acp/tasks/job%201')
+  expect(a2aWorkbenchUrl('http://127.0.0.1:36814/?token=1#old', 'a/b')).toBe('http://127.0.0.1:36814/workbench/ui/#acp/tasks/a%2Fb')
+  expect(a2aWorkbenchUrl('https://gw.example///', 'job 1')).not.toContain('/workbench?job=')
 })
 
 it('accepts only an http(s) gateway and never invents a loopback gateway', () => {
@@ -205,12 +207,12 @@ it('accepts only an http(s) gateway and never invents a loopback gateway', () =>
   expect(a2aWorkbenchUrl('ftp://gw.example', 'job-1')).toBeUndefined()
   expect(a2aWorkbenchUrl('javascript:alert(1)', 'job-1')).toBeUndefined()
   expect(a2aWorkbenchUrl('file:///tmp/gw', 'job-1')).toBeUndefined()
-  expect(a2aWorkbenchUrl('http://gw.example', 'job-1')).toBe('http://gw.example/workbench?job=job-1')
+  expect(a2aWorkbenchUrl('http://gw.example', 'job-1')).toBe('http://gw.example/workbench/ui/#acp/tasks/job-1')
   // A delegation with no own URL and no configured gateway has no link (no hardcoded 127.0.0.1:36814 fallback).
   expect(ticketWorkbenchUrl({ jobId: 'job-1' })).toBeUndefined()
   expect(ticketWorkbenchUrl({ jobId: 'job-1', workbenchUrl: 'https://gw.example/workbench?job=job-1' }))
     .toBe('https://gw.example/workbench?job=job-1')
-  expect(ticketWorkbenchUrl({ jobId: 'job-1' }, 'https://gw.example')).toBe('https://gw.example/workbench?job=job-1')
+  expect(ticketWorkbenchUrl({ jobId: 'job-1' }, 'https://gw.example')).toBe('https://gw.example/workbench/ui/#acp/tasks/job-1')
 })
 
 it('shows the A2A link-unavailable hint without a gateway and a deep link with one', async () => {
@@ -219,12 +221,12 @@ it('shows the A2A link-unavailable hint without a gateway and a deep link with o
   try {
     expect(unavailable.panel().textContent).toContain(zh.a2aTaskLinkUnavailable)
     expect(unavailable.host.querySelector('a[href*="36814"]')).toBeNull()
-    expect(unavailable.host.querySelector('a[href*="/workbench?job=job-9"]')).toBeNull()
+    expect(unavailable.host.querySelector('a[href*="#acp/tasks/job-9"]')).toBeNull()
   } finally { unavailable.dispose() }
   const linked = await render({ kind: 'specialist', member: member('writer', 'Writer'), tasks: [remote] },
     { gatewayUrl: 'https://gw.example/' })
   try {
-    expect(linked.host.querySelector<HTMLAnchorElement>('a[href="https://gw.example/workbench?job=job-9"]')).not.toBeNull()
+    expect(linked.host.querySelector<HTMLAnchorElement>('a[href="https://gw.example/workbench/ui/#acp/tasks/job-9"]')).not.toBeNull()
     expect(linked.panel().textContent).not.toContain(zh.a2aTaskLinkUnavailable)
   } finally { linked.dispose() }
 })
@@ -310,7 +312,7 @@ it('wires the specialist inspector to live workers and the state-supplied A2A ga
     expect(panel().textContent).toContain('Gateway rewrite')
     expect(panel().textContent).toContain('legacy:dsh')
     expect(panel().textContent).toContain('job-9')
-    expect(host.querySelector<HTMLAnchorElement>('a[href="https://state-gw.example/workbench?job=job-9"]')).not.toBeNull()
+    expect(host.querySelector<HTMLAnchorElement>('a[href="https://state-gw.example/workbench/ui/#acp/tasks/job-9"]')).not.toBeNull()
   } finally { act(() => root.unmount()); host.remove() }
 })
 
@@ -330,7 +332,7 @@ it('wires group member workers and the state-supplied A2A gateway into group cha
     expect(panel.textContent).toContain('legacy:dsh')
     expect(panel.textContent).toContain('job-9')
     expect(panel.textContent).not.toContain('Local team task must not enter the room sidebar')
-    expect(sidebar!.querySelector<HTMLAnchorElement>('a[href="https://state-gw.example/workbench?job=job-9"]')).not.toBeNull()
+    expect(sidebar!.querySelector<HTMLAnchorElement>('a[href="https://state-gw.example/workbench/ui/#acp/tasks/job-9"]')).not.toBeNull()
     await switchTab(host, zh['sidebarTab.status'])
     const statusPanel = host.querySelector<HTMLElement>('[role="tabpanel"]')!
     expect(statusPanel.textContent).toContain('Writer')

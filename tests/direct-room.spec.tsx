@@ -1,12 +1,20 @@
 // @vitest-environment jsdom
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
-import { DirectRoomPage, clearDirectRoomCache, primeDirectRoom } from '../src/client/direct-room.tsx'
+import { clearDirectModeCache, getDirectMode, setDirectMode } from '../src/client/direct-mode.ts'
+import { setDshPrimitivesForTest } from '../src/client/dsh-primitives.tsx'
+import { DirectModeToggleAction } from '../src/client/index.tsx'
+import { DirectRoomEmbed, clearDirectRoomCache, primeDirectRoom } from '../src/client/direct-room.tsx'
+import { MessageTurn } from '../src/client/group-chat.tsx'
 import { zh } from '../src/client/locales.ts'
-import { PanelProvider } from '../src/client/provider.tsx'
+import { PanelProvider, publishSharedPanelState } from '../src/client/provider.tsx'
 import { Roster } from '../src/client/roster.tsx'
+import { clearRoomComposerDrafts } from '../src/client/room-composer.tsx'
 import { clearRoomLiveCache } from '../src/client/room-live.ts'
+import { ROOM_UNREAD_STORAGE_KEY, resetRoomUnreadMemory } from '../src/client/room-unread.ts'
 import { stripTrailingRoomMention } from '../src/client/room-view.ts'
 import { settle, translator, type, usePanel } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
@@ -20,9 +28,39 @@ class StubEventSource {
 
 let cleanup: (() => void) | undefined
 
+function mountNativeSessionScaffold(sessionId: string): {
+  content: HTMLElement
+  scroll: HTMLElement
+  aside: HTMLElement
+  composerSeat: HTMLElement
+} {
+  const root = document.createElement('div')
+  const content = document.createElement('div')
+  content.setAttribute('data-conversation-content', '')
+  content.setAttribute('data-conversation-session', sessionId)
+  const scroll = document.createElement('div')
+  scroll.setAttribute('data-conversation-scroll', '')
+  const views = document.createElement('div')
+  const frame = document.createElement('div')
+  const aside = document.createElement('div')
+  aside.setAttribute('data-chat-aside', '')
+  frame.append(aside)
+  views.append(frame)
+  const composerSeat = document.createElement('div')
+  composerSeat.setAttribute('data-composer-seat', '')
+  scroll.append(views, composerSeat)
+  content.append(scroll)
+  root.append(content)
+  document.body.append(root)
+  return { content, scroll, aside, composerSeat }
+}
+
 beforeEach(() => {
   clearDirectRoomCache()
+  clearDirectModeCache()
   clearRoomLiveCache()
+  clearRoomComposerDrafts()
+  resetRoomUnreadMemory()
   server.superagents = {
     superagents: [
       { id: 'me', name: 'You', role: 'human', sessionId: 'person-seat' },
@@ -73,6 +111,8 @@ beforeEach(() => {
 afterEach(() => {
   cleanup?.()
   cleanup = undefined
+  setDshPrimitivesForTest(undefined)
+  publishSharedPanelState(undefined)
 })
 
 it('strips trailing auto-injected @mentions without touching inline mentions', () => {
@@ -80,37 +120,144 @@ it('strips trailing auto-injected @mentions without touching inline mentions', (
   expect(stripTrailingRoomMention('请和 @alice 对齐 @session-pm-1acp', ['session-pm-1acp'])).toBe('请和 @alice 对齐')
 })
 
-it('renders DirectRoomPage cleanly, strips trailing @mention, sends without manual @, and opens native session', async () => {
-  const opened: string[] = []
-  const host = document.createElement('div')
-  document.body.append(host)
-  const root = createRoot(host)
-  cleanup = () => { act(() => { root.unmount() }); host.remove() }
+it('embeds DirectRoomEmbed inside the native Session scroll container, preserves chat aside, strips trailing @mention, and sends without manual @', async () => {
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
 
   await act(async () => {
-    root.render(<PanelProvider t={translator(zh)} openSession={async id => { opened.push(id) }}>
-      <DirectRoomPage superagentId="pm-1acp" />
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
     </PanelProvider>)
   })
   await settle()
 
-  const trackText = host.querySelector('.dt-gc-track')?.textContent ?? ''
+  expect(scaffold.scroll.getAttribute('data-dt-direct-active')).toBe('true')
+  expect(scaffold.scroll.querySelector('[data-chat-aside]')).toBe(scaffold.aside)
+  const overlay = scaffold.scroll.querySelector('.dt-dr-overlay')!
+  expect(overlay).not.toBeNull()
+  const trackEl = overlay.querySelector('.dt-gc-track')!
+  expect(trackEl.tagName).toBe('DIV')
+  expect(trackEl.getAttribute('role')).toBe('list')
+  const trackText = trackEl.textContent ?? ''
   expect(trackText).toContain('帮我看下进度')
   expect(trackText).not.toContain('@session-pm-1acp')
   expect(trackText).toContain('已完成 1.1.35 发布验收。')
+  const assistant = [...overlay.querySelectorAll('.dt-gc-turn')].find(turn => turn.textContent?.includes('已完成 1.1.35'))!
+  expect(assistant.tagName).toBe('DIV')
+  expect(assistant.getAttribute('role')).toBe('listitem')
+  expect(assistant.classList.contains('dt-gc-turn-no-avatar')).toBe(true)
+  expect(assistant.querySelector('.dt-gc-avatar')).toBeNull()
+  expect(assistant.querySelector('.dt-gc-turn-head')).toBeNull()
+  expect(assistant.querySelector('.dt-gc-turn-foot')).not.toBeNull()
+  const ownTurn = overlay.querySelector('.dt-gc-turn-own')!
+  expect(ownTurn.querySelector('.dt-gc-avatar')).toBeNull()
+  expect(ownTurn.querySelector('.dt-gc-turn-head')).toBeNull()
+  expect(ownTurn.querySelector('.dt-gc-turn-foot')).toBeNull()
 
-  const textarea = host.querySelector<HTMLTextAreaElement>('textarea.dt-gc-textarea')!
+  const textarea = scaffold.composerSeat.querySelector<HTMLTextAreaElement>('textarea.dt-gc-textarea')!
   await type(textarea, '收到，下一步推进 Stage 1')
-  const sendBtn = host.querySelector<HTMLButtonElement>('button.dt-gc-send')!
+  const sendBtn = scaffold.composerSeat.querySelector<HTMLButtonElement>('button.dt-gc-send')!
   await act(async () => { sendBtn.click() })
   await settle()
 
   const post = server.requests.find(request => request.method === 'POST' && request.path === 'rooms/room-direct-pm-1acp/posts')
   expect(post?.body).toMatchObject({ text: '收到，下一步推进 Stage 1' })
 
-  const nativeBtn = host.querySelector<HTMLButtonElement>('[data-testid="dt-direct-open-native"]')!
-  await act(async () => { nativeBtn.click() })
-  expect(opened).toEqual(['session-pm-1acp'])
+  // SessionPanel aside wrapper must outrank `.dt-dr-overlay` (z-index: 8) and `[data-composer-seat]` (z-index: 9) so clicking 「会话面板」 stays visible.
+  const css = readFileSync(join(import.meta.dirname, '..', 'src', 'client', 'group-chat.css'), 'utf8')
+  expect(css).toMatch(/\[data-conversation-scroll\]\[data-dt-direct-active='true'\]\s*>\s*:not\(\.dt-dr-overlay\):not\(\[data-composer-seat\]\)\s*>\s*\*[\s\S]*?z-index:\s*10\s*!important/)
+})
+
+it('keeps group-chat avatars while direct-room turns and the H5 header share one row', async () => {
+  const groupChatStyles = readFileSync(join(process.cwd(), 'src/client/group-chat.css'), 'utf8')
+  expect(groupChatStyles).toContain(".dt-dr-overlay[data-direct-room='true'] .dt-gc-turn:not(.dt-gc-turn-own) > .dt-gc-avatar { display: none; }")
+  expect(groupChatStyles).toContain('[data-sidebar-drawer] [data-global-panel]:has(.dt-gc-shell)')
+  expect(groupChatStyles).toContain('padding-top: 0;')
+  expect(groupChatStyles).toContain('padding: 6px 8px 6px 48px;')
+  expect(groupChatStyles).toContain('flex-wrap: nowrap;')
+  expect(groupChatStyles).not.toContain(".dt-gc-track .dt-gc-avatar { display: none")
+  expect(groupChatStyles).toContain("[data-conversation-scroll][data-dt-direct-active='true'] > :not(.dt-dr-overlay):not([data-composer-seat]) > *")
+  expect(groupChatStyles).toContain('position: absolute !important;')
+  expect(groupChatStyles).not.toContain('div:has(> [data-chat-aside]) {\n  flex: 0 0 0 !important;\n  height: 0 !important;')
+
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  cleanup = () => { act(() => { root.unmount() }); host.remove() }
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <ul>
+        <MessageTurn message={{ id: 'g1', from: 'pm-1acp', fromName: '1ACP PM', text: '群聊仍保留头像', at: '2026-12-21T08:02:00Z', kind: 'discussion' }} members={[]} />
+        <MessageTurn message={{ id: 'd1', from: 'pm-1acp', fromName: '1ACP PM', text: '直聊不显示头像', at: '2026-12-21T08:02:00Z', kind: 'discussion' }} members={[]} showAvatar={false} />
+      </ul>
+    </PanelProvider>)
+  })
+  const turns = [...host.querySelectorAll('.dt-gc-turn')]
+  expect(turns[0]?.querySelector('.dt-gc-avatar')).not.toBeNull()
+  expect(turns[0]?.querySelector('.dt-gc-who')?.textContent).toBe('1ACP PM')
+  expect(turns[0]?.classList.contains('dt-gc-turn-no-avatar')).toBe(false)
+  expect(turns[1]?.querySelector('.dt-gc-avatar')).toBeNull()
+  expect(turns[1]?.querySelector('.dt-gc-who')).toBeNull()
+  expect(turns[1]?.classList.contains('dt-gc-turn-no-avatar')).toBe(true)
+  expect(turns[1]?.textContent).toContain('直聊不显示头像')
+})
+
+it('hides the embedded direct room overlay when a non-chat conversation tab is selected', async () => {
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const tabList = document.createElement('div')
+  tabList.setAttribute('data-conversation-tabs', '')
+  const chatTab = document.createElement('button')
+  chatTab.setAttribute('role', 'tab')
+  chatTab.setAttribute('aria-selected', 'false')
+  const statsTab = document.createElement('button')
+  statsTab.setAttribute('role', 'tab')
+  statsTab.setAttribute('aria-selected', 'true')
+  tabList.append(chatTab, statsTab)
+  scaffold.content.parentElement!.prepend(tabList)
+  // On non-chat tabs, DSH unmounts ChatView so `[data-chat-aside]` is absent.
+  scaffold.aside.remove()
+
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
+    </PanelProvider>)
+  })
+  await settle()
+
+  expect(scaffold.scroll.hasAttribute('data-dt-direct-active')).toBe(false)
+  expect(scaffold.scroll.querySelector('.dt-dr-overlay')).toBeNull()
+})
+
+it('uses one header toggle button to switch a resident PM between direct room and native session', async () => {
+  publishSharedPanelState({ superagents: server.superagents.superagents } as never)
+  setDirectMode('session-pm-1acp', 'direct')
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  cleanup = () => { act(() => { root.unmount() }); host.remove() }
+
+  await act(async () => {
+    root.render(<DirectModeToggleAction t={translator(zh)} sessionId="session-pm-1acp" />)
+  })
+  await settle()
+
+  const toggleBtn = host.querySelector<HTMLButtonElement>('[data-testid="dt-native-direct-toggle"]')!
+  expect(toggleBtn).not.toBeNull()
+  expect(toggleBtn.textContent).toContain(zh.directOpenNativeSession)
+  expect(toggleBtn.getAttribute('aria-pressed')).toBe('true')
+
+  await act(async () => { toggleBtn.click() })
+  expect(getDirectMode('session-pm-1acp')).toBe('native')
+  expect(toggleBtn.textContent).toContain(zh.directBackToDirect)
+  expect(toggleBtn.getAttribute('aria-pressed')).toBe('false')
+
+  await act(async () => { toggleBtn.click() })
+  expect(getDirectMode('session-pm-1acp')).toBe('direct')
+  expect(toggleBtn.textContent).toContain(zh.directOpenNativeSession)
 })
 
 it('routes resident PM clicks in Roster to openDirect while keeping Bob, specialists, and companions on openSession', async () => {
@@ -171,31 +318,476 @@ it('skips POST direct-room when directRoomId is preloaded and paints cached mess
     row.id === 'pm-1acp' ? pmWithDirect : row,
   )
   primeDirectRoom(pmWithDirect)
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
+    </PanelProvider>)
+  })
+  await settle()
+
+  expect(server.requests.some(request => request.method === 'POST' && request.path.includes('direct-room'))).toBe(false)
+  expect(scaffold.scroll.querySelector('.dt-gc-track')?.textContent).toContain('已完成 1.1.35 发布验收。')
+
+  // Unmount and remount: SWR cache must render the cached messages immediately without waiting for network.
+  act(() => { root.unmount() })
+  const root2 = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root2.unmount() }); scaffold.content.parentElement?.remove() }
+  act(() => {
+    root2.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
+    </PanelProvider>)
+  })
+  expect(scaffold.scroll.querySelector('.dt-gc-track')?.textContent).toContain('已完成 1.1.35 发布验收。')
+  expect(scaffold.scroll.textContent).not.toContain(zh.loading)
+  await settle()
+})
+
+it('shows a live running loading indicator in DirectRoomEmbed when sessionStatus updates and a waiting cue after send', async () => {
+  const listeners = new Set<() => void>()
+  let running = false
+  const status = {
+    getSnapshot: () => new Map([['session-pm-1acp', { running }]]),
+    subscribe: (listener: () => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
+  const emit = (next: boolean) => {
+    running = next
+    for (const listener of listeners) listener()
+  }
+
+  publishSharedPanelState({ superagents: server.superagents.superagents } as never)
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" status={status} />
+    </PanelProvider>)
+  })
+  await settle()
+
+  expect(scaffold.scroll.querySelector('[data-testid="dt-direct-running"]')).toBeNull()
+
+  // Live sessionStatus flips to running -> loading indicator appears immediately without polling.
+  await act(async () => { emit(true) })
+  expect(scaffold.scroll.querySelector('[data-testid="dt-direct-running"]')?.textContent).toContain(zh.directRunning)
+
+  // Live sessionStatus flips back to idle -> indicator disappears.
+  await act(async () => { emit(false) })
+  expect(scaffold.scroll.querySelector('[data-testid="dt-direct-running"]')).toBeNull()
+
+  // Sending a message immediately displays the waiting indicator until a reply arrives or PM finishes a run.
+  const textarea = scaffold.composerSeat.querySelector<HTMLTextAreaElement>('textarea.dt-gc-textarea')!
+  await type(textarea, '查一下构建状态')
+  const sendBtn = scaffold.composerSeat.querySelector<HTMLButtonElement>('button.dt-gc-send')!
+  await act(async () => { sendBtn.click() })
+  await settle()
+  expect(scaffold.scroll.querySelector('[data-testid="dt-direct-running"]')?.textContent).toContain(zh.directWaitingReply)
+})
+
+it('shows a pulsing running dot on DirectModeToggleAction while the PM session is running', async () => {
+  const listeners = new Set<() => void>()
+  let running = true
+  const status = {
+    getSnapshot: () => new Map([['session-pm-1acp', { running }]]),
+    subscribe: (listener: () => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
+  const mockCtx = {
+    get: (name: string) => name === 'uiSession.sessionStatus' ? status : undefined,
+  }
+  publishSharedPanelState({ superagents: server.superagents.superagents } as never)
+  setDirectMode('session-pm-1acp', 'native')
   const host = document.createElement('div')
   document.body.append(host)
   const root = createRoot(host)
   cleanup = () => { act(() => { root.unmount() }); host.remove() }
 
   await act(async () => {
+    root.render(<DirectModeToggleAction t={translator(zh)} sessionId="session-pm-1acp" ctx={mockCtx as never} />)
+  })
+  await settle()
+  expect(host.querySelector('[data-testid="dt-native-direct-running-dot"]')).not.toBeNull()
+
+  await act(async () => {
+    running = false
+    for (const listener of listeners) listener()
+  })
+  expect(host.querySelector('[data-testid="dt-native-direct-running-dot"]')).toBeNull()
+})
+
+it('opens slash menu on /, filters and inserts templates, guards IME, and runs /native, /refresh, and /clear actions', async () => {
+  setDirectMode('session-pm-1acp', 'direct')
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+
+  await act(async () => {
     root.render(<PanelProvider t={translator(zh)}>
-      <DirectRoomPage superagentId="pm-1acp" />
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
     </PanelProvider>)
   })
   await settle()
 
-  expect(server.requests.some(request => request.method === 'POST' && request.path.includes('direct-room'))).toBe(false)
-  expect(host.querySelector('.dt-gc-track')?.textContent).toContain('已完成 1.1.35 发布验收。')
+  const textarea = scaffold.composerSeat.querySelector<HTMLTextAreaElement>('textarea.dt-gc-textarea')!
 
-  // Unmount and remount: SWR cache must render the cached messages immediately without waiting for network.
-  act(() => { root.unmount() })
-  const root2 = createRoot(host)
-  cleanup = () => { act(() => { root2.unmount() }); host.remove() }
-  act(() => {
-    root2.render(<PanelProvider t={translator(zh)}>
-      <DirectRoomPage superagentId="pm-1acp" />
+  // Typing `/` opens the slash menu listbox with all commands.
+  await type(textarea, '/')
+  const menu = scaffold.composerSeat.querySelector<HTMLElement>('.dt-slash-menu[role="listbox"]')
+  expect(menu).not.toBeNull()
+  expect(menu!.querySelectorAll('[role="option"]').length).toBe(8)
+
+  // ArrowDown / ArrowUp cycle selection with wrap-around.
+  await act(async () => {
+    textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }))
+  })
+  const wrappedOptions = [...menu!.querySelectorAll('[role="option"]')]
+  expect(wrappedOptions.at(-1)?.getAttribute('aria-selected')).toBe('true')
+  await act(async () => {
+    textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowDown', bubbles: true, cancelable: true }))
+  })
+  expect(menu!.querySelectorAll('[role="option"]')[0]?.getAttribute('aria-selected')).toBe('true')
+
+  // Escape closes menu without clearing text.
+  await act(async () => {
+    textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+  })
+  expect(scaffold.composerSeat.querySelector('.dt-slash-menu')).toBeNull()
+  expect(textarea.value).toBe('/')
+
+  // Typing `/st` filters to `/status`; IME composing Enter must be ignored.
+  await type(textarea, '/st')
+  const filtered = scaffold.composerSeat.querySelectorAll('[role="option"]')
+  expect(filtered).toHaveLength(1)
+  expect(filtered[0]?.textContent).toContain('/status')
+
+  await act(async () => {
+    textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, keyCode: 229, bubbles: true, cancelable: true }))
+  })
+  expect(textarea.value).toBe('/st')
+  expect(scaffold.composerSeat.querySelector('.dt-slash-menu')).not.toBeNull()
+
+  // Real Enter inserts the `/status` template text and closes menu.
+  await act(async () => {
+    textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+  })
+  expect(textarea.value).toBe(zh.slashCmdStatusTemplate)
+  expect(scaffold.composerSeat.querySelector('.dt-slash-menu')).toBeNull()
+
+  // `/clear` clears the composer draft.
+  await type(textarea, '/clear')
+  await act(async () => {
+    textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+  })
+  expect(textarea.value).toBe('')
+  expect(scaffold.composerSeat.querySelector('.dt-slash-menu')).toBeNull()
+
+  // `/refresh` reloads the direct room and clears `/refresh`.
+  const isRoomSnapshotGet = (req: { method: string; path: string }) =>
+    req.method === 'GET' && req.path.split('?')[0] === 'rooms/room-direct-pm-1acp'
+  const beforeReloads = server.requests.filter(isRoomSnapshotGet).length
+  await type(textarea, '/refresh')
+  await act(async () => {
+    textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+  })
+  await settle()
+  const afterReloads = server.requests.filter(isRoomSnapshotGet).length
+  expect(afterReloads).toBeGreaterThan(beforeReloads)
+  expect(textarea.value).toBe('')
+
+  // `/native` switches the PM to native mode and clears `/native`.
+  await type(textarea, '/native')
+  await act(async () => {
+    textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+  })
+  expect(getDirectMode('session-pm-1acp')).toBe('native')
+  expect(textarea.value).toBe('')
+})
+
+it('renders markdown hr dividers in Direct Room, includes typography/slash CSS rules, and marks room read on mount', async () => {
+  server.rooms['room-direct-pm-1acp']!.messages.push({
+    messageId: 'm3',
+    seq: 5,
+    roomId: 'room-direct-pm-1acp',
+    sender: { kind: 'session', sessionId: 'session-pm-1acp', superagentId: 'pm-1acp', name: '1ACP PM' },
+    text: '第一段总结\n\n---\n\n第二段计划',
+    createdAt: '2026-12-21T08:03:00Z',
+  })
+
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
     </PanelProvider>)
   })
-  expect(host.querySelector('.dt-gc-track')?.textContent).toContain('已完成 1.1.35 发布验收。')
-  expect(host.textContent).not.toContain(zh.loading)
   await settle()
+
+  const overlay = scaffold.scroll.querySelector('.dt-dr-overlay')!
+  const hr = overlay.querySelector('hr.dt-md-hr')
+  expect(hr).not.toBeNull()
+  expect(overlay.textContent).not.toContain('---')
+
+  // Direct Room mounting with messages advances the stored read watermark to max seq (5).
+  const savedRead = JSON.parse(localStorage.getItem(ROOM_UNREAD_STORAGE_KEY) ?? '{}') as Record<string, number>
+  expect(savedRead['room-direct-pm-1acp']).toBe(5)
+
+  const css = readFileSync(join(import.meta.dirname, '..', 'src', 'client', 'group-chat.css'), 'utf8')
+  expect(css).toContain('.dt-md-hr')
+  expect(css).toContain('.dt-dr-overlay .dt-gc-prose')
+  expect(css).not.toContain('.dt-dr-overlay .dt-gc-turn-own:not(:first-child)')
+  expect(css).toContain('.dt-gc-prose ul { list-style-type: disc; }')
+  expect(css).toContain('.dt-gc-prose ul ul { list-style-type: circle; }')
+  expect(css).toContain('.dt-gc-turn-foot')
+  expect(css).toContain('.dt-slash-menu')
+  expect(css).toContain('body[data-ds-dark-theme] .dt-slash-menu')
+})
+
+it('renders DshStateDot + DshTextShimmer when running and hides redundant per-turn assistant name in 1:1 Direct Room', async () => {
+  setDshPrimitivesForTest({
+    StateDot: ({ state, size }) => <span data-testid="native-state-dot" data-state={state} data-size={String(size)} />,
+    TextShimmer: ({ children, active }) => <span data-testid="native-text-shimmer" data-active={String(active)}>{children}</span>,
+    MarkdownDelegateProvider: ({ children }) => <div data-testid="native-md-delegate">{children}</div>,
+    MarkdownText: ({ text }) => <div data-testid="native-md-text">{text}</div>,
+    UserMessageBubble: ({ children, className }) => <div data-testid="native-user-bubble" className={className}>{children}</div>,
+    UserTextRun: ({ text }) => <span data-testid="native-user-text">{text}</span>,
+  })
+  const status = {
+    getSnapshot: () => new Map([['session-pm-1acp', { running: true }]]),
+    subscribe: () => () => {},
+  }
+  publishSharedPanelState({ superagents: server.superagents.superagents } as never)
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" status={status} />
+    </PanelProvider>)
+  })
+  await settle()
+
+  const overlay = scaffold.scroll.querySelector('.dt-dr-overlay')!
+  const runningEl = overlay.querySelector('[data-testid="dt-direct-running"]')!
+  expect(runningEl.tagName).toBe('DIV')
+  expect(runningEl.getAttribute('role')).toBe('listitem')
+  expect(runningEl.querySelector('[data-testid="native-state-dot"]')?.getAttribute('data-state')).toBe('ongoing')
+  expect(runningEl.querySelector('[data-testid="native-state-dot"]')?.getAttribute('data-size')).toBe('14')
+  expect(runningEl.querySelector('[data-testid="native-text-shimmer"]')?.getAttribute('data-active')).toBe('true')
+  expect(runningEl.querySelector('[data-testid="native-text-shimmer"]')?.textContent).toBe(zh.directRunning)
+
+  // 1:1 assistant turns omit redundant per-turn speaker name while using native MarkdownText and UserMessageBubble+UserTextRun.
+  expect(overlay.querySelector('.dt-gc-who')).toBeNull()
+  expect(overlay.querySelector('[data-testid="native-md-text"]')?.textContent).toContain('已完成 1.1.35 发布验收。')
+  expect(overlay.querySelector('[data-testid="native-user-bubble"] [data-testid="native-user-text"]')?.textContent).toContain('帮我看下进度')
+})
+
+it('renders Direct Room Turn Navigator when >= 2 messages exist, previews on hover/focus, and scrolls to clicked turn', async () => {
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
+    </PanelProvider>)
+  })
+  await settle()
+
+  const overlay = scaffold.scroll.querySelector('.dt-dr-overlay')!
+  const nav = overlay.querySelector<HTMLElement>('[data-testid="dt-direct-turn-nav"]')!
+  expect(nav).not.toBeNull()
+  const marksContainer = nav.querySelector<HTMLElement>('.dt-dr-nav-marks')!
+  expect(marksContainer.style.height).toBe('20px')
+
+  const ticks = [...nav.querySelectorAll<HTMLButtonElement>('.dt-dr-nav-mark')]
+  expect(ticks).toHaveLength(2)
+  expect(ticks[0]!.style.top).toBe('0px')
+  expect(ticks[1]!.style.top).toBe('10px')
+  // Default active tick is the latest message when stuck to bottom.
+  expect(ticks[1]!.getAttribute('aria-current')).toBe('true')
+  expect(ticks[1]!.classList.contains('dt-dr-nav-mark-active')).toBe(true)
+  expect(ticks[0]!.getAttribute('aria-current')).toBeNull()
+
+  // Focusing the first tick reveals a plain-text floating preview card.
+  await act(async () => { ticks[0]!.focus() })
+  const preview = nav.querySelector<HTMLElement>('[data-testid="dt-direct-turn-preview"]')
+  expect(preview).not.toBeNull()
+  expect(preview!.textContent).toContain('帮我看下进度')
+  expect(ticks[0]!.classList.contains('dt-dr-nav-mark-preview')).toBe(true)
+
+  // Blurring hides the preview card.
+  await act(async () => { ticks[0]!.blur() })
+  expect(nav.querySelector('[data-testid="dt-direct-turn-preview"]')).toBeNull()
+
+  // Hovering the second tick reveals its preview card.
+  await act(async () => {
+    ticks[1]!.dispatchEvent(new MouseEvent('mouseover', { bubbles: true }))
+  })
+  expect(nav.querySelector('[data-testid="dt-direct-turn-preview"]')?.textContent).toContain('已完成 1.1.35 发布验收。')
+
+  // Clicking the first tick scrolls the first turn element into view and moves aria-current to tick 0.
+  const firstTurn = overlay.querySelector<HTMLElement>('[data-direct-turn-id="m1"]')!
+  expect(firstTurn).not.toBeNull()
+  const scrollIntoView = vi.fn()
+  firstTurn.scrollIntoView = scrollIntoView
+  await act(async () => { ticks[0]!.click() })
+  expect(scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' })
+  expect(ticks[0]!.getAttribute('aria-current')).toBe('true')
+  expect(ticks[1]!.getAttribute('aria-current')).toBeNull()
+})
+
+it('omits Turn Navigator when fewer than 2 messages exist and preserves chat-aside inset CSS rules', async () => {
+  server.rooms['room-direct-pm-1acp']!.messages = [server.rooms['room-direct-pm-1acp']!.messages[0]!]
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
+    </PanelProvider>)
+  })
+  await settle()
+
+  const overlay = scaffold.scroll.querySelector('.dt-dr-overlay')!
+  expect(overlay.querySelector('[data-testid="dt-direct-turn-nav"]')).toBeNull()
+
+  const css = readFileSync(join(import.meta.dirname, '..', 'src', 'client', 'group-chat.css'), 'utf8')
+  expect(css).toMatch(/\[data-conversation-scroll\]\[data-dt-direct-active='true'\]\s+\[data-chat-aside\]\s*\{[\s\S]*?margin-inline-end:\s*0\s*!important;[\s\S]*?right:\s*0\s*!important;[\s\S]*?left:\s*0\s*!important;/)
+  expect(css).toContain('.dt-dr-overlay .dt-gc-scroll { scrollbar-gutter: auto; }')
+  expect(css).toMatch(/\[data-conversation-scroll\]\[data-dt-direct-active='true'\]:has\(\[data-chat-aside\] \[data-session-panel\]\) \.dt-dr-overlay\s*\{[\s\S]*?--dt-dr-scroll-inset:/)
+  expect(css).toMatch(/\[data-conversation-scroll\]\[data-dt-direct-active='true'\]:has\(\[data-chat-aside\] \[data-session-panel\]\) \.dt-dr-overlay \.dt-gc-scroll\s*\{[\s\S]*?margin-inline-end:\s*var\(--dt-dr-scroll-inset, 0px\);/)
+  expect(css).toMatch(/\.dt-dr-overlay \.dt-gc-track\s*\{[^}]*padding-bottom:\s*14px;/)
+  expect(css).toMatch(/\[data-conversation-scroll\]\[data-dt-direct-active='true'\]\s*>\s*\[data-composer-seat\]\s*\{[\s\S]*?overflow:\s*visible\s*!important;/)
+  expect(css).toContain('.dt-dr-composer-host .dt-gc-composer-wrap { padding: 4px var(--dsh-composer-side-clearance, clamp(16px, 3vw, 28px)) 16px; }')
+  expect(css).toContain('@container (max-width: 73px)')
+  expect(css).toContain('.dt-dr-nav-slot')
+})
+
+it('renders native DshScrollToBottomButton when scrolled up in Direct Room and hides it on click', async () => {
+  setDshPrimitivesForTest({
+    IconChevronDownOutlineRegular: ({ size }) => <span data-testid="native-to-bottom-icon" data-size={String(size)} />,
+  })
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
+    </PanelProvider>)
+  })
+  await settle()
+
+  const overlay = scaffold.scroll.querySelector('.dt-dr-overlay')!
+  expect(overlay.querySelector('.dt-gc-to-bottom')).toBeNull()
+  expect(overlay.querySelector('.dt-gc-jump')).toBeNull()
+
+  const scrollEl = overlay.querySelector<HTMLDivElement>('.dt-gc-scroll')!
+  Object.defineProperty(scrollEl, 'scrollHeight', { value: 1200, configurable: true })
+  Object.defineProperty(scrollEl, 'clientHeight', { value: 400, configurable: true })
+  Object.defineProperty(scrollEl, 'scrollTop', { value: 100, writable: true, configurable: true })
+
+  await act(async () => {
+    scrollEl.dispatchEvent(new Event('scroll'))
+  })
+
+  expect(overlay.querySelector('.dt-gc-jump')).toBeNull()
+  const btn = overlay.querySelector<HTMLButtonElement>('.dt-gc-to-bottom-slot > button.dt-gc-to-bottom')!
+  expect(btn).not.toBeNull()
+  expect(btn.getAttribute('aria-label')).toBe(zh.groupScrollBottom)
+  expect(btn.getAttribute('title')).toBe(zh.groupScrollBottom)
+  expect(btn.querySelector('[data-testid="native-to-bottom-icon"]')?.getAttribute('data-size')).toBe('16')
+
+  await act(async () => { btn.click() })
+  expect(overlay.querySelector('.dt-gc-to-bottom')).toBeNull()
+
+  const css = readFileSync(join(import.meta.dirname, '..', 'src', 'client', 'group-chat.css'), 'utf8')
+  expect(css).toContain('.dt-gc-to-bottom-slot')
+  expect(css).toContain('.dt-gc-to-bottom')
+  expect(css).not.toContain('.dt-gc-jump')
+  expect(css).toMatch(/\[data-conversation-scroll\]\[data-dt-direct-active='true'\]:has\(\[data-chat-aside\] \[data-session-panel\]\) \.dt-dr-overlay \.dt-gc-to-bottom-slot/)
+})
+
+it('portals the kitten thumbnail icon into the native conversation header titleCluster and removes it on non-chat tabs or unmount', async () => {
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const header = document.createElement('header')
+  header.setAttribute('data-window-drag', '')
+  const leading = document.createElement('div')
+  leading.setAttribute('data-conversation-header-leading', '')
+  const mainRow = document.createElement('div')
+  const titleCluster = document.createElement('div')
+  const titleText = document.createElement('span')
+  titleText.textContent = '1ACP PM'
+  titleCluster.append(titleText)
+  mainRow.append(titleCluster)
+  header.append(leading, mainRow)
+
+  const tabs = document.createElement('div')
+  tabs.setAttribute('data-conversation-tabs', '')
+  const chatTab = document.createElement('button')
+  chatTab.setAttribute('role', 'tab')
+  chatTab.setAttribute('aria-selected', 'true')
+  const filesTab = document.createElement('button')
+  filesTab.setAttribute('role', 'tab')
+  filesTab.setAttribute('aria-selected', 'false')
+  tabs.append(chatTab, filesTab)
+
+  const container = scaffold.content.parentElement!
+  container.prepend(header, tabs)
+
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); container.remove() }
+
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
+    </PanelProvider>)
+  })
+  await settle()
+
+  const avatar = titleCluster.querySelector<HTMLElement>('[data-testid="dt-direct-header-avatar"]')
+  expect(avatar).not.toBeNull()
+  expect(avatar?.classList.contains('dt-dr-header-avatar')).toBe(true)
+  expect(avatar?.querySelector('.dt-kitten-sq')).not.toBeNull()
+  expect(avatar?.querySelector('.dt-kitten-sq-svg')).not.toBeNull()
+
+  // Switching away from the chat tab (removing chat-aside + selecting tab index > 0) removes the header avatar portal.
+  await act(async () => {
+    scaffold.aside.remove()
+    chatTab.setAttribute('aria-selected', 'false')
+    filesTab.setAttribute('aria-selected', 'true')
+  })
+  await settle()
+  expect(titleCluster.querySelector('[data-testid="dt-direct-header-avatar"]')).toBeNull()
+
+  // Switching back to the chat tab restores the header avatar portal.
+  await act(async () => {
+    chatTab.setAttribute('aria-selected', 'true')
+    filesTab.setAttribute('aria-selected', 'false')
+  })
+  await settle()
+  expect(titleCluster.querySelector('[data-testid="dt-direct-header-avatar"]')).not.toBeNull()
+
+  // Unmounting removes the header avatar portal cleanly.
+  await act(async () => { root.unmount() })
+  expect(titleCluster.querySelector('[data-testid="dt-direct-header-avatar"]')).toBeNull()
+
+  const css = readFileSync(join(import.meta.dirname, '..', 'src', 'client', 'group-chat.css'), 'utf8')
+  expect(css).toContain('.dt-dr-header-avatar { order: -1; flex: none; display: inline-flex; align-items: center; justify-content: center; -webkit-app-region: no-drag; }')
+  expect(css).toContain('.dt-dr-header-avatar .dt-kitten-sq { box-sizing: border-box; flex: none; display: inline-flex; align-items: center; justify-content: center; border: 0; background: transparent; box-shadow: none; }')
+  expect(css).toContain('.dt-dr-header-avatar .dt-kitten-sq-svg { display: block; width: 100%; height: 100%; }')
 })

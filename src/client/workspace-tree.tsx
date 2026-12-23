@@ -1,9 +1,10 @@
 /** Alice-rooted workspace tree: active nodes, compressed `-1` links, collapsible leaves, and a workspace admin modal. */
-import { useCallback, useEffect, useState, type ReactNode } from 'react'
+import { useCallback, useEffect, useState, type DragEvent, type ReactNode } from 'react'
 import { notifyWorkspaceChanged } from './a2a-live.ts'
 import { Button, Icon, Input, Modal } from './controls.tsx'
 import type { Presence } from './presence.ts'
 import { usePanel } from './provider.tsx'
+import { applyCustomOrder } from './roster-order.ts'
 import { errorText } from './text.ts'
 import { activateWorkspace, fetchWorkspaceRoster, isAbsoluteWorkspacePath, isWorkspaceRoot, placeWorkspaceNodes,
   WORKSPACE_ROOT_ID, type PlacedWorkspaceNode, type WorkspaceRosterRow, type WorkspaceTreeNode } from './workspace-model.ts'
@@ -133,14 +134,40 @@ export function WorkspaceAdminModal({ open, onClose, archived, rootId, onActivat
   </Modal>
 }
 
+type DropPosition = 'before' | 'after'
+
+interface PmDragContext {
+  dragging: { id: string; parentKey: string } | null
+  drop: { id: string; parentKey: string; position: DropPosition } | null
+  onDragStart: (id: string, parentKey: string, event: DragEvent<HTMLLIElement>) => void
+  onDragOver: (id: string, parentKey: string, event: DragEvent<HTMLLIElement>) => void
+  onDragLeave: (id: string, event: DragEvent<HTMLLIElement>) => void
+  onDrop: (id: string, parentKey: string, siblingIds: readonly string[], event: DragEvent<HTMLLIElement>) => void
+  onDragEnd: () => void
+}
+
+function sortPlacedNodes(items: readonly PlacedWorkspaceNode[], pmOrder?: readonly string[]): PlacedWorkspaceNode[] {
+  const sorted = pmOrder?.length ? applyCustomOrder(items, item => item.node.id, pmOrder) : [...items]
+  return sorted.map(item => item.children.length > 0
+    ? { ...item, children: sortPlacedNodes(item.children, pmOrder) }
+    : item)
+}
+
+function pointerDropPosition(event: DragEvent<HTMLLIElement>): DropPosition {
+  const rowEl = event.currentTarget.querySelector<HTMLElement>(':scope > .dt-roster-line') ?? event.currentTarget
+  const rect = rowEl.getBoundingClientRect()
+  return (event.clientY - rect.top) < rect.height / 2 ? 'before' : 'after'
+}
+
 export function WorkspaceTree({
   root, rootActive, rootPresence, rootPresenceLabel, rootAvatar, renderRootAvatar, rootTrailing,
   rootOpen = true, onToggleRoot,
-  nodes, archived, onOpenNode, onOpenRoot, onActivate,
+  nodes, archived, onOpenNode, onOpenRoot, onPrefetchNode, onPrefetchRoot, onActivate,
   nodeMeta, renderLeaves,
   isNodeExpanded, onToggleNode,
   isLeavesExpanded, onToggleLeaves,
   forceExpandTree = false,
+  pmOrder, onReorderPm,
 }: {
   root?: Pick<WorkspaceTreeNode, 'name'> & { id?: string }
   rootActive?: boolean
@@ -155,6 +182,8 @@ export function WorkspaceTree({
   archived: readonly WorkspaceRosterRow[]
   onOpenNode: (node: WorkspaceTreeNode) => void
   onOpenRoot?: () => void
+  onPrefetchNode?: (node: WorkspaceTreeNode) => void
+  onPrefetchRoot?: () => void
   onActivate: (path: string) => Promise<void> | void
   nodeMeta?: (node: WorkspaceTreeNode) => WorkspaceNodeMeta
   renderLeaves?: (node: WorkspaceTreeNode) => ReactNode
@@ -163,11 +192,61 @@ export function WorkspaceTree({
   isLeavesExpanded?: (nodeId: string, defaultOpen: boolean) => boolean
   onToggleLeaves?: (nodeId: string, nextOpen: boolean) => void
   forceExpandTree?: boolean
+  pmOrder?: readonly string[]
+  onReorderPm?: (draggedId: string, targetId: string, position: DropPosition, siblingIds: readonly string[]) => void
 }) {
   const { t } = usePanel()
   const [manageOpen, setManageOpen] = useState(false)
   const [localRootOpen, setLocalRootOpen] = useState(rootOpen)
-  const placed = placeWorkspaceNodes(nodes)
+  const [dragging, setDragging] = useState<{ id: string; parentKey: string } | null>(null)
+  const [drop, setDrop] = useState<{ id: string; parentKey: string; position: DropPosition } | null>(null)
+  const placed = sortPlacedNodes(placeWorkspaceNodes(nodes), pmOrder)
+  const rootSiblingIds = placed.map(item => item.node.id)
+  const dragContext: PmDragContext | undefined = onReorderPm ? {
+    dragging,
+    drop,
+    onDragStart: (id, parentKey, event) => {
+      event.stopPropagation()
+      setDragging({ id, parentKey })
+      setDrop(null)
+      if (event.dataTransfer) {
+        event.dataTransfer.effectAllowed = 'move'
+        event.dataTransfer.setData('text/plain', id)
+      }
+    },
+    onDragOver: (id, parentKey, event) => {
+      event.stopPropagation()
+      if (!dragging || dragging.parentKey !== parentKey || dragging.id === id) return
+      event.preventDefault()
+      if (event.dataTransfer) event.dataTransfer.dropEffect = 'move'
+      const position = pointerDropPosition(event)
+      setDrop(prev => (prev?.id === id && prev.parentKey === parentKey && prev.position === position
+        ? prev
+        : { id, parentKey, position }))
+    },
+    onDragLeave: (id, event) => {
+      event.stopPropagation()
+      if (event.currentTarget.contains(event.relatedTarget as Node | null)) return
+      setDrop(prev => (prev?.id === id ? null : prev))
+    },
+    onDrop: (id, parentKey, siblingIds, event) => {
+      event.stopPropagation()
+      event.preventDefault()
+      const draggedId = dragging?.parentKey === parentKey ? dragging.id : undefined
+      if (draggedId && draggedId !== id && siblingIds.includes(draggedId)) {
+        const position = drop?.id === id && drop.parentKey === parentKey
+          ? drop.position
+          : pointerDropPosition(event)
+        onReorderPm(draggedId, id, position, siblingIds)
+      }
+      setDragging(null)
+      setDrop(null)
+    },
+    onDragEnd: () => {
+      setDragging(null)
+      setDrop(null)
+    },
+  } : undefined
   const rootId = root?.id
   // Defense-in-depth: Alice is the permanent L0 root and must never appear in archived workspaces.
   const archivedRows = archived.filter(row => !isWorkspaceRoot(row, rootId))
@@ -199,6 +278,8 @@ export function WorkspaceTree({
             data-presence={rootPresence}
             aria-label={rootTitle}
             title={rootTitle}
+            onPointerEnter={onPrefetchRoot}
+            onFocus={onPrefetchRoot}
             onClick={onOpenRoot}>
             {!rootUnifiedIcon && rootAvatar}
             <span className="dt-roster-name"><span title={rootName}>{rootName}</span></span>
@@ -206,7 +287,9 @@ export function WorkspaceTree({
           </button>
         </div>
         {placed.length > 0 && effectiveRootOpen && <ul className="dt-ws-children">
-          {placed.map(item => <TreeNode key={item.node.id} item={item} rootId={rootId} onOpenNode={onOpenNode}
+          {placed.map(item => <TreeNode key={item.node.id} item={item} rootId={rootId} parentKey="__root__" siblingIds={rootSiblingIds}
+            dragContext={dragContext}
+            onOpenNode={onOpenNode} onPrefetchNode={onPrefetchNode}
             nodeMeta={nodeMeta} renderLeaves={renderLeaves}
             isNodeExpanded={isNodeExpanded} onToggleNode={onToggleNode}
             isLeavesExpanded={isLeavesExpanded} onToggleLeaves={onToggleLeaves}
@@ -225,12 +308,16 @@ export function WorkspaceTree({
 }
 
 function TreeNode({
-  item, rootId, onOpenNode, nodeMeta, renderLeaves,
+  item, rootId, parentKey, siblingIds, dragContext, onOpenNode, onPrefetchNode, nodeMeta, renderLeaves,
   isNodeExpanded, onToggleNode, isLeavesExpanded, onToggleLeaves, forceExpandTree,
 }: {
   item: PlacedWorkspaceNode
   rootId?: string
+  parentKey: string
+  siblingIds: readonly string[]
+  dragContext?: PmDragContext
   onOpenNode: (node: WorkspaceTreeNode) => void
+  onPrefetchNode?: (node: WorkspaceTreeNode) => void
   nodeMeta?: (node: WorkspaceTreeNode) => WorkspaceNodeMeta
   renderLeaves?: (node: WorkspaceTreeNode) => ReactNode
   isNodeExpanded?: (nodeId: string, defaultOpen: boolean) => boolean
@@ -287,13 +374,28 @@ function TreeNode({
     : null
 
   const nodeUnifiedIcon = nested && Boolean(meta?.renderAvatar)
+  const childSiblingIds = item.children.map(child => child.node.id)
+  const isDragging = dragContext?.dragging?.id === node.id
+  const dropPosition = dragContext?.drop?.id === node.id && dragContext.drop.parentKey === parentKey
+    ? dragContext.drop.position
+    : undefined
   return <li className={node.compressed && node.parentSource !== 'explicit' ? 'dt-ws-node dt-ws-direct' : 'dt-ws-node'} data-node-id={node.id}
     data-compressed={node.compressed ? 'true' : 'false'}
     data-compressed-badge={showCompressedBadge ? 'true' : undefined}
     data-parent-source={node.parentSource}
     data-parent-warning={node.parentWarning?.code}
     data-role-kind={node.roleKind}
-    data-depth={node.depth}>
+    data-depth={node.depth}
+    draggable={Boolean(dragContext)}
+    data-draggable-kind={dragContext ? 'pm' : undefined}
+    data-draggable-id={dragContext ? node.id : undefined}
+    data-dragging={isDragging ? 'true' : undefined}
+    data-drop-position={dropPosition}
+    onDragStart={dragContext ? event => dragContext.onDragStart(node.id, parentKey, event) : undefined}
+    onDragOver={dragContext ? event => dragContext.onDragOver(node.id, parentKey, event) : undefined}
+    onDragLeave={dragContext ? event => dragContext.onDragLeave(node.id, event) : undefined}
+    onDrop={dragContext ? event => dragContext.onDrop(node.id, parentKey, siblingIds, event) : undefined}
+    onDragEnd={dragContext ? () => dragContext.onDragEnd() : undefined}>
     <div className="dt-roster-line" data-active={meta?.active ? 'true' : undefined}>
       {nested && <button type="button" className="dt-roster-twist" aria-expanded={open}
         data-folder-state={open ? 'open' : 'closed'}
@@ -306,6 +408,8 @@ function TreeNode({
         aria-label={rowAriaLabel}
         disabled={meta?.disabled}
         title={rowTitle}
+        onPointerEnter={onPrefetchNode ? () => onPrefetchNode(node) : undefined}
+        onFocus={onPrefetchNode ? () => onPrefetchNode(node) : undefined}
         onClick={() => onOpenNode(node)}>
         {showCompressedBadge && <span className="dt-ws-compress" aria-label={t('workspaceCompressed')}>{t('workspaceCompressed')}</span>}
         {!nodeUnifiedIcon && meta?.avatar}
@@ -328,7 +432,9 @@ function TreeNode({
       </button>
     </div>
     {nested && open && <ul className="dt-ws-children">
-      {item.children.map(child => <TreeNode key={child.node.id} item={child} rootId={rootId} onOpenNode={onOpenNode}
+      {item.children.map(child => <TreeNode key={child.node.id} item={child} rootId={rootId} parentKey={node.id} siblingIds={childSiblingIds}
+        dragContext={dragContext}
+        onOpenNode={onOpenNode} onPrefetchNode={onPrefetchNode}
         nodeMeta={nodeMeta} renderLeaves={renderLeaves}
         isNodeExpanded={isNodeExpanded} onToggleNode={onToggleNode}
         isLeavesExpanded={isLeavesExpanded} onToggleLeaves={onToggleLeaves}

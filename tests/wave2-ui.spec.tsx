@@ -120,14 +120,15 @@ function stubConversationApi() {
   }))
 }
 
-it('mounts the three-tab inspector in group chat behind a breadcrumb that returns to management', async () => {
+it('mounts the three-tab inspector in group chat with settings returning to management and no header back button', async () => {
   stubConversationApi()
   const manage = vi.fn()
   Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1440 })
   const view = await render(<GroupChatPage teamId="g1" onOpenManage={manage} />)
-  const breadcrumb = [...view.host.querySelectorAll<HTMLButtonElement>('button')].find(item => item.textContent?.includes(zh.groupBreadcrumbBack))!
-  expect(breadcrumb).toBeDefined()
-  await act(async () => { breadcrumb.click() })
+  expect(view.host.querySelector('[data-testid="dt-gc-back"]')).toBeNull()
+  const settingsBtn = view.host.querySelector<HTMLButtonElement>(`[aria-label="${zh.groupOpenSettings}"]`)!
+  expect(settingsBtn).not.toBeNull()
+  await act(async () => { settingsBtn.click() })
   expect(manage).toHaveBeenCalledTimes(1)
   const sidebar = view.host.querySelector('.dt-rsb-root')
   expect(sidebar).not.toBeNull()

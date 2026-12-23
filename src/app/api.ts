@@ -72,6 +72,16 @@ export interface RoomSummaryView {
   createdBySessionId?: string
   source: 'gateway' | 'local'
 }
+/** Lightweight unread summary for one room, distinguishing explicit user-addressed messages from agent chatter. */
+export interface RoomUnreadSummaryRow {
+  roomId: string
+  kind?: TeamKind
+  directSuperagentId?: string
+  latestSeq: number
+  latestAgentSeq: number
+  latestAgentAt?: string
+  addressedToUser: boolean
+}
 /** A process request shown inline in a room, keyed by the Workbench request id. */
 export interface RoomProcessRequestView {
   requestId: string
@@ -191,7 +201,9 @@ export interface Api {
   'POST tickets/:id/stop': { response: { stopped: true } }
   'POST tickets/:id/archive': { body: { archived: boolean }; response: { ticketId: string; archived: boolean } }
   /** Every durable room the current Session may see, including gateway-only rooms without a local Team. */
-  'GET rooms': { response: { rooms: RoomSummaryView[] } }
+  'GET rooms': { query?: { sessionId?: string }; response: { rooms: RoomSummaryView[] } }
+  /** Membership-scoped unread summaries for rooms, used by the roster to show explicit user-addressed unread only. */
+  'GET rooms/unread': { query?: { sessionId?: string }; response: { rooms: RoomUnreadSummaryRow[] } }
   'GET teams': { response: TeamListView }
   'GET teams/:id': { response: TeamDetailView }
   'POST teams/:id/close': { body: { summary: string }; response: { closed: boolean } }
@@ -356,9 +368,9 @@ export interface Api {
  * a JSON `Api` operation, while the panel's typed fake server only needs to implement the JSON management surface.
  */
 export interface RoomApi {
-  'GET rooms/:roomId': { response: RoomSnapshotView }
-  'GET rooms/:roomId/messages': { query?: { after?: number; limit?: number }; response: { messages: RoomMessageView[] } }
-  'POST rooms/:roomId/posts': { body: { text: string; messageId?: string }; response: RoomMessageView }
+  'GET rooms/:roomId': { query?: { sessionId?: string }; response: RoomSnapshotView }
+  'GET rooms/:roomId/messages': { query?: { after?: number; limit?: number; sessionId?: string }; response: { messages: RoomMessageView[] } }
+  'POST rooms/:roomId/posts': { query?: { sessionId?: string }; body: { text: string; messageId?: string }; response: RoomMessageView }
 }
 
 type Path<K> = K extends `${string} ${infer P}` ? P : never

@@ -1,5 +1,6 @@
 /** Shared view projections for triggers, tickets, threads, decisions, and channel links. */
 import { z } from 'zod'
+import { workbenchTaskHref } from '../../core/workbench-link.ts'
 import { canRetry, followupOwners, latestAssignment, latestReport, liveTicket, outcomeMatchesDelegation, settled, threadKey, ticketStage,
   type ActorRef, type Assignment, type AtomicTaskReceipt, type ChannelRef, type Decision, type DecisionKind, type ExecutionArtifactLink,
   type PendingProcessRequest, type SuggestedNextStep, type Thread, type ThreadFacts, type Ticket, type TicketStage, type Trigger } from '../../core/index.ts'
@@ -200,16 +201,12 @@ export function ticketExecutor(ticket: Ticket): 'dsh' | 'a2a' {
   return assignment?.executor === 'a2a' || !!assignment?.delegation ? 'a2a' : 'dsh'
 }
 /**
- * Workbench URL shape: `<origin><pathname>/workbench?job=<encoded job id>`, with the base's trailing slashes trimmed and its
- * query or fragment dropped. The client rebuilds the same link from `url.origin` + `url.pathname`
- * (`src/client/pending-request-card.tsx`), so a base carrying a query string never yields a malformed server link.
+ * Workbench URL shape: `<origin><pathname>/workbench/ui/#acp/tasks/<encoded job id>`. Trailing slashes on the base path
+ * are trimmed and its query or fragment dropped. The client rebuilds the same link (`src/core/workbench-link.ts`), so a
+ * base carrying a query string never yields a malformed server link. The old `/workbench?job=` form is not a gateway route.
  */
 export function a2aWorkbenchLink(base: string | undefined, jobId: string | undefined): string | undefined {
-  if (!base || !jobId) return undefined
-  let url: URL
-  try { url = new URL(base) } catch { return undefined }
-  if (url.protocol !== 'http:' && url.protocol !== 'https:') return undefined
-  return `${url.origin}${url.pathname.replace(/\/+$/, '')}/workbench?job=${encodeURIComponent(jobId)}`
+  return workbenchTaskHref(base, jobId)
 }
 /** Display facts of the ticket's latest A2A assignment, if any; never fetches or mutates the mirror. */
 export function ticketDelegation(ticket: Ticket, host?: Pick<ViewHost, 'a2aWorkbenchUrl'>): TicketDelegationView | undefined {

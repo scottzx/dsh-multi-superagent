@@ -3,7 +3,15 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { RoomMemberView, RoomMessageView, RoomSnapshotView } from '../src/app/api.ts'
-import { ROOM_HISTORY_DEBOUNCE_MS, useRoomLive, type RoomLiveState } from '../src/client/room-live.ts'
+import {
+  clearRoomLiveCache,
+  clearRoomLiveMemoryCache,
+  prefetchRoomSnapshot,
+  ROOM_HISTORY_DEBOUNCE_MS,
+  ROOM_STORAGE_PREFIX,
+  useRoomLive,
+  type RoomLiveState,
+} from '../src/client/room-live.ts'
 
 declare global { var IS_REACT_ACT_ENVIRONMENT: boolean }
 globalThis.IS_REACT_ACT_ENVIRONMENT = true
@@ -53,12 +61,18 @@ class FakeSource {
 const roots: Root[] = []
 afterEach(() => {
   for (const root of roots.splice(0)) act(() => root.unmount())
+  clearRoomLiveCache()
   vi.useRealTimers()
   vi.unstubAllGlobals()
 })
 
-async function mount(initial: { roomId?: string; enabled?: boolean; handshake?: false | { eventId?: number; cursor?: number } } = {}) {
-  let props = { roomId: initial.roomId ?? 'r1', enabled: initial.enabled ?? true }
+async function mount(initial: { roomId?: string; enabled?: boolean; includeApprovals?: boolean; useCache?: boolean; handshake?: false | { eventId?: number; cursor?: number } } = {}) {
+  let props = {
+    roomId: initial.roomId ?? 'r1',
+    enabled: initial.enabled ?? true,
+    includeApprovals: initial.includeApprovals,
+    useCache: initial.useCache,
+  }
   let shown!: RoomLiveState
   function Harness() { shown = useRoomLive(props); return null }
   const container = document.createElement('div')
@@ -340,5 +354,98 @@ describe('useRoomLive', () => {
     await view.rerender({ enabled: true })
     expect(requests).toHaveLength(1)
     expect(FakeSource.all).toHaveLength(1)
+  })
+
+  it('persists cached room snapshots to sessionStorage (capped to 80 messages) and paints immediately after a memory clear', async () => {
+    const manyMessages = Array.from({ length: 95 }, (_, index) => message(index + 1, `msg-${index + 1}`))
+    serve(snapshot({ title: 'Cached Room', messages: manyMessages }))
+    const first = await mount({ useCache: true })
+    expect(first.shown.messages).toHaveLength(95)
+    first.unmount()
+
+    // Simulate a full page reload: clear in-memory caches while keeping sessionStorage intact.
+    clearRoomLiveMemoryCache()
+    const rawStored = window.sessionStorage.getItem(`${ROOM_STORAGE_PREFIX}r1`)
+    expect(rawStored).not.toBeNull()
+    const parsed = JSON.parse(rawStored!) as { snapshot: { messages: RoomMessageView[] } }
+    expect(parsed.snapshot.messages).toHaveLength(80)
+    expect(parsed.snapshot.messages[0]!.seq).toBe(16)
+    expect(parsed.snapshot.messages.at(-1)!.seq).toBe(95)
+
+    // Mount again with a pending network refresh: frame 0 must already have cached data and loading=false.
+    const refreshGate = deferred<Response>()
+    const requests: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request) => {
+      requests.push(String(url))
+      return refreshGate.promise
+    }))
+    vi.stubGlobal('EventSource', FakeSource)
+    FakeSource.all = []
+
+    const reloaded = await mount({ useCache: true, handshake: false })
+    expect(requests).toHaveLength(1)
+    expect(reloaded.shown.loading).toBe(false)
+    expect(reloaded.shown.refreshing).toBe(true)
+    expect(reloaded.shown.data?.title).toBe('Cached Room')
+    expect(reloaded.shown.messages).toHaveLength(80)
+
+    await act(async () => {
+      refreshGate.resolve(Response.json(snapshot({ title: 'Fresh Room', messages: [message(96, 'latest')] })))
+    })
+    expect(reloaded.shown.refreshing).toBe(false)
+    expect(reloaded.shown.data?.title).toBe('Fresh Room')
+    expect(reloaded.shown.messages.map(item => item.messageId)).toEqual(['m96'])
+  })
+
+  it('deduplicates an in-flight prefetchRoomSnapshot with useRoomLive into a single network request', async () => {
+    const gate = deferred<Response>()
+    const requests: string[] = []
+    vi.stubGlobal('fetch', vi.fn(async (url: string | URL | Request) => {
+      requests.push(String(url))
+      return gate.promise
+    }))
+    vi.stubGlobal('EventSource', FakeSource)
+    FakeSource.all = []
+
+    prefetchRoomSnapshot('r1', { includeApprovals: false })
+    // Duplicate prefetch while in-flight must be ignored.
+    prefetchRoomSnapshot('r1', { includeApprovals: false })
+    expect(requests).toEqual(['/orchestrator/api/rooms/r1?includeApprovals=0'])
+
+    const view = await mount({ roomId: 'r1', includeApprovals: false, useCache: true, handshake: false })
+    expect(requests).toHaveLength(1)
+    expect(view.shown.loading).toBe(true)
+
+    await act(async () => {
+      gate.resolve(Response.json(snapshot({ title: 'Prefetched Room' })))
+    })
+    expect(requests).toHaveLength(1)
+    expect(view.shown.loading).toBe(false)
+    expect(view.shown.data?.title).toBe('Prefetched Room')
+
+    // A prefetch immediately after completion (< 2000ms) is skipped.
+    prefetchRoomSnapshot('r1', { includeApprovals: false })
+    expect(requests).toHaveLength(1)
+  })
+
+  it('clearRoomLiveCache clears both in-memory and sessionStorage room entries without touching unrelated keys', async () => {
+    window.sessionStorage.setItem('unrelated.key', 'keep-me')
+    serve(snapshot({ title: 'Temp Room' }))
+    const view = await mount({ useCache: true })
+    view.unmount()
+    expect(window.sessionStorage.getItem(`${ROOM_STORAGE_PREFIX}r1`)).not.toBeNull()
+
+    clearRoomLiveCache()
+    expect(window.sessionStorage.getItem(`${ROOM_STORAGE_PREFIX}r1`)).toBeNull()
+    expect(window.sessionStorage.getItem('unrelated.key')).toBe('keep-me')
+
+    const pending = deferred<Response>()
+    vi.stubGlobal('fetch', vi.fn(() => pending.promise))
+    vi.stubGlobal('EventSource', FakeSource)
+    FakeSource.all = []
+    const fresh = await mount({ useCache: true, handshake: false })
+    expect(fresh.shown.data).toBeUndefined()
+    expect(fresh.shown.loading).toBe(true)
+    window.sessionStorage.removeItem('unrelated.key')
   })
 })

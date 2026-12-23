@@ -4,7 +4,10 @@ import { act } from 'react'
 import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, onTestFinished, vi } from 'vitest'
 import type { WorkbenchApprovalItem } from '../src/app/workbench-client.ts'
-import { GroupChatPage } from '../src/client/group-chat.tsx'
+import { setDshPrimitivesForTest } from '../src/client/dsh-primitives.tsx'
+import { GroupChatPage, primeGroupTeam } from '../src/client/group-chat.tsx'
+import { clearRoomLiveMemoryCache } from '../src/client/room-live.ts'
+import { installMountedSessionSource, useMountedSessionId } from '../src/client/index.tsx'
 import { zh } from '../src/client/locales.ts'
 import { PanelProvider } from '../src/client/provider.tsx'
 import { settle, translator, type, usePanel } from './fixtures/panel.tsx'
@@ -15,10 +18,11 @@ usePanel()
 const cleanups: (() => void)[] = []
 afterEach(() => {
   while (cleanups.length) cleanups.pop()!()
+  setDshPrimitivesForTest(undefined)
   vi.useRealTimers()
 })
 
-async function render(teamId = 'team1') {
+async function render(teamId = 'team1', sessionId?: string) {
   const host = document.createElement('div')
   document.body.append(host)
   const root = createRoot(host)
@@ -30,7 +34,7 @@ async function render(teamId = 'team1') {
     host.remove()
   }
   cleanups.push(unmount)
-  await act(async () => { root.render(<PanelProvider t={translator(zh)}><GroupChatPage teamId={teamId} /></PanelProvider>) })
+  await act(async () => { root.render(<PanelProvider t={translator(zh)}><GroupChatPage teamId={teamId} sessionId={sessionId} /></PanelProvider>) })
   await settle()
   return { host, unmount }
 }
@@ -83,7 +87,7 @@ it('loads metadata once, shows no invented presence, and sends through rooms/pos
   // Superagent directory is reused from GET state instead of firing a redundant GET superagents.
   expect(server.requests.filter(request => request.path === 'superagents')).toHaveLength(0)
   expect(server.requests.filter(request => request.path === 'teams/team1')).toHaveLength(1)
-  expect(server.requests.filter(request => request.path === 'rooms/room-team1')).toHaveLength(1)
+  expect(server.requests.filter(request => request.path === 'rooms/room-team1?includeApprovals=0')).toHaveLength(1)
   expect(source().url).toBe('/orchestrator/api/rooms/room-team1/events?afterEventId=0')
 
   const send = host.querySelector<HTMLButtonElement>('.dt-gc-send')!
@@ -113,7 +117,7 @@ it('lists membership-scoped rooms and switches live state and posting to a gatew
   await settle()
   expect(select.value).toBe('room-gw')
   expect(host.querySelector('.dt-gc-title')?.textContent).toBe('Gateway 群')
-  expect(server.requests.filter(request => request.path === 'rooms/room-gw')).toHaveLength(1)
+  expect(server.requests.filter(request => request.path === 'rooms/room-gw?includeApprovals=0')).toHaveLength(1)
   expect(server.requests.some(request => request.path === 'teams/room-gw')).toBe(false)
   expect(sourceFor('room-gw')?.url).toBe('/orchestrator/api/rooms/room-gw/events?afterEventId=0')
 
@@ -123,6 +127,19 @@ it('lists membership-scoped rooms and switches live state and posting to a gatew
   const post = server.requests.find(request => request.method === 'POST' && request.path === 'rooms/room-gw/posts')
   expect(post?.body).toMatchObject({ text: 'gateway hello' })
   expect(host.querySelector('.dt-gc-turn-own')?.textContent).toContain('gateway hello')
+})
+
+it('scopes the room index, live stream, and posts to the mounted Session', async () => {
+  stubSources()
+  const { host } = await render('team1', 'session-member')
+  expect(server.requests.filter(request => request.path === 'rooms?sessionId=session-member')).toHaveLength(1)
+  expect(server.requests.filter(request => request.path.startsWith('rooms/room-team1'))).toHaveLength(1)
+  expect(sourceFor('room-team1')?.url).toBe('/orchestrator/api/rooms/room-team1/events?afterEventId=0&sessionId=session-member')
+  await type(host.querySelector<HTMLTextAreaElement>('.dt-gc-textarea')!, 'scoped hello')
+  await act(async () => { host.querySelector<HTMLButtonElement>('.dt-gc-send')!.click() })
+  await settle()
+  expect(server.requests.some(request => request.method === 'POST' && request.path === 'rooms/room-team1/posts?sessionId=session-member'))
+    .toBe(true)
 })
 
 it('keeps mention chips named but inserts session ids into the body and displays names again', async () => {
@@ -216,4 +233,222 @@ it('keeps observer-only rooms read-only even though their detail has bot members
   expect(host.querySelector('.dt-gc-composer')).toBeNull()
   expect(host.querySelector('.dt-gc-closed-bar')?.textContent).toBe(zh.groupObserverNotice)
   expect(server.requests.some(request => request.path === 'rooms/room-team1/posts')).toBe(false)
+})
+
+it('retains the last mounted Session while a global panel hides the conversation', async () => {
+  const listeners = new Set<() => void>()
+  let current: string | undefined = 'session-a'
+  const mounted = {
+    getSnapshot: () => current,
+    subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } },
+  }
+  const ctx = { get: (name: string) => name === 'sidebarRight' ? { mounted } : undefined }
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const seen: (string | undefined)[] = []
+  const emit = () => { for (const listener of [...listeners]) listener() }
+  const Probe = () => { seen.push(useMountedSessionId(ctx as never)); return null }
+  await act(async () => { root.render(<Probe />) })
+  expect(seen.at(-1)).toBe('session-a')
+  await act(async () => { current = undefined; emit() })
+  expect(seen.at(-1)).toBe('session-a')
+  await act(async () => { current = 'session-b'; emit() })
+  expect(seen.at(-1)).toBe('session-b')
+  await act(async () => { root.unmount() })
+  host.remove()
+})
+
+it('binds the scoped sidebarRight service at activation and retains the session before the group panel opens', async () => {
+  const listeners = new Set<() => void>()
+  let current: string | undefined = 'session-scoped'
+  const mounted = {
+    getSnapshot: () => current,
+    subscribe: (listener: () => void) => { listeners.add(listener); return () => { listeners.delete(listener) } },
+  }
+  const ctx = {
+    inject: (_deps: string[], callback: (child: unknown) => void) => {
+      callback({ sidebarRight: { mounted } })
+      return { dispose: () => {} }
+    },
+    get: () => undefined,
+  }
+  const dispose = installMountedSessionSource(ctx as never)
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const seen: (string | undefined)[] = []
+  const Probe = () => { seen.push(useMountedSessionId(ctx as never)); return null }
+  current = undefined
+  for (const listener of [...listeners]) listener()
+  await act(async () => { root.render(<Probe />) })
+  expect(seen.at(-1)).toBe('session-scoped')
+  await act(async () => { root.unmount() })
+  host.remove()
+  dispose()
+})
+
+it('falls back to unscoped GET rooms when the mounted session is not a member of the clicked group', async () => {
+  stubSources()
+  const baseFetch = globalThis.fetch
+  const scopedEmptyCalls: string[] = []
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const raw = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    const url = new URL(raw, 'http://127.0.0.1:3082')
+    if (url.pathname === '/orchestrator/api/rooms' && url.searchParams.get('sessionId') === 'non-member') {
+      scopedEmptyCalls.push(url.pathname + url.search)
+      return new Response(JSON.stringify({ rooms: [] }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }
+    if (url.pathname.startsWith('/orchestrator/api/rooms/') && url.searchParams.get('sessionId') === 'non-member') {
+      return new Response(JSON.stringify({ error: 'Room not found' }), { status: 404, headers: { 'content-type': 'application/json' } })
+    }
+    return baseFetch(input, init)
+  }))
+
+  const { host } = await render('team1', 'non-member')
+  expect(scopedEmptyCalls).toEqual(['/orchestrator/api/rooms?sessionId=non-member'])
+  expect(server.requests.filter(request => request.path === 'rooms')).toHaveLength(1)
+  expect(server.requests.filter(request => request.path === 'rooms/room-team1?includeApprovals=0')).toHaveLength(1)
+  expect(server.requests.some(request => request.path.includes('sessionId=non-member'))).toBe(false)
+  expect(sourceFor('room-team1')?.url).toBe('/orchestrator/api/rooms/room-team1/events?afterEventId=0')
+  expect(host.textContent).not.toContain(zh.groupSelectHint)
+  expect(host.querySelector('.dt-gc-track')?.textContent).toContain('分一下工')
+  expect(host.querySelector('.dt-gc-track')?.textContent).toContain('已开工')
+
+  await type(host.querySelector<HTMLTextAreaElement>('.dt-gc-textarea')!, 'fallback post')
+  await act(async () => { host.querySelector<HTMLButtonElement>('.dt-gc-send')!.click() })
+  await settle()
+  expect(server.requests.some(request => request.method === 'POST' && request.path === 'rooms/room-team1/posts')).toBe(true)
+  expect(host.querySelector('.dt-gc-turn-own')?.textContent).toContain('fallback post')
+})
+
+it('shows the error and a working Retry button when GET rooms fails', async () => {
+  stubSources()
+  const baseFetch = globalThis.fetch
+  let failRooms = true
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const raw = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url
+    const url = new URL(raw, 'http://127.0.0.1:3082')
+    if (url.pathname === '/orchestrator/api/rooms' && failRooms) {
+      failRooms = false
+      return new Response(JSON.stringify({ error: 'Room index temporarily unavailable' }), {
+        status: 500,
+        headers: { 'content-type': 'application/json' },
+      })
+    }
+    return baseFetch(input, init)
+  }))
+
+  const { host } = await render('team1')
+  const alert = host.querySelector<HTMLElement>('.dt-error[role="alert"]')
+  expect(alert?.textContent).toContain('Room index temporarily unavailable')
+  expect(host.textContent).not.toContain(zh.groupSelectHint)
+
+  const retry = [...host.querySelectorAll<HTMLButtonElement>('button')]
+    .find(button => button.textContent?.trim() === zh.directRetry)
+  expect(retry).toBeDefined()
+
+  await act(async () => { retry!.click() })
+  await settle()
+  expect(host.querySelector('.dt-error[role="alert"]')).toBeNull()
+  expect(host.querySelector('.dt-gc-track')?.textContent).toContain('分一下工')
+})
+
+it('renders Turn Navigator when >= 2 messages exist and native running indicator when a member is working', async () => {
+  stubSources()
+  setDshPrimitivesForTest({
+    StateDot: ({ state, size }) => <span data-testid="native-state-dot" data-state={state} data-size={String(size)} />,
+    TextShimmer: ({ children, active }) => <span data-testid="native-text-shimmer" data-active={String(active)}>{children}</span>,
+  })
+  server.a2aTasks = [
+    { jobId: 'job-working', originSessionId: 'superagent-writer', executionStatus: 'running', title: 'Draft copy' },
+  ]
+  const { host } = await render('team1')
+
+  // Turn Navigator renders in .dt-gc-viewport when >= 2 messages exist.
+  const nav = host.querySelector<HTMLElement>('.dt-gc-viewport [data-testid="dt-group-turn-nav"]')!
+  expect(nav).not.toBeNull()
+  const ticks = [...nav.querySelectorAll<HTMLButtonElement>('.dt-dr-nav-mark')]
+  expect(ticks).toHaveLength(2)
+  expect(ticks[1]!.getAttribute('aria-current')).toBe('true')
+
+  // Focusing the first tick opens the preview tooltip; clicking scrolls the first turn into view.
+  await act(async () => { ticks[0]!.focus() })
+  const preview = nav.querySelector<HTMLElement>('[data-testid="dt-group-turn-preview"]')
+  expect(preview?.textContent).toContain('分一下工')
+
+  const firstTurn = host.querySelector<HTMLElement>('[data-turn-id="m1"]')!
+  expect(firstTurn).not.toBeNull()
+  const scrollIntoView = vi.fn()
+  firstTurn.scrollIntoView = scrollIntoView
+  await act(async () => { ticks[0]!.click() })
+  expect(scrollIntoView).toHaveBeenCalledWith({ behavior: 'smooth', block: 'start' })
+  expect(ticks[0]!.getAttribute('aria-current')).toBe('true')
+
+  // Native running indicator renders at the bottom of .dt-gc-track using DshStateDot + DshTextShimmer.
+  const runningEl = host.querySelector<HTMLElement>('.dt-gc-track [data-testid="dt-group-running"]')!
+  expect(runningEl).not.toBeNull()
+  expect(runningEl.getAttribute('role')).toBe('listitem')
+  expect(runningEl.querySelector('[data-testid="native-state-dot"]')?.getAttribute('data-state')).toBe('ongoing')
+  expect(runningEl.querySelector('[data-testid="native-state-dot"]')?.getAttribute('data-size')).toBe('14')
+  expect(runningEl.querySelector('[data-testid="native-text-shimmer"]')?.getAttribute('data-active')).toBe('true')
+  expect(runningEl.querySelector('[data-testid="native-text-shimmer"]')?.textContent).toContain('1 位成员执行中')
+})
+
+it('paints cached group transcript on frame 0 while rooms, teams, detail, and snapshot requests are still pending', async () => {
+  stubSources()
+  // Warm both the room snapshot sessionStorage cache and team summary cache via an initial render.
+  const first = await render('team1')
+  first.unmount()
+  clearRoomLiveMemoryCache()
+  primeGroupTeam(server.teams.teams[0])
+
+  // Hold all subsequent network reads so we can assert frame-0 SWR paint before any response arrives.
+  const baseFetch = globalThis.fetch
+  const pendingResolvers: Array<() => void> = []
+  vi.stubGlobal('fetch', vi.fn((input: string | URL | Request, init?: RequestInit) =>
+    new Promise<Response>(resolve => {
+      pendingResolvers.push(() => { void Promise.resolve(baseFetch(input, init)).then(resolve) })
+    }),
+  ))
+
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  cleanups.push(() => { act(() => { root.unmount() }); host.remove() })
+
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}><GroupChatPage teamId="team1" /></PanelProvider>)
+  })
+
+  // Frame 0: cached transcript is already rendered while network requests are still pending.
+  expect(pendingResolvers.length).toBeGreaterThan(0)
+  expect(host.querySelector('.dt-gc-track')?.textContent).toContain('分一下工')
+  expect(host.querySelector('.dt-gc-track')?.textContent).toContain('已开工')
+  expect(host.querySelector('[data-testid="dt-group-syncing"]')).not.toBeNull()
+
+  // Release pending requests so background revalidation finishes cleanly.
+  for (const release of pendingResolvers) release()
+  await settle()
+  expect(host.querySelector('[data-testid="dt-group-syncing"]')).toBeNull()
+})
+
+it('omits the chevron-left back button from Group Chat header while keeping settings wired to onOpenManage', async () => {
+  stubSources()
+  const onOpenManage = vi.fn()
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  cleanups.push(() => { act(() => { root.unmount() }); host.remove() })
+
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}><GroupChatPage teamId="team1" onOpenManage={onOpenManage} /></PanelProvider>)
+  })
+  await settle()
+
+  expect(host.querySelector('[data-testid="dt-gc-back"]')).toBeNull()
+  const settingsBtn = host.querySelector<HTMLButtonElement>(`header.dt-gc-header button[aria-label="${zh.groupOpenSettings}"]`)
+  expect(settingsBtn).not.toBeNull()
+  await act(async () => { settingsBtn!.click() })
+  expect(onOpenManage).toHaveBeenCalledTimes(1)
 })

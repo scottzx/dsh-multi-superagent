@@ -3,6 +3,7 @@ import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { RosterWorkerRow, SuperagentRow, TeamSummary } from '../../app/views/teams.ts'
 import type { WorkbenchApprovalItem, WorkbenchTaskSummary } from '../../app/workbench-client.ts'
 import type { ResidentRoleKind } from '../../core/model.ts'
+import { workbenchTaskHref } from '../../core/workbench-link.ts'
 import type { StateView } from '../api.ts'
 import type { WorkspaceRosterView, WorkspaceTreeNode } from '../workspace-model.ts'
 import { isWorkspaceRoot, WORKSPACE_ROOT_ID } from '../workspace-root.ts'
@@ -232,15 +233,7 @@ function basenameOf(path: string | undefined, fallback: string): string {
 }
 
 function safeWorkbenchUrl(gatewayUrl: string | undefined, jobId: string | undefined): string | undefined {
-  if (!gatewayUrl || !jobId) return undefined
-  try {
-    const parsed = new URL(gatewayUrl)
-    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined
-    const base = `${parsed.origin}${parsed.pathname.replace(/\/+$/, '')}`
-    return `${base}/tasks/${encodeURIComponent(jobId)}`
-  } catch {
-    return undefined
-  }
+  return workbenchTaskHref(gatewayUrl, jobId)
 }
 
 function sessionOf(member: SuperagentRow): string {

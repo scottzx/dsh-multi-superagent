@@ -62,12 +62,13 @@ it('uses WCAG AA colors for secondary copy and count markers only in the light t
 })
 
 it('keeps group messages within a reading column and marks an active send button with the primary fill', () => {
-  expect(rule(group, '.dt-gc-track')).toContain('max-width: 780px')
+  expect(rule(group, '.dt-gc-track')).toContain('max-width: calc(var(--dsh-chat-content-width, 748px) + 2 * var(--dsh-composer-side-clearance, clamp(16px, 3vw, 28px)))')
   expect(rule(group, '.dt-gc-track')).toContain('margin: 0 auto')
-  expect(rule(group, '.dt-gc-composer-wrap')).toContain('max-width: 780px')
+  expect(rule(group, '.dt-gc-composer-wrap')).toContain('max-width: none')
+  expect(rule(group, '.dt-gc-composer')).toContain('max-width: var(--dsh-composer-card-max-width, var(--dsh-chat-content-width, 748px))')
   expect(rule(group, ".dt-gc-send[data-active='true']")).toContain('background: var(--dsw-alias-button-primary-fill')
   expect(rule(group, '.dt-gc-send:disabled')).toContain('opacity: 0.5')
-  const composer = read('group-chat.tsx')
+  const composer = read('room-composer.tsx')
   expect(composer).toContain("t('groupComposerHint')")
   expect(composer).not.toContain('Shift+Enter 换行')
 })
