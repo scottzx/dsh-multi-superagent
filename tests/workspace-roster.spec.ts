@@ -147,4 +147,85 @@ describe('workspace roster', () => {
       parentWarning: { code: 'parent-missing', requestedParentSessionId: 'session-missing-parent' },
     })
   })
+
+  it('keeps recently created/updated workspaces active when gateway reports lastActivatedAt: null and archived: true', async () => {
+    const { residents, values, roster } = harness({
+      activity: async () => ({
+        deviceId: 'local', archiveAfterMs: 30 * 24 * 60 * 60 * 1000, items: [
+          { key: 'k-recent', deviceId: 'local', cwd: '/workspace/recent', lastActivatedAt: null, archived: true },
+        ],
+      }),
+    })
+    residents.set('recent', {
+      id: 'recent', name: 'Recent PM', role: 'specialist', layer: 'pm', level: 1,
+      directory: '/workspace/recent', status: 'active', createdAt: '2026-12-01T00:00:00.000Z',
+    })
+    await roster.refreshActivity()
+    expect(values.get(KV.workspace.residency)).toMatchObject({
+      recent: { status: 'active', updatedAt: '2026-12-01T00:00:00.000Z' },
+    })
+    expect(roster.list().active.map(row => row.id)).toContain('recent')
+    expect(roster.list().archived.map(row => row.id)).not.toContain('recent')
+  })
+
+  it('keeps a manually activated workspace active across subsequent refreshActivity returning archived: true', async () => {
+    const { values, roster } = harness({
+      activity: async () => ({
+        deviceId: 'local', archiveAfterMs: 30 * 24 * 60 * 60 * 1000, items: [
+          { key: 'k-mobile', deviceId: 'local', cwd: '/workspace/packages/apps/mobile', lastActivatedAt: null, archived: true },
+        ],
+      }),
+    })
+    values.set(KV.workspace.residency, { mobile: { status: 'archived', updatedAt: '2026-01-01T00:00:00.000Z' } })
+    expect(roster.activateByAbsolutePath('/workspace/packages/apps/mobile')?.id).toBe('mobile')
+    await roster.refreshActivity()
+    expect(values.get(KV.workspace.residency)).toMatchObject({
+      mobile: { status: 'active', updatedAt: '2026-12-12T00:00:00.000Z' },
+    })
+    expect(roster.list().active.map(row => row.id)).toContain('mobile')
+    expect(roster.list().archived.map(row => row.id)).not.toContain('mobile')
+  })
+
+  it('self-heals a previously archived workspace whose updatedAt/createdAt is within archiveAfterMs', async () => {
+    const { residents, values, roster } = harness({
+      activity: async () => ({
+        deviceId: 'local', archiveAfterMs: 30 * 24 * 60 * 60 * 1000, items: [
+          { key: 'k-healed', deviceId: 'local', cwd: '/workspace/fde-pm', lastActivatedAt: null, archived: true },
+        ],
+      }),
+    })
+    residents.set('fde-pm', {
+      id: 'fde-pm', name: 'FDE PM', role: 'specialist', layer: 'pm', level: 1,
+      directory: '/workspace/fde-pm', status: 'archived',
+      createdAt: '2026-12-05T00:00:00.000Z', updatedAt: '2026-12-10T00:00:00.000Z',
+    })
+    values.set(KV.workspace.residency, { 'fde-pm': { status: 'archived', updatedAt: '2026-12-05T00:00:00.000Z' } })
+    await roster.refreshActivity()
+    expect(values.get(KV.workspace.residency)).toMatchObject({
+      'fde-pm': { status: 'active', updatedAt: '2026-12-10T00:00:00.000Z' },
+    })
+    expect(roster.list().active.map(row => row.id)).toContain('fde-pm')
+    expect(roster.list().archived.map(row => row.id)).not.toContain('fde-pm')
+  })
+
+  it('archives a truly stale workspace when all timestamps are older than archiveAfterMs', async () => {
+    const { residents, values, roster } = harness({
+      activity: async () => ({
+        deviceId: 'local', archiveAfterMs: 30 * 24 * 60 * 60 * 1000, items: [
+          { key: 'k-stale', deviceId: 'local', cwd: '/workspace/stale-pm', lastActivatedAt: '2026-10-01T00:00:00.000Z', archived: true },
+        ],
+      }),
+    })
+    residents.set('stale-pm', {
+      id: 'stale-pm', name: 'Stale PM', role: 'specialist', layer: 'pm', level: 1,
+      directory: '/workspace/stale-pm', status: 'active',
+      createdAt: '2026-09-01T00:00:00.000Z', updatedAt: '2026-10-15T00:00:00.000Z',
+    })
+    await roster.refreshActivity()
+    expect(values.get(KV.workspace.residency)).toMatchObject({
+      'stale-pm': { status: 'archived', updatedAt: '2026-10-15T00:00:00.000Z' },
+    })
+    expect(roster.list().archived.map(row => row.id)).toContain('stale-pm')
+    expect(roster.list().active.map(row => row.id)).not.toContain('stale-pm')
+  })
 })

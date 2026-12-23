@@ -131,6 +131,20 @@ function newer(incoming: string | null, current: string | undefined): boolean {
   const right = Date.parse(current)
   return !Number.isFinite(right) || left > right
 }
+function newestTimestamp(...stamps: readonly (string | null | undefined)[]): string | undefined {
+  let best: string | undefined
+  let bestMs = Number.NEGATIVE_INFINITY
+  for (const stamp of stamps) {
+    if (!stamp) continue
+    const ms = Date.parse(stamp)
+    if (!Number.isFinite(ms)) continue
+    if (ms > bestMs) {
+      bestMs = ms
+      best = stamp
+    }
+  }
+  return best
+}
 
 /** Projects 1acp workspace activity onto the resident roster and records a person's residency choice. */
 export class WorkspaceRosterService {
@@ -232,10 +246,23 @@ export class WorkspaceRosterService {
     const stored = this.presence()[agent.id]
     const updatedAt = stored?.updatedAt ?? agent.updatedAt
     if (archived) {
-      this.writePresence(agent.id, {
-        status: 'archived',
-        updatedAt: updatedAt ?? lastActivatedAt ?? agent.createdAt,
-      })
+      const localStamp = newestTimestamp(stored?.updatedAt, agent.updatedAt, agent.createdAt)
+      const latestActivity = newestTimestamp(lastActivatedAt, localStamp)
+      const archiveAfterMs = this.host.archiveAfterMs ?? WORKSPACE_ARCHIVE_AFTER_MS
+      const nowMs = Date.parse(this.now())
+      const latestMs = latestActivity ? Date.parse(latestActivity) : Number.NaN
+      const isStale = !Number.isFinite(latestMs) || (Number.isFinite(nowMs) && nowMs - latestMs >= archiveAfterMs)
+      if (isStale) {
+        this.writePresence(agent.id, {
+          status: 'archived',
+          updatedAt: updatedAt ?? lastActivatedAt ?? agent.createdAt,
+        })
+        return
+      }
+      const nextUpdatedAt = latestActivity ?? this.now()
+      const statusChanged = (stored?.status ?? agent.status ?? 'active') !== 'active'
+      if (!statusChanged && nextUpdatedAt === updatedAt && stored) return
+      this.writePresence(agent.id, { status: 'active', updatedAt: nextUpdatedAt })
       return
     }
     const stamp = newer(lastActivatedAt, updatedAt) ? lastActivatedAt! : updatedAt
