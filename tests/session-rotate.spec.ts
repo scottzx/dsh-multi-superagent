@@ -1312,4 +1312,77 @@ describe('Runtime + Sessions + HTTP end-to-end rotation', () => {
       await host.stop()
     }
   })
+
+  it('preserves legacy POST superagents/:id behavior identically alongside PATCH superagents/:id via shared updateSuperagentHandler', async () => {
+    const host = await startRuntime(undefined, { nativeSessions: true })
+    try {
+      const { runtime, api } = host
+      const created = runtime.engine.addSuperagent({
+        id: 'pm-legacy-post',
+        name: 'Legacy PM',
+        role: 'specialist',
+        layer: 'pm',
+        level: 1,
+        resident: true,
+        createdAt: '',
+      })
+
+      // Legacy POST updates existing fields (name, persona, capabilities) + optional agentPreset and returns { id }.
+      const postUpdate = await api('POST', `superagents/${encodeURIComponent(created.id)}`, {
+        name: 'Legacy PM Renamed',
+        persona: 'Updated via legacy POST',
+        capabilities: ['planning', 'review'],
+        agentPreset: 'oneagents-acp-agy2-pm',
+      })
+      expect(postUpdate.status).toBe(200)
+      expect(postUpdate.body).toEqual({ id: created.id })
+      expect(runtime.store.team.superagents.get(created.id)).toMatchObject({
+        id: created.id,
+        name: 'Legacy PM Renamed',
+        persona: 'Updated via legacy POST',
+        capabilities: ['planning', 'review'],
+        agentPreset: 'oneagents-acp-agy2-pm',
+      })
+
+      // Legacy POST clearing optional fields via null and toggling disabled still works identically.
+      const postClear = await api('POST', `superagents/${encodeURIComponent(created.id)}`, {
+        persona: null,
+        agentPreset: null,
+        disabled: true,
+      })
+      expect(postClear.status).toBe(200)
+      expect(postClear.body).toEqual({ id: created.id })
+      const afterClear = runtime.store.team.superagents.get(created.id)!
+      expect(afterClear.persona).toBeUndefined()
+      expect(afterClear.agentPreset).toBeUndefined()
+      expect(afterClear.disabled?.by).toBe('panel')
+
+      // Re-enabling via PATCH matches POST semantics; invalid reserved preset returns 400 on both verbs.
+      const patchReenable = await api('PATCH', `superagents/${encodeURIComponent(created.id)}`, {
+        disabled: false,
+        name: 'Patched PM',
+      })
+      expect(patchReenable.status).toBe(200)
+      expect(patchReenable.body).toEqual({ id: created.id })
+      expect(runtime.store.team.superagents.get(created.id)?.disabled).toBeUndefined()
+      expect(runtime.store.team.superagents.get(created.id)?.name).toBe('Patched PM')
+
+      const badPost = await api('POST', `superagents/${encodeURIComponent(created.id)}`, {
+        agentPreset: 'dsh-superagent-router',
+      })
+      const badPatch = await api('PATCH', `superagents/${encodeURIComponent(created.id)}`, {
+        agentPreset: 'dsh-superagent-router',
+      })
+      expect(badPost.status).toBe(400)
+      expect(badPost.body.code).toBe('invalidAgentPreset')
+      expect(badPatch.status).toBe(400)
+      expect(badPatch.body.code).toBe('invalidAgentPreset')
+
+      // Unknown superagent continues to return 404 on legacy POST.
+      const missingPost = await api('POST', 'superagents/nonexistent-pm-id', { name: 'Ghost' })
+      expect(missingPost.status).toBe(404)
+    } finally {
+      await host.stop()
+    }
+  })
 })
