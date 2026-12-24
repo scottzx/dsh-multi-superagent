@@ -933,3 +933,120 @@ it('replies inside an existing topic with its topicId and never a topicTitle', a
   expect(post?.body).toMatchObject({ text: '收到', topicId: 'm1' })
   expect(post?.body).not.toHaveProperty('topicTitle')
 })
+
+it('keeps the lobby at the top and only scrolls the focused floor view to its bottom sentinel', async () => {
+  const scrollIntoView = vi.fn()
+  const original = HTMLElement.prototype.scrollIntoView
+  HTMLElement.prototype.scrollIntoView = scrollIntoView
+  try {
+    const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+    const root = createRoot(scaffold.composerSeat)
+    cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+    await act(async () => {
+      root.render(<PanelProvider t={translator(zh)}>
+        <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
+      </PanelProvider>)
+    })
+    await settle()
+
+    expect(scaffold.scroll.querySelector('[data-testid="dt-direct-lobby"]')).not.toBeNull()
+    expect(scaffold.scroll.querySelector('.dt-gc-track')).toBeNull()
+    expect(scrollIntoView).not.toHaveBeenCalled()
+
+    await enterTopic(scaffold)
+    expect(scrollIntoView).toHaveBeenCalled()
+  } finally {
+    HTMLElement.prototype.scrollIntoView = original
+  }
+})
+
+it('derives unnamed topic titles from cleaned direct text without the raw trailing session mention', async () => {
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
+    </PanelProvider>)
+  })
+  await settle()
+
+  const cardName = scaffold.scroll.querySelector('[data-testid="dt-topic-name"]')?.textContent ?? ''
+  expect(cardName).toBe('帮我看下进度')
+  expect(cardName).not.toContain('@session-pm-1acp')
+  await enterTopic(scaffold)
+  const title = scaffold.scroll.querySelector('[data-testid="dt-topic-title"]')?.textContent ?? ''
+  expect(title).toBe('帮我看下进度')
+  expect(title).not.toContain('@session-pm-1acp')
+})
+
+it('skips an unchanged rename without PUT, ignores IME composition, and still clears a manual name', async () => {
+  server.rooms['room-direct-pm-1acp']!.topics = {
+    m1: { title: '旧名', titleSource: 'manual', updatedAt: '2026-12-21T08:00:00Z' },
+  }
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
+    </PanelProvider>)
+  })
+  await settle()
+  expect(scaffold.scroll.querySelector('[data-testid="dt-topic-name"]')?.textContent).toBe('旧名')
+  await enterTopic(scaffold)
+
+  await act(async () => { scaffold.scroll.querySelector<HTMLButtonElement>('[data-testid="dt-topic-title"]')!.click() })
+  const input = scaffold.scroll.querySelector<HTMLInputElement>('[data-testid="dt-topic-rename-input"]')!
+  expect(input.value).toBe('旧名')
+
+  // An Enter that belongs to a Chinese IME composition must not submit the rename.
+  await act(async () => {
+    input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', isComposing: true, bubbles: true, cancelable: true }))
+  })
+  expect(scaffold.scroll.contains(input)).toBe(true)
+
+  // Blur without editing the manual name sends no PUT at all.
+  await act(async () => { input.dispatchEvent(new FocusEvent('focusout', { bubbles: true })) })
+  await settle()
+  expect(server.requests.some(request => request.method === 'PUT')).toBe(false)
+
+  // Clearing the existing manual name still sends title: null and falls back to the derived first-floor title.
+  await act(async () => { scaffold.scroll.querySelector<HTMLButtonElement>('[data-testid="dt-topic-title"]')!.click() })
+  const cleared = scaffold.scroll.querySelector<HTMLInputElement>('[data-testid="dt-topic-rename-input"]')!
+  await type(cleared, '')
+  await act(async () => { cleared.dispatchEvent(new FocusEvent('focusout', { bubbles: true })) })
+  await settle()
+  const put = server.requests.find(request => request.method === 'PUT')
+  expect(put?.body).toEqual({ title: null })
+  expect(scaffold.scroll.querySelector('[data-testid="dt-topic-title"]')?.textContent).toBe('帮我看下进度')
+})
+
+it('offers the older-history button in the lobby when the loaded window starts after sequence 1', async () => {
+  const room = server.rooms['room-direct-pm-1acp']!
+  room.messages = [
+    { messageId: 'm5', seq: 5, roomId: room.roomId,
+      sender: { kind: 'session', sessionId: 'session-pm-1acp', superagentId: 'pm-1acp', name: '1ACP PM' },
+      text: '新话题', createdAt: '2026-12-21T08:05:00Z' },
+    { messageId: 'm6', seq: 6, topicId: 'm5', roomId: room.roomId,
+      sender: { kind: 'session', sessionId: 'session-pm-1acp', superagentId: 'pm-1acp', name: '1ACP PM' },
+      text: '补充', createdAt: '2026-12-21T08:06:00Z' },
+  ]
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
+    </PanelProvider>)
+  })
+  await settle()
+
+  const button = scaffold.scroll.querySelector<HTMLButtonElement>(
+    '[data-testid="dt-direct-lobby"] [data-testid="dt-topic-load-older"]')
+  expect(button).not.toBeNull()
+  await act(async () => { button!.click() })
+  await settle()
+  expect(server.requests.some(request => request.method === 'GET'
+    && request.path.startsWith('rooms/room-direct-pm-1acp/messages?before=5'))).toBe(true)
+})

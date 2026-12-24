@@ -135,7 +135,7 @@ export function buildRoomTopics(
  * Local topic unread watermarks. Stored per browser tab in sessionStorage: roomId -> topicId -> last read seq.
  * -------------------------------------------------------------------------------------------------------------- */
 
-export const TOPIC_UNREAD_STORAGE_KEY = '{{SECRET_e7d4s5qv}}'
+export const TOPIC_UNREAD_STORAGE_KEY = 'dsh-superagent.topic-read-seq.v1'
 
 type TopicWatermarks = Record<string, Record<string, number>>
 

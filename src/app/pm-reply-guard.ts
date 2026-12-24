@@ -28,10 +28,14 @@ export const pmReplyGuardRequestId = (sessionId: string, roomId: string, seq: nu
 /** A room wake names the topic it arrived in as `` `topic:<id>` ``; a message with no marker starts its own topic. */
 export const WAKE_TOPIC_RE = /`topic:([^`\s]+)`/
 
-/** Extract the wake's topic id, or undefined when the wake did not name one. */
+/** Extract the wake's topic id when it names exactly one; a merged multi-topic wake stays ambiguous. */
 export function wakeTopicId(text: string): string | undefined {
-  const topicId = WAKE_TOPIC_RE.exec(text)?.[1]?.trim()
-  return topicId ? topicId : undefined
+  const ids = new Set<string>()
+  for (const match of text.matchAll(/`topic:([^`\s]+)`/g)) {
+    const topicId = match[1]?.trim()
+    if (topicId) ids.add(topicId)
+  }
+  return ids.size === 1 ? [...ids][0] : undefined
 }
 
 /** Concise one-time follow-up text instructing the PM to post its reply into the waiting room topic. */
@@ -239,8 +243,8 @@ export class PmReplyGuard {
       const turn = state.turn ?? (state.turn = createTurnState())
       turn.wakeRoomId = detected.roomId
       turn.wakeRoomKind = detected.kind
-      const topicId = wakeTopicId(messageText(data))
-      if (topicId) turn.wakeTopicId = topicId
+      // Always overwrite: a later wake in the same turn without a marker must not inherit an earlier topicId.
+      turn.wakeTopicId = wakeTopicId(messageText(data))
       turn.wakeSeq = ordinal(event.seq) ? event.seq : 0
       turn.wakeKey = wakeKeyOf(data, detected.roomId, turn.wakeSeq)
       return undefined

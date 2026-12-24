@@ -297,6 +297,29 @@ describe('room JSON routes', () => {
     expect(postPerson).toHaveBeenCalledTimes(calls)
   })
 
+  it('trims the topic id and stores topic naming under the access room id', async () => {
+    const { store, engine, businessSessionId, masterId } = teamHost()
+    const kv = new Map<string, unknown>()
+    Object.assign(store, {
+      get: (key: string) => kv.get(key),
+      set: (key: string, value: unknown) => { kv.set(key, value) },
+      delete: (key: string) => { kv.delete(key) },
+      atomic: (work: () => unknown) => work(),
+    })
+    const requireVisible = vi.fn(() => roomAccess('r1'))
+    const { call } = serve({ store, engine, businessSessionId, masterId, personSeatSessionId: 'person-seat',
+      rooms: roomManager({ requireVisible, snapshot: vi.fn(async () => snapshot) }) })
+
+    const answer = await call('PUT', 'rooms/alias-room/topics/%20m1%20?sessionId=writer-session', { title: '对齐标题' })
+    expect(answer).toMatchObject({ status: 200, body: { roomId: 'r1', topicId: 'm1', meta: { title: '对齐标题' } } })
+    expect(requireVisible).toHaveBeenCalledWith('alias-room', ['writer-session'], [expect.objectContaining({ id: 't1' })])
+    expect(kv.get(KV.rooms.topics('r1'))).toMatchObject({ m1: { title: '对齐标题', titleSource: 'manual' } })
+    expect(kv.has(KV.rooms.topics('alias-room'))).toBe(false)
+
+    expect(await call('PUT', 'rooms/r1/topics/%20%20', { title: 'x' })).toMatchObject({ status: 400 })
+    expect(await call('PUT', 'rooms/r1/topics/' + 'x'.repeat(241), { title: 'x' })).toMatchObject({ status: 400 })
+  })
+
   it('ensures a team room, posts through RoomManager, and rejects pause with 410', async () => {
     const { store, engine, team, businessSessionId, masterId } = teamHost()
     delete team.roomId

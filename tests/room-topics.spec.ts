@@ -24,6 +24,10 @@ function message(seq: number, overrides: Partial<RoomMessageView> = {}): RoomMes
 
 beforeEach(() => { clearTopicUnreadCache() })
 
+it('keeps the topic unread watermark key as a stable literal with no placeholder', () => {
+  expect(TOPIC_UNREAD_STORAGE_KEY).toBe('dsh-superagent.topic-read-seq.v1')
+})
+
 describe('effectiveTopicId', () => {
   it('uses topicId when present and the message id otherwise, with no legacy tier', () => {
     expect(effectiveTopicId({ messageId: 'm1' })).toBe('m1')

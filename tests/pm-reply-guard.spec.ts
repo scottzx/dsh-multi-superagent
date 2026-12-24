@@ -269,4 +269,101 @@ describe('PmReplyGuard', () => {
     expect(plain?.topicId).toBeUndefined()
     expect(plain?.text).not.toContain('topicId')
   })
+
+  it('leaves a merged multi-topic wake ambiguous instead of guessing one topic', () => {
+    const guard = new PmReplyGuard(requestId => `msg:${requestId}`)
+    const sessionId = 'session-pm-1'
+    guard.observe({ sessionId, closing: false, knownRooms, event: { type: 'turn/start', seq: 1, data: {} } })
+    guard.observe({
+      sessionId,
+      closing: false,
+      knownRooms,
+      event: {
+        type: 'user/message',
+        seq: 2,
+        data: {
+          id: 'wake-merged',
+          source: { kind: '1agents-acp', form: 'notice', fromSessionId: 'room:room-direct-pm' },
+          content: [{ type: 'text', text: '[群聊 room-direct-pm · PM · 合并 2 条] `topic:m1` \n`topic:m2`\nhello' }],
+        },
+      },
+    })
+    const effect = guard.observe({
+      sessionId,
+      closing: false,
+      knownRooms,
+      event: { type: 'turn/end', seq: 3, data: { reason: { kind: 'completed' } } },
+    })
+    expect(effect).toBeDefined()
+    expect(effect?.topicId).toBeUndefined()
+    expect(effect?.text).not.toContain('topicId')
+
+    // The same id repeated across a merged wake is still one unambiguous topic.
+    const same = new PmReplyGuard(requestId => `msg:${requestId}`)
+    same.observe({ sessionId, closing: false, knownRooms, event: { type: 'turn/start', seq: 10, data: {} } })
+    same.observe({
+      sessionId,
+      closing: false,
+      knownRooms,
+      event: {
+        type: 'user/message',
+        seq: 11,
+        data: {
+          id: 'wake-same',
+          source: { kind: '1agents-acp', form: 'notice', fromSessionId: 'room:room-direct-pm' },
+          content: [{ type: 'text', text: '[群聊 room-direct-pm · PM · 合并 2 条] `topic:m1` \n`topic:m1`\nhello' }],
+        },
+      },
+    })
+    const sameEffect = same.observe({
+      sessionId,
+      closing: false,
+      knownRooms,
+      event: { type: 'turn/end', seq: 12, data: { reason: { kind: 'completed' } } },
+    })
+    expect(sameEffect?.topicId).toBe('m1')
+  })
+
+  it('clears the previous wake topicId when a later wake in the same turn has no topic marker', () => {
+    const guard = new PmReplyGuard(requestId => `msg:${requestId}`)
+    const sessionId = 'session-pm-1'
+    guard.observe({ sessionId, closing: false, knownRooms, event: { type: 'turn/start', seq: 1, data: {} } })
+    guard.observe({
+      sessionId,
+      closing: false,
+      knownRooms,
+      event: {
+        type: 'user/message',
+        seq: 2,
+        data: {
+          id: 'wake-first',
+          source: { kind: '1agents-acp', form: 'notice', fromSessionId: 'room:room-direct-pm' },
+          content: [{ type: 'text', text: '[群聊 room-direct-pm · PM · 合并 1 条] `topic:m1`\nhello' }],
+        },
+      },
+    })
+    guard.observe({
+      sessionId,
+      closing: false,
+      knownRooms,
+      event: {
+        type: 'user/message',
+        seq: 3,
+        data: {
+          id: 'wake-second',
+          source: { kind: '1agents-acp', form: 'notice', fromSessionId: 'room:room-direct-pm' },
+          content: [{ type: 'text', text: '[群聊 room-direct-pm · PM · 合并 1 条]\nnew conversation' }],
+        },
+      },
+    })
+    const effect = guard.observe({
+      sessionId,
+      closing: false,
+      knownRooms,
+      event: { type: 'turn/end', seq: 4, data: { reason: { kind: 'completed' } } },
+    })
+    expect(effect).toBeDefined()
+    expect(effect?.topicId).toBeUndefined()
+    expect(effect?.text).not.toContain('topicId')
+  })
 })

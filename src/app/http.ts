@@ -1118,11 +1118,11 @@ function routes(runtime: HttpHost): Routes {
       return roomMessageView(posted, params.roomId, runtime.personSeatSessionId, roomRoster(runtime, access.roomId))
     },
     'PUT rooms/:roomId/topics/:topicId': async ({ params, query, body }) => {
-      requireRoom(runtime, params.roomId, query.sessionId)
+      const access = requireRoom(runtime, params.roomId, query.sessionId)
       const args = RoomTopicBody.parse(await body())
-      const topicId = params.topicId
+      const topicId = params.topicId.trim()
       if (!topicId || topicId.length > 240) throw new RouteError(400, 'Invalid topic id')
-      const key = KV.rooms.topics(params.roomId)
+      const key = KV.rooms.topics(access.roomId)
       const title = args.title?.trim() ?? ''
       let meta: RoomTopicMeta | null = null
       runtime.store.atomic(() => {
@@ -1137,7 +1137,7 @@ function routes(runtime: HttpHost): Routes {
           meta = null
         }
       })
-      return { roomId: params.roomId, topicId, meta }
+      return { roomId: access.roomId, topicId, meta }
     },
     'GET teams': () => teamList(store),
     'GET teams/:id': async ({ params }) => {
