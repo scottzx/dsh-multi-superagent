@@ -23,7 +23,7 @@ import { SetupError, type SetupProblem } from '../setup.ts'
 import { ALL_HANDS_ID, SUPERAGENT_HOST_PATTERN, UserError, WorkspaceBindingError, avatarEntryByFilename, isRootSuperagent,
   isValidAvatarId, isValidAvatarSize, key, openTeam, sessionIdOfSuperagent, superagentActive, superagentLayerOf, superagentResident,
   type EngineForPeople, type EngineForTeamPanel, type Superagent, type Team, type Ticket } from '../core/index.ts'
-import { KV } from '../kv.ts'
+import { KV, type RoomTopicMeta } from '../kv.ts'
 import { clashesWithCompanion } from './companion.ts'
 import type { ResidentTriggerDispatcher } from './resident-triggers.ts'
 import type { Deployment, Machine } from '../deployment.ts'
@@ -316,9 +316,16 @@ const DecisionsQuery = z.object({ kind: z.string().default(''), window: z.litera
 const ReviewsQuery = z.object({ verdict: z.enum(['all', 'accepted', 'changes_requested', 'stopped']).catch('all'),
   window: z.literal('24h').optional().catch(undefined), offset, limit: limit(30, 200) })
 // Upstream 1ACP `room_history` enforces a hard cap of 100 messages per page (higher values fail with 400 Invalid method parameters).
-const RoomHistoryQuery = z.object({ after: z.coerce.number().int().nonnegative().optional(), limit: limit(100, 100) })
+const RoomHistoryQuery = z.object({ after: z.coerce.number().int().nonnegative().optional(),
+  before: z.coerce.number().int().nonnegative().optional(), limit: limit(100, 100) })
 const RoomPostBody = z.object({ text: z.string().trim().min(1).max(4000),
-  messageId: z.string().trim().min(1).max(240).optional() }).strict()
+  messageId: z.string().trim().min(1).max(240).optional(),
+  topicId: z.string().trim().min(1).max(240).optional(),
+  topicTitle: z.string().trim().min(1).max(80).optional() })
+  .refine(body => !(body.topicId && body.topicTitle),
+    { message: 'topicId and topicTitle cannot be sent together', path: ['topicTitle'] })
+  .strict()
+const RoomTopicBody = z.object({ title: z.string().trim().max(80).nullable() }).strict()
 const count = z.coerce.number().int().nonnegative()
 const SuperagentLayerSchema = z.enum(['pm', 'specialist'])
 const SuperagentLevelSchema = z.number().int().positive()
@@ -1037,6 +1044,7 @@ function routes(runtime: HttpHost): Routes {
       const access = requireRoom(runtime, params.roomId, query.sessionId)
       const roster = roomRoster(runtime, access.roomId)
       const team = localTeamForRoom(runtime, access.roomId)
+      const topics = runtime.store.get(KV.rooms.topics(access.roomId)) ?? {}
       const includeApprovals = query?.includeApprovals !== '0'
       const directBot = team?.kind === 'direct' && !team.observerOnly
         ? team.memberIds.map(id => runtime.store.team.superagents.get(id))
@@ -1053,7 +1061,7 @@ function routes(runtime: HttpHost): Routes {
       // When local team membership is already known, fetch snapshot and approvals in parallel instead of serially.
       if (!includeApprovals) {
         const snapshot = await runtime.rooms.snapshot(access.roomId)
-        return { ...roomSnapshotView(snapshot, runtime.personSeatSessionId, roster, []), ...directMeta }
+        return { ...roomSnapshotView(snapshot, runtime.personSeatSessionId, roster, [], topics), ...directMeta }
       }
       if (localOriginSessionIds && localOriginSessionIds.length > 0) {
         const [snapshot, settled] = await Promise.all([
@@ -1064,7 +1072,7 @@ function routes(runtime: HttpHost): Routes {
         const pages = settled.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
         const approvalsUnavailable = settled.some(result => result.status === 'rejected')
         const processRequests = mergeApprovals(pages).items.map(item => ({ ...item }))
-        const view = { ...roomSnapshotView(snapshot, runtime.personSeatSessionId, roster, processRequests), ...directMeta }
+        const view = { ...roomSnapshotView(snapshot, runtime.personSeatSessionId, roster, processRequests, topics), ...directMeta }
         return approvalsUnavailable ? { ...view, approvalsUnavailable: true } : view
       }
       const snapshot = await runtime.rooms.snapshot(access.roomId)
@@ -1075,18 +1083,23 @@ function routes(runtime: HttpHost): Routes {
       const pages = settled.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
       const approvalsUnavailable = settled.some(result => result.status === 'rejected')
       const processRequests = mergeApprovals(pages).items.map(item => ({ ...item }))
-      const view = { ...roomSnapshotView(snapshot, runtime.personSeatSessionId, roster, processRequests), ...directMeta }
+      const view = { ...roomSnapshotView(snapshot, runtime.personSeatSessionId, roster, processRequests, topics), ...directMeta }
       return approvalsUnavailable ? { ...view, approvalsUnavailable: true } : view
     },
     'GET rooms/:roomId/messages': async ({ params, query }) => {
       const access = requireRoom(runtime, params.roomId, query.sessionId)
-      const { after, limit } = RoomHistoryQuery.parse(query)
+      const { after, before, limit } = RoomHistoryQuery.parse(query)
       const team = localTeamForRoom(runtime, access.roomId)
       const page = team
-        ? await runtime.rooms.historyForViewer(team.id, limit)
-        : await runtime.rooms.historyRoom(access, limit)
+        ? await (before === undefined
+          ? runtime.rooms.historyForViewer(team.id, limit)
+          : runtime.rooms.historyForViewer(team.id, limit, before))
+        : await (before === undefined
+          ? runtime.rooms.historyRoom(access, limit)
+          : runtime.rooms.historyRoom(access, limit, before))
       const roster = roomRoster(runtime, access.roomId)
-      const messages = page.messages.filter(message => after === undefined || message.seq > after)
+      const messages = page.messages.filter(message =>
+        (after === undefined || message.seq > after) && (before === undefined || message.seq < before))
         .map(message => roomMessageView(message, params.roomId, runtime.personSeatSessionId, roster))
       return { messages }
     },
@@ -1094,10 +1107,37 @@ function routes(runtime: HttpHost): Routes {
       const access = requireRoom(runtime, params.roomId, query.sessionId)
       const args = RoomPostBody.parse(await body())
       const team = localTeamForRoom(runtime, access.roomId)
+      const post = {
+        ...args.messageId !== undefined ? { messageId: args.messageId } : {},
+        ...args.topicId !== undefined ? { topicId: args.topicId } : {},
+        ...args.topicTitle !== undefined ? { topicTitle: args.topicTitle } : {},
+      }
       const posted = team
-        ? await runtime.rooms.postPerson(team.id, args.text, args.messageId)
-        : await runtime.rooms.postRoom(access, args.text, args.messageId)
+        ? await runtime.rooms.postPerson(team.id, args.text, post)
+        : await runtime.rooms.postRoom(access, args.text, post)
       return roomMessageView(posted, params.roomId, runtime.personSeatSessionId, roomRoster(runtime, access.roomId))
+    },
+    'PUT rooms/:roomId/topics/:topicId': async ({ params, query, body }) => {
+      requireRoom(runtime, params.roomId, query.sessionId)
+      const args = RoomTopicBody.parse(await body())
+      const topicId = params.topicId
+      if (!topicId || topicId.length > 240) throw new RouteError(400, 'Invalid topic id')
+      const key = KV.rooms.topics(params.roomId)
+      const title = args.title?.trim() ?? ''
+      let meta: RoomTopicMeta | null = null
+      runtime.store.atomic(() => {
+        const current = runtime.store.get(key) ?? {}
+        if (title) {
+          meta = { ...current[topicId], title, titleSource: 'manual', updatedAt: new Date().toISOString() }
+          runtime.store.set(key, { ...current, [topicId]: meta })
+        } else {
+          const { [topicId]: _removed, ...rest } = current
+          if (Object.keys(rest).length) runtime.store.set(key, rest)
+          else runtime.store.delete(key)
+          meta = null
+        }
+      })
+      return { roomId: params.roomId, topicId, meta }
     },
     'GET teams': () => teamList(store),
     'GET teams/:id': async ({ params }) => {

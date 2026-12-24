@@ -448,4 +448,31 @@ describe('useRoomLive', () => {
     expect(fresh.shown.loading).toBe(true)
     window.sessionStorage.removeItem('unrelated.key')
   })
+
+  it('keeps snapshot topic metadata and applies a renaming result locally', async () => {
+    serve(snapshot({ topics: { m1: { title: '手动标题', titleSource: 'manual', updatedAt: '2026-12-12T10:00:00.000Z' } } }))
+    const view = await mount()
+    expect(view.shown.topics.m1?.title).toBe('手动标题')
+
+    await act(async () => { view.shown.setTopicMeta('m1', null) })
+    expect(view.shown.topics.m1).toBeUndefined()
+    await act(async () => {
+      view.shown.setTopicMeta('m2', { title: '新命名', titleSource: 'manual', updatedAt: '2026-12-12T10:01:00.000Z' })
+    })
+    expect(view.shown.topics.m2?.title).toBe('新命名')
+  })
+
+  it('loadOlder reads before the oldest loaded sequence and merges the older page ahead', async () => {
+    const { requests } = serve(
+      snapshot({ messages: [message(50, 'newer'), message(51, 'newest')] }),
+      [message(1, 'oldest'), message(2, 'older')],
+    )
+    const view = await mount()
+    expect(view.shown.hasMoreOlder).toBe(true)
+
+    await act(async () => { await view.shown.loadOlder() })
+    expect(requests.some(request => request.url.includes('/rooms/r1/messages?before=50'))).toBe(true)
+    expect(view.shown.messages.map(item => item.seq)).toEqual([1, 2, 50, 51])
+    expect(view.shown.hasMoreOlder).toBe(false)
+  })
 })

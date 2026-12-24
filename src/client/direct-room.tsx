@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { createPortal } from 'react-dom'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
-import type { ApiResponse, RoomMessageView } from '../app/api.ts'
+import type { ApiResponse, RoomMessageView, RoomTopicMeta } from '../app/api.ts'
 import type { SuperagentRow } from '../app/views/teams.ts'
 import type { WorkbenchApprovalItem } from '../app/workbench-client.ts'
 import { Icon } from './controls.tsx'
@@ -17,6 +17,7 @@ import { isRootRow } from './resident-form.tsx'
 import { RoomComposer } from './room-composer.tsx'
 import { useRoomLive } from './room-live.ts'
 import { RoomTurnNavigator, useTurnNavigation } from './room-turn-nav.tsx'
+import { buildRoomTopics, effectiveTopicId, isTopicUnread, markTopicRead, type RoomTopic } from './room-topics.ts'
 import { markRoomRead } from './room-unread.ts'
 import { mergeRoomMessages, roomMembersToRoster, roomMessageToRow } from './room-view.ts'
 import { runningSubagentCountFor, type SessionCatalogLike, type SessionStatusEntry } from './session-status-dot.tsx'
@@ -29,8 +30,12 @@ type StatusSourceLike = {
 const AWAITING_REPLY_TIMEOUT_MS = 20_000
 const HUMAN_ID = 'me'
 
-type MessageRow = { id: string; from: string; fromName: string; text: string; at: string; kind: 'discussion'; mentions?: string[] }
+type MessageRow = { id: string; from: string; fromName: string; text: string; at: string; kind: 'discussion'; mentions?: string[]
+  seq?: number; topicId?: string; topicTitle?: string }
 type DirectRoomInfo = ApiResponse<'POST superagents/:id/direct-room'>
+type TopicRenameResponse = { roomId: string; topicId: string; meta: RoomTopicMeta | null }
+type RoomTopicPut = (route: 'PUT rooms/:roomId/topics/:topicId',
+  request: { roomId: string; topicId: string; body: { title: string | null } }) => Promise<TopicRenameResponse>
 
 /** Bounded module-level cache of resolved 1:1 direct rooms so switching PMs never repeats `POST direct-room`. */
 const directRoomCache = new Map<string, DirectRoomInfo>()
@@ -92,7 +97,7 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status }: {
   sessions?: Pick<ISessions, 'list'>
   status?: StatusSourceLike
 }) {
-  const { t, call } = usePanel()
+  const { t, call, notify } = usePanel()
   const { state, error: stateError, reload: reloadPanel } = usePanelData()
   useTick(sessions?.list)
   useTick(status)
@@ -171,6 +176,11 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status }: {
   const stick = useRef(true)
   const [portalTarget, setPortalTarget] = useState<HTMLElement | null>(null)
   const [headerAvatarTarget, setHeaderAvatarTarget] = useState<HTMLElement | null>(null)
+  // `null` is the topic lobby; a non-null id opens exactly one flat topic in the focused floor view.
+  const [activeTopicId, setActiveTopicId] = useState<string | null>(null)
+  const [renamingTopicId, setRenamingTopicId] = useState<string | null>(null)
+  const [renameValue, setRenameValue] = useState('')
+  const skipRenameCommit = useRef(false)
 
   // Keep transcript portal mounted only on the active `chat` view (or blank PM session before tabs exist).
   useLayoutEffect(() => {
@@ -237,6 +247,9 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status }: {
     setPostedMessages([])
     setDismissedRequests(new Set())
     setAwaitingReply(false)
+    setActiveTopicId(null)
+    setRenamingTopicId(null)
+    setRenameValue('')
     sawRunningWhileAwaiting.current = false
     postedReplyBaseline.current = 0
   }, [roomId])
@@ -255,10 +268,22 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status }: {
     [pmSessionId, directInfo?.superagentId, member?.id, member?.legacyId, member?.sessionId, pmName],
   )
 
+  const allMessages = useMemo(
+    () => mergeRoomMessages(room.messages, postedMessages.filter(message => message.roomId === roomId)),
+    [room.messages, postedMessages, roomId],
+  )
   const messages = useMemo<MessageRow[]>(
-    () => mergeRoomMessages(room.messages, postedMessages.filter(message => message.roomId === roomId))
-      .map(message => ({ ...roomMessageToRow(message, members, { direct: true, directAliases }), kind: 'discussion' })),
-    [room.messages, postedMessages, roomId, members, directAliases],
+    () => allMessages.map(message => ({ ...roomMessageToRow(message, members, { direct: true, directAliases }), kind: 'discussion' })),
+    [allMessages, members, directAliases],
+  )
+  const topics = useMemo(() => buildRoomTopics(allMessages, room.topics), [allMessages, room.topics])
+  const activeTopic = useMemo(
+    () => activeTopicId ? topics.find(topic => topic.topicId === activeTopicId) : undefined,
+    [topics, activeTopicId],
+  )
+  const topicMessages = useMemo(
+    () => activeTopicId ? messages.filter(message => (message.topicId ?? message.id) === activeTopicId) : [],
+    [messages, activeTopicId],
   )
   const assistantMessageCount = useMemo(
     () => messages.filter(message => message.from !== HUMAN_ID).length,
@@ -282,6 +307,23 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status }: {
     }
   }, [roomId, portalTarget, maxSeq])
 
+  // Opening a topic (or receiving a newer floor while inside it) advances only that topic's local watermark.
+  useEffect(() => {
+    if (!roomId || !activeTopicId) return
+    const topic = topics.find(item => item.topicId === activeTopicId)
+    if (topic) markTopicRead(roomId, topic.topicId, topic.latestSeq)
+  }, [roomId, activeTopicId, topics])
+
+  useEffect(() => {
+    if (activeTopicId && !activeTopic && topics.length > 0) setActiveTopicId(null)
+  }, [activeTopicId, activeTopic, topics.length])
+
+  // Switching floors starts at the latest message of the newly opened topic.
+  useEffect(() => {
+    stick.current = true
+    setScrolledUp(false)
+  }, [activeTopicId])
+
   const onPosted = useCallback((message: RoomMessageView) => {
     setPostedMessages(previous => mergeRoomMessages(previous, [message]))
     postedReplyBaseline.current = assistantMessageCount
@@ -289,7 +331,39 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status }: {
     setAwaitingReply(true)
     stick.current = true
     setScrolledUp(false)
-  }, [assistantMessageCount])
+    // A lobby post opens its new topic immediately; a reply inside a topic keeps that topic open.
+    if (activeTopicId === null) setActiveTopicId(effectiveTopicId(message))
+  }, [assistantMessageCount, activeTopicId])
+
+  const startRename = useCallback((topic: RoomTopic) => {
+    skipRenameCommit.current = false
+    setRenamingTopicId(topic.topicId)
+    setRenameValue(topic.titleSource === 'manual' ? topic.title : '')
+  }, [])
+
+  const cancelRename = useCallback(() => {
+    skipRenameCommit.current = true
+    setRenamingTopicId(null)
+  }, [])
+
+  const commitRename = useCallback(async (topicId: string) => {
+    if (skipRenameCommit.current) {
+      skipRenameCommit.current = false
+      setRenamingTopicId(null)
+      return
+    }
+    const title = renameValue.trim()
+    setRenamingTopicId(null)
+    if (!roomId) return
+    try {
+      const result = await (call as unknown as RoomTopicPut)('PUT rooms/:roomId/topics/:topicId', {
+        roomId, topicId, body: { title: title || null },
+      })
+      room.setTopicMeta(topicId, result.meta)
+    } catch (error) {
+      notify(t('topicRenameFailed', { error: error instanceof Error ? error.message : String(error) }))
+    }
+  }, [renameValue, roomId, call, room, notify, t])
 
   const approvals = useMemo(() => {
     const merged = new Map<string, WorkbenchApprovalItem>()
@@ -349,11 +423,12 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status }: {
 
   useEffect(() => {
     if (stick.current && typeof bottom.current?.scrollIntoView === 'function') bottom.current.scrollIntoView({ block: 'end' })
-  }, [messageCount, roomId, portalTarget, isRunning])
+  }, [messageCount, activeTopicId, roomId, portalTarget, isRunning])
 
+  const visibleMessages = activeTopicId ? topicMessages : []
   const { activeIndex, setActiveIndex, registerTurnEl, updateActiveTurnFromScroll, jumpToTurn } = useTurnNavigation(
-    messages,
-    roomId,
+    visibleMessages,
+    `${roomId}:${activeTopicId ?? 'lobby'}`,
     stick,
     setScrolledUp,
   )
@@ -361,14 +436,39 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status }: {
   const jumpToBottom = () => {
     stick.current = true
     setScrolledUp(false)
-    if (messages.length > 0) setActiveIndex(messages.length - 1)
+    if (visibleMessages.length > 0) setActiveIndex(visibleMessages.length - 1)
     if (typeof bottom.current?.scrollIntoView === 'function') bottom.current.scrollIntoView({ behavior: 'smooth', block: 'end' })
   }
+
+  // Esc leaves the focused topic for the lobby unless a field owns the key (rename, composer, slash menu).
+  useEffect(() => {
+    if (!activeTopicId) return undefined
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key !== 'Escape' || event.defaultPrevented || renamingTopicId) return
+      setActiveTopicId(null)
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [activeTopicId, renamingTopicId])
+
+  const rowById = useMemo(() => new Map(messages.map(message => [message.id, message])), [messages])
+  const topicTitleOf = (topic: RoomTopic | undefined): string => topic?.title || t('topicUntitled')
+  const renameField = (topicId: string) => (
+    <input className="dt-dr-topic-rename-input" data-testid="dt-topic-rename-input" autoFocus value={renameValue}
+      maxLength={80} spellCheck={false} aria-label={t('topicRename')} placeholder={t('topicRenamePlaceholder')}
+      onChange={event => setRenameValue(event.target.value)}
+      onBlur={() => { void commitRename(topicId) }}
+      onKeyDown={event => {
+        if (event.key === 'Enter') { event.preventDefault(); event.currentTarget.blur() }
+        else if (event.key === 'Escape') { event.preventDefault(); event.stopPropagation(); cancelRename() }
+      }} />
+  )
 
   const switchToNative = useCallback(() => setDirectMode(pmSessionId, 'native'), [pmSessionId])
 
   const overlay = portalTarget ? createPortal(
-    <div className="dt-dr-overlay" data-direct-room="true" data-direct-superagent={pmMember.id}>
+    <div className="dt-dr-overlay" data-direct-room="true" data-direct-superagent={pmMember.id}
+      data-active-topic={activeTopicId ?? undefined}>
       <div className="dt-dr-viewport">
         {!directInfo ? (
           <div className="dt-gc-empty-wrap">
@@ -399,6 +499,19 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status }: {
             <DshStateDot state="ongoing" size={11} />
             <span>{t('directSyncing')}</span>
           </div>}
+          {activeTopicId && <div className="dt-dr-topic-bar" data-testid="dt-topic-focus" data-topic-id={activeTopicId}>
+            <button type="button" className="dt-dr-topic-back" data-testid="dt-topic-back"
+              onClick={() => setActiveTopicId(null)}>{t('topicBackAll')}</button>
+            {renamingTopicId === activeTopicId
+              ? renameField(activeTopicId)
+              : <button type="button" className="dt-dr-topic-title-btn" data-testid="dt-topic-title"
+                title={t('topicRename')} onClick={() => { if (activeTopic) startRename(activeTopic) }}>
+                {topicTitleOf(activeTopic)}
+              </button>}
+            <span className="dt-dr-topic-bar-count" data-testid="dt-topic-floor-count">
+              {t('topicFloorCount', { count: activeTopic?.messageCount ?? 0 })}
+            </span>
+          </div>}
           <div className="dt-gc-scroll" onScroll={event => {
             const el = event.currentTarget
             const nearBottom = el.scrollHeight - el.scrollTop - el.clientHeight < 60
@@ -406,37 +519,82 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status }: {
             setScrolledUp(!nearBottom)
             updateActiveTurnFromScroll(el, nearBottom)
           }}>
-            {messages.length ? <div role="list" className="dt-gc-track">
-              {messages.map(message => <MessageTurn key={message.id} message={message} members={members}
-                workingMemberIds={pulse.workingMemberIds} showAvatar={false} direct turnRef={registerTurnEl(message.id)} />)}
-              {isRunning && <div role="listitem" className="dt-dr-running" aria-live="polite" data-testid="dt-direct-running">
-                <DshStateDot state="ongoing" size={14} />
-                <DshTextShimmer active>{runningLabel}</DshTextShimmer>
+            {activeTopicId ? (
+              topicMessages.length ? <div role="list" className="dt-gc-track">
+                {room.hasMoreOlder && <button type="button" className="dt-dr-load-older" data-testid="dt-topic-load-older"
+                  onClick={() => { void room.loadOlder() }}>{t('topicLoadOlder')}</button>}
+                {topicMessages.map((message, index) => <div className="dt-dr-floor" key={message.id}>
+                  <span className="dt-dr-floor-no" aria-hidden="true">{index + 1}</span>
+                  <MessageTurn message={message} members={members} workingMemberIds={pulse.workingMemberIds}
+                    showAvatar={false} direct turnRef={registerTurnEl(message.id)} />
+                </div>)}
+                {isRunning && <div role="listitem" className="dt-dr-running" aria-live="polite" data-testid="dt-direct-running">
+                  <DshStateDot state="ongoing" size={14} />
+                  <DshTextShimmer active>{runningLabel}</DshTextShimmer>
+                </div>}
+                <div ref={bottom} />
+              </div> : <div className="dt-gc-empty-wrap">
+                <p className="dt-gc-empty-hint">{t('loading')}</p>
+                <div ref={bottom} />
+              </div>
+            ) : <div className="dt-dr-lobby" data-testid="dt-direct-lobby">
+              {topics.length ? <>
+                <div className="dt-dr-lobby-head">
+                  <h2 className="dt-dr-lobby-title">{t('topicLobbyTitle')}</h2>
+                  <span className="dt-dr-lobby-count">{t('topicCount', { count: topics.length })}</span>
+                </div>
+                <div role="list" className="dt-dr-topic-list">
+                  {topics.map(topic => {
+                    const unread = isTopicUnread(roomId, topic.topicId, topic.latestAgentSeq)
+                    return <div role="listitem" key={topic.topicId} className="dt-dr-topic-card" data-topic-id={topic.topicId}>
+                      {renamingTopicId === topic.topicId ? <div className="dt-dr-topic-rename">{renameField(topic.topicId)}</div> : <>
+                        <button type="button" className="dt-dr-topic-open" onClick={() => setActiveTopicId(topic.topicId)}>
+                          <span className="dt-dr-topic-head">
+                            {unread && <span className="dt-dr-topic-unread" data-testid="dt-topic-unread" role="img" aria-label={t('topicUnread')} />}
+                            <span className="dt-dr-topic-name" data-testid="dt-topic-name">{topicTitleOf(topic)}</span>
+                            {topic.createdByAgent && <span className="dt-dr-topic-pm" data-testid="dt-topic-pm">{t('topicStartedByPm')}</span>}
+                          </span>
+                          <span className="dt-dr-topic-latest">{rowById.get(topic.latestMessage.messageId)?.text ?? topic.latestMessage.text}</span>
+                          <span className="dt-dr-topic-meta">
+                            <span>{t('topicFloorCount', { count: topic.messageCount })}</span>
+                            <span>#{topic.latestSeq}</span>
+                          </span>
+                        </button>
+                        <button type="button" className="dt-dr-topic-edit" data-testid="dt-topic-rename" aria-label={t('topicRename')}
+                          title={t('topicRename')} onClick={() => startRename(topic)}><Icon name="edit" size={14} /></button>
+                      </>}
+                    </div>
+                  })}
+                </div>
+                {isRunning && <div role="listitem" className="dt-dr-running dt-dr-lobby-running" aria-live="polite" data-testid="dt-direct-running">
+                  <DshStateDot state="ongoing" size={14} />
+                  <DshTextShimmer active>{runningLabel}</DshTextShimmer>
+                </div>}
+                <div ref={bottom} />
+              </> : <div className="dt-gc-empty-wrap">
+                <SuperagentAvatar avatarId={pmMember.avatarId} name={pmName} defaultRole={kittenRole} size={48} presence={kittenPresence} showCornerDot={false} />
+                <h2 className="dt-gc-empty-title">{t('topicEmptyTitle')}</h2>
+                <p className="dt-gc-empty-hint">{pmMember.disabled ? t('directDisabledNotice') : t('topicEmptyHint')}</p>
+                {isRunning && <div className="dt-dr-running dt-dr-empty-running" role="status" aria-live="polite" data-testid="dt-direct-running">
+                  <DshStateDot state="ongoing" size={14} />
+                  <DshTextShimmer active>{runningLabel}</DshTextShimmer>
+                </div>}
+                <div ref={bottom} />
               </div>}
-              <div ref={bottom} />
-            </div> : <div className="dt-gc-empty-wrap">
-              <SuperagentAvatar avatarId={pmMember.avatarId} name={pmName} defaultRole={kittenRole} size={48} presence={kittenPresence} showCornerDot={false} />
-              <h2 className="dt-gc-empty-title">{pmName}</h2>
-              <p className="dt-gc-empty-hint">{pmMember.disabled ? t('directDisabledNotice') : t('directEmptyHint')}</p>
-              {isRunning && <div className="dt-dr-running dt-dr-empty-running" role="status" aria-live="polite" data-testid="dt-direct-running">
-                <DshStateDot state="ongoing" size={14} />
-                <DshTextShimmer active>{runningLabel}</DshTextShimmer>
-              </div>}
-              <div ref={bottom} />
             </div>}
           </div>
 
           <RoomTurnNavigator
-            messages={messages}
+            messages={visibleMessages}
             activeIndex={activeIndex}
             onJump={jumpToTurn}
             ariaLabel={t('directTurnNav')}
             navTestId="dt-direct-turn-nav"
             previewTestId="dt-direct-turn-preview"
-            resetKey={roomId}
+            resetKey={`${roomId}:${activeTopicId ?? 'lobby'}`}
           />
 
-          {scrolledUp && <DshScrollToBottomButton onClick={jumpToBottom} label={t('groupScrollBottom')} />}
+          {scrolledUp && activeTopicId && <DshScrollToBottomButton onClick={jumpToBottom} label={t('groupScrollBottom')} />}
         </>}
       </div>
 
@@ -459,7 +617,9 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status }: {
     <div ref={anchorRef} className="dt-dr-composer-host" data-direct-room-composer="true">
       {roomId ? (
         <RoomComposer mode="direct" targetName={pmName} roomId={roomId} disabled={!!pmMember.disabled}
-          onOpenNative={switchToNative} onRefresh={room.reload} onPosted={onPosted} />
+          onOpenNative={switchToNative} onRefresh={room.reload} onPosted={onPosted}
+          topicId={activeTopicId ?? undefined} allowTopicTitle={activeTopicId === null}
+          topicTitleLabel={activeTopicId ? topicTitleOf(activeTopic) : undefined} />
       ) : (
         <div className="dt-dr-inline-status" role="status">
           <span>{ensured.error ? t('directUnavailable') : t('loading')}</span>

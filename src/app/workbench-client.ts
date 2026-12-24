@@ -274,6 +274,9 @@ export interface RoomMessage {
   authorKind: RoomAuthorKind
   wake: RoomWakeState
   recipients?: string[]
+  /** Flat one-level topic: omitted messages form their own topic whose id is the message id. */
+  topicId?: string
+  topicTitle?: string
 }
 /** The room metadata returned by `room_create`, `room_members`, and the room SSE snapshot. */
 export interface RoomView {
@@ -332,6 +335,10 @@ export interface RoomPostRequest extends RoomMemberRef {
   roomId: string
   text: string
   messageId?: string
+  /** Continue an existing topic; omitted starts a new topic whose id is the posted message id. */
+  topicId?: string
+  /** Name a new topic (only meaningful when `topicId` is omitted). */
+  topicTitle?: string
 }
 /** Parameters for the private `room_history` RPC. */
 export interface RoomHistoryRequest extends RoomMemberRef {
@@ -934,8 +941,11 @@ function roomMessage(raw: unknown): RoomMessage | undefined {
     || (wake !== 'none' && wake !== 'scheduled' && wake !== 'delivered' && wake !== 'suppressed')) return undefined
   const mentions = (Array.isArray(row.mentions) ? row.mentions : []).flatMap(value => text(value) ? [text(value)!] : [])
   const recipients = (Array.isArray(row.recipients) ? row.recipients : []).flatMap(value => text(value) ? [text(value)!] : [])
+  const topicId = pick(row, 'topicId', 'topic_id')
+  const topicTitle = pick(row, 'topicTitle', 'topic_title')
   return { seq, messageId, fromSessionId, fromHost, text: row.text, mentions, createdAt, authorKind, wake,
-    ...recipients.length ? { recipients } : {} }
+    ...recipients.length ? { recipients } : {},
+    ...topicId ? { topicId } : {}, ...topicTitle ? { topicTitle } : {} }
 }
 /** Room metadata normalized from a create/member/snapshot response. */
 function roomView(raw: unknown): RoomView | undefined {
@@ -1537,12 +1547,15 @@ export class WorkbenchClient {
   }
   /** Post as an agent through the private RPC. The gateway, not this client, fixes `authorKind` to `agent`. */
   async roomPost(input: RoomPostRequest, options: WorkbenchCallOptions = {}): Promise<RoomPostResult> {
+    const topicId = text(input.topicId), topicTitle = text(input.topicTitle)
     const result = await this.roomInvoke('room_post', {
       sessionId: input.sessionId,
       host: input.host,
       roomId: input.roomId,
       text: input.text,
       ...input.messageId !== undefined ? { messageId: input.messageId } : {},
+      ...topicId ? { topicId } : {},
+      ...topicTitle ? { topicTitle } : {},
     }, options)
     const posted = roomPostResult(result)
     if (!posted) throw invalidRoomResponse('room_post')
@@ -1582,6 +1595,7 @@ export class WorkbenchClient {
     const headers: Record<string, string> = { 'content-type': 'application/json' }
     if (this.#token) headers.authorization = `Bearer ${this.#token}`
     if (this.#pageRelaySecret) headers['x-workbench-page-relay'] = this.#pageRelaySecret
+    const topicId = text(input.topicId), topicTitle = text(input.topicTitle)
     const { response, body } = await this.send(
       `${this.baseUrl}/workbench/rooms/${encodeURIComponent(input.roomId)}/posts`, {
         method: 'POST', headers,
@@ -1590,6 +1604,8 @@ export class WorkbenchClient {
           host: input.host,
           text: input.text,
           ...input.messageId !== undefined ? { messageId: input.messageId } : {},
+          ...topicId ? { topicId } : {},
+          ...topicTitle ? { topicTitle } : {},
         }),
       }, jsonBody, options)
     if (!response.ok) throw roomHttpError(body, response.status,

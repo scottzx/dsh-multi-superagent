@@ -21,8 +21,9 @@ import type { WorkspaceDecisionResult, WorkspaceRosterView } from './workspace-r
 import type { WorkspaceDecisionsView } from './workbench-client.ts'
 import type { CapabilityPack, CapabilityPackId, CapabilityPackRole, OneAgentsToolCatalog, ToolCatalogSnapshot } from './tool-catalog.ts'
 import type { LocalWorkspaceRow } from './workspaces.ts'
+import type { RoomTopicMeta } from '../kv.ts'
 
-export type { CapabilityPack, CapabilityPackId, CapabilityPackRole, LocalWorkspaceRow, OneAgentsToolCatalog, ToolCatalogSnapshot }
+export type { CapabilityPack, CapabilityPackId, CapabilityPackRole, LocalWorkspaceRow, OneAgentsToolCatalog, ToolCatalogSnapshot, RoomTopicMeta }
 
 export const TICKET_FILTERS = ['open', 'person', 'working', 'idle', 'ended'] as const
 export const THREAD_FILTERS = ['subscribed', 'evaluating', 'recent', 'all'] as const
@@ -49,6 +50,9 @@ export interface RoomMessageView {
   text: string
   mentions?: string[]
   createdAt: string
+  /** Flat two-level topic: a message without `topicId` is its own topic, keyed by `messageId`. */
+  topicId?: string
+  topicTitle?: string
 }
 /** Legacy transcript row projected from a durable room message for older panel clients. */
 export interface RoomTranscriptRow {
@@ -60,6 +64,10 @@ export interface RoomTranscriptRow {
   kind: 'discussion'
   mentions?: string[]
   replyTo?: string
+  /** Room-local ordering and flat topic binding, kept so the direct-room lobby can group rows by topic. */
+  seq?: number
+  topicId?: string
+  topicTitle?: string
 }
 /** Legacy transcript response envelope; the authoritative history remains the room history route. */
 export interface RoomTranscriptView { messages: RoomTranscriptRow[] }
@@ -110,6 +118,8 @@ export interface RoomSnapshotView {
   processRequests?: RoomProcessRequestView[]
   /** Set when one or more approval pages failed. Successful pages are still merged; the panel may ignore this flag. */
   approvalsUnavailable?: boolean
+  /** Manual naming metadata for topics in this room, keyed by effective topic id. */
+  topics?: Record<string, RoomTopicMeta>
 }
 
 /** One selectable reasoning effort advertised for a catalog model. */
@@ -397,8 +407,9 @@ export interface Api {
  */
 export interface RoomApi {
   'GET rooms/:roomId': { query?: { sessionId?: string }; response: RoomSnapshotView }
-  'GET rooms/:roomId/messages': { query?: { after?: number; limit?: number; sessionId?: string }; response: { messages: RoomMessageView[] } }
-  'POST rooms/:roomId/posts': { query?: { sessionId?: string }; body: { text: string; messageId?: string }; response: RoomMessageView }
+  'GET rooms/:roomId/messages': { query?: { after?: number; before?: number; limit?: number; sessionId?: string }; response: { messages: RoomMessageView[] } }
+  'POST rooms/:roomId/posts': { query?: { sessionId?: string }; body: { text: string; messageId?: string; topicId?: string; topicTitle?: string }; response: RoomMessageView }
+  'PUT rooms/:roomId/topics/:topicId': { query?: { sessionId?: string }; body: { title: string | null }; response: { roomId: string; topicId: string; meta: RoomTopicMeta | null } }
 }
 
 type Path<K> = K extends `${string} ${infer P}` ? P : never

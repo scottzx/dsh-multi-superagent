@@ -20,7 +20,7 @@ import { DshIcon, DshMentionChip, DshMenuSurface, DshTag, useDshCompositionGuard
 import { useAction, usePanel } from './provider.tsx'
 
 type RoomPost = (route: 'POST rooms/:roomId/posts', request: { roomId: string; query?: { sessionId?: string };
-  body: { text: string; messageId: string } }) => Promise<RoomMessageView>
+  body: { text: string; messageId: string; topicId?: string; topicTitle?: string } }) => Promise<RoomMessageView>
 
 const DRAFT_STORAGE_PREFIX = 'dsh-superagent.room-draft.v1:'
 const memoryDrafts = new Map<string, string>()
@@ -145,6 +145,12 @@ export interface RoomComposerProps {
   pendingMention?: { sessionId: string; nonce: number }
   /** Mounted Session whose membership gates room routes. */
   sessionId?: string
+  /** Reply into this existing topic (1:1 direct mode only). Omitted means the post starts a new topic. */
+  topicId?: string
+  /** Display name of the topic being replied to, for the reply-state hint. */
+  topicTitleLabel?: string
+  /** Allow an optional ≤80-character title row above a new-topic message (1:1 direct mode only). */
+  allowTopicTitle?: boolean
   onConsumeMention?: () => void
   onPosted: (message: RoomMessageView) => void
   /** Avatar renderer passed by group-chat so this module avoids a circular import. */
@@ -162,6 +168,9 @@ export function RoomComposer({
   onRefresh,
   pendingMention,
   sessionId,
+  topicId,
+  topicTitleLabel,
+  allowTopicTitle,
   onConsumeMention,
   onPosted,
   renderAvatar,
@@ -171,6 +180,7 @@ export function RoomComposer({
   const isGroup = mode === 'group'
 
   const [text, setText] = useState(() => readDraft(roomId))
+  const [topicTitle, setTopicTitle] = useState('')
   const [at, setAt] = useState<string[]>([])
   const [pickerMode, setPickerMode] = useState<'closed' | 'button' | 'inline'>('closed')
   const [filter, setFilter] = useState('')
@@ -202,8 +212,12 @@ export function RoomComposer({
     setFilter('')
     setInlineRange(undefined)
     closeSlash()
+    setTopicTitle('')
     if (!isCoarsePointer()) field.current?.focus()
   }, [roomId, closeSlash])
+
+  // Entering or leaving a topic always starts from a clean optional-title row.
+  useEffect(() => { setTopicTitle('') }, [topicId])
 
   const updateText = useCallback((next: string) => {
     setText(next)
@@ -219,7 +233,10 @@ export function RoomComposer({
     const posted = await (call as unknown as RoomPost)('POST rooms/:roomId/posts', {
       roomId,
       ...sessionId ? { query: { sessionId } } : {},
-      body: { text: trimmed, messageId: messageId.current },
+      body: { text: trimmed, messageId: messageId.current,
+        ...!isGroup && topicId ? { topicId } : {},
+        ...!isGroup && !topicId && allowTopicTitle && topicTitle.trim()
+          ? { topicTitle: topicTitle.trim().slice(0, 80) } : {} },
     })
     lastSentByRoom.set(roomId, trimmed)
     onPosted(posted)
@@ -332,6 +349,7 @@ export function RoomComposer({
     void run.run().then(done => {
       if (!done) return
       updateText('')
+      setTopicTitle('')
       setAt([])
       setFilter('')
       setInlineRange(undefined)
@@ -453,6 +471,15 @@ export function RoomComposer({
           setAt(previous => previous.filter(item => item !== sessionId))
           updateText(removeMentionToken(text, sessionId))
         }} />)}
+      </div>}
+      {!isGroup && allowTopicTitle && !topicId && <div className="dt-gc-topic-title-row">
+        <input className="dt-gc-topic-title" value={topicTitle} maxLength={80}
+          aria-label={t('topicTitleLabel')} placeholder={t('topicTitlePlaceholder')}
+          spellCheck={false} onChange={event => setTopicTitle(event.target.value)} />
+        <span className="dt-gc-topic-title-count" aria-hidden="true">{topicTitle.length}/80</span>
+      </div>}
+      {!isGroup && topicId && <div className="dt-gc-reply-topic" data-reply-topic={topicId}>
+        {t('topicReplyHint', { title: topicTitleLabel || t('topicUntitled') })}
       </div>}
       <textarea ref={field} className="dt-gc-textarea" rows={1} maxLength={4000} value={text} spellCheck={false}
         aria-label={t('chatMessage')} placeholder={placeholder}

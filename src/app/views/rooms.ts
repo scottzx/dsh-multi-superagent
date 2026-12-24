@@ -1,5 +1,5 @@
 /** Normalized Workbench room views consumed by the panel and the legacy team-chat adapter. */
-import type { RoomMemberView, RoomMessageView, RoomProcessRequestView, RoomSnapshotView } from '../api.ts'
+import type { RoomMemberView, RoomMessageView, RoomProcessRequestView, RoomSnapshotView, RoomTopicMeta } from '../api.ts'
 import type { RoomMessage, RoomSnapshot } from '../workbench-client.ts'
 
 /** The roster fields needed to name a room seat. Human rows are deliberately ignored in favour of Runtime's person seat. */
@@ -32,12 +32,14 @@ export function roomMessageView(message: RoomMessage, roomId: string, personSeat
     text: message.text,
     ...message.mentions.length ? { mentions: message.mentions } : {},
     createdAt: message.createdAt,
+    ...message.topicId ? { topicId: message.topicId } : {},
+    ...message.topicTitle ? { topicTitle: message.topicTitle } : {},
   }
 }
 
 /** Normalize a Workbench snapshot and attach the already-merged process requests for its bot members. */
 export function roomSnapshotView(snapshot: RoomSnapshot, personSeatSessionId: string, roster: readonly RoomRosterMember[],
-  processRequests: RoomProcessRequestView[] = []): RoomSnapshotView {
+  processRequests: RoomProcessRequestView[] = [], topics: Record<string, RoomTopicMeta> = {}): RoomSnapshotView {
   const members = snapshot.members.map(member => memberView(member.sessionId, personSeatSessionId, roster))
   return {
     roomId: snapshot.roomId,
@@ -51,6 +53,7 @@ export function roomSnapshotView(snapshot: RoomSnapshot, personSeatSessionId: st
     messages: snapshot.messages.map(message => roomMessageView(message, snapshot.roomId, personSeatSessionId, roster)),
     viewer: personSeat(),
     ...processRequests.length ? { processRequests } : {},
+    topics,
   }
 }
 

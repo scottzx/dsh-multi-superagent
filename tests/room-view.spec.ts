@@ -34,6 +34,15 @@ describe('room-view mappings', () => {
     })
   })
 
+  it('keeps room sequence and flat topic fields on the transcript row', () => {
+    expect(roomMessageToRow(message({ seq: 7, topicId: 'm1', topicTitle: '发布计划' }), roster)).toMatchObject({
+      seq: 7, topicId: 'm1', topicTitle: '发布计划',
+    })
+    const bare = roomMessageToRow(message({ seq: 8 }), roster) as unknown as Record<string, unknown>
+    expect(bare).not.toHaveProperty('topicId')
+    expect(bare).not.toHaveProperty('topicTitle')
+  })
+
   it('rewrites session-id mentions to display names and structured mentions to roster ids', () => {
     const row = roomMessageToRow(message({ text: '@superagent-lead and @superagent-writer: please review @superagent-lead',
       mentions: ['superagent-writer', 'superagent-lead'] }), roster)

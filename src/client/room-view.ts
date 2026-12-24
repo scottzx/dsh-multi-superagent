@@ -123,7 +123,10 @@ export function roomMessageToRow(
     ? stripTrailingRoomMention(message.text, options.directAliases ?? [])
     : message.text
   return { id: message.messageId, from, fromName, text: displayRoomMentions(rawText, roster), at: message.createdAt,
-    kind: 'discussion', ...mentions?.length ? { mentions } : {} }
+    kind: 'discussion', ...mentions?.length ? { mentions } : {},
+    ...typeof message.seq === 'number' ? { seq: message.seq } : {},
+    ...message.topicId ? { topicId: message.topicId } : {},
+    ...message.topicTitle ? { topicTitle: message.topicTitle } : {} }
 }
 
 /** Stable room ordering: sequence first, then timestamp and id for old/incomplete records. */

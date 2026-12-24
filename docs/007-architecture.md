@@ -501,13 +501,14 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/marks.ts` | The marks of the states the views classify: a Ticket's or a Thread's stage, a Source's state and a Decision's outcome, each as a dot, an icon, a tone and a label |
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
-| `src/app/pm-reply-guard.ts` | `PmReplyGuard`: a single-shot reminder when a room-woken resident PM ends its turn without `room_post` |
+| `src/app/pm-reply-guard.ts` | `PmReplyGuard`: a single-shot reminder when a room-woken resident PM ends its turn without `room_post`, carrying the wake's `topicId` marker when there is one |
 | `src/core/workbench-link.ts` | `workbenchTaskHref`, the one http(s)-only 1ACP Workbench task link shared by the Office projection and the panel |
 | `src/client/direct-commands.ts` | Pure Direct Room `/` slash command registry, filtering, and inline trigger matching |
 | `src/client/direct-mode.ts` | Per-Session direct-room/native display mode and its local persistence |
-| `src/client/direct-room.tsx` | The embedded 1:1 Direct Room inside a resident PM's native DSH Session: transcript overlay, approvals, composer, turn navigator, and native header controls |
+| `src/client/direct-room.tsx` | The embedded 1:1 Direct Room: topic lobby ↔ focused floor view, approvals, composer, and native header avatar |
 | `src/client/dsh-primitives.tsx` | Thin adapter over DSH 0.3 client primitives with local fallbacks for tests (buttons, state dot, shimmer, Markdown, user bubble, composition guard) |
-| `src/client/room-composer.tsx` | The room composer shared by Direct Room and Group Chat: per-room drafts, IME guard, idempotent `messageId`, mentions, and Direct Room slash commands |
+| `src/client/room-composer.tsx` | The room composer shared by Direct Room and Group Chat: drafts, IME guard, idempotent `messageId`, mentions, slash commands, and the direct-mode topic title/reply hint |
+| `src/client/room-topics.ts` | Pure flat topic model: effective topic id, title precedence, lobby grouping and ordering, and the sessionStorage topic unread watermarks |
 | `src/client/room-turn-nav.tsx` | The shared DSH-style turn navigator rail and scroll-tracking hook for Direct Room and Group Chat |
 | `src/client/room-unread.ts` | Client-side explicit room unread watermarks, baseline seeding and room activity events |
 | `src/client/roster-order.ts` | Persistent manual drag-and-drop ordering for sidebar resident PMs and group chats |
@@ -617,12 +618,13 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/locales.spec.ts`, `tests/styles.spec.ts` | The copy in both languages, the stylesheet |
 | `tests/class-docs.spec.ts` | Every class in `src` has a JSDoc block before it |
 | `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module and every test |
-| `tests/direct-room.spec.tsx` | The embedded 1:1 Direct Room: native session scaffold, direct/native mode toggle, composer and slash commands, approvals, unread watermarks, and scroll behaviors |
-| `tests/dsh-primitives-and-composer.spec.tsx` | The DSH 0.3 primitive adapter and its fallbacks, and the shared room composer (drafts, IME guard, mentions, slash commands, idempotent sends) |
-| `tests/pm-reply-guard.spec.ts` | The single-shot reply guard for room-woken PM turns |
+| `tests/direct-room.spec.tsx` | The embedded 1:1 Direct Room: topic lobby and focused floor view, composer and slash commands, approvals, native header avatar, and scroll behaviors |
+| `tests/dsh-primitives-and-composer.spec.tsx` | The DSH 0.3 primitive adapter and its fallbacks, and the shared room composer (drafts, IME guard, mentions, idempotent sends) |
+| `tests/pm-reply-guard.spec.ts` | The single-shot reply guard for room-woken PM turns and its `topicId`-aware reminder |
+| `tests/room-topics.spec.ts` | Flat topic identity and titles, lobby grouping and ordering, local topic unread watermarks, and the topic naming/query HTTP routes |
 | `tests/room-unread.spec.ts` | Explicit room unread watermarks, baseline seeding, and room activity events |
-| `tests/roster-order.spec.tsx` | Persistent manual drag-and-drop ordering for sidebar resident PMs and group chats, plus unified sidebar view-switch buttons |
-| `tests/setup-isolation.spec.ts` | The test harness guard that blocks fetch calls to the live `:36814` gateway and the in-memory `fakeWorkbench` fixture |
+| `tests/roster-order.spec.tsx` | Persistent manual drag-and-drop ordering for sidebar resident PMs and group chats |
+| `tests/setup-isolation.spec.ts` | The test harness guard that blocks fetch calls to the live `:36814` gateway |
 
 `tests/fixtures/` holds what several tests share: `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; `working-directory.ts`, the fake working-directory service that records every Session's directory and every change to it; and `async.ts`.
 

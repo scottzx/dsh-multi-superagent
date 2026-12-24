@@ -22,6 +22,16 @@ export interface SessionRotationIdempotencyRecord {
   result: RotateSessionResult
   recordedAt: string
 }
+/**
+ * Per-room topic metadata keyed by the effective topic id (`message.topicId ?? message.messageId`).
+ * `title` is a person's manual name; `titleSource`/`summary` reserve room for automatic naming without changing shape.
+ */
+export interface RoomTopicMeta {
+  title?: string
+  titleSource?: 'manual' | 'auto'
+  summary?: string
+  updatedAt: string
+}
 /** Family of KV records sharing a prefix: callable to build a key from its name parts, and exposing `prefix` for listing. */
 export type Family<V, A extends unknown[]> = ((...name: A) => Key<V>) & { readonly prefix: string }
 /** Define a single typed KV key; external Source plugins use `record` and `family` to type their own keys. */
@@ -44,6 +54,8 @@ export const KV = {
     builtIn: family<string, [base: string]>('prompt-built-in:') },
   /** Runtime: the main Session's ID. */
   runtime: { masterId: record<string>('master-id') },
+  /** Rooms: manual naming metadata for durable room topics, keyed by effective topic id inside one room. */
+  rooms: { topics: family<Record<string, RoomTopicMeta>, [roomId: string]>('room-topics:') },
   /**
    * Sessions: prompt revisions each Session has worked under (ordered oldest first; `.at(-1)` is active), and durable
    * conversation forwarding rules from promoted/archived source Sessions to their target superagent Sessions.

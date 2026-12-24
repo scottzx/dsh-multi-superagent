@@ -8,6 +8,30 @@ export const ROOM_MEMBER_CAP = 16
 /** Deterministic team id for a person <-> PM 1:1 direct room. */
 export const directTeamId = (superagentId: string): string => `direct-${superagentId}`
 
+/** Idempotent post id plus flat two-level topic fields: `topicId` replies to a topic, `topicTitle` names a new one. */
+export interface RoomPostOptions {
+  messageId?: string
+  topicId?: string
+  topicTitle?: string
+}
+
+/**
+ * Normalize the third argument every room writer accepts: the legacy bare message id, or structured post options.
+ * Empty or whitespace-only topic fields never reach the upstream body; `topicId`/`topicTitle` are mutually exclusive.
+ */
+export function roomPostOptions(options?: string | RoomPostOptions): RoomPostOptions {
+  if (options === undefined) return {}
+  if (typeof options === 'string') return options ? { messageId: options } : {}
+  const topicId = options.topicId?.trim()
+  const topicTitle = options.topicTitle?.trim()
+  if (topicId && topicTitle) throw new Error('topicId and topicTitle are mutually exclusive')
+  return {
+    ...options.messageId !== undefined ? { messageId: options.messageId } : {},
+    ...topicId ? { topicId } : {},
+    ...topicTitle ? { topicTitle } : {},
+  }
+}
+
 /** Append `@<sessionId>` when missing so 1ACP wakes the target PM in a 1:1 direct room without requiring manual `@`. */
 export function ensureRoomMention(text: string, sessionId: string): string {
   const escaped = sessionId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
@@ -161,9 +185,9 @@ export class RoomManager {
   }
 
   /** Post as the selected viewer: a person seat uses the page relay, while a bot Session uses the private agent RPC. */
-  postRoom(access: RoomAccess, text: string, messageId?: string): Promise<RoomPostResult> {
+  postRoom(access: RoomAccess, text: string, options?: string | RoomPostOptions): Promise<RoomPostResult> {
     const person: RoomMemberRef = { sessionId: this.host.personSeatSessionId, host: this.host.sessionHost }
-    const request = { roomId: access.roomId, text, ...messageId !== undefined ? { messageId } : {} }
+    const request = { roomId: access.roomId, text, ...roomPostOptions(options) }
     return identityKey(access.viewer) === identityKey(person)
       ? this.host.workbench.postRoomPerson({ ...person, ...request })
       : this.host.workbench.roomPost({ ...access.viewer, ...request })
@@ -227,13 +251,14 @@ export class RoomManager {
   }
 
   /** Post a person's message through the authenticated Workbench relay, never as an agent. */
-  async postPerson(teamId: string, text: string, messageId?: string): Promise<RoomPostResult> {
+  async postPerson(teamId: string, text: string, options?: string | RoomPostOptions): Promise<RoomPostResult> {
     const team = await this.ensure(this.team(teamId))
     if (team.observerOnly) throw new Error(`Team ${teamId} is observer-only; the person cannot post`)
     const person: RoomMemberRef = { sessionId: this.host.personSeatSessionId, host: this.host.sessionHost }
     if (!this.members(team).some(member => identityKey(member) === identityKey(person))) {
       throw new Error(`The person is not a member of team ${teamId}`)
     }
+    const post = roomPostOptions(options)
     let outboundText = text
     if (team.kind === 'direct') {
       const bots = this.roster(team).filter(member => member.role !== 'human')
@@ -243,27 +268,26 @@ export class RoomManager {
         outboundText = ensureRoomMention(text, sessionIdOfSuperagent(bot))
       }
     }
-    return this.host.workbench.postRoomPerson({ ...person, roomId: team.roomId!, text: outboundText,
-      ...messageId !== undefined ? { messageId } : {} })
+    return this.host.workbench.postRoomPerson({ ...person, roomId: team.roomId!, text: outboundText, ...post })
   }
 
   /** Post as any current room member through the private RPC, including the person seat for trusted server events. */
-  async postMember(teamId: string, sessionId: string, text: string, messageId?: string): Promise<RoomPostResult> {
+  async postMember(teamId: string, sessionId: string, text: string, options?: string | RoomPostOptions): Promise<RoomPostResult> {
     const team = await this.ensure(this.team(teamId))
     if (!this.members(team).some(member => member.sessionId === sessionId && member.host === this.host.sessionHost)) {
       throw new Error(`Session ${sessionId} is not a member of team ${teamId}`)
     }
     return this.host.workbench.roomPost({ sessionId, host: this.host.sessionHost, roomId: team.roomId!, text,
-      ...messageId !== undefined ? { messageId } : {} })
+      ...roomPostOptions(options) })
   }
 
   /** Post as a bot Session that belongs to the team. The person seat and non-members are rejected locally. */
-  async postAgent(teamId: string, sessionId: string, text: string, messageId?: string): Promise<RoomPostResult> {
+  async postAgent(teamId: string, sessionId: string, text: string, options?: string | RoomPostOptions): Promise<RoomPostResult> {
     const team = await this.ensure(this.team(teamId))
     const member = this.roster(team).find(item => item.role !== 'human' && sessionIdOfSuperagent(item) === sessionId)
     if (!member) throw new Error(`Session ${sessionId} is not a bot member of team ${teamId}`)
     return this.host.workbench.roomPost({ sessionId, host: this.host.sessionHost, roomId: team.roomId!, text,
-      ...messageId !== undefined ? { messageId } : {} })
+      ...roomPostOptions(options) })
   }
 
   /** Read one durable history page as a current room member. */

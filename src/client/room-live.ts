@@ -1,6 +1,6 @@
 /** Live room state: one authoritative snapshot, one SSE stream, and debounced history reads (never polling). */
 import { useCallback, useEffect, useRef, useState } from 'react'
-import type { RoomMemberView, RoomMessageView, RoomProcessRequestView, RoomSnapshotView } from '../app/api.ts'
+import type { RoomMemberView, RoomMessageView, RoomProcessRequestView, RoomSnapshotView, RoomTopicMeta } from '../app/api.ts'
 import { notifyRoomActivity } from './room-unread.ts'
 import { mergeRoomMessages } from './room-view.ts'
 
@@ -174,6 +174,14 @@ export interface RoomLiveState {
   messages: RoomMessageView[]
   members: RoomMemberView[]
   processRequests: RoomProcessRequestView[]
+  /** Manual topic naming metadata keyed by effective topic id. */
+  topics: Record<string, RoomTopicMeta>
+  /** Whether an older history page may exist before the loaded sequence window. */
+  hasMoreOlder: boolean
+  /** Read the next older history page (`before=<oldest seq>`) and merge it ahead of the loaded window. */
+  loadOlder: () => Promise<void>
+  /** Apply a topic naming result (or a deletion with `null`) without re-reading the snapshot. */
+  setTopicMeta: (topicId: string, meta: RoomTopicMeta | null) => void
   loading: boolean
   /** True while a snapshot request is in flight, including background SWR revalidation. */
   refreshing: boolean
@@ -298,12 +306,21 @@ function normalizeSnapshot(snapshot: RoomSnapshotView): RoomLiveData {
     messages: mergeRoomMessages(snapshot.messages),
     members: snapshot.members,
     processRequests: requestsOf(snapshot.processRequests),
+    topics: snapshot.topics ?? {},
   }
 }
 
 function emptyRoom(roomId: string): RoomLiveData {
   return { roomId, title: roomId, createdAt: '', createdBySessionId: '', maxAutoHops: 0, autoHops: 0,
-    memberCount: 0, members: [], messages: [], viewer: { kind: 'person' }, processRequests: [] }
+    memberCount: 0, members: [], messages: [], viewer: { kind: 'person' }, processRequests: [], topics: {} }
+}
+
+/** Older history exists when the loaded window starts after the room's first sequence. */
+function hasOlderMessages(messages: readonly RoomMessageView[]): boolean {
+  if (!messages.length) return false
+  let oldest = Number.POSITIVE_INFINITY
+  for (const message of messages) oldest = Math.min(oldest, numeric(message.seq) ?? Number.POSITIVE_INFINITY)
+  return Number.isFinite(oldest) && oldest > 1
 }
 
 /** Append the mounted Session identity so room routes enforce the same membership gate as the room index. */
@@ -329,8 +346,10 @@ export function useRoomLive(input: { roomId: string; enabled?: boolean; includeA
   const [refreshing, setRefreshing] = useState(enabled)
   const [error, setError] = useState<Error>()
   const [connected, setConnected] = useState(false)
+  const [hasMoreOlder, setHasMoreOlder] = useState(initialCached ? hasOlderMessages(initialCached.messages) : false)
   const lastGood = useRef<RoomLiveData | undefined>(initialCached)
   const generation = useRef(0)
+  const olderInFlight = useRef(false)
   const refresh = useRef<() => void>(() => {})
   const reload = useCallback(() => refresh.current(), [])
 
@@ -362,6 +381,7 @@ export function useRoomLive(input: { roomId: string; enabled?: boolean; includeA
     setConnected(false)
     setLoading(enabled && !cached)
     setRefreshing(enabled)
+    setHasMoreOlder(cached ? hasOlderMessages(cached.messages) : false)
 
     const current = () => active && generation.current === currentGeneration && !controller.signal.aborted
     const commit = (next: RoomLiveData) => {
@@ -448,6 +468,7 @@ export function useRoomLive(input: { roomId: string; enabled?: boolean; includeA
         // That watermark must not drop replayed business frames; those are deduped separately.
         if (snapshotWatermark !== undefined) cursor = snapshotWatermark
         commit(normalized)
+        setHasMoreOlder(hasOlderMessages(normalized.messages))
         setError(undefined)
         // A resync may repair a missed message announcement. Re-read complete history after the authoritative
         // snapshot; ordinary room_message events still use the incremental `after=<lastSeq>` path.
@@ -533,11 +554,13 @@ export function useRoomLive(input: { roomId: string; enabled?: boolean; includeA
               const memberCount = numeric(snapshot.memberCount) ?? members?.length
               const messages = Array.isArray(snapshot.messages)
                 ? mergeRoomMessages(previous.messages, snapshot.messages as RoomMessageView[]) : previous.messages
+              const topics = object(snapshot.topics)
               return { ...previous,
                 ...members ? { members, ...memberCount !== undefined ? { memberCount } : {} } : {},
                 ...hops !== undefined ? { autoHops: hops } : {},
                 ...maxHops !== undefined ? { maxAutoHops: maxHops } : {},
                 ...snapshot.processRequests !== undefined ? { processRequests: requestsOf(snapshot.processRequests) } : {},
+                ...topics ? { topics: topics as Record<string, RoomTopicMeta> } : {},
                 messages,
               }
             })
@@ -626,9 +649,53 @@ export function useRoomLive(input: { roomId: string; enabled?: boolean; includeA
     }
   }, [enabled, roomId, includeApprovals, useCache, sessionId])
 
+  const loadOlder = useCallback(async () => {
+    if (!enabled || olderInFlight.current) return
+    const previous = lastGood.current
+    if (!previous || previous.roomId !== roomId) return
+    let oldest = Number.POSITIVE_INFINITY
+    for (const message of previous.messages) oldest = Math.min(oldest, numeric(message.seq) ?? Number.POSITIVE_INFINITY)
+    if (!Number.isFinite(oldest) || oldest <= 1) {
+      setHasMoreOlder(false)
+      return
+    }
+    olderInFlight.current = true
+    try {
+      const page = await roomRequest<{ messages?: RoomMessageView[] } | RoomMessageView[]>(roomId,
+        withSession(`/messages?before=${encodeURIComponent(String(oldest))}`, sessionId), { method: 'GET' })
+      const messages = Array.isArray(page) ? page : page.messages ?? []
+      const latest = lastGood.current
+      if (!latest || latest.roomId !== roomId) return
+      const merged = mergeRoomMessages(latest.messages, messages)
+      const next: RoomLiveData = { ...latest, messages: merged }
+      lastGood.current = next
+      if (useCache) writeCachedRoom(next)
+      setData(next)
+      setHasMoreOlder(messages.length > 0 && hasOlderMessages(merged))
+      setError(undefined)
+    } catch (failure) {
+      setError(failure instanceof Error ? failure : new Error(String(failure)))
+    } finally {
+      olderInFlight.current = false
+    }
+  }, [enabled, roomId, sessionId, useCache])
+
+  const setTopicMeta = useCallback((topicId: string, meta: RoomTopicMeta | null) => {
+    const previous = lastGood.current
+    if (!previous || previous.roomId !== roomId) return
+    const topics = { ...(previous.topics ?? {}) }
+    if (meta) topics[topicId] = meta
+    else delete topics[topicId]
+    const next: RoomLiveData = { ...previous, topics }
+    lastGood.current = next
+    if (useCache) writeCachedRoom(next)
+    setData(next)
+  }, [roomId, useCache])
+
   // Do not paint the previous room during the render before the new effect has cleared it.
   const visible = enabled && data?.roomId === roomId ? data : undefined
   return { data: visible, room: visible, snapshot: visible, messages: visible?.messages ?? [], members: visible?.members ?? [],
-    processRequests: visible?.processRequests ?? [], loading: enabled && loading, refreshing: enabled && refreshing, ...error ? { error } : {},
+    processRequests: visible?.processRequests ?? [], topics: visible?.topics ?? {}, hasMoreOlder: enabled && hasMoreOlder,
+    loadOlder, setTopicMeta, loading: enabled && loading, refreshing: enabled && refreshing, ...error ? { error } : {},
     connected: enabled && connected, reload }
 }

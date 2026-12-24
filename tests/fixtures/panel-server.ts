@@ -5,7 +5,7 @@
 import { afterEach, beforeEach, expect, vi } from 'vitest'
 import { z } from 'zod'
 import type { ConfigForm, ConfigFormSnapshot } from '@deepseek-ai/dsh-client-ui-settings/client'
-import type { Api, ApiResponse, LocalWorkspaceRow, RoomMessageView, RoomSnapshotView, RouteParams, ToolCatalogSnapshot } from '../../src/app/api.ts'
+import type { Api, ApiResponse, LocalWorkspaceRow, RoomMessageView, RoomSnapshotView, RoomTopicMeta, RouteParams, ToolCatalogSnapshot } from '../../src/app/api.ts'
 import { DEFAULT_ONEAGENTS_TOOL_CATALOG } from '../../src/app/tool-catalog.ts'
 import type { WorkbenchApprovalItem, WorkbenchTaskDetail, WorkbenchTaskSummary } from '../../src/app/workbench-client.ts'
 import { SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, builtInPart, builtInParts, composePrompt, composeSkill, defaultPrompts,
@@ -76,6 +76,7 @@ export const roomSnapshotView = (roomId = 'room-team1'): RoomSnapshotView => ({
       text: '已开工', createdAt: '2026-09-23T00:01:00Z' },
   ],
   viewer: { kind: 'person', name: 'You' }, processRequests: [],
+  topics: {},
 })
 /** A gateway-only room with no local Team: the panel shells it from `GET rooms` and reads its live state from room routes. */
 export const gatewayRoomSnapshotView = (roomId = 'room-gw', title = 'Gateway 群'): RoomSnapshotView => ({
@@ -842,24 +843,55 @@ export function usePanelServer(cleanup: () => void) {
       server.requests.push({ path: decodeURIComponent(`${path}${address.search}`), method, ...body === undefined ? {} : { body } })
       if (path === 'client-diagnostics' && method === 'POST') return new Response(null, { status: 204 })
       if (path.startsWith('rooms/') && path !== 'rooms/unread') {
-        const [, encodedRoomId, operation] = path.split('/')
+        const [, encodedRoomId, operation, encodedTopicId] = path.split('/')
         const roomId = decodeURIComponent(encodedRoomId ?? '')
         const snapshot = server.rooms[roomId]
         if (!snapshot) return new Reply({ error: 'Room not found' }, 404)
         if (method === 'GET' && !operation) return new Reply(snapshot, 200)
         if (method === 'GET' && operation === 'messages') {
           const after = Number(address.searchParams.get('after') ?? 0)
-          return new Reply({ messages: snapshot.messages.filter(message => message.seq > after) }, 200)
+          const beforeParam = address.searchParams.get('before')
+          const before = beforeParam === null ? undefined : Number(beforeParam)
+          const limitParam = address.searchParams.get('limit')
+          const limit = limitParam === null ? undefined : Number(limitParam)
+          const messages = snapshot.messages
+            .filter(message => message.seq > after && (before === undefined || message.seq < before))
+            .slice(0, limit ?? undefined)
+          return new Reply({ messages }, 200)
+        }
+        if (method === 'PUT' && operation === 'topics' && encodedTopicId !== undefined) {
+          const topicId = decodeURIComponent(encodedTopicId)
+          const input = body as { title?: unknown } | undefined
+          if (input?.title !== null && typeof input?.title !== 'string') {
+            return new Reply({ error: 'Topic title must be a string or null' }, 400)
+          }
+          const title = typeof input.title === 'string' ? input.title.trim() : ''
+          if (title.length > 80) return new Reply({ error: 'Topic title is too long' }, 400)
+          const topics = { ...(snapshot.topics ?? {}) }
+          let meta: RoomTopicMeta | null = null
+          if (title) {
+            meta = { ...topics[topicId], title, titleSource: 'manual', updatedAt: '2026-12-24T00:00:00Z' }
+            topics[topicId] = meta
+          } else {
+            delete topics[topicId]
+          }
+          snapshot.topics = topics
+          return new Reply({ roomId, topicId, meta }, 200)
         }
         if (method === 'POST' && operation === 'posts') {
-          const input = body as { text?: unknown; messageId?: unknown } | undefined
+          const input = body as { text?: unknown; messageId?: unknown; topicId?: unknown; topicTitle?: unknown } | undefined
           if (typeof input?.text !== 'string') return new Reply({ error: 'Room post text is required' }, 400)
+          if (typeof input.topicId === 'string' && input.topicId && typeof input.topicTitle === 'string' && input.topicTitle) {
+            return new Reply({ error: 'topicId and topicTitle are mutually exclusive' }, 400)
+          }
           const seq = snapshot.messages.reduce((highest, message) => Math.max(highest, message.seq), 0) + 1
           const mentions = [...new Set([...input.text.matchAll(/@([A-Za-z0-9._%+-]+)/g)].map(match => match[1]!))]
             .filter(sessionId => snapshot.members.some(member => member.sessionId === sessionId))
           const message: RoomMessageView = { messageId: typeof input.messageId === 'string' && input.messageId ? input.messageId : `room-${seq}`,
             seq, roomId, sender: { kind: 'person', name: 'You' }, text: input.text,
-            ...mentions.length ? { mentions } : {}, createdAt: '2026-09-23T00:02:00Z' }
+            ...mentions.length ? { mentions } : {}, createdAt: '2026-09-23T00:02:00Z',
+            ...typeof input.topicId === 'string' && input.topicId ? { topicId: input.topicId } : {},
+            ...typeof input.topicTitle === 'string' && input.topicTitle ? { topicTitle: input.topicTitle } : {} }
           snapshot.messages = [...snapshot.messages, message]
           snapshot.memberCount = snapshot.members.length
           return new Reply(message, 200)

@@ -15,6 +15,8 @@ export interface KnownRoomRef {
 export type PmReplyGuardEffect = {
   readonly kind: 'prompt'
   readonly roomId: string
+  /** Topic the missed wake belonged to; the reminder must reply into it with this `topicId`. */
+  readonly topicId?: string
   readonly requestId: string
   readonly text: string
 }
@@ -23,10 +25,20 @@ export type PmReplyGuardEffect = {
 export const pmReplyGuardRequestId = (sessionId: string, roomId: string, seq: number): string =>
   `pm-reply-guard:${sessionId}:${roomId}:${seq}`
 
-/** Concise one-time follow-up text instructing the PM to post its reply into the waiting room. */
-export function pmReplyGuardText(roomId: string, roomKind?: 'group' | 'direct'): string {
+/** A room wake names the topic it arrived in as `` `topic:<id>` ``; a message with no marker starts its own topic. */
+export const WAKE_TOPIC_RE = /`topic:([^`\s]+)`/
+
+/** Extract the wake's topic id, or undefined when the wake did not name one. */
+export function wakeTopicId(text: string): string | undefined {
+  const topicId = WAKE_TOPIC_RE.exec(text)?.[1]?.trim()
+  return topicId ? topicId : undefined
+}
+
+/** Concise one-time follow-up text instructing the PM to post its reply into the waiting room topic. */
+export function pmReplyGuardText(roomId: string, roomKind?: 'group' | 'direct', topicId?: string): string {
   const label = roomKind === 'direct' ? `1:1 direct room "${roomId}"` : `room "${roomId}"`
-  return `Reminder (one-time): your previous turn ended without posting a reply in ${label} via room_post. Text written only in your native session is not visible in the room. Call room_post with roomId "${roomId}" now to send a concise reply (or, if you dispatched asynchronous work, confirm the dispatched jobId(s) and next step), then end the turn. Do not re-run completed work or poll status.`
+  const target = topicId ? `roomId "${roomId}" and topicId "${topicId}"` : `roomId "${roomId}"`
+  return `Reminder (one-time): your previous turn ended without posting a reply in ${label} via room_post. Text written only in your native session is not visible in the room. Call room_post with ${target} now to send a concise reply (or, if you dispatched asynchronous work, confirm the dispatched jobId(s) and next step), then end the turn. Do not re-run completed work or poll status.`
 }
 
 const SYNTHETIC_SKIP_KINDS = new Set([
@@ -165,6 +177,7 @@ function wakeKeyOf(data: Record<string, unknown> | undefined, roomId: string, se
 interface ReplyTurnState {
   wakeRoomId?: string
   wakeRoomKind?: 'group' | 'direct'
+  wakeTopicId?: string
   wakeKey?: string
   wakeSeq?: number
   pendingRoomPosts: Map<string, string>
@@ -226,6 +239,8 @@ export class PmReplyGuard {
       const turn = state.turn ?? (state.turn = createTurnState())
       turn.wakeRoomId = detected.roomId
       turn.wakeRoomKind = detected.kind
+      const topicId = wakeTopicId(messageText(data))
+      if (topicId) turn.wakeTopicId = topicId
       turn.wakeSeq = ordinal(event.seq) ? event.seq : 0
       turn.wakeKey = wakeKeyOf(data, detected.roomId, turn.wakeSeq)
       return undefined
@@ -275,8 +290,9 @@ export class PmReplyGuard {
     return {
       kind: 'prompt',
       roomId: turn.wakeRoomId,
+      ...turn.wakeTopicId ? { topicId: turn.wakeTopicId } : {},
       requestId,
-      text: pmReplyGuardText(turn.wakeRoomId, turn.wakeRoomKind),
+      text: pmReplyGuardText(turn.wakeRoomId, turn.wakeRoomKind, turn.wakeTopicId),
     }
   }
 

@@ -216,4 +216,57 @@ describe('PmReplyGuard', () => {
       event: { type: 'turn/end', seq: 33, data: { reason: { kind: 'completed' } } },
     })).toBeUndefined()
   })
+
+  it('carries the wake topic marker into the missed-reply reminder so the PM replies in that topic', () => {
+    const guard = new PmReplyGuard(requestId => `msg:${requestId}`)
+    const sessionId = 'session-pm-1'
+    guard.observe({ sessionId, closing: false, knownRooms, event: { type: 'turn/start', seq: 1, data: {} } })
+    guard.observe({
+      sessionId,
+      closing: false,
+      knownRooms,
+      event: {
+        type: 'user/message',
+        seq: 2,
+        data: {
+          id: 'wake-topic',
+          source: { kind: '1agents-acp', form: 'notice', fromSessionId: 'room:room-direct-pm' },
+          content: [{ type: 'text', text: '[群聊 room-direct-pm · PM · 合并 1 条] `topic:m1`\nhello' }],
+        },
+      },
+    })
+    const effect = guard.observe({
+      sessionId,
+      closing: false,
+      knownRooms,
+      event: { type: 'turn/end', seq: 3, data: { reason: { kind: 'completed' } } },
+    })
+    expect(effect?.topicId).toBe('m1')
+    expect(effect?.text).toContain('topicId "m1"')
+
+    // No marker -> no topicId in the reminder: a new conversation still gets the room-only reminder.
+    guard.observe({ sessionId, closing: false, knownRooms, event: { type: 'turn/start', seq: 4, data: {} } })
+    guard.observe({
+      sessionId,
+      closing: false,
+      knownRooms,
+      event: {
+        type: 'user/message',
+        seq: 5,
+        data: {
+          id: 'wake-no-topic',
+          source: { kind: '1agents-acp', form: 'notice', fromSessionId: 'room:room-direct-pm' },
+          content: [{ type: 'text', text: '[群聊 room-direct-pm · PM · 合并 1 条]\nhello again' }],
+        },
+      },
+    })
+    const plain = guard.observe({
+      sessionId,
+      closing: false,
+      knownRooms,
+      event: { type: 'turn/end', seq: 6, data: { reason: { kind: 'completed' } } },
+    })
+    expect(plain?.topicId).toBeUndefined()
+    expect(plain?.text).not.toContain('topicId')
+  })
 })

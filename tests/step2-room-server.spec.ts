@@ -2,6 +2,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { Writable } from 'node:stream'
 import { describe, expect, it, vi } from 'vitest'
 import { registerHttp, type HttpHost } from '../src/app/http.ts'
+import { KV } from '../src/kv.ts'
 import { startRuntime } from './fixtures/host.ts'
 import type { RoomMembersRequest } from '../src/app/workbench-client.ts'
 import { roomMessageView, roomSnapshotView } from '../src/app/views/rooms.ts'
@@ -207,8 +208,10 @@ describe('room JSON routes', () => {
   it('reads exclusive-seq history and posts a normalized person message', async () => {
     const { store, engine, team, businessSessionId, masterId } = teamHost()
     const historyForViewer = vi.fn(async () => ({ roomId: 'r1', messages: [personMessage, botMessage] }))
-    const postPerson = vi.fn(async (_teamId: string, text: string, messageId?: string) =>
-      ({ ...personMessage, seq: 3, messageId: messageId ?? 'm3', text }))
+    const postPerson = vi.fn(async (_teamId: string, text: string, options?: string | { messageId?: string }) => {
+      const messageId = typeof options === 'string' ? options : options?.messageId
+      return { ...personMessage, seq: 3, messageId: messageId ?? 'm3', text }
+    })
     const { call } = serve({ store, engine, businessSessionId, masterId, personSeatSessionId: 'person-seat',
       rooms: roomManager({ historyForViewer, postPerson }) })
     const page = await call('GET', 'rooms/r1/messages?after=1&limit=10')
@@ -218,7 +221,7 @@ describe('room JSON routes', () => {
     const posted = await call('POST', 'rooms/r1/posts', { text: 'hello again', messageId: 'm3' })
     expect(posted).toMatchObject({ status: 200, body: { messageId: 'm3', seq: 3, roomId: 'r1',
       sender: { kind: 'person', name: 'You' }, text: 'hello again' } })
-    expect(postPerson).toHaveBeenCalledWith(team.id, 'hello again', 'm3')
+    expect(postPerson).toHaveBeenCalledWith(team.id, 'hello again', { messageId: 'm3' })
     expect(await call('GET', 'rooms/r1/messages?after=-1')).toMatchObject({ status: 400 })
     // Default and oversized limits must stay within upstream 1ACP `room_history`'s hard cap of 100.
     expect(await call('GET', 'rooms/r1/messages?after=1')).toMatchObject({ status: 200 })
@@ -226,6 +229,72 @@ describe('room JSON routes', () => {
     expect(await call('GET', 'rooms/r1/messages?after=1&limit=500')).toMatchObject({ status: 200 })
     expect(historyForViewer).toHaveBeenLastCalledWith('t1', 100)
     expect(await call('GET', 'rooms/missing')).toMatchObject({ status: 404 })
+  })
+
+  it('persists manual topic names per room and attaches them to the snapshot', async () => {
+    const { store, engine, businessSessionId, masterId } = teamHost()
+    const kv = new Map<string, unknown>()
+    Object.assign(store, {
+      get: (key: string) => kv.get(key),
+      set: (key: string, value: unknown) => { kv.set(key, value) },
+      delete: (key: string) => { kv.delete(key) },
+      atomic: (work: () => unknown) => work(),
+    })
+    const { call } = serve({ store, engine, businessSessionId, masterId, personSeatSessionId: 'person-seat',
+      rooms: roomManager({ snapshot: vi.fn(async () => snapshot) }) })
+
+    expect((await call('GET', 'rooms/r1?includeApprovals=0')).body.topics).toEqual({})
+    const saved = await call('PUT', 'rooms/r1/topics/m1', { title: ' 发布计划 ' })
+    expect(saved.status).toBe(200)
+    expect(saved.body).toMatchObject({ roomId: 'r1', topicId: 'm1',
+      meta: { title: '发布计划', titleSource: 'manual', updatedAt: expect.any(String) } })
+    expect(kv.get(KV.rooms.topics('r1'))).toMatchObject({ m1: { title: '发布计划', titleSource: 'manual' } })
+    expect((await call('GET', 'rooms/r1?includeApprovals=0')).body.topics).toEqual({ m1: saved.body.meta })
+
+    // An empty or null title deletes the manual name and the record when that was the only one.
+    expect(await call('PUT', 'rooms/r1/topics/m1', { title: null }))
+      .toMatchObject({ status: 200, body: { roomId: 'r1', topicId: 'm1', meta: null } })
+    expect(kv.has(KV.rooms.topics('r1'))).toBe(false)
+    expect(await call('PUT', 'rooms/r1/topics/m1', { title: '   ' })).toMatchObject({ status: 200, body: { meta: null } })
+
+    expect(await call('PUT', 'rooms/r1/topics/m1', { title: 'x'.repeat(81) })).toMatchObject({ status: 400 })
+    expect(await call('PUT', 'rooms/r1/topics/m1', { title: 5 })).toMatchObject({ status: 400 })
+    expect(await call('PUT', 'rooms/r1/topics/m1', { title: 'ok', extra: true })).toMatchObject({ status: 400 })
+    expect(await call('PUT', 'rooms/missing/topics/m1', { title: 'x' })).toMatchObject({ status: 404 })
+  })
+
+  it('accepts topicId or topicTitle on person posts, refuses both, and forwards before to history', async () => {
+    const { store, engine, businessSessionId, masterId } = teamHost()
+    const historyForViewer = vi.fn(async () => ({ roomId: 'r1', messages: [personMessage, botMessage] }))
+    const postPerson = vi.fn(async (_teamId: string, text: string, options?: unknown) => {
+      const fields = typeof options === 'object' && options !== null ? options as Record<string, string> : {}
+      return { ...personMessage, seq: 3, messageId: fields.messageId ?? 'm3', text,
+        ...fields.topicId ? { topicId: fields.topicId } : {}, ...fields.topicTitle ? { topicTitle: fields.topicTitle } : {} }
+    })
+    const { call } = serve({ store, engine, businessSessionId, masterId, personSeatSessionId: 'person-seat',
+      rooms: roomManager({ historyForViewer, postPerson }) })
+
+    const older = await call('GET', 'rooms/r1/messages?before=5&limit=10')
+    expect(older.status).toBe(200)
+    expect(historyForViewer).toHaveBeenLastCalledWith('t1', 10, 5)
+    expect((older.body.messages as Array<{ seq: number }>).map(message => message.seq)).toEqual([1, 2])
+    expect(await call('GET', 'rooms/r1/messages?before=-1')).toMatchObject({ status: 400 })
+
+    const reply = await call('POST', 'rooms/r1/posts', { text: '回复', topicId: 'm1', messageId: 'm4' })
+    expect(reply).toMatchObject({ status: 200, body: { seq: 3, topicId: 'm1' } })
+    expect(postPerson).toHaveBeenLastCalledWith('t1', '回复', { messageId: 'm4', topicId: 'm1' })
+    const titled = await call('POST', 'rooms/r1/posts', { text: '新帖', topicTitle: '发布计划' })
+    expect(titled).toMatchObject({ status: 200, body: { topicTitle: '发布计划' } })
+    expect(postPerson).toHaveBeenLastCalledWith('t1', '新帖', { topicTitle: '发布计划' })
+
+    const calls = postPerson.mock.calls.length
+    expect(await call('POST', 'rooms/r1/posts', { text: 'both', topicId: 'm1', topicTitle: 'x' }))
+      .toMatchObject({ status: 400 })
+    expect(await call('POST', 'rooms/r1/posts', { text: 'too long', topicTitle: 'x'.repeat(81) }))
+      .toMatchObject({ status: 400 })
+    expect(await call('POST', 'rooms/r1/posts', { text: 'too long', topicId: 'x'.repeat(241) }))
+      .toMatchObject({ status: 400 })
+    expect(postPerson).toHaveBeenCalledTimes(calls)
   })
 
   it('ensures a team room, posts through RoomManager, and rejects pause with 410', async () => {
