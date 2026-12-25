@@ -68,6 +68,8 @@ dsh superagent --from-default-profile web --dump-config > /dev/null   # 仅首�
 dsh plugin --profile superagent add "link:$PWD"
 dsh plugin --profile superagent add @1agents/acp-service              # 1ACP 作为 profile 的 bundle（命令形式未核实，可参考现有 profile 的 package.json）
 ```
+> 从 npm 安装（不用 clone）：`dsh plugin --profile superagent add @1agents/dsh-superagent@next`（rc 版本在 `next` 标签）。
+
 > 已有 profile 时**不要**跑第三行，会删除 `cordis.patch.yml`。升级走 `docs/006-deployment.md` 的 Upgrade。
 
 参考现有 `~/.dsh/profiles/superagent/package.json`：bundles 含 `dsh-superagent`、`dsh-tdai-memory`、`@1agents/acp-service`，其中 tdai-memory 来自 `link:.../vendor/dsh-tdai-memory`。
