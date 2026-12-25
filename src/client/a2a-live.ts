@@ -1,11 +1,13 @@
 /**
  * Live A2A state for the `:3082` panel: tasks and approvals read straight from 1ACP's Workbench, refreshed by the
- * Server-Sent Events proxy instead of a polling interval.
+ * Server-Sent Events proxy.
  *
- * The Workbench is the only source. This hook never mirrors A2A progress into the panel's own store, and there is no
- * interval polling: the routes are read once on mount, on every manual reload, and whenever the stream says something
- * changed. When the Workbench is unreachable the routes answer with an empty payload plus an `unavailable` reason, so the
- * group chat and the inspector keep rendering and simply say why they are empty.
+ * The Workbench is the only source. This hook never mirrors A2A progress into the panel's own store, and while SSE is
+ * healthy there is no interval polling: the routes are read once on mount, on every manual reload, and whenever the
+ * stream says something changed. Only after `EventSource` errors (or cannot be constructed) does the hook enter
+ * degraded mode with bounded fallback polling and exponential-backoff SSE reconnection, stopping both as soon as the
+ * stream recovers. When the Workbench is unreachable the routes answer with an empty payload plus an `unavailable`
+ * reason, so the group chat and the inspector keep rendering and simply say why they are empty.
  */
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { WorkbenchApprovalItem, WorkbenchTaskSummary } from '../app/workbench-client.ts'
@@ -24,11 +26,15 @@ export interface A2ALiveState {
   reload: () => void
 }
 
-/** A burst of Workbench events collapses into one refresh. There is no interval polling anywhere in this hook. */
+/** A burst of Workbench events collapses into one refresh. */
 const REFRESH_DEBOUNCE_MS = 200
+/** Exponential backoff delays for reconnecting a dropped SSE stream. */
+const RECONNECT_BACKOFF_MS = [2_000, 4_000, 8_000, 15_000, 30_000] as const
+/** Degraded fallback poll interval started strictly after SSE fails and stopped immediately on recovery. */
+const DEGRADED_POLL_MS = 5_000
 /** Every event the Workbench pushes only means "something changed, read it again". */
 const LIVE_EVENTS = ['task_updated', 'process_request', 'process_request_resolved', 'resync_required', 'workspace_decision', 'task_health'] as const
-/** Workspace tree and decision cards listen for this DOM event; SSE is the only trigger, never an interval. */
+/** Workspace tree and decision cards listen for this DOM event; SSE pushes it (with reconnect on error, never polling). */
 export const WORKSPACE_DECISION_EVENT = 'dsh-superagent:workspace-decision'
 /** Live A2A hooks listen for this DOM event when a local mutation (cancel/continue/approval) changes task state without an upstream SSE push. */
 export const A2A_LIVE_CHANGED_EVENT = 'dsh-superagent:a2a-live-changed'
@@ -47,27 +53,73 @@ export function notifyA2ALiveChanged(): void {
 
 let workspaceStream: EventSource | undefined
 let workspaceHolders = 0
+let workspaceReconnectTimer: ReturnType<typeof setTimeout> | undefined
+let workspaceReconnectAttempt = 0
+
+function scheduleWorkspaceReconnect(): void {
+  if (workspaceHolders <= 0 || workspaceReconnectTimer !== undefined) return
+  const delay = RECONNECT_BACKOFF_MS[Math.min(workspaceReconnectAttempt, RECONNECT_BACKOFF_MS.length - 1)]!
+  workspaceReconnectAttempt += 1
+  workspaceReconnectTimer = setTimeout(() => {
+    workspaceReconnectTimer = undefined
+    if (workspaceHolders > 0) openWorkspaceStream(true)
+  }, delay)
+}
+
+function openWorkspaceStream(isReconnect: boolean): void {
+  if (workspaceStream || (!isReconnect && workspaceReconnectTimer !== undefined) || typeof EventSource !== 'function' || workspaceHolders <= 0) return
+  let source: EventSource | undefined
+  try {
+    source = new EventSource(eventStreamUrl([], false))
+    const current = source
+    workspaceStream = current
+    for (const name of ['workspace_decision', 'task_health']) {
+      current.addEventListener(name, () => {
+        if (workspaceStream !== current) return
+        notifyWorkspaceChanged()
+      })
+    }
+    current.onopen = () => {
+      if (workspaceStream !== current) return
+      const wasReconnect = isReconnect || workspaceReconnectTimer !== undefined || workspaceReconnectAttempt > 0
+      clearTimeout(workspaceReconnectTimer)
+      workspaceReconnectTimer = undefined
+      workspaceReconnectAttempt = 0
+      if (wasReconnect) notifyWorkspaceChanged()
+    }
+    current.onerror = () => {
+      if (workspaceStream !== current) return
+      current.close()
+      workspaceStream = undefined
+      scheduleWorkspaceReconnect()
+    }
+  } catch {
+    source?.close()
+    if (workspaceStream === source) workspaceStream = undefined
+    scheduleWorkspaceReconnect()
+  }
+}
+
 /**
  * One shared EventSource for workspace decisions, refcounted by the roster and the decision list.
- * Group chat keeps its own session stream; this does not add an interval poll on either page.
+ * Reconnects with exponential backoff strictly after `onerror`; never adds an interval poll.
  */
 export function retainWorkspaceDecisionStream(): () => void {
   workspaceHolders += 1
-  if (!workspaceStream && typeof EventSource === 'function') {
-    try {
-      const source = new EventSource(eventStreamUrl([], false))
-      workspaceStream = source
-      for (const name of ['workspace_decision', 'task_health']) source.addEventListener(name, () => notifyWorkspaceChanged())
-    } catch { workspaceStream = undefined }
-  }
+  openWorkspaceStream(false)
   let released = false
   return () => {
     if (released) return
     released = true
     workspaceHolders = Math.max(0, workspaceHolders - 1)
-    if (workspaceHolders === 0 && workspaceStream) {
-      workspaceStream.close()
-      workspaceStream = undefined
+    if (workspaceHolders === 0) {
+      clearTimeout(workspaceReconnectTimer)
+      workspaceReconnectTimer = undefined
+      workspaceReconnectAttempt = 0
+      if (workspaceStream) {
+        workspaceStream.close()
+        workspaceStream = undefined
+      }
     }
   }
 }
@@ -100,6 +152,10 @@ function unreachableReason(failure: unknown): string | undefined {
  * Read the live Workbench tasks and approvals for a set of origin Sessions (the bots of a group chat, or one specialist)
  * and resubscribe them from the SSE proxy.
  *
+ * SSE is the primary transport with zero interval polling while healthy. Strictly after an `EventSource` error (or
+ * construction failure), the hook closes the dead stream, starts degraded fallback polling, and reconnects with
+ * exponential backoff until the stream recovers.
+ *
  * The last good payload is kept while a reload is in flight: a refresh never empties the panel first. A load that fails
  * sets `error` and leaves `loading` false, so a caller may show the failure without an error boundary or a retry loop.
  */
@@ -122,6 +178,9 @@ export function useA2ALive(input: { originSessionIds: readonly string[]; enabled
   useEffect(() => {
     let active = true
     let timer: ReturnType<typeof setTimeout> | undefined
+    let reconnectTimer: ReturnType<typeof setTimeout> | undefined
+    let fallbackTimer: ReturnType<typeof setInterval> | undefined
+    let reconnectAttempt = 0
     let stream: EventSource | undefined
     // The in-flight marker: a refresh that arrives while one load runs asks for exactly one more, never a second request.
     let inFlight = false
@@ -168,10 +227,88 @@ export function useA2ALive(input: { originSessionIds: readonly string[]; enabled
       clearTimeout(timer)
       timer = setTimeout(() => { timer = undefined; void once() }, REFRESH_DEBOUNCE_MS)
     }
+    const isDegraded = () => fallbackTimer !== undefined || reconnectTimer !== undefined || reconnectAttempt > 0
+    const stopDegraded = () => {
+      if (fallbackTimer !== undefined) { clearInterval(fallbackTimer); fallbackTimer = undefined }
+      if (reconnectTimer !== undefined) { clearTimeout(reconnectTimer); reconnectTimer = undefined }
+      reconnectAttempt = 0
+    }
+    let cleanupStreamListeners: (() => void) | undefined
+    const closeStream = () => {
+      cleanupStreamListeners?.()
+      cleanupStreamListeners = undefined
+      if (stream) { stream.close(); stream = undefined }
+    }
+    const startDegraded = () => {
+      if (!active) return
+      if (fallbackTimer === undefined) {
+        fallbackTimer = setInterval(() => { if (active) void once() }, DEGRADED_POLL_MS)
+      }
+      if (reconnectTimer === undefined) {
+        const delay = RECONNECT_BACKOFF_MS[Math.min(reconnectAttempt, RECONNECT_BACKOFF_MS.length - 1)]!
+        reconnectAttempt += 1
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = undefined
+          if (active) connect()
+        }, delay)
+      }
+    }
+    const connect = () => {
+      if (!active || typeof EventSource !== 'function') return
+      closeStream()
+      const ids = key.split(',')
+      let source: EventSource | undefined
+      try {
+        source = new EventSource(eventStreamUrl(ids))
+        const current = source
+        stream = current
+        const onLiveEvent = () => {
+          if (!active || stream !== current) return
+          if (isDegraded()) {
+            stopDegraded()
+            setConnected(true)
+          }
+          schedule()
+        }
+        const onWorkspaceEvent = () => {
+          if (!active || stream !== current) return
+          notifyWorkspaceChanged()
+        }
+        for (const name of LIVE_EVENTS) current.addEventListener(name, onLiveEvent)
+        // A workspace decision is also a roster/decision refresh, not only another task read.
+        for (const name of ['workspace_decision', 'task_health']) current.addEventListener(name, onWorkspaceEvent)
+        cleanupStreamListeners = () => {
+          if (typeof current.removeEventListener !== 'function') return
+          for (const name of LIVE_EVENTS) current.removeEventListener(name, onLiveEvent)
+          for (const name of ['workspace_decision', 'task_health']) current.removeEventListener(name, onWorkspaceEvent)
+        }
+        current.onopen = () => {
+          if (!active || stream !== current) return
+          const wasDegraded = isDegraded()
+          stopDegraded()
+          setConnected(true)
+          if (wasDegraded) schedule()
+        }
+        // Close dead streams explicitly, fall back to bounded polling, and reconnect with backoff until `onopen` or a live event.
+        current.onerror = () => {
+          if (!active || stream !== current) return
+          setConnected(false)
+          closeStream()
+          startDegraded()
+        }
+      } catch {
+        cleanupStreamListeners = undefined
+        source?.close()
+        if (stream === source) stream = undefined
+        if (!active) return
+        setConnected(false)
+        startDegraded()
+      }
+    }
 
     if (!enabled || !key) {
       refresh.current = () => {}
-      return () => { active = false; clearTimeout(timer); inFlight = false; refresh.current = () => {} }
+      return () => { active = false; clearTimeout(timer); stopDegraded(); closeStream(); inFlight = false; refresh.current = () => {} }
     }
     // A person-driven reload (after answering, say) is not a storm: it cancels a pending debounce and reads at once.
     const onLocalChange = () => { clearTimeout(timer); timer = undefined; void once() }
@@ -180,30 +317,19 @@ export function useA2ALive(input: { originSessionIds: readonly string[]; enabled
     void once()
     // One connection covers every Session in `key`: the proxy filters a single upstream stream, so a group of any size
     // still costs one browser connection.
-    if (typeof EventSource === 'function') {
-      const ids = key.split(',')
-      try {
-        const source = new EventSource(eventStreamUrl(ids))
-        stream = source
-        for (const name of LIVE_EVENTS) source.addEventListener(name, schedule)
-        // A workspace decision is also a roster/decision refresh, not only another task read.
-        for (const name of ['workspace_decision', 'task_health']) source.addEventListener(name, () => notifyWorkspaceChanged())
-        source.onopen = () => { if (active) setConnected(true) }
-        // A dropped stream reconnects on its own; the panel just stops claiming to be live until it has.
-        source.onerror = () => { if (active) setConnected(false) }
-      } catch { if (active) setConnected(false) }
-    }
+    connect()
 
     return () => {
       active = false
-      // Drop a pending debounce and the in-flight marker: a remounted hook starts from a clean slate, not a queued read.
+      // Drop pending timers and the in-flight marker: a remounted hook starts from a clean slate, not a queued read.
       clearTimeout(timer)
       timer = undefined
+      stopDegraded()
       inFlight = false
       again = false
       refresh.current = () => {}
       if (typeof window !== 'undefined') window.removeEventListener(A2A_LIVE_CHANGED_EVENT, onLocalChange)
-      if (stream) { stream.close(); stream = undefined }
+      closeStream()
       setConnected(false)
     }
   }, [call, enabled, key])

@@ -496,6 +496,41 @@ function textKeyedAnswers(live: WorkbenchPendingRequest | undefined, request: A2
   return Object.fromEntries(Object.entries(answers)
     .map(([key, value]) => [texts.has(key) ? key : byId.get(key) ?? key, value]))
 }
+const ACTIVE_TASK_STATUSES = new Set([
+  'working', 'running', 'in_progress', 'queued', 'pending', 'submitted', 'starting', 'retrying', 'dispatching',
+  'waiting_for_user', 'input_required', 'input-required', 'awaiting_options', 'awaiting_approval', 'pending_approval', 'blocked',
+  'answer', 'review', 'escalated', 'needs_approval', 'needs_input', 'auth_required', 'self_checking', 'reviewing', 'reopened',
+])
+const TERMINAL_TASK_STATUSES = new Set([
+  'completed', 'ended', 'done', 'merged', 'closed', 'dropped', 'canceled', 'cancelled', 'succeeded', 'archived', 'accepted',
+])
+function taskSelectionTier(task: WorkbenchTaskSummary): 0 | 1 | 2 {
+  if (task.dismissed) return 2
+  const status = (task.executionStatus ?? '').toLowerCase()
+  if ((task.pendingProcessRequestCount ?? 0) > 0 || Boolean(task.pendingApprovalId) || ACTIVE_TASK_STATUSES.has(status)) return 0
+  if (status && !TERMINAL_TASK_STATUSES.has(status)) return 1
+  return 2
+}
+/**
+ * Cap a merged task page to `max` without letting newer completed or locally dismissed tasks crowd out active or waiting work.
+ * Relative newest-first order is preserved inside each tier, and the selected slice is re-sorted newest-first.
+ */
+function selectTasksForLimit(tasks: readonly WorkbenchTaskSummary[], max: number): WorkbenchTaskSummary[] {
+  const limit = Math.max(0, max)
+  if (tasks.length <= limit) return [...tasks]
+  const tier0: WorkbenchTaskSummary[] = []
+  const tier1: WorkbenchTaskSummary[] = []
+  const tier2: WorkbenchTaskSummary[] = []
+  for (const task of tasks) {
+    const tier = taskSelectionTier(task)
+    if (tier === 0) tier0.push(task)
+    else if (tier === 1) tier1.push(task)
+    else tier2.push(task)
+  }
+  return [...tier0, ...tier1, ...tier2]
+    .slice(0, limit)
+    .sort((left, right) => (right.updatedAt ?? '').localeCompare(left.updatedAt ?? '') || left.jobId.localeCompare(right.jobId))
+}
 /** Merge per-Session task pages into one list, newest first, without duplicate jobs. */
 function mergeTasks(pages: { tasks: WorkbenchTaskSummary[]; total: number }[]): { tasks: WorkbenchTaskSummary[]; total: number } {
   const seen = new Map<string, WorkbenchTaskSummary>()
@@ -882,7 +917,8 @@ function routes(runtime: HttpHost): Routes {
             { signal: runtime.lifetime })))
         const merged = mergeTasks(pages)
         const dismissedMap = typeof store?.get === 'function' ? (store.get(KV.a2a.dismissedJobs) ?? {}) : {}
-        return { tasks: merged.tasks.slice(0, max).map(task => annotateDismissed(compactTaskSummary(task), dismissedMap)), total: merged.total }
+        const annotated = merged.tasks.map(task => annotateDismissed(task, dismissedMap))
+        return { tasks: selectTasksForLimit(annotated, max).map(compactTaskSummary), total: merged.total }
       } catch (error) {
         const unavailable = workbenchProblem(error)
         if (unavailable === undefined) throw error

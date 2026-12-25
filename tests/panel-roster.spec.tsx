@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, expect, it, vi } from 'vitest'
 import { notifyWorkspaceChanged } from '../src/client/a2a-live.ts'
 import { zh } from '../src/client/locales.ts'
-import { PanelProvider } from '../src/client/provider.tsx'
+import { PanelProvider, usePanelData } from '../src/client/provider.tsx'
 import { ROSTER_COLLAPSE_STORAGE_KEY, Roster } from '../src/client/roster.tsx'
 import { resetRoomUnreadMemory, roomUnreadStore, seedRoomBaselines } from '../src/client/room-unread.ts'
 import { settle, translator, type, usePanel } from './fixtures/panel.tsx'
@@ -820,6 +820,93 @@ it('renders persisted custom avatarId in wide and narrow Roster and refreshes li
     expect(railMina.querySelector<HTMLElement>('[data-kitten-avatar="pm"]')?.dataset.avatarId).toBe('05')
     expect(railMina.querySelector('.rk-layer-head image')?.getAttribute('href'))
       .toBe('/orchestrator/api/avatars/64px/05_siamese_headphones.png')
+  } finally {
+    act(() => { root.unmount() })
+    host.remove()
+  }
+})
+
+function StateReloadButton() {
+  const { reload } = usePanelData()
+  return <button type="button" data-testid="reload-state" onClick={() => { void reload() }}>reload</button>
+}
+
+it('prefers live rotated superagent sessionId over stale workspace-roster sessionId for A2A status and navigation', async () => {
+  server.superagents = { superagents: [
+    { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+    { id: 'alice', name: 'Alice', role: 'specialist', sessionId: 'superagent-alice', builtin: true },
+    { id: 'pm', name: 'Mina', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 'session-new' },
+  ] }
+  server.workspaceRoster = {
+    tree: {
+      nodes: [
+        { id: 'alice', name: 'Alice', cwd: '/state', level: 0, status: 'active', updatedAt: '', compressed: false, depth: 0, sessionId: 'superagent-alice' },
+        { id: 'pm', name: 'Mina', cwd: '/srv/app', layer: 'pm', roleKind: 'pm', level: 1, status: 'active', updatedAt: '', parentId: 'alice', parentSource: 'path', compressed: false, depth: 1, superagentId: 'pm', sessionId: 'session-old' },
+      ],
+    },
+    active: [],
+    archived: [],
+  }
+  server.a2aTasks = [
+    { jobId: 'job-rotated', originSessionId: 'session-new', title: 'Rotated task', executionStatus: 'working', updatedAt: '2026-12-25T10:00:00.000Z' },
+  ]
+  const opened: string[] = []
+  const view = await render(true, opened)
+  try {
+    const pmAvatar = view.host.querySelector<HTMLElement>('[data-node-id="pm"] > .dt-roster-line [data-kitten-avatar]')!
+    expect(pmAvatar.dataset.sub).toBe('running')
+    await act(async () => { view.host.querySelector<HTMLButtonElement>('[data-node-id="pm"] .dt-ws-node-row')!.click() })
+    expect(opened).toEqual(['session-new'])
+  } finally {
+    view.dispose()
+  }
+})
+
+it('reloads workspace-roster when a member sessionId rotates after initial load without reloading spuriously on mount', async () => {
+  server.superagents = { superagents: [
+    { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+    { id: 'alice', name: 'Alice', role: 'specialist', sessionId: 'superagent-alice', builtin: true },
+    { id: 'pm', name: 'Mina', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 'session-old' },
+  ] }
+  server.workspaceRoster = {
+    tree: {
+      nodes: [
+        { id: 'alice', name: 'Alice', cwd: '/state', level: 0, status: 'active', updatedAt: '', compressed: false, depth: 0, sessionId: 'superagent-alice' },
+        { id: 'pm', name: 'Mina', cwd: '/srv/app', layer: 'pm', roleKind: 'pm', level: 1, status: 'active', updatedAt: '', parentId: 'alice', parentSource: 'path', compressed: false, depth: 1, superagentId: 'pm', sessionId: 'session-old' },
+      ],
+    },
+    active: [],
+    archived: [],
+  }
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  const sessions = { list: { getSnapshot: () => ({ byId: {} }), subscribe: () => () => {} } }
+  const rosterReads = () => server.requests.filter(request => request.method === 'GET' && request.path === 'workspace-roster').length
+  try {
+    await act(async () => {
+      root.render(<PanelProvider t={translator(zh)}>
+        <Roster wide sessions={sessions} />
+        <StateReloadButton />
+      </PanelProvider>)
+    })
+    await settle()
+    expect(rosterReads()).toBe(1)
+
+    // Reloading state with unchanged session mappings does not reload workspace-roster.
+    await act(async () => { host.querySelector<HTMLButtonElement>('[data-testid="reload-state"]')!.click() })
+    await settle()
+    expect(rosterReads()).toBe(1)
+
+    // Rotating a resident member's sessionId triggers exactly one workspace-roster reload.
+    server.superagents = { superagents: [
+      { id: 'me', name: 'You', role: 'human', sessionId: 'superagent-me' },
+      { id: 'alice', name: 'Alice', role: 'specialist', sessionId: 'superagent-alice', builtin: true },
+      { id: 'pm', name: 'Mina', role: 'specialist', layer: 'pm', roleKind: 'pm', sessionId: 'session-new' },
+    ] }
+    await act(async () => { host.querySelector<HTMLButtonElement>('[data-testid="reload-state"]')!.click() })
+    await settle()
+    expect(rosterReads()).toBe(2)
   } finally {
     act(() => { root.unmount() })
     host.remove()
