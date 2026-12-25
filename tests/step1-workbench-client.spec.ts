@@ -620,11 +620,11 @@ function streamResponse() {
 }
 
 /** Mount the management routes on a fake loopback Web server, as `tests/http.spec.ts` does. */
-function serve(workbench: WorkbenchClient, lifetime = new AbortController()) {
+function serve(workbench: WorkbenchClient, lifetime = new AbortController(), store?: HttpHost['store']) {
   let handler: Handler = async () => {}
   const ctx = { webServer: { host: '127.0.0.1', port: 3082,
     register: (route: { handler: Handler }) => { handler = route.handler; return () => {} } } }
-  registerHttp(ctx as never, { workbench, lifetime: lifetime.signal, ready: Promise.resolve() } as unknown as HttpHost)
+  registerHttp(ctx as never, { workbench, lifetime: lifetime.signal, ready: Promise.resolve(), ...store ? { store } : {} } as unknown as HttpHost)
   const call = async (method: string, path: string, body?: unknown, headers: Record<string, string | undefined> = {}) => {
     let status = 0, text = ''
     const chunks = body === undefined ? [] : [Buffer.from(JSON.stringify(body))]
@@ -667,6 +667,54 @@ describe('a2a proxy routes', () => {
     const degraded = await down.call('GET', 'a2a/tasks?originSessionId=a')
     expect(degraded).toMatchObject({ status: 200, body: { tasks: [], total: 0 } })
     expect(String(degraded.body.unavailable)).toContain('unreachable')
+  })
+
+  it('retains active and waiting tasks over newer completed or dismissed failed tasks when applying limit', async () => {
+    const pages: Record<string, unknown> = {
+      a: {
+        tasks: [
+          { jobId: 'j-done-newest', executionStatus: 'completed', updatedAt: '2026-09-10T00:00:00Z' },
+          { jobId: 'j-failed-dismissed', executionStatus: 'failed', pendingProcessRequestCount: 1, updatedAt: '2026-09-09T00:00:00Z' },
+        ],
+        total: 2,
+      },
+      b: {
+        tasks: [
+          { jobId: 'j-waiting', executionStatus: 'waiting_for_user', updatedAt: '2026-09-05T00:00:00Z' },
+          { jobId: 'j-working', executionStatus: 'working', updatedAt: '2026-09-05T00:00:00Z' },
+        ],
+        total: 2,
+      },
+      c: {
+        tasks: [
+          { jobId: 'j-dismissed-updated', executionStatus: 'failed', updatedAt: '2026-09-08T00:00:00Z' },
+          { jobId: 'j-failed-open', executionStatus: 'failed', updatedAt: '2026-09-02T00:00:00Z' },
+        ],
+        total: 2,
+      },
+    }
+    const store = {
+      get: () => ({
+        'j-failed-dismissed': '2026-09-09T00:00:00Z',
+        // Older dismissal stamp: task was updated upstream since, so it must return to tier 1.
+        'j-dismissed-updated': '2026-09-01T00:00:00Z',
+      }),
+    } as unknown as HttpHost['store']
+    const { stub, calls } = transport(url =>
+      json(200, pages[new URL(url).searchParams.get('originSessionId') ?? ''] ?? { tasks: [], total: 0 }))
+    const { call } = serve(client(stub), new AbortController(), store)
+
+    // Each origin session obeys limit=2, and the merged page (6 tasks > 2) keeps both active/waiting tasks, breaking updatedAt ties by jobId asc.
+    const answer = await call('GET', 'a2a/tasks?originSessionIds=a,b,c&limit=2')
+    expect(answer.status).toBe(200)
+    expect(calls.map(entry => new URL(entry.url).searchParams.get('limit'))).toEqual(['2', '2', '2'])
+    expect((answer.body.tasks as Array<{ jobId: string }>).map(task => task.jobId)).toEqual(['j-waiting', 'j-working'])
+    expect(answer.body.total).toBe(6)
+
+    // With limit=4, the upstream-updated previously-dismissed task re-enters tier 1 ahead of j-failed-open, j-done-newest, and j-failed-dismissed.
+    const answer4 = await call('GET', 'a2a/tasks?originSessionIds=a,b,c&limit=4')
+    expect((answer4.body.tasks as Array<{ jobId: string }>).map(task => task.jobId))
+      .toEqual(['j-dismissed-updated', 'j-waiting', 'j-working', 'j-failed-open'])
   })
 
   it('merges approvals across Sessions and degrades the same way', async () => {

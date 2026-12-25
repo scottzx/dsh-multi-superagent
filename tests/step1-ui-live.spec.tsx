@@ -7,6 +7,7 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { SuperagentRow } from '../src/app/views/teams.ts'
 import type { WorkbenchApprovalItem, WorkbenchTaskDetail, WorkbenchTaskSummary } from '../src/app/workbench-client.ts'
+import { retainWorkspaceDecisionStream, useA2ALive, WORKSPACE_DECISION_EVENT } from '../src/client/a2a-live.ts'
 import { GroupChatPage } from '../src/client/group-chat.tsx'
 import { en, zh } from '../src/client/locales.ts'
 import { PendingRequestCard } from '../src/client/pending-request-card.tsx'
@@ -558,3 +559,102 @@ class FakeSource {
     for (const handler of [...(this.handlers.get(name) ?? [])]) handler(event)
   }
 }
+
+describe('useA2ALive degraded fallback and reconnect', () => {
+  it('closes a failed EventSource, polls only while degraded, reconnects with backoff, and stops polling on onopen', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    onTestFinished(() => { vi.useRealTimers() })
+    vi.stubGlobal('EventSource', FakeSource)
+    FakeSource.all = []
+
+    function Probe() {
+      const live = useA2ALive({ originSessionIds: ['superagent-lead'] })
+      return <div data-connected={String(live.connected)}>{live.tasks.length}</div>
+    }
+
+    const { host, unmount } = await render(<Probe />, zh)
+    const reads = (path: string) => server.requests.filter(request => request.path.startsWith(`${path}?`)).length
+    expect(FakeSource.all).toHaveLength(1)
+    const first = FakeSource.all[0]!
+    expect([reads('a2a/tasks'), reads('a2a/approvals')]).toEqual([1, 1])
+
+    // While neither onopen nor onerror has fired, advancing past the degraded poll interval triggers zero extra reads.
+    await act(async () => { await vi.advanceTimersByTimeAsync(5100) })
+    await settle()
+    expect([reads('a2a/tasks'), reads('a2a/approvals')]).toEqual([1, 1])
+
+    // Fail the initial stream: it must close immediately, mark disconnected, poll on the degraded interval, and reconnect at 2s.
+    await act(async () => { first.onerror?.() })
+    expect(first.closed).toBe(true)
+    expect(host.querySelector('[data-connected]')?.getAttribute('data-connected')).toBe('false')
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(2000) })
+    await settle()
+    expect(FakeSource.all).toHaveLength(2)
+    const second = FakeSource.all[1]!
+    // Reconnect before 5s has not triggered a degraded poll yet.
+    expect([reads('a2a/tasks'), reads('a2a/approvals')]).toEqual([1, 1])
+
+    // Keep second disconnected past 5s so degraded polling fires, then fail it to confirm backoff extends to 4s.
+    await act(async () => { await vi.advanceTimersByTimeAsync(3100) })
+    await settle()
+    expect([reads('a2a/tasks'), reads('a2a/approvals')]).toEqual([2, 2])
+    await act(async () => { second.onerror?.() })
+    expect(second.closed).toBe(true)
+
+    await act(async () => { await vi.advanceTimersByTimeAsync(2500) })
+    await settle()
+    expect(FakeSource.all).toHaveLength(2)
+    await act(async () => { await vi.advanceTimersByTimeAsync(1600) })
+    await settle()
+    expect(FakeSource.all).toHaveLength(3)
+    const third = FakeSource.all[2]!
+
+    // Recovering via onopen stops degraded polling, marks connected, and schedules one catch-up refresh.
+    const beforeOpen = [reads('a2a/tasks'), reads('a2a/approvals')]
+    await act(async () => { third.onopen?.() })
+    await act(async () => { await vi.advanceTimersByTimeAsync(250) })
+    await settle()
+    expect(host.querySelector('[data-connected]')?.getAttribute('data-connected')).toBe('true')
+    const afterCatchUp = [reads('a2a/tasks'), reads('a2a/approvals')]
+    expect(afterCatchUp[0]!).toBe(beforeOpen[0]! + 1)
+    expect(afterCatchUp[1]!).toBe(beforeOpen[1]! + 1)
+
+    // No further polling occurs once healthy.
+    await act(async () => { await vi.advanceTimersByTimeAsync(12_000) })
+    await settle()
+    expect([reads('a2a/tasks'), reads('a2a/approvals')]).toEqual(afterCatchUp)
+
+    unmount()
+    expect(third.closed).toBe(true)
+  })
+
+  it('reconnects retainWorkspaceDecisionStream with backoff after onerror and notifies on recovery', async () => {
+    vi.useFakeTimers()
+    onTestFinished(() => { vi.useRealTimers() })
+    vi.stubGlobal('EventSource', FakeSource)
+    FakeSource.all = []
+    let changes = 0
+    const onChange = () => { changes += 1 }
+    window.addEventListener(WORKSPACE_DECISION_EVENT, onChange)
+    onTestFinished(() => { window.removeEventListener(WORKSPACE_DECISION_EVENT, onChange) })
+
+    const release = retainWorkspaceDecisionStream()
+    try {
+      expect(FakeSource.all).toHaveLength(1)
+      const first = FakeSource.all[0]!
+      first.onerror?.()
+      expect(first.closed).toBe(true)
+      vi.advanceTimersByTime(1900)
+      expect(FakeSource.all).toHaveLength(1)
+      vi.advanceTimersByTime(200)
+      expect(FakeSource.all).toHaveLength(2)
+      const second = FakeSource.all[1]!
+      second.onopen?.()
+      expect(changes).toBe(1)
+    } finally {
+      release()
+    }
+    expect(FakeSource.all[1]!.closed).toBe(true)
+  })
+})

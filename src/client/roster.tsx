@@ -1,5 +1,5 @@
 /** Left sidebar: HR-orchestrator (Bob), business specialists, and group chats, each with the v4 75-state orthogonal icon kit. */
-import { useEffect, useState, type DragEvent } from 'react'
+import { useEffect, useRef, useState, type DragEvent } from 'react'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { SessionId } from '@deepseek-ai/dsh-session/types'
 import type { RoomUnreadSummaryRow } from '../app/api.ts'
@@ -304,6 +304,19 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
   const ranked = members
     .filter(member => member.role !== 'human' && member.resident !== false)
     .sort((a, b) => Number(isRootRow(b)) - Number(isRootRow(a)) || Number(!!a.disabled) - Number(!!b.disabled))
+  const memberSessionSignature = ranked.map(member => `${member.id}:${residentSessionId(member)}`).sort().join(',')
+  const prevMemberSessionSignature = useRef<string | undefined>(undefined)
+  useEffect(() => {
+    if (!memberSessionSignature) return
+    if (prevMemberSessionSignature.current === undefined) {
+      prevMemberSessionSignature.current = memberSessionSignature
+      return
+    }
+    if (prevMemberSessionSignature.current !== memberSessionSignature) {
+      prevMemberSessionSignature.current = memberSessionSignature
+      workspace.reload()
+    }
+  }, [memberSessionSignature, workspace.reload])
   const a2aOrigins = [...new Set([masterId, state?.businessSessionId, ...ranked.map(member => residentSessionId(member))]
     .map(id => id?.trim()).filter((id): id is string => !!id))].sort()
   const liveA2A = useA2ALive({ originSessionIds: a2aOrigins, enabled: a2aOrigins.length > 0 })
@@ -345,7 +358,7 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
   const sessionId = (member: SuperagentRow) => residentSessionId(member)
   const nodeSession = (node: WorkspaceTreeNode) => {
     const member = memberOf(node)
-    return node.sessionId?.trim() || (member ? residentSessionId(member) : undefined) || node.superagentId || node.id
+    return (member ? residentSessionId(member) : undefined) || node.sessionId?.trim() || node.superagentId || node.id
   }
   const catalog = sessions?.list?.getSnapshot?.() as SessionCatalogLike | undefined
   const statusMap = status?.getSnapshot?.()
@@ -355,8 +368,8 @@ export function Roster({ wide, sessions, status, openTeam, openGroup, openDirect
   const bobRow = rowOf(catalog, masterId)
   const bobKey = masterId ?? 'bob'
   const aliceSessionId = state?.businessSessionId
-    || aliceRoot?.sessionId
     || (aliceMember ? residentSessionId(aliceMember) : undefined)
+    || aliceRoot?.sessionId
     || rootId
   const aliceName = aliceRoot?.name?.trim() || aliceMember?.name?.trim() || t('workspaceAlice')
   const aliceRow = rowOf(catalog, aliceSessionId)

@@ -375,8 +375,8 @@ export function buildOfficeModel(input: OfficeModelInput): OfficeModel {
   const rootNodeId = rosterView?.tree?.root?.id
   const aliceMember = activeSuperagents.find(member => isRootMember(member, rootNodeId, state?.businessSessionId))
   const aliceSessionId = state?.businessSessionId
-    || rosterView?.tree?.root?.sessionId
     || (aliceMember ? sessionOf(aliceMember) : undefined)
+    || rosterView?.tree?.root?.sessionId
     || rootNodeId
 
   // Index approvals by jobId / sourceJobId and by originSessionId.
@@ -466,7 +466,7 @@ export function buildOfficeModel(input: OfficeModelInput): OfficeModel {
       name: node.name || member?.name || basenameOf(cwd, node.id),
       ...cwd ? { cwd } : {},
       cwdBasename: basenameOf(cwd, node.name || node.id),
-      sessionId: node.sessionId || (member ? sessionOf(member) : undefined),
+      sessionId: (member ? sessionOf(member) : undefined) || node.sessionId,
       superagent: member,
       childNodes: children,
       childSuperagents,

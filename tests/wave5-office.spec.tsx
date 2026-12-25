@@ -467,6 +467,43 @@ describe('office-model: pure domain mapping & 2:1 isometric geometry', () => {
     expect(model.metrics.completedCount).toBe(1)
   })
 
+  it('prefers the live SuperagentRow sessionId over a stale WorkspaceTreeNode sessionId', () => {
+    const pm: SuperagentRow = {
+      id: 'pm-rot',
+      name: 'Rotated PM',
+      role: 'specialist',
+      layer: 'pm',
+      roleKind: 'pm',
+      sessionId: 'session-new',
+      directory: '/srv/rotated',
+    }
+    const rosterView: WorkspaceRosterView = {
+      tree: {
+        root: { id: 'alice', name: 'Alice', cwd: '/srv/state', level: 0, status: 'active', updatedAt: '', compressed: false, depth: 0, sessionId: 'superagent-alice' },
+        nodes: [
+          {
+            id: 'ws-rot', name: 'rotated', cwd: '/srv/rotated', level: 1, status: 'active',
+            layer: 'pm', roleKind: 'pm',
+            updatedAt: '2026-12-25T00:00:00Z', parentId: null, compressed: false, depth: 1,
+            superagentId: 'pm-rot', sessionId: 'session-old',
+          },
+        ],
+      },
+      active: [],
+      archived: [],
+    }
+    const model = buildOfficeModel({
+      state: makeState({ superagents: [pm] }),
+      rosterView,
+      a2aTasks: [
+        { jobId: 'job-new', originSessionId: 'session-new', executionStatus: 'working', title: 'Active on new session' },
+      ],
+    })
+    const zone = model.projectZones.find(item => item.id === 'ws-rot')!
+    expect(zone.sessionId).toBe('session-new')
+    expect(zone.activeCount).toBe(1)
+  })
+
   it('projects 2:1 isometric coordinates and computes collision-free layouts for both 2 and 10 project zones', () => {
     expect(isoPoint(10, 4, 2, 100, 50)).toEqual({ x: 106, y: 55 })
     expect(isoBoxTop(0, 0, 0, 20, 10).split(' ')).toHaveLength(4)
