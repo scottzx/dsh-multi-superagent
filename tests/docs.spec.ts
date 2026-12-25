@@ -14,6 +14,8 @@ function links(file: string): string[] {
 }
 const files = (directory: string): string[] => readdirSync(join(ROOT, directory), { recursive: true, withFileTypes: true })
   .filter(entry => entry.isFile()).map(entry => relative(ROOT, join(entry.parentPath, entry.name)))
+  // `.1agents/` holds git-ignored runtime artifacts of agent sessions, never source.
+  .filter(path => !path.split('/').includes('.1agents'))
 /**
  * Extract repo-relative file paths from the first column of a table under `## <heading>` in `docs/007-architecture.md`.
  * Bare filenames inherit the directory of the preceding path in the same cell.
