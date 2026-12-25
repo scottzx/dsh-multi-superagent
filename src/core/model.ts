@@ -730,8 +730,9 @@ export const isRootSuperagent = (
 export const superagentResident = (member: Pick<Superagent, 'role' | 'resident'>): boolean =>
   member.role !== 'human' && member.resident !== false
 /**
- * The Session a superagent addresses: its own `sessionId` when set; otherwise `id` directly when it is already a native
- * `session-…` or `superagent-…` identifier, and `superagent-<id>` as the legacy fallback.
+ * The Session a superagent addresses: its own `sessionId` when set (newly created and promoted superagents use a logical
+ * `sa-<uuid>` id paired with an explicit native `session-<uuid>`); otherwise `id` directly when it is already a legacy
+ * `session-…` or `superagent-…` identifier, and `superagent-<id>` as the historical fallback.
  */
 export const sessionIdOfSuperagent = (superagent: Pick<Superagent, 'id' | 'sessionId'>): string => {
   const explicit = superagent.sessionId?.trim()

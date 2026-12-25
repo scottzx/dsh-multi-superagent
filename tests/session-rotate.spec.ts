@@ -824,6 +824,71 @@ describe('rotateSuperagentSession core workflow', () => {
     }
   })
 
+  it('rotates both legacy session-* and new sa-<uuid> superagents and refuses forward cycles on rotate', async () => {
+    const h = rotateHarness({ initialPreset: SUPERAGENT_PRESET })
+    try {
+      const legacyDir = join(h.root, 'proj-legacy')
+      const saDir = join(h.root, 'proj-sa')
+      mkdirSync(legacyDir, { recursive: true })
+      mkdirSync(saDir, { recursive: true })
+
+      // Legacy `session-*` id superagent.
+      const legacy = h.engine.addSuperagent({
+        id: 'session-legacy-pm',
+        name: 'Legacy PM',
+        role: 'specialist',
+        layer: 'pm',
+        resident: true,
+        directory: legacyDir,
+        sessionCapabilities: { pm: true, resident: true, homeCwd: legacyDir },
+        createdAt: '2026-12-20T00:00:00.000Z',
+      })
+      const legacyRes = await rotateSuperagentSession(h.host, {
+        superagentId: legacy.id,
+        agentPreset: 'oneagents-acp-agy2-pm',
+      })
+      expect(legacyRes.id).toBe('session-legacy-pm')
+      expect(legacyRes.previousSessionId).toBe('session-legacy-pm')
+      expect(legacyRes.sessionId).toBe('session-pm-1')
+
+      // New `sa-<uuid>` logical id superagent.
+      const sa = h.engine.addSuperagent({
+        id: 'sa-11111111-2222-3333-4444-555555555555',
+        name: 'SA PM',
+        role: 'specialist',
+        layer: 'pm',
+        resident: true,
+        sessionId: 'session-sa-0',
+        directory: saDir,
+        sessionCapabilities: { pm: true, resident: true, homeCwd: saDir },
+        createdAt: '2026-12-20T00:00:00.000Z',
+      })
+      const saRes = await rotateSuperagentSession(h.host, {
+        superagentId: sa.id,
+        agentPreset: 'oneagents-acp-agy2-pm',
+      })
+      expect(saRes.id).toBe('sa-11111111-2222-3333-4444-555555555555')
+      expect(saRes.previousSessionId).toBe('session-sa-0')
+      expect(saRes.sessionId).toBe('session-pm-2')
+      expect(resolveSuperagentMemoryNamespace(h.store as never, 'session-pm-2')).toBe(`agent:${sa.id}`)
+
+      // Forward-cycle refusal: minted shell already forwards back to `oldSessionId`.
+      h.store.set(KV.sessions.forwards, {
+        ...(h.store.get<Record<string, SessionForwardRule>>(KV.sessions.forwards) ?? {}),
+        'session-pm-3': { targetSessionId: 'session-pm-2', targetSuperagentId: sa.id, promotedAt: '2026-12-23T10:00:00.000Z' },
+      })
+      await expect(rotateSuperagentSession(h.host, {
+        superagentId: sa.id,
+        agentPreset: SUPERAGENT_PRESET,
+      })).rejects.toMatchObject({ status: 409, code: 'ROTATION_CYCLE' })
+      expect(h.released).toContainEqual({ sessionId: 'session-pm-3', keepInbox: false })
+      expect(h.archived).toContain('session-pm-3')
+      expect(h.engine.superagent(sa.id)?.sessionId).toBe('session-pm-2')
+    } finally {
+      h.cleanup()
+    }
+  })
+
   it('validates pre-flight errors without side effects and degrades gracefully when activeWorkSummary or archive fails', async () => {
     const h = rotateHarness({
       activeWorkSummary: new Error('workbench read timeout'),

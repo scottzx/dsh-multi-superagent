@@ -6,13 +6,14 @@ export { Engine, type AssignmentFacts, type DelegationFacts, type EngineForExecu
   type EngineForSettings, type EngineForSources, type EngineForSpecialist, type EngineForTeamPanel,
   type EngineOptions, type Outcome, type ReceiveResult, type Reply, type ReplyRequest, type WorkerReport } from './engine.ts'
 export { HUMAN_ID, RESERVED_SESSION_PREFIXES, Teams, WorkspaceBindingError, assertUniqueWorkspacePm, checkedAgentPreset,
-  checkedParentSessionId, checkedSessionId, checkedSuperagentHost, checkedWorkspaceId, clashesWithCompanion,
+  checkedCapabilityProjectRoot, checkedParentSessionId, checkedSessionCapabilities, checkedSessionId,
+  checkedSuperagentHost, checkedSuperagentLevel, checkedWorkspaceId, clashesWithCompanion,
   normalizeSessionHistory, type SubagentSpawnSpec, type SuperagentChange } from './team.ts'
 export { UserError, USER_ERRORS, type UserErrorCode } from './errors.ts'
 export { REASONS, reasonText, said, type Reason, type ReasonCode } from './reasons.ts'
 export { MemoryRepositories } from './memory.ts'
 export { canRetry, ticketStage, type TicketStage } from './stage.ts'
-export { key } from './ids.ts'
+export { SUPERAGENT_ID_PREFIX, key, newSuperagentId } from './ids.ts'
 export { canonicalWorkspacePath } from '../infra/workspace-path.ts'
 export { WORKSPACE_ROOT_ID, buildWorkspaceTree, nearestActiveAncestor, workspaceOwnerOf } from './workspace-tree.ts'
 export type { WorkspaceParentSource, WorkspaceParentWarning, WorkspaceParentWarningCode, WorkspaceResident,

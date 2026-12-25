@@ -7,13 +7,14 @@
  */
 import { createHash } from 'node:crypto'
 import { basename, isAbsolute } from 'node:path'
-import { ALICE_ID, HUMAN_ID, canonicalWorkspacePath, clashesWithCompanion, isRootSuperagent, sessionIdOfSuperagent,
-  superagentLayerOf, superagentResident, type ResidentRoleKind, type ResidentStatus, type Superagent, type SuperagentLayer,
-  type WorkspaceParentSource, type WorkspaceParentWarning, type WorkspaceResident, type WorkspaceTree,
-  type WorkspaceTreeNode } from '../core/index.ts'
+import { ALICE_ID, HUMAN_ID, canonicalWorkspacePath, clashesWithCompanion, isRootSuperagent, newSuperagentId,
+  sessionIdOfSuperagent, superagentLayerOf, superagentResident, type ResidentRoleKind, type ResidentStatus,
+  type Superagent, type SuperagentLayer, type WorkspaceParentSource, type WorkspaceParentWarning,
+  type WorkspaceResident, type WorkspaceTree, type WorkspaceTreeNode } from '../core/index.ts'
 import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
 import { birthCard, durableFacts, genesisFiles, parentOf, sanitizeBirthJobs, stageSignalKind, type LivingCard } from './memory-consolidation.ts'
 import { KV, type Key } from '../kv.ts'
+import { cleanupOrphanSession, type ReleaseSession } from './session-shell.ts'
 import { WORKSPACE_ARCHIVE_AFTER_MS, type WorkspaceActivityView, type WorkspaceDecision, type WorkspaceDecisionChoice,
   type WorkbenchClient } from './workbench-client.ts'
 
@@ -81,6 +82,10 @@ export interface WorkspaceRosterHost {
   archiveAfterMs?: number
   /** Mint a native DSH `session-<uuid>` when promoting a workspace into a new resident PM. */
   createNativeSession?: (cwd: string, title: string) => Promise<string | undefined>
+  /** Release a newly minted orphan Session if roster registration fails. */
+  releaseSession?: ReleaseSession
+  /** Archive a newly minted orphan Session if roster registration fails. */
+  archiveSession?: (sessionId: string) => Promise<boolean>
   /** Open the resident's Session after a promote. A failure is warned and does not undo the role. */
   ensureSuperagentSession?: (superagent: Superagent) => Promise<void>
   /** Read-only birth view. Absent until 1acp PR-3a is wired; promote still succeeds. */
@@ -348,17 +353,42 @@ export class WorkspaceRosterService {
       return current
     }
     const name = roleName(cwd)
-    const nativeId = this.host.createNativeSession ? await this.host.createNativeSession(cwd, name) : undefined
     const taken = new Set(this.host.engine.superagents().map(agent => agent.id))
-    const id = nativeId || stableWorkspaceRoleId(cwd, taken)
-    const created = this.host.engine.addSuperagent({
-      id,
-      ...nativeId ? { sessionId: nativeId } : {},
-      resident: true,
-      name, role: 'specialist', layer: 'pm', level: 1,
-      directory: cwd, sessionCapabilities: { pm: true, resident: true, homeCwd: cwd },
-      status: 'active', updatedAt: this.now(), createdAt: this.now(),
-    })
+    let id: string
+    let nativeId: string | undefined
+    if (this.host.createNativeSession) {
+      id = newSuperagentId()
+      const draft: Superagent = {
+        id, name, role: 'specialist', resident: true, layer: 'pm', level: 1,
+        directory: cwd, sessionCapabilities: { pm: true, resident: true, homeCwd: cwd },
+        status: 'active', updatedAt: this.now(), createdAt: this.now(),
+      }
+      const roleDir = this.host.roleDirectory?.(draft) ?? cwd
+      if (isAbsolute(roleDir) && !existsSync(roleDir)) mkdirSync(roleDir, { recursive: true })
+      nativeId = await this.host.createNativeSession(roleDir, name)
+      if (!nativeId) id = stableWorkspaceRoleId(cwd, taken)
+    } else {
+      id = stableWorkspaceRoleId(cwd, taken)
+    }
+    let created: Superagent
+    try {
+      created = this.host.engine.addSuperagent({
+        id,
+        ...nativeId ? { sessionId: nativeId } : {},
+        resident: true,
+        name, role: 'specialist', layer: 'pm', level: 1,
+        directory: cwd, sessionCapabilities: { pm: true, resident: true, homeCwd: cwd },
+        status: 'active', updatedAt: this.now(), createdAt: this.now(),
+      })
+    } catch (error) {
+      await cleanupOrphanSession(
+        { releaseSession: this.host.releaseSession, archiveSession: this.host.archiveSession },
+        nativeId,
+        undefined,
+        'orphan workspace PM',
+      )
+      throw error
+    }
     this.writePresence(created.id, { status: 'active', updatedAt: created.updatedAt ?? this.now() })
     await this.ensure(created)
     await this.rememberBirth(created)

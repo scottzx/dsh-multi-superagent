@@ -8,6 +8,7 @@ import {
   FALLBACK_MAX_CHARS,
   FALLBACK_MAX_TURNS,
   formatHandoffInjection,
+  formatInheritedMemoryMarkdown,
   ONE_SESSION_MAX_BUFFER,
   ONE_SESSION_TIMEOUT_MS,
   safeHandoffFilename,
@@ -228,6 +229,34 @@ describe('deterministic memory handoff extractor', () => {
       expect(injection.text).toContain('archived')
       expect(injection.text).toContain('forwarded')
       expect(injection.text).toContain('Ship v2')
+
+      // YAML scalar sanitization + optional targetAgentPreset + activeWorkSummary in unified template.
+      const sanitizedMd = formatInheritedMemoryMarkdown(
+        { ...handoff, agentPreset: 'old\npreset', cwd: '/srv/a\r\nb' },
+        {
+          promotedAt: '2026-12-17T03:00:00.000Z',
+          targetSuperagentId: 'sa-123\n---\ninjected: true',
+          targetSessionId: 'session-native-1',
+          targetAgentPreset: 'oneagents-acp-agy2-pm\nextra: 1',
+          activeWorkSummary: '### Active Tasks\n- `job-7` Running',
+          merged: false,
+        },
+      )
+      expect(sanitizedMd.split('\n').filter(line => line === '---')).toHaveLength(2)
+      expect(sanitizedMd).toContain('target_superagent_id: sa-123 --- injected: true')
+      expect(sanitizedMd).toContain('to_agent_preset: oneagents-acp-agy2-pm extra: 1')
+      expect(sanitizedMd).toContain('## Active 1ACP Work Snapshot')
+      expect(sanitizedMd).toContain('job-7')
+
+      const richInjection = formatHandoffInjection(handoff, {
+        ...meta,
+        memoryFilePath: writtenPath,
+        targetAgentPreset: 'oneagents-acp-agy2-pm',
+        activeWorkSummary: '### Active Tasks\n- `job-7` Running',
+      })
+      expect(richInjection.text).toContain('Target Preset: oneagents-acp-agy2-pm')
+      expect(richInjection.text).toContain('## In-Flight 1ACP Work')
+      expect(richInjection.text).toContain('job-7')
     } finally {
       rmSync(roleDir, { recursive: true, force: true })
     }

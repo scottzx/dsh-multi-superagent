@@ -56,12 +56,13 @@ import { aliceBusinessTools, bobOrganizationTools, type MainToolsHost } from './
 import { Profiles } from './profiles.ts'
 import { superagentTools } from './tools/superagent.ts'
 import { ResidentTriggerDispatcher } from './resident-triggers.ts'
-import { WorkbenchClient } from './workbench-client.ts'
+import { WorkbenchClient, WorkbenchHttpError } from './workbench-client.ts'
 import { WorkspaceRosterService } from './workspace-roster.ts'
 import { RoomManager } from './rooms.ts'
 import { promoteSuperagent, type PromoteRequest, type PromoteResult } from './promote.ts'
 import { RotateSessionError, rotateSuperagentSession, type RotateSessionRequest, type RotateSessionResult } from './session-rotate.ts'
 import { extractSessionHandoff, type SessionHandoff } from './session-handoff.ts'
+import { safeArchiveSession, type BindSessionOptions } from './session-shell.ts'
 import { AcpMcpServer, registerAcpMcpProvider } from './acp-mcp.ts'
 import { listLocalWorkspaces, resolveLocalWorkspaceBinding, type LocalWorkspaceRow, type WorkspaceBinding,
   type WorkspaceRegistryLike } from './workspaces.ts'
@@ -357,6 +358,8 @@ export class Runtime extends Service implements SourceHost {
         engine, kv: store, workbench, rootHome: machine.stateDir,
         buildTree: buildWorkspaceTree, now,
         createNativeSession: (cwd, title) => this.createNativeResidentSession(cwd, title),
+        releaseSession: (sessionId, options) => this.releaseSession(sessionId, options),
+        archiveSession: sessionId => safeArchiveSession({ context: this.ctx }, sessionId, 'orphan workspace PM'),
         ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
         birth: cwd => workbench.workspaceBirth(cwd),
         roleDirectory: superagent => sessionWorkingDirectory(superagent, this.machine.stateDir, existsSync),
@@ -369,6 +372,7 @@ export class Runtime extends Service implements SourceHost {
         createNativeSession: (cwd, title) => this.createNativeResidentSession(cwd, title),
         ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
         releaseSession: (sessionId, options) => this.releaseSession(sessionId, options),
+        archiveSession: sessionId => safeArchiveSession({ context: this.ctx }, sessionId, 'orphan created'),
         resolveWorkspaceBinding: input => this.resolveWorkspaceBinding(input),
         quietly: run => { this.quiet++; try { return run() } finally { this.quiet-- } } }
       this.acpMcp = new AcpMcpServer({
@@ -431,6 +435,7 @@ export class Runtime extends Service implements SourceHost {
     options?: EnsureSessionOptions,
   ): Promise<string | undefined> {
     const initialCwd = cwd?.trim() && isAbsolute(cwd.trim()) ? cwd.trim() : this.machine.stateDir
+    if (isAbsolute(initialCwd) && !existsSync(initialCwd)) mkdirSync(initialCwd, { recursive: true })
     try {
       const { sessionId } = await this.sessions.createNative(initialCwd, title, 'superagent', undefined, options)
       return sessionId
@@ -528,16 +533,46 @@ export class Runtime extends Service implements SourceHost {
     }
   }
   /** Bind first, then declare the frozen capability stamp; a non-PM explicitly declares `pm: false`. */
-  private async bindSession(sessionId: string, capabilities: SessionCapabilities): Promise<void> {
+  private async bindSession(sessionId: string, capabilities: SessionCapabilities, options?: BindSessionOptions): Promise<void> {
     await this.workbench.sessionBind({ originSessionId: sessionId, host: this.workbenchSessionHost, sessionId })
+    if (!this.workbench.hasSuperAgentToken && options?.allowMissingToken) {
+      this.ctx.logger.warn(
+        'dsh-superagent skipped session_capability_declare for %s because ONEAGENTS_SUPERAGENT_TOKEN is not configured',
+        sessionId,
+      )
+      return
+    }
     await this.workbench.sessionCapabilityDeclare({ originSessionId: sessionId,
       host: this.workbenchSessionHost, sessionId, capabilities })
   }
+  /** Read-only probe reporting whether `sessionId` owns any 1ACP binding, working/pending task, or open approval. */
+  private async hasWorkbenchSourceState(sessionId: string): Promise<boolean> {
+    if (!this.workbench.hasSuperAgentToken) return false
+    const [bindingRes, workingRes, pendingRes, approvalsRes] = await Promise.allSettled([
+      this.workbench.sessionBindingGet(sessionId, { signal: this.lifetime }),
+      this.workbench.listTasks({ originSessionId: sessionId, filter: 'working', limit: 1 }, { signal: this.lifetime }),
+      this.workbench.listTasks({ originSessionId: sessionId, filter: 'pending', limit: 1 }, { signal: this.lifetime }),
+      this.workbench.listApprovals({ originSessionId: sessionId }, { signal: this.lifetime }),
+    ])
+    const labels = ['session_binding_get', 'listTasks(working)', 'listTasks(pending)', 'listApprovals'] as const
+    const settled = [bindingRes, workingRes, pendingRes, approvalsRes] as const
+    for (let i = 0; i < settled.length; i++) {
+      const entry = settled[i]!
+      if (entry.status !== 'rejected') continue
+      if (entry.reason instanceof WorkbenchHttpError && entry.reason.status === 404) continue
+      this.ctx.logger.warn('dsh-superagent 1ACP probe %s failed for %s: %s', labels[i], sessionId, String(entry.reason))
+    }
+    if (bindingRes.status === 'fulfilled' && bindingRes.value.bound) return true
+    if (workingRes.status === 'fulfilled' && workingRes.value.tasks.length > 0) return true
+    if (pendingRes.status === 'fulfilled' && pendingRes.value.tasks.length > 0) return true
+    if (approvalsRes.status === 'fulfilled' && approvalsRes.value.items.length > 0) return true
+    return false
+  }
   /**
    * Promote an ordinary Session into a business superagent via deterministic memory inheritance: extracts a handoff
-   * (`1session` with fallback), creates a new native `dsh-superagent-superagent` Session or merges into an existing
-   * superagent's Session, persists inherited memory and silently injects it, records always-on forwarding, and archives
-   * the source Session.
+   * (`1session` with fallback), probes 1ACP state (Option A), mints a new native shell inside its role directory (or merges
+   * into an existing superagent's Session), binds before optional `session_rotate`, persists inherited memory and silently
+   * injects it, records always-on forwarding, and archives the source Session.
    */
   promote(request: PromoteRequest): Promise<PromoteResult> {
     return promoteSuperagent({
@@ -546,10 +581,8 @@ export class Runtime extends Service implements SourceHost {
       engine: this.engine,
       machine: this.machine,
       masterId: this.masterId,
-      createNativeSession: (cwd, title) => {
-        const initialCwd = cwd.trim() && isAbsolute(cwd.trim()) && existsSync(cwd.trim()) ? cwd.trim() : this.machine.stateDir
-        return this.createNativeResidentSession(initialCwd, title)
-      },
+      hasSuperAgentToken: this.workbench.hasSuperAgentToken,
+      createNativeSession: (cwd, title, options) => this.createNativeResidentSession(cwd, title, options),
       ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
       injectContext: (sessionId, requestId, text, summary) =>
         this.sessions.prompt(sessionId, requestId, text, { inject: summary }),
@@ -558,8 +591,17 @@ export class Runtime extends Service implements SourceHost {
         this.sessions.recordForward(sourceSessionId, targetSessionId, targetSuperagentId, promotedAt),
       extractHandoff: this.customExtractHandoff
         ?? (sourceSessionId => extractSessionHandoff(this.ctx, sourceSessionId, { signal: this.lifetime })),
-      // A promoted Session is bound in the Workbench as soon as it addresses a superagent, so `:36814` can route to it.
-      bindSession: (sessionId, capabilities) => this.bindSession(sessionId, capabilities),
+      hasWorkbenchSourceState: sessionId => this.hasWorkbenchSourceState(sessionId),
+      rotateWorkbenchSession: input => this.workbench.sessionRotate({
+        fromOriginSessionId: input.fromOriginSessionId,
+        toOriginSessionId: input.toOriginSessionId,
+        host: this.workbenchSessionHost,
+        clientRequestId: input.clientRequestId,
+        ...(input.reason ? { reason: input.reason } : {}),
+      }, { signal: this.lifetime }),
+      readActiveWorkSummary: sessionId => this.readActiveWorkSummary(sessionId),
+      // A promoted Session is bound in the Workbench strictly before rotation/commit, so `:36814` can route to it.
+      bindSession: (sessionId, capabilities, options) => this.bindSession(sessionId, capabilities, options),
       releaseSession: (sessionId, options) => this.releaseSession(sessionId, options),
       resolveWorkspaceBinding: input => this.resolveWorkspaceBinding(input),
     }, request)
@@ -625,11 +667,7 @@ export class Runtime extends Service implements SourceHost {
       store: this.store,
       engine: this.engine,
       machine: this.machine,
-      createNativeSession: (cwd, title, options) => {
-        const initialCwd = cwd.trim() && isAbsolute(cwd.trim()) ? cwd.trim() : this.machine.stateDir
-        if (!existsSync(initialCwd)) mkdirSync(initialCwd, { recursive: true })
-        return this.createNativeResidentSession(initialCwd, title, options)
-      },
+      createNativeSession: (cwd, title, options) => this.createNativeResidentSession(cwd, title, options),
       bindSession: async (sessionId, capabilities) => {
         await this.bindSession(sessionId, capabilities)
       },
@@ -778,9 +816,11 @@ export class Runtime extends Service implements SourceHost {
       engine: this.toolHost.engine as unknown as Parameters<typeof superagentTools>[0]['engine'],
       rooms: this.rooms,
       superagent,
+      stateDir: this.machine.stateDir,
       createNativeSession: (cwd, title) => this.createNativeResidentSession(cwd, title),
       ensureSuperagentSession: target => this.ensureSuperagentSession(target),
       releaseSession: (sessionId, options) => this.releaseSession(sessionId, options),
+      archiveSession: sessionId => safeArchiveSession({ context: this.ctx }, sessionId, 'orphan spawned'),
     })
   }
   private httpHost(): HttpHost {
@@ -796,7 +836,10 @@ export class Runtime extends Service implements SourceHost {
       get setupProblem() { return setup.problem }, get feishuProblem() { return setup.feishuProblem },
       configured: () => setup.configured(), links: () => runtime.links(), ticketEnvironment: ticket => runtime.ticketEnvironment(ticket),
       checkSetup: () => { setup.check() }, restart: () => { setup.restart() }, requestPass: () => { passes.request() },
-      createNativeSession: (cwd, title) => runtime.createNativeResidentSession(cwd, title),
+      createNativeSession: (cwd, title, options) => runtime.createNativeResidentSession(cwd, title, options),
+      bindSession: (sessionId, capabilities, options) => runtime.bindSession(sessionId, capabilities, options),
+      get hasSuperAgentToken() { return runtime.workbench.hasSuperAgentToken },
+      context: runtime.ctx,
       ensureSuperagentSession: superagent => runtime.ensureSuperagentSession(superagent),
       residentTriggers: runtime.residentTriggers,
       releaseSession: (sessionId, options) => runtime.releaseSession(sessionId, options),

@@ -194,7 +194,7 @@ describe('Bob lead_team_create_superagent schema & prompt contract', () => {
 
     const parsed = createTool.schema.parse({ name: 'Alpha PM', host: 'host:studio-1' })
     const result = await createTool.execute(parsed, new AbortController().signal) as { superagent: Superagent }
-    expect(result.superagent.id).toMatch(/^[0-9a-f-]{36}$/i)
+    expect(result.superagent.id).toMatch(/^sa-[0-9a-f-]{36}$/i)
     expect(result.superagent.name).toBe('Alpha PM')
     expect(result.superagent.host).toBe('host:studio-1')
   })
@@ -283,7 +283,8 @@ describe('Runtime HTTP, orchestrator_read, Bob tools, promote, and persona integ
       workspace_id: 'ws-alpha',
       host: 'host:macbook-air',
     }) as { superagent: Superagent }
-    expect(hired.superagent.id).toMatch(/^session-native-/)
+    expect(hired.superagent.id).toMatch(/^sa-/)
+    expect(hired.superagent.sessionId).toMatch(/^session-native-/)
     expect(hired.superagent.workspaceId).toBe('ws-alpha')
     expect(hired.superagent.directory).toBe(projectA)
     expect(hired.superagent.host).toBe('host:macbook-air')

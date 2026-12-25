@@ -194,6 +194,14 @@ export interface WorkbenchAnswerResult { ok: true; requestId: string; alreadyDec
 /** What `session_bind` is called with once a resident Session is ready. */
 export interface WorkbenchSessionBindRequest { originSessionId: string; host: string; sessionId: string }
 
+/** Read-only binding status returned by the 1ACP `session_binding_get` RPC. */
+export interface WorkbenchSessionBindingStatus {
+  originSessionId: string
+  bound: boolean
+  binding?: Record<string, unknown>
+  blocked?: boolean
+}
+
 /** The PM stamp declared for one Session binding. All three capability fields are required by 1ACP. */
 export interface WorkbenchSessionCapabilityDeclareRequest {
   originSessionId: string
@@ -1372,6 +1380,32 @@ export class WorkbenchClient {
   }
   /** Whether `sessionId` was already accepted by `session_bind` and its bind is known to have succeeded. */
   bound(sessionId: string): boolean { return this.boundSessions.has(sessionId) }
+  /** Read-only probe returning whether `originSessionId` already has a 1ACP binding record. */
+  async sessionBindingGet(originSessionId: string,
+    options: WorkbenchCallOptions = {}): Promise<WorkbenchSessionBindingStatus> {
+    const normalized = originSessionId.trim()
+    const { response, body } = await this.send(`${this.baseUrl}/invoke`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ method: 'session_binding_get', params: { originSessionId: normalized } }),
+    }, jsonBody, options)
+    const row = record(body)
+    const nestedError = record(row?.error)
+    if (!response.ok || Boolean(row?.error)) {
+      const code = pick(nestedError, 'code') ?? pick(row, 'code', 'error') ?? errorOf(body)
+      const message = pick(nestedError, 'message') ?? pick(row, 'message') ?? errorOf(body)
+        ?? `The A2A Workbench refused session_binding_get (${response.status})`
+      throw new WorkbenchHttpError(message, response.status, code)
+    }
+    const payload = record(row?.result) ?? row
+    const binding = record(payload?.binding)
+    return {
+      originSessionId: pick(payload, 'originSessionId', 'origin_session_id') ?? normalized,
+      bound: payload?.bound === true,
+      ...(binding ? { binding } : {}),
+      ...(typeof payload?.blocked === 'boolean' ? { blocked: payload.blocked } : {}),
+    }
+  }
   /** Forget every bound Session, so the next `ensure` binds again (used when the gateway restarts). */
   resetBindings(): void { this.boundSessions.clear() }
   /**

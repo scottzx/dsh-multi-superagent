@@ -1,13 +1,17 @@
 /**
  * Promoting an ordinary DSH Session into a business superagent via deterministic memory inheritance:
  *
- * - **New superagent**: extracts a deterministic memory handoff (`1session trajectory --view handoff`, with deterministic
- *   fallback), mints a brand-new native DSH Session under `dsh-superagent-superagent`, registers the superagent, writes
- *   `<roleDir>/tdai-memory/inherited-<safeSourceId>.md`, silently injects the handoff via `agent.inject` (zero LLM turn),
- *   records a durable always-on forwarding rule `sourceSessionId -> newSessionId`, and auto-archives `sourceSessionId`.
- * - **Merge into existing superagent**: preserves the existing superagent's current `sessionId` untouched, writes the
- *   inherited memory file and injects the handoff into the existing Session, records `sourceSessionId -> existingSessionId`,
- *   and auto-archives `sourceSessionId`.
+ * - **New superagent**: validates preset/model and auth in pre-flight, extracts a deterministic memory handoff (`1session
+ *   trajectory --view handoff`, with deterministic fallback), probes 1ACP state (Option A), mints a brand-new native DSH
+ *   Session inside `<project-root>/.1agents/roles/<id>` with the requested `agentPreset` (and optional DSH `model`),
+ *   strictly binds & declares frozen capabilities BEFORE optional 1ACP `session_rotate` takeover, commits `sa-<uuid>`
+ *   (when `id` is omitted) and durable always-on forwarding `sourceSessionId -> newSessionId`, then runs fault-tolerant
+ *   post-commit finalization (durable memory file, decorate/room sync, silent zero-LLM `agent.inject`, and auto-archiving
+ *   `sourceSessionId`).
+ * - **Merge into existing superagent**: preserves the existing superagent's current `sessionId` untouched, binds before
+ *   optional best-effort 1ACP `session_rotate` (tolerating `404` and `409 TARGET_NOT_EMPTY`), writes inherited memory and
+ *   injects the handoff into the existing Session, records `sourceSessionId -> existingSessionId`, and auto-archives
+ *   `sourceSessionId`.
  *
  * In-place `bind` and DSH `sessionController.fork` are no longer used for promotion.
  */
@@ -16,18 +20,31 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import { existsSync } from 'node:fs'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import {
-  checkedSessionId, checkedSuperagentHost, isRootSuperagent, sessionIdOfSuperagent, sessionWorkingDirectory,
-  superagentActive, superagentResident, superagentSessionCapabilities, UserError, WorkspaceBindingError,
+  checkedSessionId, checkedSuperagentHost, isExternalAcpPreset, isRootSuperagent, newSuperagentId,
+  sessionIdOfSuperagent, sessionWorkingDirectory, superagentActive, superagentResident, superagentSessionCapabilities,
+  UserError, WorkspaceBindingError,
   type EngineForTeamPanel, type ResidentRoleKind, type ResidentToolPolicy, type ResidentTriggerRule,
   type SessionCapabilities, type Superagent, type SuperagentLayer,
 } from '../core/index.ts'
 import { KV, type SessionForwardRule } from '../kv.ts'
+import type { RoleModel } from '../policy.ts'
 import {
   extractSessionHandoff, formatHandoffInjection, writeInheritedMemoryFile,
   type HandoffMetadata, type SessionHandoff,
 } from './session-handoff.ts'
+import {
+  assertNoForwardCycle, cleanupOrphanSession, finalizeShellPostCommit, mintRoleShellSession,
+  normalizeShellErrorStatus, safeReleaseSession, ShellError, validatePresetAndModel, withShellLock,
+  type BindSessionOptions, type ReleaseSession, type RotateWorkbenchInput, type ShellErrorStatus,
+} from './session-shell.ts'
+import type { EnsureSessionOptions } from './sessions.ts'
 import type { Store } from './store.ts'
+import {
+  WorkbenchHttpError, WorkbenchUnavailableError, type WorkbenchSessionRotateResult,
+} from './workbench-client.ts'
 import { resolveLocalWorkspaceBinding, type WorkspaceBinding, type WorkspaceRegistryLike } from './workspaces.ts'
+
+export type { ReleaseSession }
 
 /** Canonical promotion mode: deterministic memory inheritance into a superagent Session. */
 export type PromoteMode = 'inherit'
@@ -38,12 +55,19 @@ export type PromoteRequestMode = 'inherit' | 'fork' | 'bind'
 export const BIND_UNSUPPORTED_MESSAGE =
   'In-place bind is no longer supported; promotion creates or merges into a superagent Session with memory inheritance.'
 
-/** A failure the promote route answers with its own status and a readable message. */
+/** A failure the promote route answers with its own status, readable message, and optional error code. */
 export class PromoteError extends Error {
-  constructor(readonly status: 400 | 404 | 409 | 500 | 501, message: string) { super(message) }
+  constructor(
+    readonly status: ShellErrorStatus,
+    message: string,
+    readonly code?: string,
+  ) {
+    super(message)
+    this.name = 'PromoteError'
+  }
 }
 
-/** The new-superagent fields a promotion may carry. When `id` is omitted, the minted native `sessionId` becomes the id. */
+/** The new-superagent fields a promotion may carry. When `id` is omitted, a new `sa-<uuid>` logical id is generated. */
 export interface PromoteNewSuperagent {
   id?: string
   name: string
@@ -62,6 +86,10 @@ export interface PromoteNewSuperagent {
   feishuCli?: string
   acpRoleId?: string
   companionRoleId?: string
+  /** Optional target DSH/ACP agent preset minted in one step on promotion. */
+  agentPreset?: string
+  /** Optional DSH model selection (valid only for native DSH presets; refused on `oneagents-acp-*`). */
+  model?: RoleModel
 }
 
 /** What a promotion request asks for, already parsed: a source Session, optional mode, and one of the two targets. */
@@ -70,7 +98,7 @@ export interface PromoteRequest {
   mode?: PromoteRequestMode
   /** Merge memory from `sourceSessionId` into this existing superagent (preserving its current Session). */
   targetSuperagentId?: string
-  /** Or create a new superagent with a freshly minted native `dsh-superagent-superagent` Session. */
+  /** Or create a new superagent with a freshly minted native Session shell inside its role directory. */
   newSuperagent?: PromoteNewSuperagent
   /** Deprecated fork cut point (retained only for schema compatibility; ignored under memory inheritance). */
   atSeq?: number
@@ -90,13 +118,14 @@ export interface PromoteResult {
   mode: PromoteMode
   merged?: boolean
   archived: boolean
+  agentPreset?: string
+  memoryFilePath?: string
+  workbenchRotated?: boolean
+  workbenchResult?: WorkbenchSessionRotateResult
   directory?: string
   workspaceId?: string
   host?: string
 }
-
-/** How a host gives a Session up: cancel its running turn (keeping pending input unless told otherwise), then release it. */
-export type ReleaseSession = (sessionId: string, options?: { keepInbox?: boolean }) => void
 
 /** Host dependencies of a promotion. */
 export interface PromoteHost {
@@ -106,8 +135,10 @@ export interface PromoteHost {
   readonly machine: { readonly stateDir: string }
   /** The main Session: it cannot itself be promoted, since Bob is not a business superagent. */
   readonly masterId: string
-  /** Mint a brand-new native DSH Session (`session-<uuid>`) under `dsh-superagent-superagent`. */
-  createNativeSession(cwd: string, title: string): Promise<string | undefined>
+  /** Whether `ONEAGENTS_SUPERAGENT_TOKEN` is configured (fails closed `403` for external ACP presets when explicitly `false`). */
+  readonly hasSuperAgentToken?: boolean
+  /** Mint a brand-new native DSH Session (`session-<uuid>`) under the target `agentPreset` and optional `model`. */
+  createNativeSession(cwd: string, title: string, options?: EnsureSessionOptions): Promise<string | undefined>
   ensureSuperagentSession(superagent: Superagent): Promise<void>
   /** Silently inject handoff context into a superagent Session via `agent.inject` (zero LLM turn). */
   injectContext(sessionId: string, requestId: string, text: string, summary: string): Promise<void>
@@ -117,13 +148,21 @@ export interface PromoteHost {
   recordForward(sourceSessionId: string, targetSessionId: string, targetSuperagentId: string, promotedAt?: string): SessionForwardRule
   /** Extract deterministic memory handoff from `sourceSessionId` (wired to `1session` with deterministic fallback). */
   extractHandoff?(sourceSessionId: string): Promise<SessionHandoff>
+  /** Read-only probe reporting whether `sourceSessionId` owns any 1ACP binding, working/pending task, or open approval. */
+  hasWorkbenchSourceState?(sessionId: string): Promise<boolean>
+  /** Atomically transfer in-flight 1ACP work from `sourceSessionId` to the bound target Session (Option A). */
+  rotateWorkbenchSession?(input: RotateWorkbenchInput): Promise<WorkbenchSessionRotateResult>
+  /** Best-effort summary of active 1ACP tasks and pending approvals owned by `sourceSessionId`. */
+  readActiveWorkSummary?(sessionId: string): Promise<string | undefined>
   /** Optional hook overriding `<roleDir>/tdai-memory/inherited-<safeSourceId>.md` writes. */
   writeInheritedMemory?(roleDir: string, handoff: SessionHandoff, meta: HandoffMetadata): string
   /** Bind a resident Session in 1ACP's Workbench and declare its frozen Session capabilities. */
-  bindSession?(sessionId: string, capabilities: SessionCapabilities): Promise<void>
+  bindSession?(sessionId: string, capabilities: SessionCapabilities, options?: BindSessionOptions): Promise<void>
+  /** Optional hook overriding DSH `workspaceRegistry.archiveSession` calls (used for cleanup and archival). */
+  archiveSession?(sessionId: string): Promise<boolean>
   /**
    * Cancels a turn still running in a Session this plugin no longer owns, then releases whatever it registered there.
-   * Called to clean up a newly minted native Session when committing the promotion fails.
+   * Called to clean up a newly minted native Session when pre-commit binding, rotation, or persistence fails.
    */
   releaseSession?: ReleaseSession
   /** Optional clock override for deterministic timestamps. */
@@ -134,6 +173,22 @@ export interface PromoteHost {
 
 /** The Session namespaces a source Session may not come from: a companion's, and a historical worker's. */
 const UNPROMOTABLE = ['superagent-companion-', 'worker-'] as const
+
+/** Normalize shell, Workbench, or workspace errors into `PromoteError`, preserving HTTP status and optional code. */
+function toPromoteError(error: unknown, fallbackMessage: string): PromoteError {
+  if (error instanceof PromoteError) return error
+  if (error instanceof ShellError) return new PromoteError(error.status, error.message, error.code)
+  if (error instanceof WorkbenchHttpError) {
+    return new PromoteError(normalizeShellErrorStatus(error.status), error.message, error.code)
+  }
+  if (error instanceof WorkbenchUnavailableError) {
+    return new PromoteError(502, error.message, 'WORKBENCH_UNAVAILABLE')
+  }
+  if (error instanceof WorkspaceBindingError) {
+    return new PromoteError(normalizeShellErrorStatus(error.status), error.message)
+  }
+  return new PromoteError(500, error instanceof Error ? error.message : fallbackMessage)
+}
 
 /**
  * Proves a source Session may be promoted: it is named, it is not the main Session, and it is not a companion's or a
@@ -215,7 +270,8 @@ export function resolveTarget(host: Pick<PromoteHost, 'store'>, request: Promote
  * Records the promotion in the roster:
  * - For an existing superagent: preserves its existing `sessionId` untouched, marks `resident: true`, and optionally
  *   records `directory` (never for Alice).
- * - For a new superagent: registers it with the freshly minted `sessionId`, `resident: true`, and `promotedFromSessionId`.
+ * - For a new superagent: registers it with the freshly minted `sessionId`, `resident: true`, `promotedFromSessionId`,
+ *   and a logical `sa-<uuid>` id when `id` was omitted.
  */
 export function commitPromotion(host: Pick<PromoteHost, 'engine'>, request: PromoteRequest,
   target: Superagent | PromoteNewSuperagent, sessionId: string, directory: string | undefined,
@@ -230,7 +286,7 @@ export function commitPromotion(host: Pick<PromoteHost, 'engine'>, request: Prom
     })
   }
   const created = target as PromoteNewSuperagent
-  const resolvedId = created.id?.trim() || sessionId
+  const resolvedId = created.id?.trim() || newSuperagentId()
   const sourceSessionId = request.sourceSessionId.trim()
   return host.engine.addSuperagent({
     id: resolvedId,
@@ -239,6 +295,7 @@ export function commitPromotion(host: Pick<PromoteHost, 'engine'>, request: Prom
     resident: true,
     createdAt: '',
     sessionId,
+    ...(created.agentPreset !== undefined ? { agentPreset: created.agentPreset.trim() } : {}),
     ...sourceSessionId ? { promotedFromSessionId: sourceSessionId } : {},
     ...(created.layer !== undefined ? { layer: created.layer } : {}),
     ...(created.level !== undefined ? { level: created.level } : {}),
@@ -270,18 +327,11 @@ function remoteCode(error: unknown): string | undefined {
 
 /**
  * Stops a live Session from acting as the superagent that no longer addresses it: cancel a turn still running there, and
- * release the prompt section, tools and guard this plugin registered on it. A Session that is not live has nothing to release.
+ * release the prompt section, tools and guard this plugin registered on it.
  */
 export function releasePromotedSession(host: Pick<PromoteHost, 'context' | 'releaseSession'>, sessionId: string,
   keepInbox = true): void {
-  if (!host.context.agents.get(sessionId as SessionId)) return
-  if (host.releaseSession) {
-    try { host.releaseSession(sessionId, { keepInbox }) } catch { /* giving up a Session that is already gone is a no-op */ }
-    return
-  }
-  try { host.context.agents.get(sessionId as SessionId)?.cancel({ kind: 'user' }, { keepInbox }) } catch {
-    /* a Session already going away needs no cancel */
-  }
+  safeReleaseSession(host, sessionId, keepInbox)
 }
 
 /** Prove a promotion's frozen capability stamp agrees with its layer and effective project before mutating anything. */
@@ -340,57 +390,23 @@ async function assertSourceSessionExists(host: PromoteHost, sourceSessionId: str
   }
 }
 
-/** Check before mutating that recording `sourceSessionId -> targetSessionId` will not self-forward or cycle. */
-function assertNoForwardCycle(host: PromoteHost, sourceSessionId: string, targetSessionId: string): void {
-  if (sourceSessionId === targetSessionId) {
-    throw new PromoteError(409, `Session ${sourceSessionId} cannot forward to itself`)
-  }
-  const forwards = host.store.get?.(KV.sessions.forwards)
-  if (!forwards) return
-  let cursor: string | undefined = targetSessionId
-  const visited = new Set<string>([targetSessionId])
-  while (cursor) {
-    if (cursor === sourceSessionId) {
-      throw new PromoteError(409, `Forwarding ${sourceSessionId} to ${targetSessionId} would create a cycle`)
-    }
-    const next: string | undefined = forwards[cursor]?.targetSessionId?.trim()
-    if (!next || visited.has(next)) break
-    visited.add(next)
-    cursor = next
-  }
-}
-
-/** Auto-archive the promoted source Session without rolling back the promotion on archive failure. */
-async function archiveSourceSession(host: PromoteHost, sourceSessionId: string): Promise<boolean> {
-  const registry = host.context.workspaceRegistry as {
-    archiveSession?: (sessionId: SessionId, options?: { stopActivity?: boolean }) => Promise<void>
-  } | undefined
-  if (typeof registry?.archiveSession !== 'function') return false
-  try {
-    await registry.archiveSession(sourceSessionId as SessionId, { stopActivity: true })
-    return true
-  } catch (error) {
-    host.context.logger?.warn?.('dsh-superagent could not archive promoted source session %s: %s', sourceSessionId, String(error))
-    return false
-  }
-}
-
 /**
- * Promote `request.sourceSessionId` into a business superagent via deterministic memory inheritance:
+ * Promote `request.sourceSessionId` into a business superagent via the unified 5-stage shell lifecycle:
  *
- * - Case 1 (`newSuperagent`): mints a new native `dsh-superagent-superagent` Session, writes inherited memory, silently
- *   injects handoff via `agent.inject`, records durable forwarding `source -> new`, and archives `source`.
- * - Case 2 (`targetSuperagentId`): preserves the existing superagent's `sessionId`, writes inherited memory, silently
- *   injects handoff via `agent.inject`, records durable forwarding `source -> existing`, and archives `source`.
+ * 1. Pre-flight (zero side effects): refuse `bind`, validate ownership/forwards/target/preset/model/token, lock keys.
+ * 2. Read-only extraction: extract deterministic handoff, finalize directory/capabilities, probe 1ACP source state (Option A).
+ * 3. Mint clean shell in `<roleDir>` (Case 1 only) and verify no forward cycle.
+ * 4. Strictly `await bindSession` BEFORE optional 1ACP `session_rotate` (orphan cleanup on Case 1 pre-commit failure).
+ * 5. Commit + fault-tolerant post-commit (NEVER revoke `newSessionId` once `session_rotate` succeeded).
  */
 export async function promoteSuperagent(host: PromoteHost, request: PromoteRequest): Promise<PromoteResult> {
+  // Stage 1: Pre-flight (zero side effects).
   if (request.mode === 'bind') {
     throw new PromoteError(400, BIND_UNSUPPORTED_MESSAGE)
   }
   const mode: PromoteMode = 'inherit'
   const sourceSessionId = checkSourceSession(request.sourceSessionId, host.masterId)
 
-  // 1. Validate source ownership and prior promotion before touching anything.
   const owner = host.store.team.superagents.list()
     .find(superagent => superagentResident(superagent) && sessionIdOfSuperagent(superagent) === sourceSessionId)
   if (owner) {
@@ -404,10 +420,29 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
       `Session ${sourceSessionId} was already promoted and forwards to ${existingForward.targetSessionId} (${existingForward.targetSuperagentId})`)
   }
 
-  // 2. Validate target (new or existing superagent) before checking persistence or minting a Session.
   const target = resolveTarget(host, request)
   const existing = 'createdAt' in target ? target : undefined
   const isAlice = existing ? isRootSuperagent(existing) : false
+  let targetPreset: string | undefined
+  let model: RoleModel | undefined
+  if (!existing) {
+    const created = target as PromoteNewSuperagent
+    try {
+      const validated = validatePresetAndModel(created.agentPreset, created.model)
+      targetPreset = validated.targetPreset
+      model = validated.model
+    } catch (error) {
+      throw toPromoteError(error, 'Invalid agentPreset or model')
+    }
+    if (isExternalAcpPreset(targetPreset) && host.hasSuperAgentToken === false) {
+      throw new PromoteError(
+        403,
+        'Promoting onto an external ACP preset requires ONEAGENTS_SUPERAGENT_TOKEN',
+        'superagent_capability_auth_required',
+      )
+    }
+  }
+
   const resolveBinding = (input: { workspaceId?: string; directory?: string }): WorkspaceBinding => {
     try {
       return host.resolveWorkspaceBinding
@@ -434,117 +469,325 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
       ...request.directory?.trim() ? { directory: request.directory } : {},
     })
     : {}
-  if (existing) {
-    assertNoForwardCycle(host, sourceSessionId, sessionIdOfSuperagent(existing))
-  }
 
-  // 3. Verify the source Session exists and validate capabilities before extracting or creating anything.
-  await assertSourceSessionExists(host, sourceSessionId)
-  // An existing superagent whose `sessionCapabilities` are already frozen keeps its own project binding when merging
-  // memory from another Session; only an explicit `request.directory` is validated against the frozen `homeCwd`.
-  const canInheritDirectory = !isAlice && !existing?.sessionCapabilities
-  const inheritedLive = canInheritDirectory ? liveDirectory(host, sourceSessionId) : undefined
-  const intendedDirectory = isAlice ? undefined : effectiveDirectory(explicitBinding.directory, existing, inheritedLive)
-  assertPromotionCapabilities(target, existing, intendedDirectory)
+  const lockKeys = existing
+    ? [`promote:${sourceSessionId}`, `superagent:${existing.id}`]
+    : [`promote:${sourceSessionId}`]
 
-  // 4. Extract deterministic memory handoff (`1session trajectory --view handoff`, with deterministic fallback).
-  const handoff = host.extractHandoff
-    ? await host.extractHandoff(sourceSessionId)
-    : await extractSessionHandoff(host.context, sourceSessionId)
-
-  const inheritedFromHandoff = canInheritDirectory ? inheritedProjectDirectory(handoff.cwd, host.machine.stateDir) : undefined
-  const directory = isAlice ? undefined : effectiveDirectory(explicitBinding.directory, existing, inheritedLive ?? inheritedFromHandoff)
-  assertPromotionCapabilities(target, existing, directory)
-  const resolvedWorkspaceId = isAlice
-    ? undefined
-    : explicitBinding.workspaceId
-      ?? (directory ? resolveBinding({ directory }).workspaceId : undefined)
-      ?? existing?.workspaceId
-
-  const promotedAt = (host.now ?? (() => new Date().toISOString()))()
-  const writeMemory = host.writeInheritedMemory ?? writeInheritedMemoryFile
-
-  // Case 2: Merge into an EXISTING superagent while preserving its current Session untouched.
-  if (existing) {
-    const existingSessionId = sessionIdOfSuperagent(existing)
-    const updated = commitPromotion(host, request, existing, existingSessionId, directory, resolvedWorkspaceId, hostTarget)
-    await host.ensureSuperagentSession(updated)
-    const roleDir = sessionWorkingDirectory(updated, host.machine.stateDir, existsSync)
-    const memoryFilePath = writeMemory(roleDir, handoff, {
-      promotedAt,
-      targetSuperagentId: updated.id,
-      targetSessionId: existingSessionId,
-      merged: true,
-    })
-    const injection = formatHandoffInjection(handoff, {
-      promotedAt,
-      targetSuperagentId: updated.id,
-      targetSessionId: existingSessionId,
-      memoryFilePath,
-      merged: true,
-    })
-    await host.injectContext(existingSessionId, `promote-handoff:${sourceSessionId}:${existingSessionId}`, injection.text, injection.summary)
-    host.recordForward(sourceSessionId, existingSessionId, updated.id, promotedAt)
-    const archived = await archiveSourceSession(host, sourceSessionId)
-    if (host.bindSession) {
-      void host.bindSession(existingSessionId, superagentSessionCapabilities(updated, host.machine.stateDir)).catch(() => {})
+  return await withShellLock(lockKeys, async () => {
+    if (existing) {
+      assertNoForwardCycle(
+        host.store.get?.(KV.sessions.forwards),
+        sourceSessionId,
+        sessionIdOfSuperagent(existing),
+        msg => new PromoteError(409, msg, 'FORWARD_CYCLE'),
+      )
     }
+    await assertSourceSessionExists(host, sourceSessionId)
+
+    const canInheritDirectory = !isAlice && !existing?.sessionCapabilities
+    const inheritedLive = canInheritDirectory ? liveDirectory(host, sourceSessionId) : undefined
+    const intendedDirectory = isAlice ? undefined : effectiveDirectory(explicitBinding.directory, existing, inheritedLive)
+    assertPromotionCapabilities(target, existing, intendedDirectory)
+
+    // Stage 2: Read-only extraction & Option A 1ACP source-state probe.
+    const handoff = host.extractHandoff
+      ? await host.extractHandoff(sourceSessionId)
+      : await extractSessionHandoff(host.context, sourceSessionId)
+
+    const inheritedFromHandoff = canInheritDirectory ? inheritedProjectDirectory(handoff.cwd, host.machine.stateDir) : undefined
+    const directory = isAlice ? undefined : effectiveDirectory(explicitBinding.directory, existing, inheritedLive ?? inheritedFromHandoff)
+    assertPromotionCapabilities(target, existing, directory)
+    const resolvedWorkspaceId = isAlice
+      ? undefined
+      : explicitBinding.workspaceId
+        ?? (directory ? resolveBinding({ directory }).workspaceId : undefined)
+        ?? existing?.workspaceId
+
+    let shouldRotateWorkbench = false
+    if (host.hasWorkbenchSourceState && host.rotateWorkbenchSession) {
+      try {
+        shouldRotateWorkbench = await host.hasWorkbenchSourceState(sourceSessionId)
+      } catch (error) {
+        host.context.logger?.warn?.(
+          'dsh-superagent could not probe 1ACP state for promoted source session %s: %s',
+          sourceSessionId, String(error),
+        )
+      }
+    }
+    if (shouldRotateWorkbench && host.hasSuperAgentToken === false) {
+      throw new PromoteError(
+        403,
+        'Promoting a Session with active 1ACP state requires ONEAGENTS_SUPERAGENT_TOKEN',
+        'superagent_capability_auth_required',
+      )
+    }
+
+    let activeWorkSummary: string | undefined
+    if (shouldRotateWorkbench && host.readActiveWorkSummary) {
+      try {
+        const summary = await host.readActiveWorkSummary(sourceSessionId)
+        if (typeof summary === 'string' && summary.trim()) activeWorkSummary = summary.trim()
+      } catch (error) {
+        host.context.logger?.warn?.(
+          'dsh-superagent could not read active 1ACP work summary for %s during promotion: %s',
+          sourceSessionId, String(error),
+        )
+      }
+    }
+
+    const promotedAt = (host.now ?? (() => new Date().toISOString()))()
+    const writeMemory = host.writeInheritedMemory ?? writeInheritedMemoryFile
+
+    // Case 2: Merge into an EXISTING superagent while preserving its current Session untouched.
+    if (existing) {
+      const existingSessionId = sessionIdOfSuperagent(existing)
+      const capabilities = superagentSessionCapabilities({
+        ...existing,
+        ...(!isAlice && directory ? { directory } : {}),
+      }, host.machine.stateDir)
+
+      // Stage 4 (Merge): strictly bind BEFORE optional best-effort `session_rotate` or post-commit steps.
+      // Never release or archive `existingSessionId` on any failure here.
+      if (host.bindSession) {
+        const allowMissingToken = !shouldRotateWorkbench
+        try {
+          if (allowMissingToken && host.hasSuperAgentToken === false) {
+            await host.bindSession(existingSessionId, capabilities, { allowMissingToken: true })
+          } else {
+            await host.bindSession(existingSessionId, capabilities)
+          }
+        } catch (error) {
+          if (error instanceof WorkbenchHttpError
+            && error.status === 409
+            && error.code === 'session_capabilities_frozen'
+            && existing.sessionCapabilities === undefined) {
+            host.context.logger?.warn?.(
+              'dsh-superagent skipped re-declaring capabilities for legacy unbackfilled superagent %s (%s) during merge: %s',
+              existing.id, existingSessionId, error.message,
+            )
+          } else {
+            throw toPromoteError(error, 'Failed to bind existing superagent Session in 1ACP Workbench')
+          }
+        }
+      }
+
+      let workbenchResult: WorkbenchSessionRotateResult | undefined
+      if (shouldRotateWorkbench && host.rotateWorkbenchSession) {
+        try {
+          workbenchResult = await host.rotateWorkbenchSession({
+            fromOriginSessionId: sourceSessionId,
+            toOriginSessionId: existingSessionId,
+            clientRequestId: `promote:${existing.id}:${sourceSessionId}:${existingSessionId}`,
+            reason: `promote:${existing.id}`,
+          })
+        } catch (error) {
+          if (error instanceof WorkbenchHttpError
+            && (error.status === 404 || (error.status === 409 && error.code === 'TARGET_NOT_EMPTY'))) {
+            host.context.logger?.warn?.(
+              'dsh-superagent skipped 1ACP session_rotate during merge (%s -> %s): %s',
+              sourceSessionId, existingSessionId, error.message,
+            )
+            workbenchResult = undefined
+          } else {
+            throw toPromoteError(error, 'Failed to rotate 1ACP state into existing superagent Session')
+          }
+        }
+      }
+
+      // Stage 5 (Merge): Commit + fault-tolerant post-commit.
+      let updated: Superagent
+      if (workbenchResult !== undefined) {
+        try {
+          host.recordForward(sourceSessionId, existingSessionId, existing.id, promotedAt)
+          updated = commitPromotion(host, request, existing, existingSessionId, directory, resolvedWorkspaceId, hostTarget)
+        } catch (error) {
+          host.context.logger?.warn?.(
+            'dsh-superagent failed to commit merge update/forward after 1ACP session_rotate (%s -> %s): %s',
+            sourceSessionId, existingSessionId, String(error),
+          )
+          throw toPromoteError(error, 'Failed to commit merged superagent after 1ACP session_rotate')
+        }
+      } else {
+        updated = commitPromotion(host, request, existing, existingSessionId, directory, resolvedWorkspaceId, hostTarget)
+        host.recordForward(sourceSessionId, existingSessionId, updated.id, promotedAt)
+      }
+
+      const roleDir = sessionWorkingDirectory(updated, host.machine.stateDir, existsSync)
+      const metaBase: HandoffMetadata = {
+        promotedAt,
+        targetSuperagentId: updated.id,
+        targetSessionId: existingSessionId,
+        merged: true,
+        ...(updated.agentPreset ? { targetAgentPreset: updated.agentPreset } : {}),
+        ...(activeWorkSummary ? { activeWorkSummary } : {}),
+      }
+      const { memoryFilePath, archived } = await finalizeShellPostCommit(host, {
+        superagent: updated,
+        targetSessionId: existingSessionId,
+        sourceSessionId,
+        injectionRequestId: `promote-handoff:${sourceSessionId}:${existingSessionId}`,
+        archiveLabel: 'promoted source',
+        logLabel: 'merged',
+        writeMemory: () => writeMemory(roleDir, handoff, metaBase),
+        formatInjection: path => formatHandoffInjection(handoff, {
+          ...metaBase,
+          ...(path ? { memoryFilePath: path } : {}),
+        }),
+      })
+
+      return {
+        id: updated.id,
+        sessionId: existingSessionId,
+        sourceSessionId,
+        mode,
+        merged: true,
+        archived,
+        ...(updated.agentPreset ? { agentPreset: updated.agentPreset } : {}),
+        ...(memoryFilePath ? { memoryFilePath } : {}),
+        ...(workbenchResult !== undefined ? { workbenchRotated: true, workbenchResult } : {}),
+        ...(updated.directory ? { directory: updated.directory } : {}),
+        ...(updated.workspaceId ? { workspaceId: updated.workspaceId } : {}),
+        ...(updated.host ? { host: updated.host } : {}),
+      }
+    }
+
+    // Case 1: New superagent with logical id (`sa-<uuid>` when omitted) and clean shell minted in `roleDir`.
+    const created = target as PromoteNewSuperagent
+    const resolvedId = created.id?.trim() || newSuperagentId()
+    const resolvedCreated: PromoteNewSuperagent = {
+      ...created,
+      id: resolvedId,
+      ...(created.agentPreset !== undefined ? { agentPreset: targetPreset! } : {}),
+    }
+    const draftSuperagent: Superagent = {
+      id: resolvedId,
+      name: created.name,
+      role: 'specialist',
+      resident: true,
+      createdAt: '',
+      ...(created.layer !== undefined ? { layer: created.layer } : {}),
+      ...(directory ? { directory } : {}),
+      ...(created.sessionCapabilities !== undefined ? { sessionCapabilities: created.sessionCapabilities } : {}),
+    }
+    const roleDir = sessionWorkingDirectory(draftSuperagent, host.machine.stateDir, existsSync)
+    const capabilities = created.sessionCapabilities ?? superagentSessionCapabilities(draftSuperagent, host.machine.stateDir)
+
+    // Stage 3: Mint clean shell in `roleDir` and verify no forward cycle.
+    let newSessionId: string | undefined
+    try {
+      newSessionId = await mintRoleShellSession(host, {
+        roleDir,
+        title: created.name,
+        targetPreset: targetPreset!,
+        ...(model ? { model } : {}),
+        forbiddenSessionId: sourceSessionId,
+        unsupportedMessage: 'This deployment cannot mint a native superagent Session for promotion',
+        cycleCode: 'PROMOTE_CYCLE',
+        cycleMessage: `Promotion produced self-loop (${sourceSessionId})`,
+      })
+      assertNoForwardCycle(
+        host.store.get?.(KV.sessions.forwards),
+        sourceSessionId,
+        newSessionId,
+        msg => new PromoteError(409, msg, 'PROMOTE_CYCLE'),
+      )
+    } catch (error) {
+      await cleanupOrphanSession(host, newSessionId, sourceSessionId, 'orphan promoted')
+      throw toPromoteError(error, 'Failed to create native Session for promotion')
+    }
+
+    // Stage 4: Strictly `await bindSession` BEFORE optional 1ACP `session_rotate` (orphan cleanup on any failure).
+    let workbenchResult: WorkbenchSessionRotateResult | undefined
+    try {
+      if (host.bindSession) {
+        const allowMissingToken = !isExternalAcpPreset(targetPreset!) && !shouldRotateWorkbench
+        if (allowMissingToken && host.hasSuperAgentToken === false) {
+          await host.bindSession(newSessionId, capabilities, { allowMissingToken: true })
+        } else {
+          await host.bindSession(newSessionId, capabilities)
+        }
+      }
+      if (shouldRotateWorkbench && host.rotateWorkbenchSession) {
+        try {
+          workbenchResult = await host.rotateWorkbenchSession({
+            fromOriginSessionId: sourceSessionId,
+            toOriginSessionId: newSessionId,
+            clientRequestId: `promote:${resolvedId}:${sourceSessionId}:${newSessionId}`,
+            reason: `promote:${resolvedId}`,
+          })
+        } catch (error) {
+          if (error instanceof WorkbenchHttpError && error.status === 404) {
+            workbenchResult = undefined
+          } else {
+            throw error
+          }
+        }
+      }
+    } catch (error) {
+      await cleanupOrphanSession(host, newSessionId, sourceSessionId, 'orphan promoted')
+      throw toPromoteError(error, 'Failed to bind or rotate promoted Session in 1ACP Workbench')
+    }
+
+    // Stage 5: Commit + fault-tolerant post-commit.
+    // Once `session_rotate` succeeded (workbenchResult !== undefined), NEVER call `cleanupOrphanSession(newSessionId)`!
+    let updated: Superagent
+    if (workbenchResult !== undefined) {
+      try {
+        host.recordForward(sourceSessionId, newSessionId, resolvedId, promotedAt)
+        updated = commitPromotion(host, request, resolvedCreated, newSessionId, directory, resolvedWorkspaceId, hostTarget)
+      } catch (error) {
+        host.context.logger?.warn?.(
+          'dsh-superagent failed to commit roster entry/forward after 1ACP session_rotate (%s -> %s); keeping new shell %s intact: %s',
+          sourceSessionId, newSessionId, newSessionId, String(error),
+        )
+        throw toPromoteError(error, 'Failed to commit promoted superagent after 1ACP session_rotate')
+      }
+    } else {
+      try {
+        updated = commitPromotion(host, request, resolvedCreated, newSessionId, directory, resolvedWorkspaceId, hostTarget)
+      } catch (error) {
+        await cleanupOrphanSession(host, newSessionId, sourceSessionId, 'orphan promoted')
+        throw error
+      }
+      host.recordForward(sourceSessionId, newSessionId, updated.id, promotedAt)
+    }
+
+    const finalRoleDir = sessionWorkingDirectory(updated, host.machine.stateDir, existsSync)
+    const metaBase: HandoffMetadata = {
+      promotedAt,
+      targetSuperagentId: updated.id,
+      targetSessionId: newSessionId,
+      merged: false,
+      ...(updated.agentPreset ? { targetAgentPreset: updated.agentPreset } : {}),
+      ...(activeWorkSummary ? { activeWorkSummary } : {}),
+    }
+    const { memoryFilePath, archived } = await finalizeShellPostCommit(host, {
+      superagent: updated,
+      targetSessionId: newSessionId,
+      sourceSessionId,
+      injectionRequestId: `promote-handoff:${sourceSessionId}:${newSessionId}`,
+      archiveLabel: 'promoted source',
+      logLabel: 'promoted',
+      writeMemory: () => writeMemory(finalRoleDir, handoff, metaBase),
+      formatInjection: path => formatHandoffInjection(handoff, {
+        ...metaBase,
+        ...(path ? { memoryFilePath: path } : {}),
+      }),
+    })
+
     return {
       id: updated.id,
-      sessionId: existingSessionId,
+      sessionId: newSessionId,
       sourceSessionId,
       mode,
-      merged: true,
       archived,
+      ...(updated.agentPreset ? { agentPreset: updated.agentPreset } : {}),
+      ...(memoryFilePath ? { memoryFilePath } : {}),
+      ...(workbenchResult !== undefined ? { workbenchRotated: true, workbenchResult } : {}),
       ...(updated.directory ? { directory: updated.directory } : {}),
       ...(updated.workspaceId ? { workspaceId: updated.workspaceId } : {}),
       ...(updated.host ? { host: updated.host } : {}),
     }
-  }
-
-  // Case 1: Mint a brand-new native `dsh-superagent-superagent` Session for the NEW superagent.
-  const created = target as PromoteNewSuperagent
-  const targetCwd = directory ?? host.machine.stateDir
-  const newSessionId = await host.createNativeSession(targetCwd, created.name)
-  if (!newSessionId) {
-    throw new PromoteError(501, 'This deployment cannot mint a native superagent Session for promotion')
-  }
-  let updated: Superagent
-  try {
-    updated = commitPromotion(host, request, created, newSessionId, directory, resolvedWorkspaceId, hostTarget)
-  } catch (error) {
-    releasePromotedSession(host, newSessionId, false)
-    throw error
-  }
-  await host.ensureSuperagentSession(updated)
-  const roleDir = sessionWorkingDirectory(updated, host.machine.stateDir, existsSync)
-  const memoryFilePath = writeMemory(roleDir, handoff, {
-    promotedAt,
-    targetSuperagentId: updated.id,
-    targetSessionId: newSessionId,
-    merged: false,
-  })
-  const injection = formatHandoffInjection(handoff, {
-    promotedAt,
-    targetSuperagentId: updated.id,
-    targetSessionId: newSessionId,
-    memoryFilePath,
-    merged: false,
-  })
-  await host.injectContext(newSessionId, `promote-handoff:${sourceSessionId}:${newSessionId}`, injection.text, injection.summary)
-  host.recordForward(sourceSessionId, newSessionId, updated.id, promotedAt)
-  const archived = await archiveSourceSession(host, sourceSessionId)
-  if (host.bindSession) {
-    void host.bindSession(newSessionId, superagentSessionCapabilities(updated, host.machine.stateDir)).catch(() => {})
-  }
-  return {
-    id: updated.id,
-    sessionId: newSessionId,
-    sourceSessionId,
-    mode,
-    archived,
-    ...(updated.directory ? { directory: updated.directory } : {}),
-    ...(updated.workspaceId ? { workspaceId: updated.workspaceId } : {}),
-    ...(updated.host ? { host: updated.host } : {}),
-  }
+  }, () => new PromoteError(409, 'Promotion already in progress for this session or target superagent', 'PROMOTE_IN_PROGRESS'))
 }
