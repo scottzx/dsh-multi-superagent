@@ -407,7 +407,18 @@ describe('prompts/superagent.md async dispatch discipline', () => {
     expect(superagentPrompt).toContain('conversation_inbox')
     expect(superagentPrompt).toContain('automatically wakes a new turn')
     expect(superagentPrompt).not.toContain('task_dispatch')
+    expect(superagentPrompt).not.toContain('task_continue')
     expect(superagentPrompt).not.toContain('superagent_delegate')
+  })
+
+  it('balances continuing healthy related sessions against dispatching fresh ones for unrelated, parallel, or failed sessions', () => {
+    expect(superagentPrompt).toContain('context relevance and session health')
+    expect(superagentPrompt).toContain('prefer `task(action="continue")`')
+    expect(superagentPrompt).toContain('the work is unrelated')
+    expect(superagentPrompt).toContain('run in parallel')
+    expect(superagentPrompt).toContain('independent read-only review')
+    expect(superagentPrompt).toContain('the prior session is unhealthy')
+    expect(superagentPrompt).toContain('replacesJobId')
   })
 })
 
