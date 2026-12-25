@@ -260,8 +260,9 @@ function uniqueTools(names: readonly string[]): string[] {
 
 /**
  * Resolve the effective tool surface for a resident superagent against `catalog`:
- * - `layer === 'pm'` is strictly locked to NO local `fs`/`shell`/`web` tools; inherits `MEMORY_TOOLS` + PM default and
- *   opted-in capability packs (minus `deniedTools`) + PM group tools (Alice adds business tools, without spawn).
+ * - `layer === 'pm'` strictly refuses local `fs`/`shell`/`web_search` tools; inherits `MEMORY_TOOLS` + explicitly
+ *   retained host tools (`PM_RETAINED_HOST_TOOLS`: `web_fetch`, `skill`, `schedule_*`) + PM default and opted-in
+ *   capability packs (minus `deniedTools`) + PM group tools (Alice adds business tools, without spawn).
  * - `layer === 'specialist'` merges `ROLE_TOOL_PRESETS[member.roleKind ?? 'custom']` with `member.toolPolicy` overrides on
  *   top of `MEMORY_TOOLS` + role default/opted-in packs (never granting `delegation` by default; `dispatch: true` adds
  *   `'delegation'`, transitively pulling `'planning'`), plus local fs/shell/web/specificTools minus `deniedTools`.

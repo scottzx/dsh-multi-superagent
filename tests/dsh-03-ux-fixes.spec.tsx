@@ -911,7 +911,7 @@ describe('7. 2026-12-15 Desktop + H5 QA audit fixes (P1/P2 + ETag sharing)', () 
 
   it('contains responsive H5, narrow-rail, double-border, inline-metric, and capability-chip CSS fixes', () => {
     const gcCss = readClient('group-chat.css')
-    expect(gcCss).toContain('flex-wrap: wrap; row-gap: 6px; column-gap: 12px;')
+    expect(gcCss).toContain('flex-wrap: nowrap; row-gap: 6px; column-gap: 12px;')
     expect(gcCss).toContain('@media (max-width: 640px)')
 
     const rosterCss = readClient('roster.css')
