@@ -222,7 +222,7 @@ describe('companion resident guard and legacy log isolation', () => {
     expect(identity).toContain('Your Feishu bot CLI: lark-cli --bot')
     expect(identity).toContain('Project directory you are responsible for: /srv/pm-project')
     expect(identity).toContain('Default ACP execution target/role: builder')
-    const warning = 'calling any local tool aborts the turn.'
+    const warning = 'calling any removed host tool aborts the turn.'
     expect(identity.split(warning)).toHaveLength(2)
     expect(identity).not.toContain('You are a pure-orchestration project manager. You have no local file, shell, or research tools.')
     expect(identity).not.toContain('read with the skill tool')

@@ -121,11 +121,11 @@ describe('missing-tool recovery', () => {
     expect(missingToolRecoveryText('master')).toBe(MASTER)
     expect(missingToolRecoveryText('companion')).toBe(COMPANION)
     expect(superagentPrompt).toContain('Do not probe or call bash, read, grep, glob, write, edit, or web_search.')
-    expect(superagentPrompt).toContain('calling any local tool aborts the turn.')
+    expect(superagentPrompt).toContain('calling any removed host tool aborts the turn.')
     expect(superagentPrompt).toContain('mounted capability-pack tools')
     expect(superagentPrompt).not.toContain('task_dispatch')
     expect(superagentPrompt).not.toContain('superagent_delegate')
-    const warning = 'calling any local tool aborts the turn.'
+    const warning = 'calling any removed host tool aborts the turn.'
     // The composed prompt carries the warning from prompts/superagent.md once, not again from persona text.
     expect(h.identity().split(warning)).toHaveLength(2)
     expect(h.identity()).not.toContain('You are a pure-orchestration project manager. You have no local file, shell, or research tools.')

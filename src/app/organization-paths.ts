@@ -114,3 +114,65 @@ function toolWriteTargetPaths(tool: string, args: unknown): string[] {
   }
   return [...new Set(found)]
 }
+
+/**
+ * Resolve a superagent's read-only workspace roots (`member.directory` as primary project root when absolute, plus its
+ * role directory under `stateDir` when available), deduplicated by existing realpath.
+ */
+export function superagentReadRoots(
+  member: Pick<Superagent, 'id' | 'legacyId' | 'directory' | 'sessionCapabilities'>,
+  stateDir?: string,
+): { primaryRoot?: string; allowedRoots: string[] } {
+  const trimmedDir = member.directory?.trim()
+  const projectDir = trimmedDir && isAbsolute(trimmedDir) ? trimmedDir : undefined
+  const stampedRoot = member.sessionCapabilities?.homeCwd?.trim()
+  const validStateDir = stateDir && isAbsolute(stateDir) ? stateDir : undefined
+  const roleDir = validStateDir
+    ? sessionWorkingDirectory(member as Superagent, validStateDir, existsSync)
+    : undefined
+  const roleAnchor = stampedRoot && isAbsolute(stampedRoot) ? stampedRoot : projectDir ?? validStateDir
+  const primaryRoot = projectDir ?? roleDir
+  const allowedRoots: string[] = []
+  if (projectDir) {
+    allowedRoots.push(resolveWithExistingRealpath(projectDir))
+  }
+  if (roleDir && roleAnchor) {
+    const realRole = resolveWithExistingRealpath(roleDir)
+    const realAnchor = resolveWithExistingRealpath(roleAnchor)
+    // Only trust roleDir when its real path stays inside its own anchor (blocks symlink escapes to /etc or stateDir).
+    if (insideDirectory(realRole, realAnchor) && !allowedRoots.includes(realRole)) {
+      allowedRoots.push(realRole)
+    }
+  }
+  return { ...primaryRoot ? { primaryRoot } : {}, allowedRoots }
+}
+
+/**
+ * Resolve a relative or absolute read-only path inside a superagent's bound workspace/role boundary, following
+ * existing symlinks before verifying containment.
+ */
+export function resolveSuperagentReadPath(
+  member: Pick<Superagent, 'id' | 'legacyId' | 'directory' | 'sessionCapabilities'>,
+  rawPath: string | undefined,
+  stateDir?: string,
+): { root: string; resolved: string; relativePath: string } {
+  if (rawPath?.includes('\0')) throw new Error('Path must not contain NUL bytes.')
+  const { primaryRoot, allowedRoots } = superagentReadRoots(member, stateDir)
+  if (!primaryRoot || !allowedRoots.length) {
+    throw new Error('No workspace or role directory is bound for this superagent.')
+  }
+  const trimmed = rawPath?.trim()
+  const target = trimmed ? resolve(primaryRoot, trimmed) : primaryRoot
+  const realTarget = resolveWithExistingRealpath(target)
+  const matchedAllowed = allowedRoots.find(allowed => insideDirectory(realTarget, allowed))
+  if (!matchedAllowed) {
+    throw new Error('The path is outside this superagent\'s bound workspace boundary.')
+  }
+  const realPrimary = resolveWithExistingRealpath(primaryRoot)
+  const matchedRoot = insideDirectory(realTarget, realPrimary) ? realPrimary : matchedAllowed
+  return {
+    root: matchedRoot,
+    resolved: realTarget,
+    relativePath: relative(matchedRoot, realTarget) || '.',
+  }
+}

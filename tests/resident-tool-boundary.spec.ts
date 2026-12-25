@@ -189,6 +189,10 @@ describe('resolveResidentToolSurface & tool permission matrix', () => {
     expect(aliceSurface.allowed.has('orchestrator_route')).toBe(true)
     expect(aliceSurface.allowed.has('superagent_team_add_member')).toBe(true)
     expect(aliceSurface.allowed.has('superagent_team_spawn_subagent')).toBe(false)
+    expect(aliceSurface.allowed.has('superagent_workspace_tree')).toBe(true)
+    expect(aliceSurface.allowed.has('superagent_workspace_read')).toBe(true)
+    expect(aliceSurface.inherited).not.toContain('superagent_workspace_tree')
+    expect(aliceSurface.inherited).not.toContain('superagent_workspace_read')
     for (const retained of PM_RETAINED_HOST_TOOLS) {
       expect(aliceSurface.allowed.has(retained), `alice retained ${retained}`).toBe(true)
       expect(superagentToolGuard({ member: alice, tool: retained }), `alice guard ${retained}`).toBeUndefined()
@@ -203,6 +207,10 @@ describe('resolveResidentToolSurface & tool permission matrix', () => {
 
     const pmSurface = resolveResidentToolSurface(pm)
     expect(pmSurface.allowed.has('superagent_team_spawn_subagent')).toBe(true)
+    expect(pmSurface.allowed.has('superagent_workspace_tree')).toBe(true)
+    expect(pmSurface.allowed.has('superagent_workspace_read')).toBe(true)
+    expect(pmSurface.inherited).not.toContain('superagent_workspace_tree')
+    expect(pmSurface.inherited).not.toContain('superagent_workspace_read')
     expect(pmSurface.allowed.has('orchestrator_route')).toBe(false)
     for (const retained of PM_RETAINED_HOST_TOOLS) {
       expect(pmSurface.allowed.has(retained), `pm retained ${retained}`).toBe(true)
@@ -220,8 +228,12 @@ describe('resolveResidentToolSurface & tool permission matrix', () => {
     const customNone: Superagent = {
       id: 'session-spec-none', name: 'Custom', role: 'specialist', layer: 'specialist', createdAt: '',
     }
-    expect(new Set(resolveResidentToolSurface(customNone).inherited)).toEqual(new Set([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS]))
+    const customSurface = resolveResidentToolSurface(customNone)
+    expect(new Set(customSurface.inherited)).toEqual(new Set([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS]))
+    expect(customSurface.allowed.has('superagent_workspace_tree')).toBe(false)
+    expect(customSurface.allowed.has('superagent_workspace_read')).toBe(false)
     expect(superagentToolGuard({ member: customNone, tool: 'read' })).toMatch(/toolPolicy/)
+    expect(superagentToolGuard({ member: customNone, tool: 'superagent_workspace_read' })).toMatch(/filesystem read/)
     expect(superagentToolGuard({ member: customNone, tool: 'task_dispatch' })).toMatch(/toolPolicy/)
 
     const reader: Superagent = {
@@ -231,6 +243,10 @@ describe('resolveResidentToolSurface & tool permission matrix', () => {
     for (const toolName of [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...READ_FS_TOOLS, ...WEB_TOOLS]) {
       expect(readerSurface.allowed.has(toolName), `architect ${toolName}`).toBe(true)
     }
+    expect(readerSurface.allowed.has('superagent_workspace_tree')).toBe(true)
+    expect(readerSurface.allowed.has('superagent_workspace_read')).toBe(true)
+    expect(readerSurface.inherited).not.toContain('superagent_workspace_tree')
+    expect(readerSurface.inherited).not.toContain('superagent_workspace_read')
     for (const denied of [...WRITE_FS_TOOLS, ...SHELL_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
       expect(readerSurface.allowed.has(denied), `architect denied ${denied}`).toBe(false)
       expect(superagentToolGuard({ member: reader, tool: denied })).toMatch(/toolPolicy/)
@@ -276,6 +292,26 @@ describe('resolveResidentToolSurface & tool permission matrix', () => {
     expect(editCompSurface.allowed.has('write')).toBe(true)
     expect(editCompSurface.allowed.has('skill')).toBe(false)
     expect(editCompSurface.allowed.has('exemplar_capture')).toBe(true)
+
+    // deniedTools opts PMs and read-capable specialists out of plugin-owned workspace read tools.
+    const deniedPm: Superagent = {
+      id: 'session-pm-denied', name: 'Denied PM', role: 'specialist', layer: 'pm',
+      toolPolicy: { filesystem: 'none', shell: false, web: false, dispatch: true, deniedTools: ['superagent_workspace_read'] },
+      createdAt: '',
+    }
+    const deniedPmSurface = resolveResidentToolSurface(deniedPm)
+    expect(deniedPmSurface.allowed.has('superagent_workspace_tree')).toBe(true)
+    expect(deniedPmSurface.allowed.has('superagent_workspace_read')).toBe(false)
+    expect(superagentToolGuard({ member: deniedPm, tool: 'superagent_workspace_read' })).toMatch(/toolPolicy\.deniedTools/)
+
+    const deniedDev: Superagent = {
+      ...developer,
+      toolPolicy: { ...developer.toolPolicy!, deniedTools: ['pwsh', 'web_fetch', 'superagent_workspace_tree'] },
+    }
+    const deniedDevSurface = resolveResidentToolSurface(deniedDev)
+    expect(deniedDevSurface.allowed.has('superagent_workspace_tree')).toBe(false)
+    expect(deniedDevSurface.allowed.has('superagent_workspace_read')).toBe(true)
+    expect(superagentToolGuard({ member: deniedDev, tool: 'superagent_workspace_tree' })).toMatch(/filesystem read/)
   })
 })
 

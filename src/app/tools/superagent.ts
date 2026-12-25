@@ -2,13 +2,14 @@
 import { existsSync, mkdirSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
-import { ALL_HANDS_ID, SUPERAGENT_HOST_PATTERN, UserError, WorkspaceBindingError, isRootSuperagent, key,
+import { ALL_HANDS_ID, ROLE_TOOL_PRESETS, SUPERAGENT_HOST_PATTERN, UserError, WorkspaceBindingError, isRootSuperagent, key,
   newSuperagentId, sessionIdOfSuperagent, sessionWorkingDirectory, superagentActive, superagentLayerOf,
   superagentResident, type EngineForLead, type EngineForSpecialist, type Superagent } from '../../core/index.ts'
 import type { RoomManager } from '../rooms.ts'
 import { cleanupOrphanSession, type ReleaseSession } from '../session-shell.ts'
 import type { Store } from '../store.ts'
 import { resolveWorkspaceUpdate, type WorkspaceBinding } from '../workspaces.ts'
+import { superagentWorkspaceFileTools, superagentWorkspaceReadAllowed } from './files.ts'
 import { tool, type Tool } from './tool.ts'
 
 /** The lead's organization tools read local metadata and provision the Workbench room behind each team. */
@@ -308,8 +309,20 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
  */
 export function superagentTools(host: SuperagentToolsHost): Tool[] {
   const { engine, superagent } = host
-  if (superagentLayerOf(superagent) !== 'pm') return []
-  return [
+  const presetDenied = superagentLayerOf(superagent) === 'pm'
+    ? []
+    : (ROLE_TOOL_PRESETS[superagent.roleKind ?? 'custom'].deniedTools ?? [])
+  const denied = new Set(
+    [...presetDenied, ...(superagent.toolPolicy?.deniedTools ?? [])]
+      .map(name => name.trim())
+      .filter(Boolean),
+  )
+  const workspaceTools = superagentWorkspaceReadAllowed(superagent)
+    ? superagentWorkspaceFileTools({ superagent, ...host.stateDir ? { stateDir: host.stateDir } : {} })
+      .filter(item => !denied.has(item.name))
+    : []
+  if (superagentLayerOf(superagent) !== 'pm') return workspaceTools
+  const teamTools = [
     tool({
       name: 'superagent_team_add_member',
       description: 'As this group\'s owner, add a business superagent. Not the all-hands group, whose membership follows hiring.',
@@ -436,4 +449,5 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
     })] : [],
   // Alice is the business root. Hiring and role creation belong to Bob, so she never receives the spawn tool.
   ].filter(item => !isRootSuperagent(superagent) || item.name !== 'superagent_team_spawn_subagent')
+  return [...teamTools, ...workspaceTools]
 }
