@@ -562,12 +562,12 @@ export function normalizeSessionHistory(records: readonly SuperagentSessionRecor
   return deduped.length > MAX_SESSION_HISTORY ? deduped.slice(-MAX_SESSION_HISTORY) : deduped
 }
 /** Capability levels are non-negative safe integers at every write boundary; only Alice may be level 0. */
-function checkedSuperagentLevel(value: unknown, allowZero = false): number {
+export function checkedSuperagentLevel(value: unknown, allowZero = false): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < (allowZero ? 0 : 1)) throw new UserError('invalidSuperagentLevel')
   return value
 }
 /** Validate and copy an explicit Session capability declaration, including its layer invariant. */
-function checkedSessionCapabilities(value: unknown, layer: SuperagentLayer): SessionCapabilities {
+export function checkedSessionCapabilities(value: unknown, layer: SuperagentLayer): SessionCapabilities {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new UserError('invalidSessionCapabilities')
   const capabilities = value as Record<string, unknown>
   if (typeof capabilities.pm !== 'boolean' || typeof capabilities.resident !== 'boolean'
@@ -578,7 +578,7 @@ function checkedSessionCapabilities(value: unknown, layer: SuperagentLayer): Ses
   return { pm: capabilities.pm, resident: capabilities.resident, homeCwd: capabilities.homeCwd }
 }
 /** A bound project and a frozen capability stamp must name the same project root. */
-function checkedCapabilityProjectRoot(directory: string | undefined, capabilities: SessionCapabilities | undefined): void {
+export function checkedCapabilityProjectRoot(directory: string | undefined, capabilities: SessionCapabilities | undefined): void {
   if (directory !== undefined && capabilities !== undefined && directory.trim() !== capabilities.homeCwd.trim()) {
     throw new UserError('invalidSessionCapabilities')
   }

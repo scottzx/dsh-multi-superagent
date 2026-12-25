@@ -49,6 +49,8 @@ export interface MainToolsHost {
   ensureSuperagentSession?(superagent: Superagent): Promise<void>
   /** Release a live Session when a role is demoted or rolled back. */
   releaseSession?(sessionId: string, options?: { keepInbox?: boolean }): void
+  /** Archive a newly minted orphan Session when hiring fails before persistence. */
+  archiveSession?(sessionId: string): Promise<boolean>
   /** Resolve `{ workspaceId, directory }` against local `ctx.workspaceRegistry`. */
   resolveWorkspaceBinding?(input: { workspaceId?: string; directory?: string }): WorkspaceBinding
   /** Runs an Engine command initiated by the main Session without emitting self-notifications. */
@@ -432,10 +434,11 @@ export function bobOrganizationTools(host: MainToolsHost, agent: Agent): Tool[] 
       },
     }),
     ...bobFileTools({ stateDir: host.stateDir, baseCwd: host.baseCwd }),
-    ...leadTeamTools({ engine: host.engine, store: host.store, rooms: host.rooms, leadId: host.leadId,
+    ...leadTeamTools({ engine: host.engine, store: host.store, rooms: host.rooms, leadId: host.leadId, stateDir: host.stateDir,
       ...host.createNativeSession ? { createNativeSession: host.createNativeSession } : {},
       ...host.ensureSuperagentSession ? { ensureSuperagentSession: host.ensureSuperagentSession } : {},
       ...host.releaseSession ? { releaseSession: host.releaseSession } : {},
+      ...host.archiveSession ? { archiveSession: host.archiveSession } : {},
       ...host.resolveWorkspaceBinding ? { resolveWorkspaceBinding: host.resolveWorkspaceBinding } : {},
       ...host.sessions.refreshRestrictionsFor ? { refreshRestrictionsFor: id => { host.sessions.refreshRestrictionsFor?.(id) } } : {} }),
   ]

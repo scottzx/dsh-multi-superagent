@@ -11,8 +11,8 @@ import type { ProfileView, AgentsMdWrite } from './profiles.ts'
 import type { DirectMessagesView, TeamDetailView, TeamListView } from './views/teams.ts'
 import type { TicketListView } from './views/tickets.ts'
 import type { ReviewListView, ReviewVerdict } from './views/reviews.ts'
-import type { WorkbenchAnswerOutcomeInput, WorkbenchAnswerResult, WorkbenchApprovalItem, WorkbenchTaskDetail,
-  WorkbenchTaskFilter, WorkbenchTaskSummary } from './workbench-client.ts'
+import type { WorkbenchAnswerOutcomeInput, WorkbenchAnswerResult, WorkbenchApprovalItem, WorkbenchSessionRotateResult,
+  WorkbenchTaskDetail, WorkbenchTaskFilter, WorkbenchTaskSummary } from './workbench-client.ts'
 import type { ResidentRoleKind, ResidentToolPolicy, ResidentTriggerAction, ResidentTriggerRule, SessionCapabilities,
   SuperagentLayer, TeamKind } from '../core/model.ts'
 import type { RoleModel } from '../policy.ts'
@@ -275,8 +275,8 @@ export interface Api {
       sessionCapabilities?: SessionCapabilities;
       capabilities?: string[]; persona?: string; skills?: string[]; directory?: string; workspaceId?: string; host?: string;
       repository?: string; feishuCli?: string;
-      acpRoleId?: string; companionRoleId?: string; avatarId?: string }
-    response: { id: string; sessionId?: string }
+      acpRoleId?: string; companionRoleId?: string; avatarId?: string; agentPreset?: string; model?: RoleModel }
+    response: { id: string; sessionId?: string; agentPreset?: string }
   }
   'POST superagents/promote': {
     body: {
@@ -304,9 +304,25 @@ export interface Api {
       feishuCli?: string
       acpRoleId?: string
       companionRoleId?: string
+      agentPreset?: string
+      model?: RoleModel
       atSeq?: number
     }
-    response: { id: string; sessionId: string; sourceSessionId: string; mode: 'inherit'; merged?: boolean; archived?: boolean; directory?: string; workspaceId?: string; host?: string }
+    response: {
+      id: string
+      sessionId: string
+      sourceSessionId: string
+      mode: 'inherit'
+      merged?: boolean
+      archived?: boolean
+      agentPreset?: string
+      memoryFilePath?: string
+      workbenchRotated?: boolean
+      workbenchResult?: WorkbenchSessionRotateResult
+      directory?: string
+      workspaceId?: string
+      host?: string
+    }
   }
   'POST superagents/:id': {
     body: { name?: string; resident?: boolean; layer?: SuperagentLayer; level?: number; roleKind?: ResidentRoleKind | null;
@@ -361,8 +377,25 @@ export interface Api {
       acpRoleId?: string | null
       avatarId?: string | null
       sessionCapabilities?: SessionCapabilities
+      agentPreset?: string
+      model?: RoleModel
     }
-    response: { id: string; sessionId: string; sourceSessionId: string; mode: 'inherit'; resident: true; merged?: boolean; archived?: boolean; directory?: string; workspaceId?: string; host?: string }
+    response: {
+      id: string
+      sessionId: string
+      sourceSessionId: string
+      mode: 'inherit'
+      resident: true
+      merged?: boolean
+      archived?: boolean
+      agentPreset?: string
+      memoryFilePath?: string
+      workbenchRotated?: boolean
+      workbenchResult?: WorkbenchSessionRotateResult
+      directory?: string
+      workspaceId?: string
+      host?: string
+    }
   }
   'DELETE sessions/:sessionId/resident': {
     response: { id: string; sessionId: string; resident: false }

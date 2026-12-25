@@ -97,6 +97,26 @@ export interface HandoffMetadata {
   targetSessionId: string
   memoryFilePath?: string
   merged?: boolean
+  targetAgentPreset?: string
+  activeWorkSummary?: string
+}
+
+/** Shell handoff transition kinds sharing one YAML-sanitized memory file and silent-injection formatter. */
+export type ShellHandoffKind = 'promote' | 'merge' | 'rotate'
+
+/** Normalized metadata for durable handoff memory files and silent `agent.inject` context across promote, merge, and rotate. */
+export interface ShellHandoffMemoryInput {
+  kind: ShellHandoffKind
+  timestamp: string
+  superagentId: string
+  superagentName?: string
+  fromSessionId: string
+  toSessionId: string
+  fromAgentPreset?: string
+  toAgentPreset?: string
+  reason?: string
+  memoryFilePath?: string
+  activeWorkSummary?: string
 }
 
 const defaultRunner: OneSessionRunner = (command, args, options) =>
@@ -457,26 +477,136 @@ export function insideDirectory(target: string, root: string): boolean {
   return diff !== '' && diff !== '..' && !diff.startsWith(`..${sep}`) && !isAbsolute(diff)
 }
 
-/** Format durable markdown written to `<roleDir>/tdai-memory/inherited-<safeSourceId>.md`. */
-export function formatInheritedMemoryMarkdown(handoff: SessionHandoff, meta: HandoffMetadata): string {
+/** Collapse CR/LF/NUL characters so single-line YAML frontmatter scalars cannot break out of the header block. */
+export function sanitizeFrontmatterScalar(value: string): string {
+  return value.replace(/[\r\n\u0000]+/g, ' ').trim()
+}
+
+/**
+ * Persist shell handoff memory to `<roleDir>/tdai-memory/<filename>`.
+ * Strictly path-fences the destination inside `<roleDir>/tdai-memory`.
+ */
+export function writeShellMemoryFile(roleDir: string, filename: string, content: string): string {
+  const resolvedRole = resolve(roleDir)
+  const memoryDir = resolve(resolvedRole, 'tdai-memory')
+  if (!insideDirectory(memoryDir, resolvedRole)) {
+    throw new Error(`Invalid role directory for shell memory: ${roleDir}`)
+  }
+  const filePath = resolve(memoryDir, filename)
+  if (!insideDirectory(filePath, memoryDir)) {
+    throw new Error(`Shell memory filename escaped tdai-memory directory: ${filename}`)
+  }
+  mkdirSync(memoryDir, { recursive: true })
+  writeFileSync(filePath, content, 'utf8')
+  return filePath
+}
+
+/** Format durable markdown for promote, merge, or rotate transitions with YAML-sanitized frontmatter and optional active 1ACP work snapshot. */
+export function formatShellMemoryMarkdown(handoff: SessionHandoff, meta: ShellHandoffMemoryInput): string {
+  const safeCwd = handoff.cwd ? sanitizeFrontmatterScalar(handoff.cwd) : ''
+  const safeFromPreset = meta.fromAgentPreset ? sanitizeFrontmatterScalar(meta.fromAgentPreset) : ''
+  const safeToPreset = meta.toAgentPreset ? sanitizeFrontmatterScalar(meta.toAgentPreset) : ''
+  const safeReason = meta.reason ? sanitizeFrontmatterScalar(meta.reason) : ''
+  const frontmatter = meta.kind === 'rotate'
+    ? [
+        `superagent_id: ${sanitizeFrontmatterScalar(meta.superagentId)}`,
+        `from_session_id: ${sanitizeFrontmatterScalar(meta.fromSessionId)}`,
+        `to_session_id: ${sanitizeFrontmatterScalar(meta.toSessionId)}`,
+        `rotated_at: ${sanitizeFrontmatterScalar(meta.timestamp)}`,
+        ...safeFromPreset ? [`from_agent_preset: ${safeFromPreset}`] : [],
+        ...safeToPreset ? [`to_agent_preset: ${safeToPreset}`] : [],
+        ...safeReason ? [`reason: ${safeReason}`] : [],
+        `extractor: ${sanitizeFrontmatterScalar(handoff.extractor)}`,
+        ...safeCwd ? [`workspace: ${safeCwd}`] : [],
+        `turns_included: ${handoff.includedTurns}`,
+        `turns_total: ${handoff.totalTurns}`,
+      ]
+    : [
+        `source_session_id: ${sanitizeFrontmatterScalar(handoff.sourceSessionId)}`,
+        `target_superagent_id: ${sanitizeFrontmatterScalar(meta.superagentId)}`,
+        `target_session_id: ${sanitizeFrontmatterScalar(meta.toSessionId)}`,
+        `promoted_at: ${sanitizeFrontmatterScalar(meta.timestamp)}`,
+        `mode: ${meta.kind === 'merge' ? 'merge-inherit' : 'new-inherit'}`,
+        `extractor: ${sanitizeFrontmatterScalar(handoff.extractor)}`,
+        ...safeCwd ? [`workspace: ${safeCwd}`] : [],
+        ...handoff.agentPreset ? [`agent_preset: ${sanitizeFrontmatterScalar(handoff.agentPreset)}`] : [],
+        ...safeToPreset ? [`to_agent_preset: ${safeToPreset}`] : [],
+        `turns_included: ${handoff.includedTurns}`,
+        `turns_total: ${handoff.totalTurns}`,
+      ]
   const lines = [
     '---',
-    `source_session_id: ${handoff.sourceSessionId}`,
-    `target_superagent_id: ${meta.targetSuperagentId}`,
-    `target_session_id: ${meta.targetSessionId}`,
-    `promoted_at: ${meta.promotedAt}`,
-    `mode: ${meta.merged ? 'merge-inherit' : 'new-inherit'}`,
-    `extractor: ${handoff.extractor}`,
-    ...handoff.cwd ? [`workspace: ${handoff.cwd}`] : [],
-    ...handoff.agentPreset ? [`agent_preset: ${handoff.agentPreset}`] : [],
-    `turns_included: ${handoff.includedTurns}`,
-    `turns_total: ${handoff.totalTurns}`,
+    ...frontmatter,
     '---',
     '',
     handoff.markdown.trim(),
+    ...(meta.activeWorkSummary?.trim() ? ['', '## Active 1ACP Work Snapshot', '', meta.activeWorkSummary.trim()] : []),
     '',
   ]
   return lines.join('\n')
+}
+
+/** Build the concise silent `agent.inject` payload (zero LLM turn) for promote, merge, or rotate transitions. */
+export function formatShellHandoffInjection(
+  handoff: SessionHandoff,
+  meta: ShellHandoffMemoryInput,
+): { summary: string; text: string } {
+  if (meta.kind === 'rotate') {
+    const summary = `Session rotated from ${meta.fromSessionId} (${meta.toAgentPreset ?? ''})`
+    const headerLines = [
+      `[Session Rotated — Inherited Shift from ${meta.fromSessionId}]`,
+      `Superagent: ${meta.superagentName ?? meta.superagentId} (${meta.superagentId})`,
+      `Rotated at: ${meta.timestamp}`,
+      `Previous Session: ${meta.fromSessionId}${meta.fromAgentPreset ? ` (preset: ${meta.fromAgentPreset})` : ''}`,
+      `Current Session: ${meta.toSessionId}${meta.toAgentPreset ? ` (preset: ${meta.toAgentPreset})` : ''}`,
+      ...meta.reason ? [`Reason: ${meta.reason}`] : [],
+      `Extractor: ${handoff.extractor} (${handoff.includedTurns}/${handoff.totalTurns} turns)`,
+      ...meta.memoryFilePath ? [`Durable Memory File: ${meta.memoryFilePath}`] : [],
+      'Note: Your previous Session shift has been archived and any future messages addressed to it will be automatically forwarded here. You have taken over this role\'s long-term memory (AGENTS.md and tdai-memory) as well as all in-flight 1ACP tasks, approvals, todos, and room memberships.',
+    ]
+    const sections = [headerLines.join('\n')]
+    if (meta.activeWorkSummary?.trim()) {
+      sections.push(`## In-Flight 1ACP Work\n\n${meta.activeWorkSummary.trim()}`)
+    }
+    sections.push(handoff.markdown.trim())
+    return { summary, text: sections.join('\n\n') }
+  }
+
+  const merged = meta.kind === 'merge'
+  const summary = merged
+    ? `Inherited memory merged from ${handoff.sourceSessionId}`
+    : `Inherited memory from ${handoff.sourceSessionId}`
+  const headerLines = [
+    `[Inherited Session Memory — ${merged ? 'Merged' : 'Promoted'} from ${handoff.sourceSessionId}]`,
+    `Promoted at: ${meta.timestamp}`,
+    `Source Session: ${handoff.sourceSessionId}`,
+    `Extractor: ${handoff.extractor} (${handoff.includedTurns}/${handoff.totalTurns} turns)`,
+    ...handoff.cwd ? [`Source Workspace: ${handoff.cwd}`] : [],
+    ...handoff.agentPreset ? [`Source Preset: ${handoff.agentPreset}`] : [],
+    ...meta.toAgentPreset ? [`Target Preset: ${meta.toAgentPreset}`] : [],
+    ...meta.memoryFilePath ? [`Durable Memory File: ${meta.memoryFilePath}`] : [],
+    'Note: The source Session has been archived. Any future messages addressed to it will be automatically forwarded here.',
+  ]
+  const sections = [headerLines.join('\n')]
+  if (meta.activeWorkSummary?.trim()) {
+    sections.push(`## In-Flight 1ACP Work\n\n${meta.activeWorkSummary.trim()}`)
+  }
+  sections.push(handoff.markdown.trim())
+  return { summary, text: sections.join('\n\n') }
+}
+
+/** Format durable markdown written to `<roleDir>/tdai-memory/inherited-<safeSourceId>.md`. */
+export function formatInheritedMemoryMarkdown(handoff: SessionHandoff, meta: HandoffMetadata): string {
+  return formatShellMemoryMarkdown(handoff, {
+    kind: meta.merged ? 'merge' : 'promote',
+    timestamp: meta.promotedAt,
+    superagentId: meta.targetSuperagentId,
+    fromSessionId: handoff.sourceSessionId,
+    toSessionId: meta.targetSessionId,
+    ...(meta.targetAgentPreset ? { toAgentPreset: meta.targetAgentPreset } : {}),
+    ...(meta.memoryFilePath ? { memoryFilePath: meta.memoryFilePath } : {}),
+    ...(meta.activeWorkSummary ? { activeWorkSummary: meta.activeWorkSummary } : {}),
+  })
 }
 
 /**
@@ -484,36 +614,19 @@ export function formatInheritedMemoryMarkdown(handoff: SessionHandoff, meta: Han
  * Strictly path-fences the destination inside `<roleDir>/tdai-memory`.
  */
 export function writeInheritedMemoryFile(roleDir: string, handoff: SessionHandoff, meta: HandoffMetadata): string {
-  const resolvedRole = resolve(roleDir)
-  const memoryDir = resolve(resolvedRole, 'tdai-memory')
-  if (!insideDirectory(memoryDir, resolvedRole)) {
-    throw new Error(`Invalid role directory for inherited memory: ${roleDir}`)
-  }
-  const filename = safeHandoffFilename(handoff.sourceSessionId)
-  const filePath = resolve(memoryDir, filename)
-  if (!insideDirectory(filePath, memoryDir)) {
-    throw new Error(`Inherited memory filename escaped tdai-memory directory: ${filename}`)
-  }
-  mkdirSync(memoryDir, { recursive: true })
-  writeFileSync(filePath, formatInheritedMemoryMarkdown(handoff, meta), 'utf8')
-  return filePath
+  return writeShellMemoryFile(roleDir, safeHandoffFilename(handoff.sourceSessionId), formatInheritedMemoryMarkdown(handoff, meta))
 }
 
 /** Build the concise silent `agent.inject` payload (zero LLM turn) for a promoted or merged superagent Session. */
 export function formatHandoffInjection(handoff: SessionHandoff, meta: HandoffMetadata): { summary: string; text: string } {
-  const summary = meta.merged
-    ? `Inherited memory merged from ${handoff.sourceSessionId}`
-    : `Inherited memory from ${handoff.sourceSessionId}`
-  const headerLines = [
-    `[Inherited Session Memory — ${meta.merged ? 'Merged' : 'Promoted'} from ${handoff.sourceSessionId}]`,
-    `Promoted at: ${meta.promotedAt}`,
-    `Source Session: ${handoff.sourceSessionId}`,
-    `Extractor: ${handoff.extractor} (${handoff.includedTurns}/${handoff.totalTurns} turns)`,
-    ...handoff.cwd ? [`Source Workspace: ${handoff.cwd}`] : [],
-    ...handoff.agentPreset ? [`Source Preset: ${handoff.agentPreset}`] : [],
-    ...meta.memoryFilePath ? [`Durable Memory File: ${meta.memoryFilePath}`] : [],
-    'Note: The source Session has been archived. Any future messages addressed to it will be automatically forwarded here.',
-  ]
-  const text = `${headerLines.join('\n')}\n\n${handoff.markdown.trim()}`
-  return { summary, text }
+  return formatShellHandoffInjection(handoff, {
+    kind: meta.merged ? 'merge' : 'promote',
+    timestamp: meta.promotedAt,
+    superagentId: meta.targetSuperagentId,
+    fromSessionId: handoff.sourceSessionId,
+    toSessionId: meta.targetSessionId,
+    ...(meta.targetAgentPreset ? { toAgentPreset: meta.targetAgentPreset } : {}),
+    ...(meta.memoryFilePath ? { memoryFilePath: meta.memoryFilePath } : {}),
+    ...(meta.activeWorkSummary ? { activeWorkSummary: meta.activeWorkSummary } : {}),
+  })
 }

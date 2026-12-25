@@ -476,23 +476,26 @@ describe('unified resident HTTP routes, legacyId fallback, and orchestrator_read
   }
 
   it('supports PUT/DELETE sessions/:sessionId/resident, POST superagents with native id minting, legacyId fallback, and enriched superagents resource', async () => {
+    const stateDir = tempDir('resident-http-state-')
+    const alphaDir = tempDir('resident-http-alpha-')
     const repo = new MemoryRepositories()
     const engine = new Engine({
-      repo, stateDir: '/state', scope: { scope: () => ({ listened: true, observed: false }) }, policy,
+      repo, stateDir, scope: { scope: () => ({ listened: true, observed: false }) }, policy,
       assessor: { request: vi.fn(), release: vi.fn() },
       executor: { start: vi.fn(), deliver: vi.fn(), stop: vi.fn() },
       outbox: { send: vi.fn(), status: () => undefined, withdraw: vi.fn() },
     })
-    const alice = engine.ensureAlice('/state', 'session-root-alice')
+    const alice = engine.ensureAlice(stateDir, 'session-root-alice')
     repo.team.superagents.save({
       id: 'superagent-pm-alpha', sessionId: 'superagent-pm-alpha', legacyId: 'pm-alpha',
       name: 'Alpha PM', role: 'specialist', layer: 'pm', level: 1, resident: true,
-      directory: '/srv/alpha', createdAt: '2026-01-01T00:00:00Z',
+      directory: alphaDir, createdAt: '2026-01-01T00:00:00Z',
     })
     const released: string[] = []
     const refreshed: string[] = []
     let nativeCount = 0
     const call = mountHttp({
+      machine: { stateDir },
       store: { team: repo.team, tickets: repo.tickets, get: () => undefined },
       engine,
       sessions: { status: () => ({}), notify: () => {}, delivery: async () => 'injected', refreshRestrictionsFor: (id: string) => { refreshed.push(id); return true } },
@@ -515,12 +518,14 @@ describe('unified resident HTTP routes, legacyId fallback, and orchestrator_read
       },
     })
 
-    // POST superagents without slug id mints native session-<uuid>.
+    // POST superagents without slug id mints logical sa-<uuid> paired with native session-<uuid>.
     const createdResp = await call('POST', 'superagents', {
-      name: 'Alpha Dev', layer: 'specialist', roleKind: 'developer', directory: '/srv/alpha',
+      name: 'Alpha Dev', layer: 'specialist', roleKind: 'developer', directory: alphaDir,
       parentSessionId: 'superagent-pm-alpha',
     })
-    expect(createdResp).toMatchObject({ status: 200, body: { id: 'session-minted-1', sessionId: 'session-minted-1' } })
+    const createdId = String(createdResp.body.id)
+    expect(createdId).toMatch(/^sa-/)
+    expect(createdResp).toMatchObject({ status: 200, body: { id: createdId, sessionId: 'session-minted-1' } })
 
     // legacyId alias fallback works on POST superagents/:id.
     const aliasUpdate = await call('POST', 'superagents/pm-alpha', { name: 'Alpha PM Renamed' })
@@ -530,14 +535,14 @@ describe('unified resident HTTP routes, legacyId fallback, and orchestrator_read
 
     // Legacy in-place bind is explicitly refused with HTTP 400.
     const refusedBind = await call('PUT', 'sessions/session-ordinary-1/resident', {
-      mode: 'bind', name: 'Alpha Companion', layer: 'specialist', roleKind: 'companion', directory: '/srv/alpha',
+      mode: 'bind', name: 'Alpha Companion', layer: 'specialist', roleKind: 'companion', directory: alphaDir,
     })
     expect(refusedBind).toMatchObject({ status: 400 })
     expect(String(refusedBind.body.error)).toContain('In-place bind is no longer supported')
 
     // PUT sessions/:sessionId/resident promotes an ordinary session into a new resident session via memory inheritance.
     const promoteResp = await call('PUT', 'sessions/session-ordinary-1/resident', {
-      name: 'Alpha Companion', layer: 'specialist', roleKind: 'companion', directory: '/srv/alpha',
+      name: 'Alpha Companion', layer: 'specialist', roleKind: 'companion', directory: alphaDir,
     })
     expect(promoteResp).toMatchObject({
       status: 200,
@@ -558,6 +563,16 @@ describe('unified resident HTTP routes, legacyId fallback, and orchestrator_read
     expect(reactivateResp).toMatchObject({ status: 200, body: { id: 'session-promoted-2', sessionId: 'session-promoted-2', mode: 'inherit', resident: true } })
     expect(engine.superagent('session-promoted-2')).toMatchObject({ resident: true, name: 'Alpha Companion v2' })
 
+    // Re-activating with the SAME effective agentPreset is a no-op; changing preset or passing model returns 400 pointing to rotate-session.
+    const samePresetResp = await call('PUT', 'sessions/session-promoted-2/resident', { agentPreset: 'dsh-superagent-superagent' })
+    expect(samePresetResp.status).toBe(200)
+    const changedPresetResp = await call('PUT', 'sessions/session-promoted-2/resident', { agentPreset: 'oneagents-acp-agy2-pm' })
+    expect(changedPresetResp.status).toBe(400)
+    expect(String(changedPresetResp.body.error)).toContain('rotate-session')
+    const modelResp = await call('PUT', 'sessions/session-promoted-2/resident', { model: { provider: 'openai', model: 'gpt-5' } })
+    expect(modelResp.status).toBe(400)
+    expect(String(modelResp.body.error)).toContain('rotate-session')
+
     // orchestrator_read superagents exposes resident, isRoot, roleKind, parentSessionId, effectiveParentSessionId, parentSource.
     const resourceHost = {
       store: { team: repo.team },
@@ -569,7 +584,7 @@ describe('unified resident HTTP routes, legacyId fallback, and orchestrator_read
     expect(read.items).toEqual(expect.arrayContaining([
       expect.objectContaining({ id: alice.id, resident: true, isRoot: true, parentSource: 'root' }),
       expect.objectContaining({
-        id: 'session-minted-1', resident: true, roleKind: 'developer',
+        id: createdId, sessionId: 'session-minted-1', resident: true, roleKind: 'developer',
         parentSessionId: 'superagent-pm-alpha', effectiveParentSessionId: 'superagent-pm-alpha', parentSource: 'explicit',
       }),
       expect.objectContaining({

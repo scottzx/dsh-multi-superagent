@@ -46,6 +46,15 @@ const defaultFetch: typeof fetch = async (input, init) => {
     if (rpcMethod === 'session_bind') {
       return jsonResponse({ result: { ok: true } })
     }
+    if (rpcMethod === 'session_binding_get') {
+      return jsonResponse({
+        result: {
+          originSessionId: params.originSessionId,
+          bound: false,
+          blocked: false,
+        },
+      })
+    }
     if (rpcMethod === 'session_capability_declare') {
       return jsonResponse({
         result: {

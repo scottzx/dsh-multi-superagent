@@ -1,11 +1,12 @@
 /** Organization tools: Bob manages the roster and rooms; a group's owner manages only its membership. */
-import { randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
 import { ALL_HANDS_ID, SUPERAGENT_HOST_PATTERN, UserError, WorkspaceBindingError, isRootSuperagent, key,
-  sessionIdOfSuperagent, superagentActive, superagentLayerOf, superagentResident, type EngineForLead,
-  type EngineForSpecialist, type Superagent } from '../../core/index.ts'
+  newSuperagentId, sessionIdOfSuperagent, sessionWorkingDirectory, superagentActive, superagentLayerOf,
+  superagentResident, type EngineForLead, type EngineForSpecialist, type Superagent } from '../../core/index.ts'
 import type { RoomManager } from '../rooms.ts'
+import { cleanupOrphanSession, type ReleaseSession } from '../session-shell.ts'
 import type { Store } from '../store.ts'
 import { resolveWorkspaceUpdate, type WorkspaceBinding } from '../workspaces.ts'
 import { tool, type Tool } from './tool.ts'
@@ -17,12 +18,16 @@ export interface LeadTeamToolsHost {
   readonly rooms: Pick<RoomManager, 'ensure' | 'postPerson'>
   /** The superagent identity of the main Session, which is the team's lead. */
   readonly leadId: string
+  /** Optional deployment state directory used to compute role directories before minting new Sessions. */
+  readonly stateDir?: string
   /** Mint a native DSH `session-<uuid>` when hiring a new resident superagent. */
   createNativeSession?(cwd: string | undefined, title: string): Promise<string | undefined>
   /** Provision a specialist's workspace brief and DSH Session so it is immediately ready to open and receive messages. */
   ensureSuperagentSession?(superagent: Superagent): Promise<void>
   /** Release a live Session when a role is demoted or rolled back. */
-  releaseSession?(sessionId: string, options?: { keepInbox?: boolean }): void
+  releaseSession?: ReleaseSession
+  /** Archive a newly minted orphan Session if hiring fails before persistence. */
+  archiveSession?(sessionId: string): Promise<boolean>
   /** Refresh a live Session's inherited tool mask immediately after policy/layer changes. */
   refreshRestrictionsFor?(sessionId: string): void
   /** Resolve `{ workspaceId, directory }` against local `ctx.workspaceRegistry`. */
@@ -33,12 +38,16 @@ export interface SuperagentToolsHost {
   readonly engine: EngineForSpecialist
   readonly rooms: Pick<RoomManager, 'sync' | 'removeMember'>
   readonly superagent: Superagent
+  /** Optional deployment state directory used to compute role directories before minting new Sessions. */
+  readonly stateDir?: string
   /** Mint a native DSH `session-<uuid>` when dynamically spawning a subagent. */
   createNativeSession?(cwd: string | undefined, title: string): Promise<string | undefined>
   /** Provision a dynamically spawned subagent's workspace brief and DSH Session so it is immediately ready. */
   ensureSuperagentSession?(superagent: Superagent): Promise<void>
   /** Release a newly minted Session if spawning fails before persistence. */
-  releaseSession?(sessionId: string, options?: { keepInbox?: boolean }): void
+  releaseSession?: ReleaseSession
+  /** Archive a newly minted orphan Session if spawning fails before persistence. */
+  archiveSession?(sessionId: string): Promise<boolean>
   /** Whether specialists may create groups themselves (`superagent_team_create_group`). Disabled by default. */
   readonly allowGroupCreation?: boolean
 }
@@ -124,10 +133,24 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
           : args.workspace_id
             ? (() => { throw new WorkspaceBindingError(`Unknown local DSH workspace: ${args.workspace_id}`, 400) })()
             : { ...args.directory ? { directory: args.directory } : {} }
+        const resolvedId = newSuperagentId()
+        const draftSuperagent: Superagent = {
+          id: resolvedId,
+          name: args.name,
+          role: 'specialist',
+          resident: true,
+          createdAt: '',
+          ...args.layer !== undefined ? { layer: args.layer } : {},
+          ...resolvedWorkspace.directory ? { directory: resolvedWorkspace.directory } : {},
+          ...args.session_capabilities ? { sessionCapabilities: args.session_capabilities } : {},
+        }
+        const roleDir = host.stateDir
+          ? sessionWorkingDirectory(draftSuperagent, host.stateDir, existsSync)
+          : resolvedWorkspace.directory
+        if (roleDir && isAbsolute(roleDir) && !existsSync(roleDir)) mkdirSync(roleDir, { recursive: true })
         const nativeSessionId = host.createNativeSession
-          ? await host.createNativeSession(resolvedWorkspace.directory, args.name)
+          ? await host.createNativeSession(roleDir, args.name)
           : undefined
-        const resolvedId = nativeSessionId ?? randomUUID()
         let superagent: Superagent
         try {
           superagent = engine.addSuperagent({ id: resolvedId,
@@ -151,7 +174,12 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
             ...args.acp_role_id ? { acpRoleId: args.acp_role_id } : {}, ...args.companion_role_id ? { companionRoleId: args.companion_role_id } : {},
             createdAt: '' })
         } catch (error) {
-          if (nativeSessionId) host.releaseSession?.(nativeSessionId, { keepInbox: false })
+          await cleanupOrphanSession(
+            { releaseSession: host.releaseSession, archiveSession: host.archiveSession },
+            nativeSessionId,
+            undefined,
+            'orphan created',
+          )
           throw error
         }
         await host.ensureSuperagentSession?.(superagent)
@@ -316,11 +344,24 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
       execute: async args => {
         const toolPolicy = args.tool_policy !== undefined ? ToolPolicySchema.parse(args.tool_policy) : undefined
         const triggers = args.triggers !== undefined ? z.array(TriggerRuleSchema).max(32).parse(args.triggers) : undefined
+        const resolvedId = args.id?.trim() || newSuperagentId()
+        const draftSuperagent: Superagent = {
+          id: resolvedId,
+          name: args.name,
+          role: 'specialist',
+          resident: true,
+          createdAt: '',
+          ...args.layer !== undefined ? { layer: args.layer } : {},
+          ...args.directory ? { directory: args.directory } : {},
+          ...args.session_capabilities ? { sessionCapabilities: args.session_capabilities } : {},
+        }
+        const roleDir = host.stateDir
+          ? sessionWorkingDirectory(draftSuperagent, host.stateDir, existsSync)
+          : args.directory
+        if (roleDir && isAbsolute(roleDir) && !existsSync(roleDir)) mkdirSync(roleDir, { recursive: true })
         const nativeSessionId = host.createNativeSession
-          ? await host.createNativeSession(args.directory, args.name)
+          ? await host.createNativeSession(roleDir, args.name)
           : undefined
-        const resolvedId = nativeSessionId ?? args.id?.trim() ?? ''
-        if (!resolvedId) throw new UserError('invalidSuperagentId')
         let result: { superagent: Superagent; team: ReturnType<EngineForSpecialist['addTeamMember']> }
         try {
           result = engine.spawnTeamSubagent(args.team_id, superagent.id, {
@@ -344,7 +385,12 @@ export function superagentTools(host: SuperagentToolsHost): Tool[] {
             ...args.feishu_cli ? { feishuCli: args.feishu_cli } : {},
           })
         } catch (error) {
-          if (nativeSessionId) host.releaseSession?.(nativeSessionId, { keepInbox: false })
+          await cleanupOrphanSession(
+            { releaseSession: host.releaseSession, archiveSession: host.archiveSession },
+            nativeSessionId,
+            undefined,
+            'orphan spawned',
+          )
           throw error
         }
         const { superagent: created, team: updated } = result

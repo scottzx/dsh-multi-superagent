@@ -19,26 +19,32 @@
  *       in `sessionHistory` to the actual archival result.
  */
 import type { Context } from '@deepseek-ai/cordis'
-import type { SessionId } from '@deepseek-ai/dsh-session'
 import { createHash, randomUUID } from 'node:crypto'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
-import { resolve } from 'node:path'
+import { existsSync } from 'node:fs'
 import {
-  checkedAgentPreset, isExternalAcpPreset, RESERVED_SUPERAGENT_PRESETS, sessionIdOfSuperagent,
-  sessionWorkingDirectory, superagentActive, superagentResident, superagentSessionCapabilities, UserError,
+  RESERVED_SUPERAGENT_PRESETS, sessionIdOfSuperagent, sessionWorkingDirectory, superagentActive,
+  superagentResident, superagentSessionCapabilities, UserError,
   type EngineForTeamPanel, type SessionCapabilities, type Superagent, type SuperagentSessionRecord,
 } from '../core/index.ts'
 import { KV, type SessionForwardRule, type SessionRotationIdempotencyRecord } from '../kv.ts'
 import type { RoleModel } from '../policy.ts'
-import type { ReleaseSession } from './promote.ts'
 import {
-  extractSessionHandoff, insideDirectory, safeSessionFileSegment, type SessionHandoff,
+  extractSessionHandoff, formatShellHandoffInjection, formatShellMemoryMarkdown, safeSessionFileSegment,
+  writeShellMemoryFile, type SessionHandoff,
 } from './session-handoff.ts'
-import { SUPERAGENT_PRESET, type EnsureSessionOptions } from './sessions.ts'
+import {
+  assertNoForwardCycle, cleanupOrphanSession, finalizeShellPostCommit, mintRoleShellSession,
+  normalizeShellErrorStatus, safeReleaseSession, ShellError,
+  validatePresetAndModel as validateShellPresetAndModel, withShellLock,
+  type ReleaseSession, type RotateWorkbenchInput, type ShellErrorStatus,
+} from './session-shell.ts'
+import type { EnsureSessionOptions } from './sessions.ts'
 import type { Store } from './store.ts'
 import {
   WorkbenchHttpError, WorkbenchUnavailableError, type WorkbenchSessionRotateResult,
 } from './workbench-client.ts'
+
+export type { RotateWorkbenchInput }
 
 /** Reserved internal presets forbidden as a rotation target for business superagents. */
 export const FORBIDDEN_ROTATE_PRESETS = RESERVED_SUPERAGENT_PRESETS
@@ -46,13 +52,10 @@ export const FORBIDDEN_ROTATE_PRESETS = RESERVED_SUPERAGENT_PRESETS
 /** Maximum durable idempotency records retained in `KV.sessions.rotations`. */
 const MAX_IDEMPOTENCY_RECORDS = 200
 
-/** In-process per-superagent mutex preventing concurrent duplicate shell minting. */
-const activeRotations = new Set<string>()
-
 /** Structured failure raised by session rotation, preserving HTTP status and optional 1ACP/domain error code. */
 export class RotateSessionError extends Error {
   constructor(
-    readonly status: 400 | 403 | 404 | 409 | 500 | 501 | 502,
+    readonly status: ShellErrorStatus,
     message: string,
     readonly code?: string,
   ) {
@@ -88,14 +91,6 @@ export interface RotateSessionResult {
   workbenchRotated: boolean
   workbenchResult?: WorkbenchSessionRotateResult
   sessionHistory: SuperagentSessionRecord[]
-}
-
-/** Input passed to `RotateSessionHost.rotateWorkbenchSession`. */
-export interface RotateWorkbenchInput {
-  fromOriginSessionId: string
-  toOriginSessionId: string
-  clientRequestId: string
-  reason?: string
 }
 
 /** Metadata embedded in the durable rotation memory file and silent context injection. */
@@ -155,36 +150,21 @@ export function safeRotatedFilename(oldSessionId: string): string {
   return `rotated-from-${safeSessionFileSegment(oldSessionId)}.md`
 }
 
-/** Collapse CR/LF/NUL characters so single-line YAML frontmatter scalars cannot break out of the header block. */
-function sanitizeFrontmatterScalar(value: string): string {
-  return value.replace(/[\r\n\u0000]+/g, ' ').trim()
-}
-
 /** Format durable markdown written to `<roleDir>/tdai-memory/rotated-from-<safeOldId>.md`. */
 export function formatRotatedMemoryMarkdown(handoff: SessionHandoff, meta: RotationMetadata): string {
-  const safeReason = meta.reason ? sanitizeFrontmatterScalar(meta.reason) : ''
-  const safeFromPreset = meta.fromAgentPreset ? sanitizeFrontmatterScalar(meta.fromAgentPreset) : ''
-  const safeCwd = handoff.cwd ? sanitizeFrontmatterScalar(handoff.cwd) : ''
-  const lines = [
-    '---',
-    `superagent_id: ${sanitizeFrontmatterScalar(meta.superagentId)}`,
-    `from_session_id: ${sanitizeFrontmatterScalar(meta.fromSessionId)}`,
-    `to_session_id: ${sanitizeFrontmatterScalar(meta.toSessionId)}`,
-    `rotated_at: ${sanitizeFrontmatterScalar(meta.rotatedAt)}`,
-    ...safeFromPreset ? [`from_agent_preset: ${safeFromPreset}`] : [],
-    `to_agent_preset: ${sanitizeFrontmatterScalar(meta.toAgentPreset)}`,
-    ...safeReason ? [`reason: ${safeReason}`] : [],
-    `extractor: ${sanitizeFrontmatterScalar(handoff.extractor)}`,
-    ...safeCwd ? [`workspace: ${safeCwd}`] : [],
-    `turns_included: ${handoff.includedTurns}`,
-    `turns_total: ${handoff.totalTurns}`,
-    '---',
-    '',
-    handoff.markdown.trim(),
-    ...(meta.activeWorkSummary?.trim() ? ['', '## Active 1ACP Work Snapshot', '', meta.activeWorkSummary.trim()] : []),
-    '',
-  ]
-  return lines.join('\n')
+  return formatShellMemoryMarkdown(handoff, {
+    kind: 'rotate',
+    timestamp: meta.rotatedAt,
+    superagentId: meta.superagentId,
+    superagentName: meta.superagentName,
+    fromSessionId: meta.fromSessionId,
+    toSessionId: meta.toSessionId,
+    ...(meta.fromAgentPreset ? { fromAgentPreset: meta.fromAgentPreset } : {}),
+    toAgentPreset: meta.toAgentPreset,
+    ...(meta.reason ? { reason: meta.reason } : {}),
+    ...(meta.memoryFilePath ? { memoryFilePath: meta.memoryFilePath } : {}),
+    ...(meta.activeWorkSummary ? { activeWorkSummary: meta.activeWorkSummary } : {}),
+  })
 }
 
 /**
@@ -192,41 +172,24 @@ export function formatRotatedMemoryMarkdown(handoff: SessionHandoff, meta: Rotat
  * Strictly path-fences the destination inside `<roleDir>/tdai-memory`.
  */
 export function writeRotatedMemoryFile(roleDir: string, handoff: SessionHandoff, meta: RotationMetadata): string {
-  const resolvedRole = resolve(roleDir)
-  const memoryDir = resolve(resolvedRole, 'tdai-memory')
-  if (!insideDirectory(memoryDir, resolvedRole)) {
-    throw new Error(`Invalid role directory for rotated memory: ${roleDir}`)
-  }
-  const filename = safeRotatedFilename(meta.fromSessionId)
-  const filePath = resolve(memoryDir, filename)
-  if (!insideDirectory(filePath, memoryDir)) {
-    throw new Error(`Rotated memory filename escaped tdai-memory directory: ${filename}`)
-  }
-  mkdirSync(memoryDir, { recursive: true })
-  writeFileSync(filePath, formatRotatedMemoryMarkdown(handoff, meta), 'utf8')
-  return filePath
+  return writeShellMemoryFile(roleDir, safeRotatedFilename(meta.fromSessionId), formatRotatedMemoryMarkdown(handoff, meta))
 }
 
 /** Build the concise silent `agent.inject` payload (zero LLM turn) for a rotated superagent Session. */
 export function formatRotationInjection(handoff: SessionHandoff, meta: RotationMetadata): { summary: string; text: string } {
-  const summary = `Session rotated from ${meta.fromSessionId} (${meta.toAgentPreset})`
-  const headerLines = [
-    `[Session Rotated — Inherited Shift from ${meta.fromSessionId}]`,
-    `Superagent: ${meta.superagentName} (${meta.superagentId})`,
-    `Rotated at: ${meta.rotatedAt}`,
-    `Previous Session: ${meta.fromSessionId}${meta.fromAgentPreset ? ` (preset: ${meta.fromAgentPreset})` : ''}`,
-    `Current Session: ${meta.toSessionId} (preset: ${meta.toAgentPreset})`,
-    ...meta.reason ? [`Reason: ${meta.reason}`] : [],
-    `Extractor: ${handoff.extractor} (${handoff.includedTurns}/${handoff.totalTurns} turns)`,
-    ...meta.memoryFilePath ? [`Durable Memory File: ${meta.memoryFilePath}`] : [],
-    'Note: Your previous Session shift has been archived and any future messages addressed to it will be automatically forwarded here. You have taken over this role\'s long-term memory (AGENTS.md and tdai-memory) as well as all in-flight 1ACP tasks, approvals, todos, and room memberships.',
-  ]
-  const sections = [headerLines.join('\n')]
-  if (meta.activeWorkSummary?.trim()) {
-    sections.push(`## In-Flight 1ACP Work\n\n${meta.activeWorkSummary.trim()}`)
-  }
-  sections.push(handoff.markdown.trim())
-  return { summary, text: sections.join('\n\n') }
+  return formatShellHandoffInjection(handoff, {
+    kind: 'rotate',
+    timestamp: meta.rotatedAt,
+    superagentId: meta.superagentId,
+    superagentName: meta.superagentName,
+    fromSessionId: meta.fromSessionId,
+    toSessionId: meta.toSessionId,
+    ...(meta.fromAgentPreset ? { fromAgentPreset: meta.fromAgentPreset } : {}),
+    toAgentPreset: meta.toAgentPreset,
+    ...(meta.reason ? { reason: meta.reason } : {}),
+    ...(meta.memoryFilePath ? { memoryFilePath: meta.memoryFilePath } : {}),
+    ...(meta.activeWorkSummary ? { activeWorkSummary: meta.activeWorkSummary } : {}),
+  })
 }
 
 /** Resolve a superagent by `id`, `legacyId`, or current `sessionId`. */
@@ -293,19 +256,12 @@ function saveIdempotentRotation(
   }
 }
 
-/** Normalize an upstream Workbench/host error into a `RotateSessionError` preserving HTTP status and code. */
+/** Normalize an upstream Workbench/shell/host error into a `RotateSessionError` preserving HTTP status and code. */
 function toRotateError(error: unknown, fallbackMessage: string): RotateSessionError {
   if (error instanceof RotateSessionError) return error
+  if (error instanceof ShellError) return new RotateSessionError(error.status, error.message, error.code)
   if (error instanceof WorkbenchHttpError) {
-    const status: RotateSessionError['status'] =
-      error.status === 400 ? 400
-        : error.status === 403 ? 403
-          : error.status === 404 ? 404
-            : error.status === 409 ? 409
-              : error.status === 500 ? 500
-                : error.status === 501 ? 501
-                  : 502
-    return new RotateSessionError(status, error.message, error.code)
+    return new RotateSessionError(normalizeShellErrorStatus(error.status), error.message, error.code)
   }
   if (error instanceof WorkbenchUnavailableError) {
     return new RotateSessionError(502, error.message, 'WORKBENCH_UNAVAILABLE')
@@ -316,71 +272,16 @@ function toRotateError(error: unknown, fallbackMessage: string): RotateSessionEr
   return new RotateSessionError(500, error instanceof Error ? error.message : fallbackMessage)
 }
 
-/** Release a live Session without throwing if it is already absent. */
-function safeReleaseSession(host: Pick<RotateSessionHost, 'context' | 'releaseSession'>, sessionId: string, keepInbox: boolean): void {
-  if (host.releaseSession) {
-    try { host.releaseSession(sessionId, { keepInbox }) } catch { /* best-effort release */ }
-    return
-  }
-  try { host.context.agents?.get(sessionId as SessionId)?.cancel({ kind: 'user' }, { keepInbox }) } catch { /* ignore */ }
-}
-
-/** Archive a Session via host override or DSH `workspaceRegistry.archiveSession`, returning true on success. */
-async function safeArchiveSession(host: RotateSessionHost, sessionId: string, label: string): Promise<boolean> {
-  if (host.archiveSession) {
-    try { return await host.archiveSession(sessionId) }
-    catch (error) {
-      host.context.logger?.warn?.('dsh-superagent could not archive %s session %s: %s', label, sessionId, String(error))
-      return false
-    }
-  }
-  const registry = host.context.workspaceRegistry as {
-    archiveSession?: (sessionId: SessionId, options?: { stopActivity?: boolean }) => Promise<void>
-  } | undefined
-  if (typeof registry?.archiveSession !== 'function') return false
-  try {
-    await registry.archiveSession(sessionId as SessionId, { stopActivity: true })
-    return true
-  } catch (error) {
-    host.context.logger?.warn?.('dsh-superagent could not archive %s session %s: %s', label, sessionId, String(error))
-    return false
-  }
-}
-
 /** Validate and normalize the target `agentPreset` (defaulting to `currentPreset` when omitted) and optional `model`. */
 function validatePresetAndModel(
   rawPreset: string | undefined,
   rawModel: RoleModel | undefined,
   currentPreset?: string,
 ): { targetPreset: string; model?: RoleModel } {
-  const effectiveRaw = rawPreset === undefined ? (currentPreset?.trim() || SUPERAGENT_PRESET) : rawPreset
-  const targetPreset = (() => {
-    try {
-      return checkedAgentPreset(effectiveRaw)
-    } catch (error) {
-      const msg = error instanceof Error ? error.message : `Invalid agentPreset "${String(effectiveRaw)}"`
-      throw new RotateSessionError(400, msg, 'INVALID_AGENT_PRESET')
-    }
-  })()
-
-  if (rawModel === undefined) return { targetPreset }
-  if (isExternalAcpPreset(targetPreset)) {
-    throw new RotateSessionError(
-      400,
-      `External ACP preset "${targetPreset}" manages its own model and does not accept DSH model routing`,
-      'MODEL_NOT_ALLOWED_FOR_ACP_PRESET',
-    )
-  }
-  const provider = typeof rawModel.provider === 'string' ? rawModel.provider.trim() : ''
-  const model = typeof rawModel.model === 'string' ? rawModel.model.trim() : ''
-  const reasoningEffort = typeof rawModel.reasoningEffort === 'string' && rawModel.reasoningEffort.trim()
-    ? rawModel.reasoningEffort.trim() : undefined
-  if (!provider || !model) {
-    throw new RotateSessionError(400, 'model requires non-empty provider and model strings', 'INVALID_MODEL')
-  }
-  return {
-    targetPreset,
-    model: { provider, model, ...(reasoningEffort ? { reasoningEffort } : {}) },
+  try {
+    return validateShellPresetAndModel(rawPreset, rawModel, currentPreset)
+  } catch (error) {
+    throw toRotateError(error, 'Invalid agentPreset or model')
   }
 }
 
@@ -445,16 +346,7 @@ export async function rotateSuperagentSession(
     )
   }
 
-  if (activeRotations.has(superagent.id)) {
-    throw new RotateSessionError(
-      409,
-      'Rotation already in progress for this superagent',
-      'ROTATION_IN_PROGRESS',
-    )
-  }
-  activeRotations.add(superagent.id)
-
-  try {
+  return await withShellLock([`rotate:${superagent.id}`, `superagent:${superagent.id}`], async () => {
     const clientRequestId = explicitClientRequestId || `rotate:${superagent.id}:${oldSessionId}:${randomUUID()}`
     const roleDir = sessionWorkingDirectory(superagent, host.machine.stateDir, existsSync)
     const capabilities = superagentSessionCapabilities(superagent, host.machine.stateDir)
@@ -475,29 +367,27 @@ export async function rotateSuperagentSession(
       }
     }
 
-    // Cleanup helper used ONLY before 1ACP `session_rotate` succeeds (never touches `oldSessionId`).
-    const cleanupOrphan = async (sessionId: string | undefined): Promise<void> => {
-      if (!sessionId || sessionId === oldSessionId) return
-      safeReleaseSession(host, sessionId, false)
-      await safeArchiveSession(host, sessionId, 'orphan rotated')
-    }
-
     // Step 3: Mint the new shell under the target agentPreset (and optional model for native presets).
     let newSessionId: string | undefined
     try {
-      const minted = await host.createNativeSession(roleDir, superagent.name, {
-        agentPreset: targetPreset,
+      newSessionId = await mintRoleShellSession(host, {
+        roleDir,
+        title: superagent.name,
+        targetPreset,
         ...(model ? { model } : {}),
+        forbiddenSessionId: oldSessionId,
+        unsupportedMessage: 'This deployment cannot mint a native Session for rotation',
+        cycleCode: 'ROTATION_CYCLE',
+        cycleMessage: `Session rotation produced self-loop (${oldSessionId})`,
       })
-      newSessionId = minted?.trim() || undefined
-      if (!newSessionId) {
-        throw new RotateSessionError(501, 'This deployment cannot mint a native Session for rotation', 'NATIVE_SESSION_UNSUPPORTED')
-      }
-      if (newSessionId === oldSessionId) {
-        throw new RotateSessionError(409, `Session rotation produced self-loop (${oldSessionId})`, 'ROTATION_CYCLE')
-      }
+      assertNoForwardCycle(
+        host.store.get?.(KV.sessions.forwards),
+        oldSessionId,
+        newSessionId,
+        msg => new RotateSessionError(409, msg, 'ROTATION_CYCLE'),
+      )
     } catch (error) {
-      await cleanupOrphan(newSessionId)
+      await cleanupOrphanSession(host, newSessionId, oldSessionId, 'orphan rotated')
       throw toRotateError(error, 'Failed to create replacement Session for rotation')
     }
 
@@ -517,11 +407,11 @@ export async function rotateSuperagentSession(
         })
       }
     } catch (error) {
-      await cleanupOrphan(newSessionId)
+      await cleanupOrphanSession(host, newSessionId, oldSessionId, 'orphan rotated')
       throw toRotateError(error, 'Failed to bind or rotate Session in 1ACP Workbench')
     }
 
-    // Step 5 (POINT OF NO RETURN — 1ACP `session_rotate` has succeeded! NEVER call `cleanupOrphan(newSessionId)` below):
+    // Step 5 (POINT OF NO RETURN — 1ACP `session_rotate` has succeeded! NEVER call `cleanupOrphanSession(newSessionId)` below):
     const rotatedAt = (host.now ?? (() => new Date().toISOString()))()
 
     // 5.1 Immediately record durable forwarding `old -> new` and release the old shell (zero split-brain window).
@@ -596,45 +486,21 @@ export async function rotateSuperagentSession(
       ...(activeWorkSummary ? { activeWorkSummary } : {}),
     }
 
-    let memoryFilePath = ''
-    try {
-      const writeMemory = host.writeRotatedMemory ?? writeRotatedMemoryFile
-      memoryFilePath = writeMemory(roleDir, handoff, meta)
-    } catch (error) {
-      host.context.logger?.warn?.(
-        'dsh-superagent could not write rotated memory file for %s (%s -> %s): %s',
-        superagent.id, oldSessionId, newSessionId, String(error),
-      )
-    }
-
-    try {
-      await host.ensureSuperagentSession(updated)
-    } catch (error) {
-      host.context.logger?.warn?.(
-        'dsh-superagent could not decorate rotated session %s for %s: %s',
-        newSessionId, superagent.id, String(error),
-      )
-    }
-
-    try {
-      const injection = formatRotationInjection(handoff, {
+    const writeMemory = host.writeRotatedMemory ?? writeRotatedMemoryFile
+    const { memoryFilePath, archived } = await finalizeShellPostCommit(host, {
+      superagent: updated,
+      targetSessionId: newSessionId,
+      sourceSessionId: oldSessionId,
+      injectionRequestId: `rotate-handoff:${oldSessionId}:${newSessionId}`,
+      archiveLabel: 'rotated previous',
+      logLabel: 'rotated',
+      writeMemory: () => writeMemory(roleDir, handoff, meta),
+      formatInjection: path => formatRotationInjection(handoff, {
         ...meta,
-        ...(memoryFilePath ? { memoryFilePath } : {}),
-      })
-      await host.injectContext(
-        newSessionId,
-        `rotate-handoff:${oldSessionId}:${newSessionId}`,
-        injection.text,
-        injection.summary,
-      )
-    } catch (error) {
-      host.context.logger?.warn?.(
-        'dsh-superagent could not inject rotation handoff into %s: %s',
-        newSessionId, String(error),
-      )
-    }
+        ...(path ? { memoryFilePath: path } : {}),
+      }),
+    })
 
-    const archived = await safeArchiveSession(host, oldSessionId, 'rotated previous')
     if (archived) {
       const historyWithArchive = finalHistory.map((item, idx) =>
         idx === finalHistory.length - 1 && item.sessionId === oldSessionId
@@ -662,7 +528,5 @@ export async function rotateSuperagentSession(
       })
     }
     return result
-  } finally {
-    activeRotations.delete(superagent.id)
-  }
+  }, () => new RotateSessionError(409, 'Rotation already in progress for this superagent', 'ROTATION_IN_PROGRESS'))
 }

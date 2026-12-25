@@ -2,6 +2,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import { createHash, randomUUID } from 'node:crypto'
+import { existsSync, mkdirSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import { isAbsolute } from 'node:path'
@@ -20,9 +21,13 @@ import { PromptConflict, SKILL_NAME, SKILL_PREFIX, TEAM_SECTIONS, builtInBase, b
 import { policyVersion } from '../policy.ts'
 import { SettingsConflict, type Settings } from './settings.ts'
 import { SetupError, type SetupProblem } from '../setup.ts'
-import { ALL_HANDS_ID, SUPERAGENT_HOST_PATTERN, UserError, WorkspaceBindingError, avatarEntryByFilename, isRootSuperagent,
-  isValidAvatarId, isValidAvatarSize, key, openTeam, sessionIdOfSuperagent, superagentActive, superagentLayerOf, superagentResident,
-  type EngineForPeople, type EngineForTeamPanel, type Superagent, type Team, type Ticket } from '../core/index.ts'
+import { ALICE_ID, ALL_HANDS_ID, SUPERAGENT_HOST_PATTERN, UserError, WorkspaceBindingError,
+  assertUniqueWorkspacePm, avatarEntryByFilename, checkedCapabilityProjectRoot, checkedParentSessionId,
+  checkedSessionCapabilities, checkedSuperagentHost, checkedSuperagentId, checkedSuperagentLevel, checkedWorkspaceId,
+  isExternalAcpPreset, isRootSuperagent, isValidAvatarId, isValidAvatarSize, key, newSuperagentId, openTeam,
+  sessionIdOfSuperagent, sessionWorkingDirectory, superagentActive, superagentLayerOf, superagentResident,
+  superagentSessionCapabilities,
+  type EngineForPeople, type EngineForTeamPanel, type SessionCapabilities, type Superagent, type Team, type Ticket } from '../core/index.ts'
 import { KV, type RoomTopicMeta } from '../kv.ts'
 import { clashesWithCompanion } from './companion.ts'
 import type { ResidentTriggerDispatcher } from './resident-triggers.ts'
@@ -30,7 +35,7 @@ import type { Deployment, Machine } from '../deployment.ts'
 import type { A2AExecutor } from '../executor/a2a.ts'
 import type { Health } from '../sources/host.ts'
 import type { SourceRegistry } from '../sources/registry.ts'
-import type { Sessions } from './sessions.ts'
+import { SUPERAGENT_PRESET, type EnsureSessionOptions, type Sessions } from './sessions.ts'
 import { DEFAULT_ONEAGENTS_TOOL_CATALOG, type ToolCatalogSnapshot } from './tool-catalog.ts'
 import type { RoomAccess, RoomManager } from './rooms.ts'
 import { roomBotSessionIds, roomMessageView, roomSnapshotView, type RoomRosterMember } from './views/rooms.ts'
@@ -52,6 +57,7 @@ import { roomTeamMessages, superagentList, teamDetail, teamList, teamRoomRoster 
 import { TeamMessageDelivery, type TeamDeliveryRequest } from './delivery.ts'
 import { BIND_UNSUPPORTED_MESSAGE, PromoteError, checkSourceSession, type PromoteRequest, type PromoteResult, type ReleaseSession } from './promote.ts'
 import { RotateSessionError, type RotateSessionRequest, type RotateSessionResult } from './session-rotate.ts'
+import { ShellError, cleanupOrphanSession, normalizeShellErrorStatus, validatePresetAndModel, type BindSessionOptions } from './session-shell.ts'
 import { WorkspaceRosterError, type WorkspaceRosterService } from './workspace-roster.ts'
 import { resolveWorkspaceUpdate, type LocalWorkspaceRow, type WorkspaceBinding } from './workspaces.ts'
 
@@ -98,8 +104,16 @@ export interface HttpHost {
   /** Restart so a specialist's new Feishu CLI is resolved. GitHub repositories are read on the next poll and need no restart. */
   restart(): void
   requestPass(): void
+  /** Optional Cordis context used when cleaning up orphan Sessions after failed creation. */
+  readonly context?: Context
+  /** Whether `ONEAGENTS_SUPERAGENT_TOKEN` is configured (fails closed `403` for external ACP presets when explicitly `false`). */
+  readonly hasSuperAgentToken?: boolean
   /** Mint a native DSH `session-<uuid>` when creating a new resident superagent. */
-  createNativeSession?(cwd: string | undefined, title: string): Promise<string | undefined>
+  createNativeSession?(cwd: string | undefined, title: string, options?: EnsureSessionOptions): Promise<string | undefined>
+  /** Bind a newly minted Session and declare its frozen capability stamp before roster commit. */
+  bindSession?(sessionId: string, capabilities: SessionCapabilities, options?: BindSessionOptions): Promise<void>
+  /** Optional archive hook used when rolling back a newly minted orphan Session. */
+  archiveSession?(sessionId: string): Promise<boolean>
   /** Provision a specialist's workspace brief and DSH Session so it can open and receive messages immediately. */
   ensureSuperagentSession?(superagent: Superagent): Promise<void>
   /** Generic event-driven and manual trigger dispatcher for resident superagents. */
@@ -246,6 +260,8 @@ function failure(error: unknown): [number, Record<string, unknown>] {
   }
   if (error instanceof SetupError) return [400, { error: error.message, setup: error.problem }]
   if (error instanceof RouteError) return [error.status, { error: error.message }]
+  if (error instanceof PromoteError) return [error.status, { error: error.message, ...(error.code ? { code: error.code } : {}) }]
+  if (error instanceof ShellError) return [error.status, { error: error.message, ...(error.code ? { code: error.code } : {}) }]
   if (error instanceof RotateSessionError) return [error.status, { error: error.message, ...(error.code ? { code: error.code } : {}) }]
   if (error instanceof UserError) return [error.missing ? 404 : 400, { error: error.message, code: error.code, values: error.values }]
   if (error instanceof WorkspaceBindingError) return [error.status, { error: error.message }]
@@ -358,6 +374,11 @@ const SessionCapabilitiesSchema = z.object({
 const WorkspaceIdSchema = z.string().trim().min(1).max(200)
 const SuperagentHostSchema = z.string().trim().regex(SUPERAGENT_HOST_PATTERN, 'host must match host:<remote> (e.g. host:macbook)')
 const AvatarIdSchema = z.string().trim().refine(isValidAvatarId, 'avatarId must be one of 01..20')
+const RoleModelSchema = z.object({
+  provider: z.string().trim().min(1).max(200),
+  model: z.string().trim().min(1).max(200),
+  reasoningEffort: z.string().trim().min(1).max(80).optional(),
+}).strict()
 
 /** Look up a superagent by primary `id` first, falling back to `legacyId` for migrated bookmark/prompt compatibility. */
 function resolveSuperagent(store: Pick<Store, 'team'>, ref: string): Superagent | undefined {
@@ -1345,8 +1366,18 @@ function routes(runtime: HttpHost): Routes {
         repository: z.string().trim().max(200).optional(),
         feishuCli: z.string().trim().max(1000).optional(),
         acpRoleId: z.string().trim().min(1).max(200).optional(), companionRoleId: z.string().trim().min(1).max(200).optional(),
-        avatarId: AvatarIdSchema.optional() }).parse(await body())
+        avatarId: AvatarIdSchema.optional(),
+        agentPreset: z.string().trim().min(1).max(200).optional(),
+        model: RoleModelSchema.optional() }).parse(await body())
       if (args.id && clashesWithCompanion(args.id)) throw new UserError('companionIdReserved', { id: args.id })
+      const { targetPreset, model } = validatePresetAndModel(args.agentPreset, args.model)
+      if (isExternalAcpPreset(targetPreset) && runtime.hasSuperAgentToken === false) {
+        throw new ShellError(
+          403,
+          'Creating a superagent with an external ACP preset requires ONEAGENTS_SUPERAGENT_TOKEN',
+          'superagent_capability_auth_required',
+        )
+      }
       const resolvedWorkspace = runtime.resolveWorkspaceBinding
         ? runtime.resolveWorkspaceBinding({
           ...args.workspaceId ? { workspaceId: args.workspaceId } : {},
@@ -1355,15 +1386,83 @@ function routes(runtime: HttpHost): Routes {
         : args.workspaceId
           ? (() => { throw new WorkspaceBindingError(`Unknown local DSH workspace: ${args.workspaceId}`, 400) })()
           : { ...args.directory ? { directory: args.directory } : {} }
+      const resolvedId = checkedSuperagentId(args.id?.trim() || newSuperagentId())
+      if (clashesWithCompanion(resolvedId)) throw new UserError('companionIdReserved', { id: resolvedId })
+      const superagentsStore = runtime.store?.team?.superagents
+      if (typeof superagentsStore?.get === 'function' && superagentsStore.get(resolvedId)) {
+        throw new UserError('superagentExists')
+      }
+      const existingList = typeof superagentsStore?.list === 'function' ? superagentsStore.list() : []
+      const root = resolvedId === ALICE_ID
+      const layer = root ? 'pm' : (args.layer ?? 'pm')
+      const level = checkedSuperagentLevel(args.level ?? (root ? 0 : 1), root)
+      const explicitCapabilities = args.sessionCapabilities === undefined
+        ? undefined
+        : checkedSessionCapabilities(args.sessionCapabilities, layer)
+      checkedCapabilityProjectRoot(resolvedWorkspace.directory, explicitCapabilities)
+      if (args.parentSessionId !== undefined) {
+        checkedParentSessionId(args.parentSessionId, resolvedId, existingList, {
+          id: resolvedId, role: 'specialist', ...(root ? { isRoot: true, level: 0 } : {}),
+        })
+      }
+      if (!root && resolvedWorkspace.workspaceId !== undefined) {
+        checkedWorkspaceId(resolvedWorkspace.workspaceId)
+      }
+      if (args.host !== undefined) {
+        checkedSuperagentHost(args.host)
+      }
+      const stateDir = runtime.machine?.stateDir
+      const draftSuperagent: Superagent = {
+        id: resolvedId,
+        name: args.name,
+        role: 'specialist',
+        resident: true,
+        layer,
+        level,
+        createdAt: '',
+        ...resolvedWorkspace.directory ? { directory: resolvedWorkspace.directory } : {},
+        ...explicitCapabilities ? { sessionCapabilities: explicitCapabilities } : {},
+      }
+      assertUniqueWorkspacePm(draftSuperagent, existingList)
+      const roleDir = stateDir ? sessionWorkingDirectory(draftSuperagent, stateDir, existsSync) : resolvedWorkspace.directory
+      const capabilities = explicitCapabilities ?? (stateDir ? superagentSessionCapabilities(draftSuperagent, stateDir) : undefined)
+      if (roleDir && isAbsolute(roleDir) && !existsSync(roleDir)) mkdirSync(roleDir, { recursive: true })
       const nativeSessionId = runtime.createNativeSession
-        ? await runtime.createNativeSession(resolvedWorkspace.directory, args.name)
+        ? await runtime.createNativeSession(roleDir, args.name, {
+            agentPreset: targetPreset,
+            ...(model ? { model } : {}),
+          })
         : undefined
-      const resolvedId = nativeSessionId ?? args.id
-      if (!resolvedId) throw new UserError('invalidSuperagentId')
+      const orphanHost = {
+        context: runtime.context,
+        releaseSession: runtime.releaseSession,
+        archiveSession: runtime.archiveSession,
+      }
+      if (nativeSessionId && runtime.bindSession && capabilities) {
+        const allowMissingToken = !isExternalAcpPreset(targetPreset)
+        try {
+          if (allowMissingToken && runtime.hasSuperAgentToken === false) {
+            await runtime.bindSession(nativeSessionId, capabilities, { allowMissingToken: true })
+          } else {
+            await runtime.bindSession(nativeSessionId, capabilities)
+          }
+        } catch (error) {
+          await cleanupOrphanSession(orphanHost, nativeSessionId, undefined, 'orphan created')
+          if (error instanceof ShellError) throw error
+          if (error instanceof WorkbenchHttpError) {
+            throw new ShellError(normalizeShellErrorStatus(error.status), error.message, error.code)
+          }
+          if (error instanceof WorkbenchUnavailableError) {
+            throw new ShellError(502, error.message, 'WORKBENCH_UNAVAILABLE')
+          }
+          throw error
+        }
+      }
       let superagent: Superagent
       try {
         superagent = runtime.engine.addSuperagent({ id: resolvedId,
           ...nativeSessionId ? { sessionId: nativeSessionId } : {},
+          ...(args.agentPreset !== undefined ? { agentPreset: targetPreset } : {}),
           resident: true,
           name: args.name, role: 'specialist', createdAt: '',
           ...args.layer !== undefined ? { layer: args.layer } : {}, ...args.level !== undefined ? { level: args.level } : {},
@@ -1383,11 +1482,15 @@ function routes(runtime: HttpHost): Routes {
           ...args.acpRoleId ? { acpRoleId: args.acpRoleId } : {}, ...args.companionRoleId ? { companionRoleId: args.companionRoleId } : {},
           ...args.avatarId ? { avatarId: args.avatarId } : {} })
       } catch (error) {
-        if (nativeSessionId) runtime.releaseSession?.(nativeSessionId, { keepInbox: false })
+        await cleanupOrphanSession(orphanHost, nativeSessionId, undefined, 'orphan created')
         throw error
       }
       await runtime.ensureSuperagentSession?.(superagent)
-      return { id: superagent.id, sessionId: sessionIdOfSuperagent(superagent) }
+      return {
+        id: superagent.id,
+        sessionId: sessionIdOfSuperagent(superagent),
+        ...(superagent.agentPreset ? { agentPreset: superagent.agentPreset } : {}),
+      }
     },
     'POST superagents/promote': async ({ body }) => {
       const args = z.object({
@@ -1414,49 +1517,43 @@ function routes(runtime: HttpHost): Routes {
         feishuCli: z.string().trim().max(1000).optional(),
         acpRoleId: z.string().trim().min(1).max(200).optional(),
         companionRoleId: z.string().trim().min(1).max(200).optional(),
+        agentPreset: z.string().trim().min(1).max(200).optional(),
+        model: RoleModelSchema.optional(),
         atSeq: z.number().int().nonnegative().optional(),
       }).strict().parse(await body())
       if (args.mode === 'bind') throw new RouteError(400, BIND_UNSUPPORTED_MESSAGE)
       if (!runtime.promote) throw new RouteError(501, 'This deployment cannot promote a Session')
       // The two target forms are exclusive; `resolveTarget` refuses them together too, so refuse here instead of dropping one.
-      if (args.targetSuperagentId && (args.id !== undefined || args.name !== undefined)) {
-        throw new RouteError(400, 'Name either targetSuperagentId, or id and name for a new superagent, not both')
+      if (args.targetSuperagentId && (args.id !== undefined || args.name !== undefined || args.agentPreset !== undefined || args.model !== undefined)) {
+        throw new RouteError(400, 'Name either targetSuperagentId, or fields (id, name, agentPreset, model) for a new superagent, not both')
       }
-      try {
-        return await runtime.promote({ sourceSessionId: args.sourceSessionId, mode: 'inherit',
-          ...args.targetSuperagentId ? { targetSuperagentId: args.targetSuperagentId } : {},
-          ...args.targetSuperagentId ? {} : { newSuperagent: { ...args.id ? { id: args.id } : {}, name: args.name ?? '',
-            ...args.layer !== undefined ? { layer: args.layer } : {}, ...args.level !== undefined ? { level: args.level } : {},
-            ...args.roleKind !== undefined ? { roleKind: args.roleKind } : {},
-            ...args.toolPolicy !== undefined ? { toolPolicy: args.toolPolicy } : {},
-            ...args.parentSessionId !== undefined ? { parentSessionId: args.parentSessionId } : {},
-            ...args.triggers !== undefined ? { triggers: args.triggers } : {},
-            ...args.joinAllHands !== undefined ? { joinAllHands: args.joinAllHands } : {},
-            ...args.skills ? { skills: args.skills } : {},
-            ...args.sessionCapabilities ? { sessionCapabilities: args.sessionCapabilities } : {},
-            ...args.capabilities ? { capabilities: args.capabilities } : {}, ...args.persona ? { persona: args.persona } : {},
-            ...args.repository ? { repository: args.repository } : {}, ...args.feishuCli ? { feishuCli: args.feishuCli } : {},
-            ...args.acpRoleId ? { acpRoleId: args.acpRoleId } : {}, ...args.companionRoleId ? { companionRoleId: args.companionRoleId } : {} } },
-          ...args.atSeq !== undefined ? { atSeq: args.atSeq } : {},
-          ...args.directory ? { directory: args.directory } : {},
-          ...args.workspaceId ? { workspaceId: args.workspaceId } : {},
-          ...args.host ? { host: args.host } : {} })
-      } catch (error) {
-        // A promotion failure carries its own status.
-        if (error instanceof PromoteError) throw new RouteError(error.status, error.message)
-        throw error
-      }
+      return await runtime.promote({ sourceSessionId: args.sourceSessionId, mode: 'inherit',
+        ...args.targetSuperagentId ? { targetSuperagentId: args.targetSuperagentId } : {},
+        ...args.targetSuperagentId ? {} : { newSuperagent: { ...args.id ? { id: args.id } : {}, name: args.name ?? '',
+          ...args.layer !== undefined ? { layer: args.layer } : {}, ...args.level !== undefined ? { level: args.level } : {},
+          ...args.roleKind !== undefined ? { roleKind: args.roleKind } : {},
+          ...args.toolPolicy !== undefined ? { toolPolicy: args.toolPolicy } : {},
+          ...args.parentSessionId !== undefined ? { parentSessionId: args.parentSessionId } : {},
+          ...args.triggers !== undefined ? { triggers: args.triggers } : {},
+          ...args.joinAllHands !== undefined ? { joinAllHands: args.joinAllHands } : {},
+          ...args.skills ? { skills: args.skills } : {},
+          ...args.sessionCapabilities ? { sessionCapabilities: args.sessionCapabilities } : {},
+          ...args.capabilities ? { capabilities: args.capabilities } : {}, ...args.persona ? { persona: args.persona } : {},
+          ...args.repository ? { repository: args.repository } : {}, ...args.feishuCli ? { feishuCli: args.feishuCli } : {},
+          ...args.acpRoleId ? { acpRoleId: args.acpRoleId } : {}, ...args.companionRoleId ? { companionRoleId: args.companionRoleId } : {},
+          ...args.agentPreset !== undefined ? { agentPreset: args.agentPreset } : {},
+          ...args.model !== undefined ? { model: args.model } : {} } },
+        ...args.atSeq !== undefined ? { atSeq: args.atSeq } : {},
+        ...args.directory ? { directory: args.directory } : {},
+        ...args.workspaceId ? { workspaceId: args.workspaceId } : {},
+        ...args.host ? { host: args.host } : {} })
     },
     'POST superagents/:id': updateSuperagentHandler,
     'PATCH superagents/:id': updateSuperagentHandler,
     'POST superagents/:id/rotate-session': async ({ params, body }) => {
       const args = z.object({
         agentPreset: z.string().trim().min(1).max(200).optional(),
-        model: z.object({
-          provider: z.string().trim().min(1).max(200),
-          model: z.string().trim().min(1).max(200),
-          reasoningEffort: z.string().trim().min(1).max(80).optional(),
-        }).strict().optional(),
+        model: RoleModelSchema.optional(),
         reason: z.string().trim().min(1).max(500).optional(),
         clientRequestId: z.string().trim().min(1).max(200).optional(),
       }).strict().parse(await body())
@@ -1486,6 +1583,8 @@ function routes(runtime: HttpHost): Routes {
         acpRoleId: z.string().trim().min(1).max(200).nullable().optional(),
         avatarId: AvatarIdSchema.nullable().optional(),
         sessionCapabilities: SessionCapabilitiesSchema.optional(),
+        agentPreset: z.string().trim().min(1).max(200).optional(),
+        model: RoleModelSchema.optional(),
       }).strict().parse(await body())
       if (args.mode === 'bind') throw new RouteError(400, BIND_UNSUPPORTED_MESSAGE)
       const sourceSessionId = checkSourceSession(params.sessionId, runtime.masterId)
@@ -1503,6 +1602,24 @@ function routes(runtime: HttpHost): Routes {
           ...args.workspaceId !== undefined ? { workspaceId: args.workspaceId } : {},
           ...args.directory !== undefined ? { directory: args.directory } : {},
         }, existing)
+        if (args.model !== undefined) {
+          throw new RouteError(
+            400,
+            'Cannot change model when re-activating an existing resident Session; use POST superagents/:id/rotate-session instead',
+          )
+        }
+        let updatedPreset: string | undefined
+        if (args.agentPreset !== undefined) {
+          const currentPreset = existing.agentPreset?.trim() || SUPERAGENT_PRESET
+          const requestedPreset = validatePresetAndModel(args.agentPreset, undefined, currentPreset).targetPreset
+          if (requestedPreset !== currentPreset) {
+            throw new RouteError(
+              400,
+              `Cannot change agentPreset from "${currentPreset}" to "${requestedPreset}" on an existing resident Session; use POST superagents/:id/rotate-session instead`,
+            )
+          }
+          updatedPreset = requestedPreset
+        }
         const updated = runtime.engine.updateSuperagent(existing.id, {
           resident: true,
           ...args.name !== undefined ? { name: args.name } : {},
@@ -1524,47 +1641,46 @@ function routes(runtime: HttpHost): Routes {
           ...args.acpRoleId !== undefined ? { acpRoleId: args.acpRoleId } : {},
           ...args.avatarId !== undefined ? { avatarId: args.avatarId } : {},
           ...args.sessionCapabilities !== undefined ? { sessionCapabilities: args.sessionCapabilities } : {},
+          ...updatedPreset !== undefined ? { agentPreset: updatedPreset } : {},
         })
         const sid = sessionIdOfSuperagent(updated)
         runtime.sessions?.refreshRestrictionsFor?.(sid)
         if (superagentActive(updated)) await runtime.ensureSuperagentSession?.(updated)
         return { id: updated.id, sessionId: sid, sourceSessionId, mode: 'inherit' as const, resident: true as const,
+          ...updated.agentPreset ? { agentPreset: updated.agentPreset } : {},
           ...updated.directory ? { directory: updated.directory } : {},
           ...updated.workspaceId ? { workspaceId: updated.workspaceId } : {},
           ...updated.host ? { host: updated.host } : {} }
       }
       if (!runtime.promote) throw new RouteError(501, 'This deployment cannot designate a Session as resident')
-      try {
-        const result = await runtime.promote({
-          sourceSessionId,
-          mode: 'inherit',
-          ...args.atSeq !== undefined ? { atSeq: args.atSeq } : {},
-          ...typeof args.directory === 'string' && args.directory ? { directory: args.directory } : {},
-          ...typeof args.workspaceId === 'string' && args.workspaceId ? { workspaceId: args.workspaceId } : {},
-          ...typeof args.host === 'string' && args.host ? { host: args.host } : {},
-          newSuperagent: {
-            name: args.name ?? sourceSessionId,
-            ...args.layer !== undefined ? { layer: args.layer } : {},
-            ...args.level !== undefined ? { level: args.level } : {},
-            ...args.roleKind !== undefined ? { roleKind: args.roleKind } : {},
-            ...args.toolPolicy ? { toolPolicy: args.toolPolicy } : {},
-            ...typeof args.parentSessionId === 'string' ? { parentSessionId: args.parentSessionId } : {},
-            ...args.triggers ? { triggers: args.triggers } : {},
-            ...args.joinAllHands !== undefined ? { joinAllHands: args.joinAllHands } : {},
-            ...args.skills ? { skills: args.skills } : {},
-            ...args.sessionCapabilities ? { sessionCapabilities: args.sessionCapabilities } : {},
-            ...args.capabilities ? { capabilities: args.capabilities } : {},
-            ...typeof args.persona === 'string' ? { persona: args.persona } : {},
-            ...typeof args.repository === 'string' && args.repository ? { repository: args.repository } : {},
-            ...typeof args.feishuCli === 'string' && args.feishuCli ? { feishuCli: args.feishuCli } : {},
-            ...typeof args.acpRoleId === 'string' && args.acpRoleId ? { acpRoleId: args.acpRoleId } : {},
-          },
-        })
-        return { ...result, resident: true as const }
-      } catch (error) {
-        if (error instanceof PromoteError) throw new RouteError(error.status, error.message)
-        throw error
-      }
+      const result = await runtime.promote({
+        sourceSessionId,
+        mode: 'inherit',
+        ...args.atSeq !== undefined ? { atSeq: args.atSeq } : {},
+        ...typeof args.directory === 'string' && args.directory ? { directory: args.directory } : {},
+        ...typeof args.workspaceId === 'string' && args.workspaceId ? { workspaceId: args.workspaceId } : {},
+        ...typeof args.host === 'string' && args.host ? { host: args.host } : {},
+        newSuperagent: {
+          name: args.name ?? sourceSessionId,
+          ...args.layer !== undefined ? { layer: args.layer } : {},
+          ...args.level !== undefined ? { level: args.level } : {},
+          ...args.roleKind !== undefined ? { roleKind: args.roleKind } : {},
+          ...args.toolPolicy ? { toolPolicy: args.toolPolicy } : {},
+          ...typeof args.parentSessionId === 'string' ? { parentSessionId: args.parentSessionId } : {},
+          ...args.triggers ? { triggers: args.triggers } : {},
+          ...args.joinAllHands !== undefined ? { joinAllHands: args.joinAllHands } : {},
+          ...args.skills ? { skills: args.skills } : {},
+          ...args.sessionCapabilities ? { sessionCapabilities: args.sessionCapabilities } : {},
+          ...args.capabilities ? { capabilities: args.capabilities } : {},
+          ...typeof args.persona === 'string' ? { persona: args.persona } : {},
+          ...typeof args.repository === 'string' && args.repository ? { repository: args.repository } : {},
+          ...typeof args.feishuCli === 'string' && args.feishuCli ? { feishuCli: args.feishuCli } : {},
+          ...typeof args.acpRoleId === 'string' && args.acpRoleId ? { acpRoleId: args.acpRoleId } : {},
+          ...args.agentPreset !== undefined ? { agentPreset: args.agentPreset } : {},
+          ...args.model !== undefined ? { model: args.model } : {},
+        },
+      })
+      return { ...result, resident: true as const }
     },
     'DELETE sessions/:sessionId/resident': ({ params }) => {
       const existing = resolveSuperagentBySession(store, params.sessionId)
