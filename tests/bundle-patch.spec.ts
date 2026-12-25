@@ -4,6 +4,7 @@ import { createRequire } from 'node:module'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { PERSON_PRESET, ROUTER_PRESET, SUPERAGENT_PRESET, WORKER_PRESET } from '../src/app/sessions.ts'
+import tsdownConfig from '../tsdown.config.ts'
 
 interface Row { id?: string; name: string; disabled?: unknown; config?: Record<string, unknown> & { plugins?: Row[] } | Row[] }
 /** The patch as DSH reads it: Cordis's include plugin parses `!!js` scalars, and applies the inserts to an entry list. */
@@ -82,4 +83,27 @@ it('defines the inert person preset with only baseline instructions and time con
   const person = presetOf(rows, PERSON_PRESET)
   expect(person.order).toBe(903)
   expect(person.plugins.map(row => row.name)).toEqual(['@deepseek-ai/dsh-agent-instructions', '@deepseek-ai/dsh-time-context'])
+})
+
+it('aligns the browser client __ModuleLoader__ id and bundle patch plugin entries with package.json name', async () => {
+  const { name: packageName } = JSON.parse(readFileSync(join(import.meta.dirname, '..', 'package.json'), 'utf8')) as { name: string }
+  expect(packageName).toBe('@1agents/dsh-superagent')
+
+  const configs = Array.isArray(tsdownConfig) ? tsdownConfig : [tsdownConfig]
+  const clientConfig = configs.find(entry => {
+    const out = typeof entry === 'object' && entry !== null ? entry.outputOptions : undefined
+    return typeof out === 'object' && out !== null && out.entryFileNames === 'client.js'
+  })
+  const outputOptions = typeof clientConfig === 'object' && clientConfig !== null ? clientConfig.outputOptions : undefined
+  const banner = typeof outputOptions === 'object' && outputOptions !== null ? outputOptions.banner : undefined
+  expect(typeof banner).toBe('string')
+  const match = /window\.__ModuleLoader__\.load\(\{\s*id:\s*("[^"]+"),/.exec(banner as string)
+  expect(match?.[1]).toBeDefined()
+  expect(JSON.parse(match![1]!)).toBe(packageName)
+
+  const rows = await patched()
+  const byId = (id: string) => rows.find(row => row.id === id)?.name
+  expect(byId('dsh-superagent')).toBe(packageName)
+  expect(byId('dsh-superagent-github')).toBe(`${packageName}/github-watch`)
+  expect(byId('dsh-superagent-feishu')).toBe(`${packageName}/feishu-watch`)
 })
