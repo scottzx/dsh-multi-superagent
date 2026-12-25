@@ -277,13 +277,13 @@ The inherited tool surface is layer-specific. `restrict` is the visibility lock 
 
 | Session | Inherited allow-list | Plugin-owned tools | Local execution |
 | --- | --- | --- | --- |
-| Alice (L0 business root) | memory (2) + Layer A (10) + Layer B (13) | business routing, Ticket, Eval, reply and unsubscribe tools; no local writes, hiring, spawn, settings/prompt saves or `lead_team_*` | Refused |
+| Alice (L0 business root) | memory (2) + `PM_RETAINED_HOST_TOOLS` (6) + Layer A (10) + Layer B (13) | business routing, Ticket, Eval, reply and unsubscribe tools; no local writes, hiring, spawn, settings/prompt saves or `lead_team_*` | Local FS/shell/`web_search` refused; `PM_RETAINED_HOST_TOOLS` (`web_fetch`, `skill`, `schedule_*`) explicitly retained |
 | Bob (organization builder) | memory (2) + Layer A (10); no Layer B | settings/prompt/policy tools, `lead_team_*`, workspace promotion, card refresh and consolidation; bounded `read`/`write`/`edit`/`glob`/`grep` | Shell and delegated execution refused; organization-file writes allowed |
-| PM | memory (2) + Layer A (10) + Layer B (13) | add/remove/spawn organization tools, plus create_group when enabled | Refused |
+| PM | memory (2) + `PM_RETAINED_HOST_TOOLS` (6) + Layer A (10) + Layer B (13) | add/remove/spawn organization tools, plus create_group when enabled | Local FS/shell/`web_search` refused; `PM_RETAINED_HOST_TOOLS` (`web_fetch`, `skill`, `schedule_*`) explicitly retained |
 | Non-PM | memory (2) + Layer A (10) + Layer B (13) names | none; `pm: false` makes the gateway deny Layer B execution | Refused |
 | Companion | its read-only set | none | Refused |
 
-Layer A is the frozen 10-name set `session_identity`, `session_bind`, `conversation_send`, `conversation_reply`, `conversation_inbox`, `role_rules_get`, `room_create`, `room_members`, `room_post`, `room_history`. Layer B is the frozen 13-name set `task_dispatch`, `task_get`, `task_list`, `task_continue`, `task_cancel`, `task_review`, `approval_list`, `approval_answer`, `target_list`, `exemplar_capture`, `telemetry_read`, `todo_list`, `todo_update`. Alice and PM Sessions inherit both layers; Bob inherits Layer A only and never receives dispatch, approval or task tools. Non-PM Sessions retain the inherited names but declare `pm: false`, so the gateway denies Layer B execution. The plugin owns no parallel conversation or task-execution tools. The ACP MCP endpoint runs the same guard. If `oneagents-acp` arrives after decoration, the `oneagentsAcpMcp` injection lifts the old mask and recomputes it with `inheritedTools`, so late coordinator names become visible without ever naming an unknown tool.
+Layer A is the frozen 10-name set `session_identity`, `session_bind`, `conversation_send`, `conversation_reply`, `conversation_inbox`, `role_rules_get`, `room_create`, `room_members`, `room_post`, `room_history`. Layer B is the frozen 13-name set `task_dispatch`, `task_get`, `task_list`, `task_continue`, `task_cancel`, `task_review`, `approval_list`, `approval_answer`, `target_list`, `exemplar_capture`, `telemetry_read`, `todo_list`, `todo_update`. Alice and PM Sessions inherit both layers plus the explicitly retained host tools in `PM_RETAINED_HOST_TOOLS` (`web_fetch`, `skill`, `schedule_create`, `schedule_list`, `schedule_view`, `schedule_edit`), while all other local FS, shell, and `web_search` tools remain strictly refused; Bob inherits Layer A only and never receives dispatch, approval or task tools. Non-PM Sessions retain the inherited names but declare `pm: false`, so the gateway denies Layer B execution. The plugin owns no parallel conversation or task-execution tools. The ACP MCP endpoint runs the same guard. If `oneagents-acp` arrives after decoration, the `oneagentsAcpMcp` injection lifts the old mask and recomputes it with `inheritedTools`, so late coordinator names become visible without ever naming an unknown tool.
 
 Every non-companion Session is bound in the Workbench and then receives `session_capability_declare`: Alice and PMs declare `pm: true`; Bob and non-PMs explicitly declare `pm: false`, and `homeCwd` is `stateDir` for Alice and Bob (while Alice's Session working directory is `<stateDir>/.1agents/roles/alice/`) and the project root for positive-level roster roles. Provisioning awaits the attempt so the first turn cannot start before the stamp was tried; a failure is logged and never prevents the Session from being returned. `Runtime.startup` backfills missing historical `layer`, `level` and `sessionCapabilities` fields once, and `ensureSuperagentSession` does the same for newly created roles before binding.
 
@@ -500,6 +500,16 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `src/client/marks.ts` | The marks of the states the views classify: a Ticket's or a Thread's stage, a Source's state and a Decision's outcome, each as a dot, an icon, a tone and a label |
 | `src/client/locales.ts` | All copy in both languages, and the glossary of [001 Domain model](001-domain.md) |
 | `src/client/client.css`, `css.d.ts` | The panel's stylesheet, loaded as text |
+| `src/app/pm-reply-guard.ts` | `PmReplyGuard`: a single-shot reminder when a room-woken resident PM ends its turn without `room_post` |
+| `src/core/workbench-link.ts` | `workbenchTaskHref`, the one http(s)-only 1ACP Workbench task link shared by the Office projection and the panel |
+| `src/client/direct-commands.ts` | Pure Direct Room `/` slash command registry, filtering, and inline trigger matching |
+| `src/client/direct-mode.ts` | Per-Session direct-room/native display mode and its local persistence |
+| `src/client/direct-room.tsx` | The embedded 1:1 Direct Room inside a resident PM's native DSH Session: transcript overlay, approvals, composer, turn navigator, and native header controls |
+| `src/client/dsh-primitives.tsx` | Thin adapter over DSH 0.3 client primitives with local fallbacks for tests (buttons, state dot, shimmer, Markdown, user bubble, composition guard) |
+| `src/client/room-composer.tsx` | The room composer shared by Direct Room and Group Chat: per-room drafts, IME guard, idempotent `messageId`, mentions, and Direct Room slash commands |
+| `src/client/room-turn-nav.tsx` | The shared DSH-style turn navigator rail and scroll-tracking hook for Direct Room and Group Chat |
+| `src/client/room-unread.ts` | Client-side explicit room unread watermarks, baseline seeding and room activity events |
+| `src/client/roster-order.ts` | Persistent manual drag-and-drop ordering for sidebar resident PMs and group chats |
 
 `src/sources/github.ts` and `src/sources/feishu.ts` are also the entries of the two Source plugins, built by `tsdown.config.ts` and exported in `package.json` as `./github-watch` and `./feishu-watch`. The bundle's `cordis.patch.yml` inserts the three plugins, with Feishu disabled.
 
@@ -605,6 +615,12 @@ Some generic modules still refer directly to GitHub or Feishu:
 | `tests/locales.spec.ts`, `tests/styles.spec.ts` | The copy in both languages, the stylesheet |
 | `tests/class-docs.spec.ts` | Every class in `src` has a JSDoc block before it |
 | `tests/docs.spec.ts` | Numbered documents link only to earlier ones, every local link resolves, no document has merge conflict markers, and this document's tables list every module and every test |
+| `tests/direct-room.spec.tsx` | The embedded 1:1 Direct Room: native session scaffold, direct/native mode toggle, composer and slash commands, approvals, unread watermarks, and scroll behaviors |
+| `tests/dsh-primitives-and-composer.spec.tsx` | The DSH 0.3 primitive adapter and its fallbacks, and the shared room composer (drafts, IME guard, mentions, slash commands, idempotent sends) |
+| `tests/pm-reply-guard.spec.ts` | The single-shot reply guard for room-woken PM turns |
+| `tests/room-unread.spec.ts` | Explicit room unread watermarks, baseline seeding, and room activity events |
+| `tests/roster-order.spec.tsx` | Persistent manual drag-and-drop ordering for sidebar resident PMs and group chats, plus unified sidebar view-switch buttons |
+| `tests/setup-isolation.spec.ts` | The test harness guard that blocks fetch calls to the live `:36814` gateway and the in-memory `fakeWorkbench` fixture |
 
 `tests/fixtures/` holds what several tests share: `host.ts`, a simulated DeepSeek Harness host; `panel-server.ts` and `panel.tsx`, the fake management API and the panel around a page; `deployment.ts`, a resolved deployment; `git.ts`, the environment of every git the tests start, which names no repository; `working-directory.ts`, the fake working-directory service that records every Session's directory and every change to it; and `async.ts`.
 
@@ -670,7 +686,7 @@ Bob's organization Session has no routing, Ticket, Eval or Layer B tools. Its ap
 
 The three file tools are plugin-owned, so the Session's `tools.guard` does not run for them; they enforce the organization file boundary themselves, with the same fence the guard applies to Bob's `write` and `edit` calls: a path must resolve inside the deployment state directory or a `.1agents/roles/` directory, and the deployment database files are never a target. `lead_file_tree` lists the folders and files under a directory, `lead_file_mkdir` creates a folder with its missing parents, and `lead_file_move` moves or renames a folder without ever overwriting an existing destination. A scaffolding tool is reserved for a later round (`RESERVED_SCAFFOLD_TOOL` in `src/app/tools/files.ts`) and is not registered, so Bob never finds a tool that refuses every call.
 
-The two roots have deliberately different inherited masks and guards. Alice keeps the two memory searches and 1ACP Layer A/B, plus her business tools and no organization-builder tools. Bob keeps the two memory searches and Layer A only, plus his own organization tools and bounded `read`/`write`/`edit`/`glob`/`grep` access for organization files. Neither root gets a shell, job, web, skill or subagent tools; Bob's file writes do not grant him business dispatch.
+The two roots have deliberately different inherited masks and guards. Alice keeps the two memory searches, the explicitly retained host tools in `PM_RETAINED_HOST_TOOLS` (`web_fetch`, `skill`, `schedule_create`, `schedule_list`, `schedule_view`, `schedule_edit`), and 1ACP Layer A/B, plus her business tools and no organization-builder tools. Bob keeps the two memory searches and Layer A only, plus his own organization tools and bounded `read`/`write`/`edit`/`glob`/`grep` access for organization files. All other local filesystem, shell, job, `web_search`, and subagent tools remain strictly refused for Alice (and Bob gets no shell, job, web, skill, or subagent tools); Bob's file writes do not grant him business dispatch.
 
 ### Presets
 

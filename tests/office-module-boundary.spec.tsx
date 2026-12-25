@@ -100,9 +100,9 @@ describe('Office module boundary: the module directory is self-contained', () =>
   })
 
   it('crosses the host boundary only through type-only imports', () => {
-    // The only runtime (value) imports that leave the module directory are the shared leaves:
-    // the UI primitives, the session status dot, the pure workspace-root helpers and the CSS.
-    const allowedRuntime = ['controls.tsx', 'session-status-dot.tsx', 'workspace-root.ts']
+    // Whitelist criterion: pure leaf helper with no host service/state or React dependency
+    // (plus shared UI leaf primitives / CSS). Every other host runtime import remains forbidden.
+    const allowedRuntime = ['controls.tsx', 'session-status-dot.tsx', 'workspace-root.ts', 'workbench-link.ts']
     const violations: string[] = []
     for (const file of MODULE_FILES) {
       const source = readFileSync(join(MODULE_DIR, file), 'utf8')
@@ -121,11 +121,12 @@ describe('Office module boundary: the module directory is self-contained', () =>
     const model = readFileSync(join(MODULE_DIR, 'office-model.ts'), 'utf8')
     expect(model).not.toMatch(/from 'react'/)
     expect(model).not.toMatch(/\buse(State|Effect|Memo|Ref|Callback)\b/)
-    // Host contracts may only cross as erased types.
+    // Host contracts may only cross as erased types; value imports are limited to a pure leaf helper
+    // with no host service/state or React dependency (`workspace-root.ts`, `core/workbench-link.ts`).
     for (const line of model.split('\n')) {
       if (!/^\s*import\s/.test(line)) continue
       if (line.includes('import type')) continue
-      expect(line).toMatch(/from '\.\.\/workspace-root\.ts'/)
+      expect(line).toMatch(/from '(?:\.\.\/workspace-root\.ts|\.\.\/\.\.\/core\/workbench-link\.ts)'/)
     }
   })
 })

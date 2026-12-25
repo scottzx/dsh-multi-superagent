@@ -18,6 +18,7 @@ import { readResource, type MainResourceHost } from '../src/app/resources.ts'
 import {
   ONEAGENTS_LAYER_A_TOOLS,
   ONEAGENTS_LAYER_B_TOOLS,
+  PM_RETAINED_HOST_TOOLS,
   READ_FS_TOOLS,
   SHELL_TOOLS,
   Sessions,
@@ -158,7 +159,7 @@ function createSessionHarness(roster: Superagent[], options: {
 }
 
 describe('resolveResidentToolSurface & tool permission matrix', () => {
-  it('locks PMs (including Alice root) to orchestration tools and refuses all local FS/shell/web tools even if toolPolicy is set', () => {
+  it('locks PMs (including Alice root) to orchestration tools plus PM_RETAINED_HOST_TOOLS, and refuses all other local FS/shell/web_search tools even if toolPolicy is set', () => {
     const alice: Superagent = {
       id: 'session-alice-root', sessionId: 'session-alice-root', name: 'Alice', role: 'specialist',
       isRoot: true, level: 0, layer: 'pm',
@@ -172,28 +173,47 @@ describe('resolveResidentToolSurface & tool permission matrix', () => {
       createdAt: '',
     }
 
+    // Explicitly retained host tools (`PM_RETAINED_HOST_TOOLS`) vs strictly forbidden local FS/shell/`web_search`.
+    const expectedRetained = ['web_fetch', 'skill', 'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit']
+    expect([...PM_RETAINED_HOST_TOOLS]).toEqual(expectedRetained)
+    const retainedSet = new Set<string>(PM_RETAINED_HOST_TOOLS)
+    const disallowedLocalTools = ALL_LOCAL_TOOLS.filter(name => !retainedSet.has(name))
+    expect(disallowedLocalTools).toContain('web_search')
+
     const aliceSurface = resolveResidentToolSurface(alice)
     expect(aliceSurface.layer).toBe('pm')
     expect(aliceSurface.inherited).toEqual(expect.arrayContaining([
-      ...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS,
+      ...MEMORY_TOOLS, ...PM_RETAINED_HOST_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS,
       'todo', 'task', 'approval', 'discover', 'observe',
     ]))
     expect(aliceSurface.allowed.has('orchestrator_route')).toBe(true)
     expect(aliceSurface.allowed.has('superagent_team_add_member')).toBe(true)
     expect(aliceSurface.allowed.has('superagent_team_spawn_subagent')).toBe(false)
-    for (const local of ALL_LOCAL_TOOLS) {
-      expect(aliceSurface.allowed.has(local), `alice ${local}`).toBe(false)
+    for (const retained of PM_RETAINED_HOST_TOOLS) {
+      expect(aliceSurface.allowed.has(retained), `alice retained ${retained}`).toBe(true)
+      expect(superagentToolGuard({ member: alice, tool: retained }), `alice guard ${retained}`).toBeUndefined()
+    }
+    for (const local of disallowedLocalTools) {
+      expect(aliceSurface.allowed.has(local), `alice disallowed ${local}`).toBe(false)
       expect(superagentToolGuard({ member: alice, tool: local })).toContain('capability-pack')
     }
+    expect(aliceSurface.allowed.has('web_search')).toBe(false)
+    expect(superagentToolGuard({ member: alice, tool: 'web_search' })).toContain('capability-pack')
     expect(superagentToolGuard({ member: alice, tool: 'superagent_team_spawn_subagent' })).toMatch(/Bob handles hiring/)
 
     const pmSurface = resolveResidentToolSurface(pm)
     expect(pmSurface.allowed.has('superagent_team_spawn_subagent')).toBe(true)
     expect(pmSurface.allowed.has('orchestrator_route')).toBe(false)
-    for (const local of ALL_LOCAL_TOOLS) {
-      expect(pmSurface.allowed.has(local), `pm ${local}`).toBe(false)
+    for (const retained of PM_RETAINED_HOST_TOOLS) {
+      expect(pmSurface.allowed.has(retained), `pm retained ${retained}`).toBe(true)
+      expect(superagentToolGuard({ member: pm, tool: retained }), `pm guard ${retained}`).toBeUndefined()
+    }
+    for (const local of disallowedLocalTools) {
+      expect(pmSurface.allowed.has(local), `pm disallowed ${local}`).toBe(false)
       expect(superagentToolGuard({ member: pm, tool: local })).toContain('capability-pack')
     }
+    expect(pmSurface.allowed.has('web_search')).toBe(false)
+    expect(superagentToolGuard({ member: pm, tool: 'web_search' })).toContain('capability-pack')
   })
 
   it('resolves specialist permissions across none / read / read-write, shell, web, dispatch, specificTools, deniedTools, and companion preset', () => {
