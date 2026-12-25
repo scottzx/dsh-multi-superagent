@@ -629,10 +629,53 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
         ...body.feishuCli !== undefined ? { feishuCli: body.feishuCli ?? undefined } : {},
         ...body.acpRoleId !== undefined ? { acpRoleId: body.acpRoleId ?? undefined } : {},
         ...body.companionRoleId !== undefined ? { companionRoleId: body.companionRoleId ?? undefined } : {},
+        ...body.agentPreset !== undefined ? { agentPreset: body.agentPreset ?? undefined } : {},
         ...body.disabled === undefined ? {} : { disabled: body.disabled ? { at: '2026-09-23T00:00:00Z', by: 'panel' } : undefined } }
       return next
     }) }
     return { id: params.id }
+  } },
+  'PATCH superagents/:id': { body: true, answer: ({ params, body }) => {
+    server.superagents = { superagents: server.superagents.superagents.map(member => {
+      if (member.id !== params.id) return member
+      return { ...member, ...body.name !== undefined ? { name: body.name } : {},
+        ...body.agentPreset !== undefined ? { agentPreset: body.agentPreset ?? undefined } : {} }
+    }) }
+    return { id: params.id }
+  } },
+  'POST superagents/:id/rotate-session': { body: true, answer: ({ params, body }) => {
+    const member = server.superagents.superagents.find(row => row.id === params.id || row.sessionId === params.id)
+    if (!member) return refuse(404, `Unknown superagent ${params.id}`)
+    const previousSessionId = member.sessionId || `superagent-${member.id}`
+    const nextSessionId = `session-rotated-${server.superagents.superagents.length + 1}`
+    const nextPreset = body.agentPreset ?? 'dsh-superagent-superagent'
+    const rotatedAt = '2026-12-23T00:00:00.000Z'
+    const nextHistory = [
+      ...(member.sessionHistory ?? []),
+      {
+        sessionId: previousSessionId,
+        ...(member.agentPreset ? { agentPreset: member.agentPreset } : {}),
+        startedAt: rotatedAt,
+        rotatedAt,
+        ...(body.reason ? { reason: body.reason } : {}),
+        archived: true,
+      },
+    ]
+    server.superagents = { superagents: server.superagents.superagents.map(row => row.id === member.id
+      ? { ...row, sessionId: nextSessionId, agentPreset: nextPreset, sessionHistory: nextHistory }
+      : row) }
+    return {
+      id: member.id,
+      previousSessionId,
+      sessionId: nextSessionId,
+      ...(member.agentPreset ? { previousAgentPreset: member.agentPreset } : {}),
+      agentPreset: nextPreset,
+      rotatedAt,
+      archived: true,
+      memoryFilePath: `/tmp/tdai-memory/rotated-from-${previousSessionId}.md`,
+      workbenchRotated: true,
+      sessionHistory: nextHistory,
+    }
   } },
   'PUT sessions/:sessionId/resident': { body: true, answer: ({ params, body }) => {
     if ((body.mode as string | undefined) === 'bind') {

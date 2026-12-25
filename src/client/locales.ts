@@ -1312,6 +1312,7 @@ const TEXT = {
   'userError.invalidParentSelf': ['常驻智能体不能将自己设为上级。', USER_ERRORS.invalidParentSelf[1]],
   'userError.invalidParentNotResident': ['上级 {parentSessionId} 必须是已存在且处于活跃状态的常驻智能体。', USER_ERRORS.invalidParentNotResident[1]],
   'userError.parentCycleDetected': ['将 {parentSessionId} 设为上级会导致组织层级成环。', USER_ERRORS.parentCycleDetected[1]],
+  'userError.invalidAgentPreset': ['智能体预设 "{agentPreset}" 无效或为系统保留预设，不能用于业务主理。', USER_ERRORS.invalidAgentPreset[1]],
   // Setup problems and health codes; English reuses the host's own text read by the log and main Session
   'setup.repositoryUnset': ['GitHub 来源没有设置监听的仓库。', SETUP_PROBLEMS.repositoryUnset[1]],
   'setup.foreignFile': ['{file} 不是 dsh-superagent 写入的文件；移走它，或换一个状态目录。', SETUP_PROBLEMS.foreignFile[1]],

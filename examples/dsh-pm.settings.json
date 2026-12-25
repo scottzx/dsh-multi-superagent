@@ -1,0 +1,14 @@
+{
+  "toolPermission": "request-review",
+  "permissions": {
+    "deny": [
+      "command(*)",
+      "write_file(*)",
+      "execute_url(*)"
+    ],
+    "allow": [
+      "mcp(dsh-superagent/*)",
+      "mcp(oneagents-conversation/*)"
+    ]
+  }
+}

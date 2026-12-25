@@ -3,6 +3,7 @@
  * Readers and writers refer to a record by its entry here so each key is spelled once with its value type.
  */
 import type { PromptVersion } from './app/prompts.ts'
+import type { RotateSessionResult } from './app/session-rotate.ts'
 import type { SettingsVersion } from './app/store.ts'
 import type { SettingsSave } from './policy.ts'
 import type { Retry } from './sources/github.ts'
@@ -14,6 +15,12 @@ export interface SessionForwardRule {
   targetSessionId: string
   targetSuperagentId: string
   promotedAt: string
+}
+/** Durable idempotency record for a completed session rotation keyed by `clientRequestId`. */
+export interface SessionRotationIdempotencyRecord {
+  requestDigest: string
+  result: RotateSessionResult
+  recordedAt: string
 }
 /** Family of KV records sharing a prefix: callable to build a key from its name parts, and exposing `prefix` for listing. */
 export type Family<V, A extends unknown[]> = ((...name: A) => Key<V>) & { readonly prefix: string }
@@ -44,6 +51,7 @@ export const KV = {
   sessions: {
     prompts: family<number[], [session: string]>('session-prompts:'),
     forwards: record<Record<string, SessionForwardRule>>('session-forwards'),
+    rotations: record<Record<string, SessionRotationIdempotencyRecord>>('session-rotations'),
   },
   /** Schema 11 migration: legacy main-Session queues imported into the effect table. */
   queues: { relays: record<{ id: string; text: string }[]>('relay-queue'), unsubscribed: record<string[]>('subscription-results'),

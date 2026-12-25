@@ -8,9 +8,10 @@ import type { PromptPresentation } from '@deepseek-ai/dsh-system-prompt'
 import { existsSync, mkdirSync, realpathSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
-import { key, ROLE_TOOL_PRESETS, isRootSuperagent, sessionIdOfSuperagent, sessionWorkingDirectory,
+import { key, ROLE_TOOL_PRESETS, isExternalAcpPreset, isRootSuperagent, sessionIdOfSuperagent, sessionWorkingDirectory,
   superagentActive, superagentLayerOf, superagentResident, superagentSessionCapabilities,
   type ResidentToolPolicy, type SessionCapabilities, type Superagent, type SuperagentLayer } from '../core/index.ts'
+import type { RoleModel } from '../policy.ts'
 import { isLegacyCompanionSession } from './companion.ts'
 import { canonicalWorkspacePath } from '../infra/workspace-path.ts'
 import { findSuperagentBySession } from '../executor/superagent.ts'
@@ -60,6 +61,12 @@ export interface WorkingDirectory {
 const sameDirectory = (left: string, right: string): boolean => {
   if (left === right) return true
   try { return realpathSync(left) === realpathSync(right) } catch { return false }
+}
+
+/** Optional session creation overrides for agent preset and initial DSH model routing. */
+export interface EnsureSessionOptions {
+  agentPreset?: string
+  model?: RoleModel | null
 }
 
 /** Host dependencies used by `Sessions`. */
@@ -548,14 +555,16 @@ export class Sessions {
     ctx.inject(['agentPresets'], child => {
       child.on('agent-preset/selected', (sessionId, preset) => {
         if (isLegacyCompanionSession(sessionId)) return
+        if (this.forwardRule(sessionId)) return
         const agent = ctx.agents.get(sessionId as SessionId)
         // A native or promoted resident addresses a `session-<uuid>`, so the roster decides, not the id's prefix.
-        const ours = sessionId === this.host.masterId ? ROUTER_PRESET
+        const member = findSuperagentBySession(sessionId, this.host.store.team.superagents.list())
+        const expected = sessionId === this.host.masterId ? ROUTER_PRESET
           : this.personSeats.has(sessionId) ? PERSON_PRESET
-            : findSuperagentBySession(sessionId, this.host.store.team.superagents.list()) ? SUPERAGENT_PRESET : undefined
-        if (!ours || preset === ours || !agent) return
+            : member ? (member.agentPreset?.trim() || SUPERAGENT_PRESET) : undefined
+        if (!expected || preset === expected || !agent) return
         const presets = child.get('agentPresets') as { select(agent: Agent, preset: string): Promise<string> }
-        presets.select(agent, ours).catch(() => {})
+        presets.select(agent, expected).catch(() => {})
       })
     })
     // `oneagents-acp` may load after a Session was decorated. Its arrival makes coordinator tools resolvable,
@@ -727,38 +736,64 @@ export class Sessions {
         this.inFlightForwards.delete(requestId)
       })
   }
+  /** Resolve the desired preset for a superagent Session: explicit override, then roster `agentPreset`, then `SUPERAGENT_PRESET`. */
+  private resolveSuperagentPreset(sessionId?: string, override?: string): string {
+    const explicit = override?.trim()
+    if (explicit) return explicit
+    if (sessionId) {
+      const member = findSuperagentBySession(sessionId, this.host.store.team.superagents.list())
+      const configured = member?.agentPreset?.trim()
+      if (configured) return configured
+    }
+    return SUPERAGENT_PRESET
+  }
   /**
-   * Resolves or creates session `id`, initializes its role model, decorates it with prompts/skills/tools, sets `danger-full-access`
-   * on the orchestrator only, and renames it to `title`. A resident owns the directory it is given.
+   * Resolves or creates session `id`, initializes its role model (skipped for external ACP presets), decorates it with
+   * prompts/skills/tools, sets `danger-full-access` on the orchestrator only, binds it in 1ACP Workbench before returning,
+   * and renames it to `title`. A resident owns the directory it is given.
    */
-  async ensure(id: string, cwd: string, title: string, role: 'orchestrator' | 'superagent' | 'person'): Promise<Agent> {
+  async ensure(
+    id: string,
+    cwd: string,
+    title: string,
+    role: 'orchestrator' | 'superagent' | 'person',
+    options?: EnsureSessionOptions,
+  ): Promise<Agent> {
     const ctx = this.ctx
     if (role === 'person') this.personSeats.add(id)
     let result = await ctx.sessionController.resolveAgent(id as SessionId)
     const existed = !('error' in result)
+    const createdPreset = role === 'orchestrator' ? ROUTER_PRESET
+      : role === 'person' ? PERSON_PRESET
+        : this.resolveSuperagentPreset(id, options?.agentPreset)
     if ('error' in result && result.error.code === 'session/not-found') {
       const workspace = await ctx.workspaceRegistry.create(cwd)
-      // A Session keeps the preset it was created with, one of the bundle's own (cordis.patch.yml).
-      const agentPreset = role === 'orchestrator' ? ROUTER_PRESET : role === 'person' ? PERSON_PRESET : SUPERAGENT_PRESET
-      await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id, agentPreset })
+      // A Session keeps the preset it was created with (either one of the bundle's presets or an explicit ACP/host preset).
+      await ctx.sessionController.create({ sessionId: id as SessionId, workspaceId: workspace.id, agentPreset: createdPreset })
       result = await ctx.sessionController.resolveAgent(id as SessionId)
     }
     if ('error' in result) throw result.error
-    return await this.configureAgent(result.agent, id, cwd, title, role, existed)
+    return await this.configureAgent(result.agent, id, cwd, title, role, existed, {
+      ...(existed ? (options?.agentPreset ? { agentPreset: options.agentPreset } : {}) : { agentPreset: createdPreset }),
+      ...(options?.model !== undefined ? { model: options.model } : {}),
+    })
   }
   /**
    * Mint a native DSH Session (`session-<uuid>`) by omitting `sessionId` in `sessionController.create`, then optionally
-   * register it in the roster, decorate it, rename it, and bind it in 1ACP's Workbench.
+   * register it in the roster, decorate it, rename it, and bind it in 1ACP's Workbench before returning.
    */
   async createNative(
     cwd: string,
     title: string,
     role: 'orchestrator' | 'superagent' | 'person' = 'superagent',
     register?: (sessionId: string) => void | Promise<void>,
+    options?: EnsureSessionOptions,
   ): Promise<{ sessionId: string; agent: Agent }> {
     const ctx = this.ctx
     const workspace = await ctx.workspaceRegistry.create(cwd)
-    const agentPreset = role === 'orchestrator' ? ROUTER_PRESET : role === 'person' ? PERSON_PRESET : SUPERAGENT_PRESET
+    const agentPreset = role === 'orchestrator' ? ROUTER_PRESET
+      : role === 'person' ? PERSON_PRESET
+        : this.resolveSuperagentPreset(undefined, options?.agentPreset)
     const created = await ctx.sessionController.create({ workspaceId: workspace.id, agentPreset })
     const rawId = created && typeof created === 'object' && 'sessionId' in created ? String(created.sessionId ?? '').trim() : ''
     if (!rawId) throw new Error('sessionController.create did not return a native sessionId')
@@ -775,7 +810,10 @@ export class Sessions {
     if ('error' in result) throw result.error
     const member = role === 'superagent' ? this.superagentOf(result.agent) : undefined
     const targetCwd = member ? sessionWorkingDirectory(member, this.host.stateDir, existsSync) : cwd
-    const agent = await this.configureAgent(result.agent, rawId, targetCwd, title, role, targetCwd !== cwd)
+    const agent = await this.configureAgent(result.agent, rawId, targetCwd, title, role, targetCwd !== cwd, {
+      agentPreset,
+      ...(options?.model !== undefined ? { model: options.model } : {}),
+    })
     return { sessionId: rawId, agent }
   }
   /** Shared post-resolve setup for `ensure` and `createNative`: directory alignment, role model, decoration, rename, and Workbench bind. */
@@ -786,6 +824,7 @@ export class Sessions {
     title: string,
     role: 'orchestrator' | 'superagent' | 'person',
     moveIfNeeded: boolean,
+    options?: EnsureSessionOptions,
   ): Promise<Agent> {
     const ctx = this.ctx
     // A resident owns its directory: a Session that still runs in another one is moved, so its next request
@@ -806,15 +845,25 @@ export class Sessions {
           }
         }
       }
-      const settings = this.host.store.settings()
       const member = role === 'superagent' ? this.superagentOf(agent) : undefined
-      const model = role === 'orchestrator' || (member && isRootSuperagent(member)) ? settings.eval.model : settings.executor.model
-      try {
-        await initializeRoleModel(ctx, agent, model)
-      } catch (error) {
-        // Fall back to DSH's default model rather than leaving a newly created Session half-initialized and undeliverable.
-        ctx.logger.warn('dsh-superagent: configured %s model (%s/%s) is unavailable, falling back to DSH default: %s',
-          role, model?.provider ?? '', model?.model ?? '', String(error))
+      const headerPreset = (agent.session as { header?: { agentPreset?: unknown } } | undefined)?.header?.agentPreset
+      const sessionPreset = typeof headerPreset === 'string' && headerPreset.trim() ? headerPreset.trim() : undefined
+      const effectivePreset = options?.agentPreset?.trim()
+        || sessionPreset
+        || member?.agentPreset?.trim()
+        || (role === 'orchestrator' ? ROUTER_PRESET : SUPERAGENT_PRESET)
+      // External ACP presets (e.g. `oneagents-acp-*`) own their own model routing; never stamp DSH `model/selection`.
+      if (!isExternalAcpPreset(effectivePreset)) {
+        const settings = this.host.store.settings()
+        const defaultModel = role === 'orchestrator' || (member && isRootSuperagent(member)) ? settings.eval.model : settings.executor.model
+        const model = options?.model !== undefined ? options.model : defaultModel
+        try {
+          await initializeRoleModel(ctx, agent, model)
+        } catch (error) {
+          // Fall back to DSH's default model rather than leaving a newly created Session half-initialized and undeliverable.
+          ctx.logger.warn('dsh-superagent: configured %s model (%s/%s) is unavailable, falling back to DSH default: %s',
+            role, model?.provider ?? '', model?.model ?? '', String(error))
+        }
       }
     }
     await this.decorate(agent)

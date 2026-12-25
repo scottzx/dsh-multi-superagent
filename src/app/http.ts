@@ -51,6 +51,7 @@ import { AgentsMdConflict } from './profiles.ts'
 import { roomTeamMessages, superagentList, teamDetail, teamList, teamRoomRoster } from './views/teams.ts'
 import { TeamMessageDelivery, type TeamDeliveryRequest } from './delivery.ts'
 import { BIND_UNSUPPORTED_MESSAGE, PromoteError, checkSourceSession, type PromoteRequest, type PromoteResult, type ReleaseSession } from './promote.ts'
+import { RotateSessionError, type RotateSessionRequest, type RotateSessionResult } from './session-rotate.ts'
 import { WorkspaceRosterError, type WorkspaceRosterService } from './workspace-roster.ts'
 import { resolveWorkspaceUpdate, type LocalWorkspaceRow, type WorkspaceBinding } from './workspaces.ts'
 
@@ -107,6 +108,8 @@ export interface HttpHost {
   readonly delivery?: TeamMessageDelivery
   /** Promote an ordinary Session into a business superagent, forking it or binding it. */
   promote?(request: PromoteRequest): Promise<PromoteResult>
+  /** Rotate a resident superagent onto a freshly minted Session with the requested agentPreset. */
+  rotateSession?(superagentId: string, request: Omit<RotateSessionRequest, 'superagentId'>): Promise<RotateSessionResult>
   /** Give up a Session this plugin no longer owns: cancel its turn, then release the prompt section, tools and guard. */
   releaseSession?: ReleaseSession
   /**
@@ -243,6 +246,7 @@ function failure(error: unknown): [number, Record<string, unknown>] {
   }
   if (error instanceof SetupError) return [400, { error: error.message, setup: error.problem }]
   if (error instanceof RouteError) return [error.status, { error: error.message }]
+  if (error instanceof RotateSessionError) return [error.status, { error: error.message, ...(error.code ? { code: error.code } : {}) }]
   if (error instanceof UserError) return [error.missing ? 404 : 400, { error: error.message, code: error.code, values: error.values }]
   if (error instanceof WorkspaceBindingError) return [error.status, { error: error.message }]
   if (error instanceof WorkspaceRosterError) return [error.status, { error: error.message }]
@@ -708,7 +712,83 @@ function routes(runtime: HttpHost): Routes {
     const rooms = settled.flatMap(result => result.status === 'fulfilled' ? [result.value] : [])
     return { rooms }
   }
-  return {
+    const updateSuperagentHandler = async ({ params, body }: { params: { id: string }; body: (maxBytes?: number) => Promise<unknown> }) => {
+      const args = z.object({ name: z.string().trim().min(1).max(160).optional(),
+        resident: z.boolean().optional(),
+        layer: SuperagentLayerSchema.optional(), level: SuperagentLevelSchema.optional(),
+        roleKind: ResidentRoleKindSchema.nullable().optional(),
+        toolPolicy: ResidentToolPolicySchema.nullable().optional(),
+        parentSessionId: z.string().trim().min(1).max(400).nullable().optional(),
+        triggers: z.array(ResidentTriggerRuleSchema).max(32).nullable().optional(),
+        joinAllHands: z.boolean().optional(),
+        sessionCapabilities: SessionCapabilitiesSchema.nullable().optional(),
+        capabilities: z.array(z.string().trim().min(1).max(200)).max(16).nullable().optional(),
+        persona: z.string().trim().min(1).max(4000).nullable().optional(),
+        skills: z.array(z.string().trim().min(1).max(80)).max(16).nullable().optional(),
+        directory: z.string().trim().min(1).max(1000).nullable().optional(),
+        workspaceId: WorkspaceIdSchema.nullable().optional(),
+        host: SuperagentHostSchema.nullable().optional(),
+        repository: z.string().trim().max(200).nullable().optional(), feishuCli: z.string().trim().max(1000).nullable().optional(),
+        acpRoleId: z.string().trim().min(1).max(200).nullable().optional(), companionRoleId: z.string().trim().min(1).max(200).nullable().optional(),
+        sessionId: z.string().trim().min(1).max(400).nullable().optional(),
+        agentPreset: z.string().trim().min(1).max(200).nullable().optional(),
+        avatarId: AvatarIdSchema.nullable().optional(), disabled: z.boolean().optional() }).parse(await body())
+      const previous = resolveSuperagent(store, params.id)
+      const targetId = previous?.id ?? params.id
+      const before = previous?.feishuCli
+      const resolveBinding = (input: { workspaceId?: string; directory?: string }): WorkspaceBinding => runtime.resolveWorkspaceBinding
+        ? runtime.resolveWorkspaceBinding(input)
+        : input.workspaceId
+          ? (() => { throw new WorkspaceBindingError(`Unknown local DSH workspace: ${input.workspaceId}`, 400) })()
+          : { ...input.directory ? { directory: input.directory } : {} }
+      const workspaceChange = resolveWorkspaceUpdate(resolveBinding, {
+        ...args.workspaceId !== undefined ? { workspaceId: args.workspaceId } : {},
+        ...args.directory !== undefined ? { directory: args.directory } : {},
+      }, previous)
+      // The Session this superagent addressed before the change, when it already had one.
+      const previousSessionId = previous && previous.role !== 'human' ? sessionIdOfSuperagent(previous) : undefined
+      const superagent = runtime.engine.updateSuperagent(targetId, { ...args.name !== undefined ? { name: args.name } : {},
+        ...args.resident !== undefined ? { resident: args.resident } : {},
+        ...args.layer !== undefined ? { layer: args.layer } : {}, ...args.level !== undefined ? { level: args.level } : {},
+        ...args.roleKind !== undefined ? { roleKind: args.roleKind } : {},
+        ...args.toolPolicy !== undefined ? { toolPolicy: args.toolPolicy } : {},
+        ...args.parentSessionId !== undefined ? { parentSessionId: args.parentSessionId } : {},
+        ...args.triggers !== undefined ? { triggers: args.triggers } : {},
+        ...args.joinAllHands !== undefined ? { joinAllHands: args.joinAllHands } : {},
+        ...args.sessionCapabilities !== undefined ? { sessionCapabilities: args.sessionCapabilities } : {},
+        ...args.capabilities !== undefined ? { capabilities: args.capabilities } : {},
+        ...args.persona !== undefined ? { persona: args.persona } : {},
+        ...args.skills !== undefined ? { skills: args.skills } : {},
+        ...workspaceChange.directory !== undefined ? { directory: workspaceChange.directory } : {},
+        ...workspaceChange.workspaceId !== undefined ? { workspaceId: workspaceChange.workspaceId } : {},
+        ...args.host !== undefined ? { host: args.host } : {},
+        ...args.repository !== undefined ? { repository: args.repository || null } : {},
+        ...args.feishuCli !== undefined ? { feishuCli: args.feishuCli || null } : {},
+        ...args.acpRoleId !== undefined ? { acpRoleId: args.acpRoleId } : {},
+        ...args.companionRoleId !== undefined ? { companionRoleId: args.companionRoleId } : {},
+        ...args.sessionId !== undefined ? { sessionId: args.sessionId || null } : {},
+        ...args.agentPreset !== undefined ? { agentPreset: args.agentPreset } : {},
+        ...args.avatarId !== undefined ? { avatarId: args.avatarId } : {},
+        ...args.disabled === undefined ? {} : { disabled: args.disabled ? { at: new Date().toISOString(), by: 'panel' } : null } })
+      // A changed (or cleared) Session leaves the old one acting as this superagent: give it up before decorating the new one.
+      // Disabling is deliberately not a release: the guard that refuses a disabled superagent's tools must stay in place.
+      const nextSessionId = superagent.role === 'human' ? undefined : sessionIdOfSuperagent(superagent)
+      if (args.sessionId !== undefined && previousSessionId && previousSessionId !== nextSessionId) {
+        runtime.releaseSession?.(previousSessionId)
+      }
+      if (args.resident === false) {
+        if (nextSessionId) runtime.releaseSession?.(nextSessionId)
+      } else if (superagentActive(superagent) && superagentResident(superagent)) {
+        if (nextSessionId) runtime.sessions?.refreshRestrictionsFor?.(nextSessionId)
+        await runtime.ensureSuperagentSession?.(superagent)
+      }
+      // `ensureSuperagentSession` syncs rooms once the Session is ready. Say so again here when the caller changed
+      // `sessionId`, including a retry of the same body, so a stubbed or early ensure cannot leave the rooms behind.
+      if (args.sessionId !== undefined && superagent.role !== 'human') await syncMemberRooms(runtime, superagent.id)
+      if (args.feishuCli !== undefined && (args.feishuCli || undefined) !== before) runtime.restart()
+      return { id: superagent.id }
+    }
+    return {
     'GET state': () => stateView(runtime),
     'GET overview': () => overview(views(runtime), runtime.health, policyVersion(store.settings()),
       executorLoad(store, runtime.executor.activeCount()), runtime.setupProblem ?? runtime.feishuProblem),
@@ -1327,79 +1407,21 @@ function routes(runtime: HttpHost): Routes {
         throw error
       }
     },
-    'POST superagents/:id': async ({ params, body }) => {
-      const args = z.object({ name: z.string().trim().min(1).max(160).optional(),
-        resident: z.boolean().optional(),
-        layer: SuperagentLayerSchema.optional(), level: SuperagentLevelSchema.optional(),
-        roleKind: ResidentRoleKindSchema.nullable().optional(),
-        toolPolicy: ResidentToolPolicySchema.nullable().optional(),
-        parentSessionId: z.string().trim().min(1).max(400).nullable().optional(),
-        triggers: z.array(ResidentTriggerRuleSchema).max(32).nullable().optional(),
-        joinAllHands: z.boolean().optional(),
-        sessionCapabilities: SessionCapabilitiesSchema.nullable().optional(),
-        capabilities: z.array(z.string().trim().min(1).max(200)).max(16).nullable().optional(),
-        persona: z.string().trim().min(1).max(4000).nullable().optional(),
-        skills: z.array(z.string().trim().min(1).max(80)).max(16).nullable().optional(),
-        directory: z.string().trim().min(1).max(1000).nullable().optional(),
-        workspaceId: WorkspaceIdSchema.nullable().optional(),
-        host: SuperagentHostSchema.nullable().optional(),
-        repository: z.string().trim().max(200).nullable().optional(), feishuCli: z.string().trim().max(1000).nullable().optional(),
-        acpRoleId: z.string().trim().min(1).max(200).nullable().optional(), companionRoleId: z.string().trim().min(1).max(200).nullable().optional(),
-        sessionId: z.string().trim().min(1).max(400).nullable().optional(),
-        avatarId: AvatarIdSchema.nullable().optional(), disabled: z.boolean().optional() }).parse(await body())
-      const previous = resolveSuperagent(store, params.id)
-      const targetId = previous?.id ?? params.id
-      const before = previous?.feishuCli
-      const resolveBinding = (input: { workspaceId?: string; directory?: string }): WorkspaceBinding => runtime.resolveWorkspaceBinding
-        ? runtime.resolveWorkspaceBinding(input)
-        : input.workspaceId
-          ? (() => { throw new WorkspaceBindingError(`Unknown local DSH workspace: ${input.workspaceId}`, 400) })()
-          : { ...input.directory ? { directory: input.directory } : {} }
-      const workspaceChange = resolveWorkspaceUpdate(resolveBinding, {
-        ...args.workspaceId !== undefined ? { workspaceId: args.workspaceId } : {},
-        ...args.directory !== undefined ? { directory: args.directory } : {},
-      }, previous)
-      // The Session this superagent addressed before the change, when it already had one.
-      const previousSessionId = previous && previous.role !== 'human' ? sessionIdOfSuperagent(previous) : undefined
-      const superagent = runtime.engine.updateSuperagent(targetId, { ...args.name !== undefined ? { name: args.name } : {},
-        ...args.resident !== undefined ? { resident: args.resident } : {},
-        ...args.layer !== undefined ? { layer: args.layer } : {}, ...args.level !== undefined ? { level: args.level } : {},
-        ...args.roleKind !== undefined ? { roleKind: args.roleKind } : {},
-        ...args.toolPolicy !== undefined ? { toolPolicy: args.toolPolicy } : {},
-        ...args.parentSessionId !== undefined ? { parentSessionId: args.parentSessionId } : {},
-        ...args.triggers !== undefined ? { triggers: args.triggers } : {},
-        ...args.joinAllHands !== undefined ? { joinAllHands: args.joinAllHands } : {},
-        ...args.sessionCapabilities !== undefined ? { sessionCapabilities: args.sessionCapabilities } : {},
-        ...args.capabilities !== undefined ? { capabilities: args.capabilities } : {},
-        ...args.persona !== undefined ? { persona: args.persona } : {},
-        ...args.skills !== undefined ? { skills: args.skills } : {},
-        ...workspaceChange.directory !== undefined ? { directory: workspaceChange.directory } : {},
-        ...workspaceChange.workspaceId !== undefined ? { workspaceId: workspaceChange.workspaceId } : {},
-        ...args.host !== undefined ? { host: args.host } : {},
-        ...args.repository !== undefined ? { repository: args.repository || null } : {},
-        ...args.feishuCli !== undefined ? { feishuCli: args.feishuCli || null } : {},
-        ...args.acpRoleId !== undefined ? { acpRoleId: args.acpRoleId } : {},
-        ...args.companionRoleId !== undefined ? { companionRoleId: args.companionRoleId } : {},
-        ...args.sessionId !== undefined ? { sessionId: args.sessionId || null } : {},
-        ...args.avatarId !== undefined ? { avatarId: args.avatarId } : {},
-        ...args.disabled === undefined ? {} : { disabled: args.disabled ? { at: new Date().toISOString(), by: 'panel' } : null } })
-      // A changed (or cleared) Session leaves the old one acting as this superagent: give it up before decorating the new one.
-      // Disabling is deliberately not a release: the guard that refuses a disabled superagent's tools must stay in place.
-      const nextSessionId = superagent.role === 'human' ? undefined : sessionIdOfSuperagent(superagent)
-      if (args.sessionId !== undefined && previousSessionId && previousSessionId !== nextSessionId) {
-        runtime.releaseSession?.(previousSessionId)
-      }
-      if (args.resident === false) {
-        if (nextSessionId) runtime.releaseSession?.(nextSessionId)
-      } else if (superagentActive(superagent) && superagentResident(superagent)) {
-        if (nextSessionId) runtime.sessions?.refreshRestrictionsFor?.(nextSessionId)
-        await runtime.ensureSuperagentSession?.(superagent)
-      }
-      // `ensureSuperagentSession` syncs rooms once the Session is ready. Say so again here when the caller changed
-      // `sessionId`, including a retry of the same body, so a stubbed or early ensure cannot leave the rooms behind.
-      if (args.sessionId !== undefined && superagent.role !== 'human') await syncMemberRooms(runtime, superagent.id)
-      if (args.feishuCli !== undefined && (args.feishuCli || undefined) !== before) runtime.restart()
-      return { id: superagent.id }
+    'POST superagents/:id': updateSuperagentHandler,
+    'PATCH superagents/:id': updateSuperagentHandler,
+    'POST superagents/:id/rotate-session': async ({ params, body }) => {
+      const args = z.object({
+        agentPreset: z.string().trim().min(1).max(200).optional(),
+        model: z.object({
+          provider: z.string().trim().min(1).max(200),
+          model: z.string().trim().min(1).max(200),
+          reasoningEffort: z.string().trim().min(1).max(80).optional(),
+        }).strict().optional(),
+        reason: z.string().trim().min(1).max(500).optional(),
+        clientRequestId: z.string().trim().min(1).max(200).optional(),
+      }).strict().parse(await body())
+      if (!runtime.rotateSession) throw new RouteError(501, 'This deployment cannot rotate a superagent Session')
+      return await runtime.rotateSession(params.id, args)
     },
     'PUT sessions/:sessionId/resident': async ({ params, body }) => {
       const args = z.object({
