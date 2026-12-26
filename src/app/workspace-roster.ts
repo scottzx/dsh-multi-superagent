@@ -8,14 +8,14 @@
 import { createHash } from 'node:crypto'
 import { basename, isAbsolute } from 'node:path'
 import { ALICE_ID, HUMAN_ID, canonicalWorkspacePath, clashesWithCompanion, isExternalAcpPreset, isRootSuperagent, newSuperagentId,
-  sessionIdOfSuperagent, superagentLayerOf, superagentResident, type ResidentRoleKind, type ResidentStatus,
+  sessionIdOfSuperagent, superagentActive, superagentLayerOf, superagentResident, type ResidentRoleKind, type ResidentStatus,
   type SessionCapabilities, type Superagent, type SuperagentLayer, type WorkspaceParentSource, type WorkspaceParentWarning,
   type WorkspaceResident, type WorkspaceTree, type WorkspaceTreeNode } from '../core/index.ts'
-import { existsSync, mkdirSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, rmdirSync, writeFileSync } from 'node:fs'
 import { birthCard, durableFacts, genesisFiles, parentOf, sanitizeBirthJobs, stageSignalKind, type LivingCard } from './memory-consolidation.ts'
 import { KV, type Key } from '../kv.ts'
 import type { RoleModel } from '../policy.ts'
-import { ShellError, cleanupOrphanSession, normalizeShellErrorStatus, validatePresetAndModel,
+import { ShellError, cleanupOrphanSession, normalizeShellErrorStatus, validatePresetAndModel, withShellLock,
   type BindSessionOptions, type ReleaseSession } from './session-shell.ts'
 import { SUPERAGENT_PRESET, type EnsureSessionOptions } from './sessions.ts'
 import { WORKSPACE_ARCHIVE_AFTER_MS, WorkbenchHttpError, WorkbenchUnavailableError, type WorkspaceActivityView,
@@ -319,6 +319,26 @@ export class WorkspaceRosterService {
       activity: this.activity,
     }
   }
+  /** Active, non-disabled resident PM occupying canonical `cwd`, matching `isOccupyingWorkspacePm` semantics. */
+  private findOccupyingPm(cwd: string): Superagent | undefined {
+    return this.residents().find(agent =>
+      superagentActive(agent) && superagentLayerOf(agent) === 'pm' && this.canonicalOf(agent) === cwd)
+  }
+  /** Reject preset/model changes on an already-bound workspace PM in favor of session rotation. */
+  private assertNoExistingPmPresetConflict(
+    existing: Superagent,
+    promoteOptions: WorkspacePromoteOptions,
+    targetPreset: string,
+  ): void {
+    const currentPreset = existing.agentPreset?.trim() || SUPERAGENT_PRESET
+    if (promoteOptions.model !== undefined || targetPreset !== currentPreset) {
+      throw new ShellError(
+        400,
+        `Workspace PM ${existing.id} is already bound with preset "${currentPreset}"; use lead_team_rotate_session / POST superagents/${existing.id}/rotate-session to change preset or model.`,
+        'PRESET_CHANGE_REQUIRES_ROTATE',
+      )
+    }
+  }
   /**
    * Relay the choice first. `promote` creates or wakes the resident PM at the decision's workspace. `stage1-template`
    * only writes the KV mark. `ignore` leaves the roster as the gateway recorded it.
@@ -344,6 +364,15 @@ export class WorkspaceRosterService {
           'Promoting a workspace onto an external ACP preset requires ONEAGENTS_SUPERAGENT_TOKEN',
           'superagent_capability_auth_required',
         )
+      }
+      if (typeof this.host.workbench.decisions === 'function') {
+        const pending = await this.host.workbench.decisions()
+        const match = pending.decisions.find(item => item.decisionId === id)
+        const matchCwd = match?.cwd ? canonicalAbsolute(match.cwd) : undefined
+        const occupying = matchCwd ? this.findOccupyingPm(matchCwd) : undefined
+        if (occupying) {
+          this.assertNoExistingPmPresetConflict(occupying, promoteOptions, validated.targetPreset)
+        }
       }
     }
     const decision = await this.host.workbench.decideWorkspace(id, {
@@ -385,96 +414,101 @@ export class WorkspaceRosterService {
         'superagent_capability_auth_required',
       )
     }
-    // Only reuse an existing workspace PM (`layer === 'pm'`). Specialists at the same cwd do not satisfy PM occupancy.
-    const existing = this.residents().find(agent => superagentLayerOf(agent) === 'pm' && this.canonicalOf(agent) === cwd)
-    if (existing) {
-      if (hasExplicitShell) {
-        const currentPreset = existing.agentPreset?.trim() || SUPERAGENT_PRESET
-        if (promoteOptions?.model !== undefined || validated.targetPreset !== currentPreset) {
-          throw new ShellError(
-            400,
-            `Workspace PM ${existing.id} is already bound with preset "${currentPreset}"; use lead_team_rotate_session / POST superagents/${existing.id}/rotate-session to change preset or model.`,
-            'PRESET_CHANGE_REQUIRES_ROTATE',
-          )
+    return await withShellLock(
+      [`workspace-promote:${cwd}`],
+      async () => {
+        // Only reuse an existing active workspace PM (`layer === 'pm'` and not disabled).
+        const existing = this.findOccupyingPm(cwd)
+        if (existing) {
+          if (hasExplicitShell && promoteOptions) {
+            this.assertNoExistingPmPresetConflict(existing, promoteOptions, validated.targetPreset)
+          }
+          this.writePresence(existing.id, { status: 'active', updatedAt: this.now() })
+          const current = this.host.engine.superagents().find(agent => agent.id === existing.id) ?? existing
+          await this.ensure(current)
+          await this.rememberBirth(current)
+          return current
         }
-      }
-      this.writePresence(existing.id, { status: 'active', updatedAt: this.now() })
-      const current = this.host.engine.superagents().find(agent => agent.id === existing.id) ?? existing
-      await this.ensure(current)
-      await this.rememberBirth(current)
-      return current
-    }
-    const name = roleName(cwd)
-    const taken = new Set(this.host.engine.superagents().map(agent => agent.id))
-    let id: string
-    let nativeId: string | undefined
-    const capabilities: SessionCapabilities = { pm: true, resident: true, homeCwd: cwd }
-    if (this.host.createNativeSession) {
-      id = newSuperagentId()
-      const draft: Superagent = {
-        id, name, role: 'specialist', resident: true, layer: 'pm', level: 1,
-        directory: cwd, sessionCapabilities: capabilities,
-        status: 'active', updatedAt: this.now(), createdAt: this.now(),
-      }
-      const roleDir = this.host.roleDirectory?.(draft) ?? cwd
-      if (isAbsolute(roleDir) && !existsSync(roleDir)) mkdirSync(roleDir, { recursive: true })
-      nativeId = await this.host.createNativeSession(roleDir, name, {
-        agentPreset: validated.targetPreset,
-        ...(validated.model ? { model: validated.model } : {}),
-      })
-      if (!nativeId) id = stableWorkspaceRoleId(cwd, taken)
-    } else {
-      id = stableWorkspaceRoleId(cwd, taken)
-    }
-    if (nativeId && this.host.bindSession) {
-      const allowMissingToken = !isExternalAcpPreset(validated.targetPreset)
-      try {
-        if (allowMissingToken && this.host.hasSuperAgentToken === false) {
-          await this.host.bindSession(nativeId, capabilities, { allowMissingToken: true })
+        const name = roleName(cwd)
+        const taken = new Set(this.host.engine.superagents().map(agent => agent.id))
+        let id: string
+        let nativeId: string | undefined
+        const capabilities: SessionCapabilities = { pm: true, resident: true, homeCwd: cwd }
+        if (this.host.createNativeSession) {
+          id = newSuperagentId()
+          const draft: Superagent = {
+            id, name, role: 'specialist', resident: true, layer: 'pm', level: 1,
+            directory: cwd, sessionCapabilities: capabilities,
+            status: 'active', updatedAt: this.now(), createdAt: this.now(),
+          }
+          const roleDir = this.host.roleDirectory?.(draft) ?? cwd
+          const createdRoleDir = isAbsolute(roleDir) && !existsSync(roleDir)
+          if (createdRoleDir) mkdirSync(roleDir, { recursive: true })
+          nativeId = await this.host.createNativeSession(roleDir, name, {
+            agentPreset: validated.targetPreset,
+            ...(validated.model ? { model: validated.model } : {}),
+          })
+          if (!nativeId) {
+            if (createdRoleDir) {
+              try { rmdirSync(roleDir) } catch { /* best-effort empty dir cleanup */ }
+            }
+            id = stableWorkspaceRoleId(cwd, taken)
+          }
         } else {
-          await this.host.bindSession(nativeId, capabilities)
+          id = stableWorkspaceRoleId(cwd, taken)
         }
-      } catch (error) {
-        await cleanupOrphanSession(
-          { releaseSession: this.host.releaseSession, archiveSession: this.host.archiveSession },
-          nativeId,
-          undefined,
-          'orphan workspace PM',
-        )
-        if (error instanceof ShellError) throw error
-        if (error instanceof WorkbenchHttpError) {
-          throw new ShellError(normalizeShellErrorStatus(error.status), error.message, error.code)
+        if (nativeId && this.host.bindSession) {
+          const allowMissingToken = !isExternalAcpPreset(validated.targetPreset)
+          try {
+            if (allowMissingToken && this.host.hasSuperAgentToken === false) {
+              await this.host.bindSession(nativeId, capabilities, { allowMissingToken: true })
+            } else {
+              await this.host.bindSession(nativeId, capabilities)
+            }
+          } catch (error) {
+            await cleanupOrphanSession(
+              { releaseSession: this.host.releaseSession, archiveSession: this.host.archiveSession },
+              nativeId,
+              undefined,
+              'orphan workspace PM',
+            )
+            if (error instanceof ShellError) throw error
+            if (error instanceof WorkbenchHttpError) {
+              throw new ShellError(normalizeShellErrorStatus(error.status), error.message, error.code)
+            }
+            if (error instanceof WorkbenchUnavailableError) {
+              throw new ShellError(502, error.message, 'WORKBENCH_UNAVAILABLE')
+            }
+            throw error
+          }
         }
-        if (error instanceof WorkbenchUnavailableError) {
-          throw new ShellError(502, error.message, 'WORKBENCH_UNAVAILABLE')
+        let created: Superagent
+        try {
+          created = this.host.engine.addSuperagent({
+            id,
+            ...nativeId ? { sessionId: nativeId } : {},
+            ...(promoteOptions?.agentPreset !== undefined ? { agentPreset: validated.targetPreset } : {}),
+            resident: true,
+            name, role: 'specialist', layer: 'pm', level: 1,
+            directory: cwd, sessionCapabilities: capabilities,
+            status: 'active', updatedAt: this.now(), createdAt: this.now(),
+          })
+        } catch (error) {
+          await cleanupOrphanSession(
+            { releaseSession: this.host.releaseSession, archiveSession: this.host.archiveSession },
+            nativeId,
+            undefined,
+            'orphan workspace PM',
+          )
+          throw error
         }
-        throw error
-      }
-    }
-    let created: Superagent
-    try {
-      created = this.host.engine.addSuperagent({
-        id,
-        ...nativeId ? { sessionId: nativeId } : {},
-        ...(promoteOptions?.agentPreset !== undefined ? { agentPreset: validated.targetPreset } : {}),
-        resident: true,
-        name, role: 'specialist', layer: 'pm', level: 1,
-        directory: cwd, sessionCapabilities: capabilities,
-        status: 'active', updatedAt: this.now(), createdAt: this.now(),
-      })
-    } catch (error) {
-      await cleanupOrphanSession(
-        { releaseSession: this.host.releaseSession, archiveSession: this.host.archiveSession },
-        nativeId,
-        undefined,
-        'orphan workspace PM',
-      )
-      throw error
-    }
-    this.writePresence(created.id, { status: 'active', updatedAt: created.updatedAt ?? this.now() })
-    await this.ensure(created)
-    await this.rememberBirth(created)
-    return created
+        this.writePresence(created.id, { status: 'active', updatedAt: created.updatedAt ?? this.now() })
+        await this.ensure(created)
+        await this.rememberBirth(created)
+        return created
+      },
+      () => new ShellError(409, `Workspace promotion already in progress for ${cwd}`, 'WORKSPACE_PROMOTE_IN_PROGRESS'),
+    )
   }
   /** Replace the routing card without sending a message to the parent conversation. */
   refreshCard(id: string, card: Pick<LivingCard, 'summary' | 'currentFocus'>): LivingCard {

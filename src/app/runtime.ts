@@ -243,6 +243,7 @@ export class Runtime extends Service implements SourceHost {
       this.linkTrigger = link
       const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId,
         personSeatSessionId, context: ctx,
+        get hasSuperAgentToken() { return runtime.workbench.hasSuperAgentToken },
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link,
         listLocalWorkspaces: () => this.listLocalWorkspaces() }
@@ -588,6 +589,7 @@ export class Runtime extends Service implements SourceHost {
       engine: this.engine,
       machine: this.machine,
       masterId: this.masterId,
+      personSeatSessionId: this.personSeatSessionId,
       hasSuperAgentToken: this.workbench.hasSuperAgentToken,
       createNativeSession: (cwd, title, options) => this.createNativeResidentSession(cwd, title, options),
       ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),

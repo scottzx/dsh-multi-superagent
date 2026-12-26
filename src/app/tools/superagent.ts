@@ -118,8 +118,13 @@ const TriggersInputSchema = z.array(z.record(z.string(), z.unknown())).max(32)
 const SessionCapabilitiesSchema = z.object({
   pm: z.boolean(),
   resident: z.boolean(),
-  homeCwd: z.string().trim().min(1).max(4096).refine(isAbsolute, 'homeCwd must be an absolute path'),
+  homeCwd: z.string().trim().min(1).max(1000).refine(isAbsolute, 'homeCwd must be an absolute path'),
 }).strict()
+const PROMOTE_CREATE_ONLY_FIELDS = [
+  'name', 'layer', 'level', 'role_kind', 'tool_policy', 'parent_session_id', 'triggers', 'join_all_hands',
+  'session_capabilities', 'capabilities', 'persona', 'skills', 'repository', 'feishu_cli', 'acp_role_id',
+  'companion_role_id', 'agent_preset', 'model',
+] as const
 
 /**
  * Bob's tools. He hires business superagents, creates a room-backed group, names its owner, posts the person's request to
@@ -298,8 +303,15 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
       }).strict(),
       execute: async args => {
         if (!host.promote) throw new PromoteError(501, 'This deployment cannot promote a Session', 'PROMOTE_UNSUPPORTED')
-        if (args.target_superagent_id && (args.name !== undefined || args.agent_preset !== undefined || args.model !== undefined)) {
-          throw new PromoteError(400, 'Pass either target_superagent_id, or fields (name, agent_preset, model) for a new superagent, not both')
+        if (args.target_superagent_id) {
+          const conflicting = PROMOTE_CREATE_ONLY_FIELDS.filter(field => args[field] !== undefined)
+          if (conflicting.length > 0) {
+            throw new PromoteError(
+              400,
+              `Cannot pass create-only field(s) (${conflicting.join(', ')}) with target_superagent_id; merge accepts only source_session_id, target_superagent_id, workspace_id, directory, and host. Use lead_team_update_superagent to update role attributes.`,
+              'PROMOTE_MERGE_FIELD_CONFLICT',
+            )
+          }
         }
         if (!args.target_superagent_id && !args.name) {
           throw new PromoteError(400, 'Promotion requires either target_superagent_id or name for a new superagent')

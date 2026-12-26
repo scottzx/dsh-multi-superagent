@@ -1633,7 +1633,7 @@ function routes(runtime: HttpHost): Routes {
         model: RoleModelSchema.optional(),
       }).strict().parse(await body())
       if (args.mode === 'bind') throw new RouteError(400, BIND_UNSUPPORTED_MESSAGE)
-      const sourceSessionId = checkSourceSession(params.sessionId, runtime.masterId)
+      const sourceSessionId = checkSourceSession(params.sessionId, runtime.masterId, runtime.personSeatSessionId)
       // Re-activating or updating a Session that is ALREADY owned by a roster superagent (e.g., after `DELETE` demotion)
       // keeps that superagent's own Session. Ordinary sessions are never bound in-place and always go through promotion.
       const existing = resolveSuperagentBySession(store, sourceSessionId)

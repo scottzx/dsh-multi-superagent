@@ -25,7 +25,7 @@ import type { Settings } from './settings.ts'
 import { KV } from '../kv.ts'
 import type { Store } from './store.ts'
 import type { TextCache } from './cache.ts'
-import type { LocalWorkspaceRow } from './workspaces.ts'
+import { isInternalRoleWorkspace, type LocalWorkspaceRow } from './workspaces.ts'
 
 /** Resource descriptors exposed via orchestrator_read, marking which resources worker sessions may also read for their own ticket. */
 export const RESOURCES: readonly { name: string; holds: string; executor?: true }[] = [
@@ -37,7 +37,7 @@ export const RESOURCES: readonly { name: string; holds: string; executor?: true 
   { name: 'decision/<id>', holds: 'one decision with its audit' },
   { name: 'superagents', holds: 'every superagent: id, name, role, resident, isRoot, layer, roleKind, level, hierarchy, toolPolicy, triggers, directory, workspaceId, host, agentPreset and Session' },
   { name: 'workspaces', holds: 'local DSH project workspaces (id, title, path, resident_pm_id, resident_pm_name)' },
-  { name: 'presets', holds: 'selectable DSH/ACP agent presets (id, name, description, kind, allows_model, default)' },
+  { name: 'presets', holds: 'selectable DSH/ACP agent presets (id, name, description, kind, allows_model, available, requires_superagent_token, default)' },
   { name: 'sessions', holds: 'promotable ordinary DSH sessions (session_id, title, cwd, workspace_id, agent_preset, running, updated_at)' },
   { name: 'teams', holds: 'every team: its id, name, kind, the room it talks in, its owner and its members' },
   { name: 'ticket/<id>', holds: 'a ticket\'s card, the trigger, decision and threads it is tied to, its latest assignments with the start of each '
@@ -73,6 +73,8 @@ export interface SelectablePresetRow {
   description?: string
   kind: 'dsh' | 'acp'
   allows_model: boolean
+  available: boolean
+  requires_superagent_token?: true
   default?: true
 }
 /** One promotable ordinary DSH session surfaced by `orchestrator_read sessions`. */
@@ -89,7 +91,10 @@ export interface PromotableSessionRow {
 const RESERVED_PRESET_SET = new Set<string>(RESERVED_SUPERAGENT_PRESETS)
 
 /** List selectable DSH/ACP agent presets from `ctx.agentPresets`, filtering reserved internal and broken presets. */
-export async function listSelectablePresets(context: Context | undefined): Promise<SelectablePresetRow[]> {
+export async function listSelectablePresets(
+  context: Context | undefined,
+  options?: { hasSuperAgentToken?: boolean },
+): Promise<SelectablePresetRow[]> {
   const registry = (context as { get?(name: string): unknown } | undefined)?.get?.('agentPresets') as {
     list?: () => Promise<readonly { id?: unknown; name?: unknown; description?: unknown; order?: unknown; broken?: unknown }[]>
   } | undefined
@@ -99,6 +104,7 @@ export async function listSelectablePresets(context: Context | undefined): Promi
       name: 'SA · 业务主理',
       kind: 'dsh',
       allows_model: true,
+      available: true,
       default: true,
     }]
   }
@@ -111,7 +117,7 @@ export async function listSelectablePresets(context: Context | undefined): Promi
     seen.add(id)
     const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : undefined
     const description = typeof item.description === 'string' && item.description.trim() ? item.description.trim() : undefined
-    const order = typeof item.order === 'number' && Number.isFinite(item.order) ? item.order : 0
+    const order = typeof item.order === 'number' && Number.isFinite(item.order) ? item.order : Number.POSITIVE_INFINITY
     const external = isExternalAcpPreset(id)
     sortable.push({
       order,
@@ -121,11 +127,16 @@ export async function listSelectablePresets(context: Context | undefined): Promi
         ...description ? { description } : {},
         kind: external ? 'acp' : 'dsh',
         allows_model: !external,
+        available: external ? options?.hasSuperAgentToken !== false : true,
+        ...external ? { requires_superagent_token: true as const } : {},
         ...id === SUPERAGENT_PRESET ? { default: true as const } : {},
       },
     })
   }
-  sortable.sort((left, right) => left.order - right.order || left.row.id.localeCompare(right.row.id))
+  sortable.sort((left, right) => {
+    if (left.order !== right.order) return left.order - right.order
+    return left.row.id.localeCompare(right.row.id)
+  })
   return sortable.map(entry => entry.row)
 }
 
@@ -150,7 +161,8 @@ function parseTimestampMs(value: unknown): number | undefined {
 
 /**
  * List ordinary DSH sessions eligible for `lead_team_promote_session`, excluding internal plugin sessions,
- * subagent/side sessions, archived sessions, forwarded/retired shells, and sessions already owned by an active resident.
+ * subagent/side sessions, archived sessions, forwarded/retired shells, residual role-dir or reserved-preset shells,
+ * and sessions owned by any non-human roster entry (active, demoted, or historical `sessionHistory`).
  */
 export async function listPromotableSessions(options: {
   context: Context | undefined
@@ -160,12 +172,18 @@ export async function listPromotableSessions(options: {
   localWorkspaces?: readonly LocalWorkspaceRow[]
   signal?: AbortSignal
 }): Promise<PromotableSessionRow[]> {
-  const { context, store, masterId, personSeatSessionId, localWorkspaces = [], signal } = options
-  const residentSessionIds = new Set(
-    store.team.superagents.list()
-      .filter(member => member.role !== 'human' && superagentResident(member))
-      .map(sessionIdOfSuperagent),
-  )
+  const { context, store, masterId, personSeatSessionId, signal } = options
+  const hasWorkspaceWhitelist = options.localWorkspaces !== undefined
+  const localWorkspaces = options.localWorkspaces ?? []
+  const ownedSessionIds = new Set<string>()
+  for (const member of store.team.superagents.list()) {
+    if (member.role === 'human') continue
+    ownedSessionIds.add(sessionIdOfSuperagent(member))
+    for (const record of member.sessionHistory ?? []) {
+      const histId = typeof record.sessionId === 'string' ? record.sessionId.trim() : ''
+      if (histId) ownedSessionIds.add(histId)
+    }
+  }
   const forwards = store.get?.(KV.sessions.forwards) ?? {}
   const registry = (context as { workspaceRegistry?: {
     archivedSessionIds?: readonly string[]
@@ -184,7 +202,11 @@ export async function listPromotableSessions(options: {
       for (const entry of registry.list() ?? []) {
         const wsId = typeof entry?.id === 'string' ? entry.id.trim() : ''
         if (!wsId) continue
-        if (localWorkspaceIds.size > 0 && !localWorkspaceIds.has(wsId)) continue
+        if (hasWorkspaceWhitelist) {
+          if (!localWorkspaceIds.has(wsId)) continue
+        } else if (typeof entry.path === 'string' && entry.path.trim() && isInternalRoleWorkspace(entry.path.trim())) {
+          continue
+        }
         for (const sid of entry.sessionIds ?? []) {
           const normalized = String(sid).trim()
           if (normalized && !workspaceIdBySession.has(normalized)) workspaceIdBySession.set(normalized, wsId)
@@ -290,9 +312,11 @@ export async function listPromotableSessions(options: {
     const sid = candidate.sessionId
     if (sid === masterId || sid.startsWith('orchestrator-')) continue
     if ((personSeatSessionId && sid === personSeatSessionId) || sid.startsWith('person-')) continue
-    if (sid.startsWith('worker-') || sid.startsWith('superagent-companion-')) continue
+    if (sid.startsWith('worker-') || sid.startsWith('superagent-')) continue
     if (candidate.origin === 'subagent' || candidate.origin === 'side') continue
-    if (archivedIds.has(sid) || Boolean(forwards[sid]) || residentSessionIds.has(sid)) continue
+    if (candidate.agentPreset && RESERVED_PRESET_SET.has(candidate.agentPreset)) continue
+    if (candidate.cwd && isInternalRoleWorkspace(candidate.cwd)) continue
+    if (archivedIds.has(sid) || Boolean(forwards[sid]) || ownedSessionIds.has(sid)) continue
     const workspaceId = workspaceIdBySession.get(sid)
       ?? (candidate.cwd && isAbsolute(candidate.cwd) ? workspaceIdByPath.get(canonicalWorkspacePath(candidate.cwd)) : undefined)
     rows.push({
@@ -319,6 +343,8 @@ export interface ResourceHost {
   readonly commands: Commands
   readonly masterId: string
   readonly personSeatSessionId?: string
+  /** Whether `ONEAGENTS_SUPERAGENT_TOKEN` is configured (surfaced as boolean readiness on `presets`, never exposing the secret). */
+  readonly hasSuperAgentToken?: boolean
   readonly context: Context
   promptVersion(sessionId: string): PromptVersion
   /** Whether a Session may read `revision` (the revision it currently runs under or any revision it ran under previously). */
@@ -527,7 +553,9 @@ const ROUTES: readonly Route[] = [
     const host = main(read)
     const rows = host.listAgentPresets
       ? await host.listAgentPresets()
-      : await listSelectablePresets(host.context)
+      : await listSelectablePresets(host.context, {
+        ...host.hasSuperAgentToken !== undefined ? { hasSuperAgentToken: host.hasSuperAgentToken } : {},
+      })
     return list(read, (offset, count) => rows.slice(offset, offset + count))
   }],
   ['sessions', async read => {

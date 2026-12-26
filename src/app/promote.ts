@@ -20,7 +20,9 @@ import type { SessionId } from '@deepseek-ai/dsh-session'
 import { existsSync } from 'node:fs'
 import { isAbsolute, relative, resolve, sep } from 'node:path'
 import {
-  checkedSessionId, checkedSuperagentHost, isExternalAcpPreset, isRootSuperagent, newSuperagentId,
+  ALICE_ID, assertUniqueWorkspacePm, checkedCapabilityProjectRoot, checkedParentSessionId,
+  checkedSessionCapabilities, checkedSessionId, checkedSuperagentHost, checkedSuperagentId,
+  checkedSuperagentLevel, checkedWorkspaceId, isExternalAcpPreset, isRootSuperagent, newSuperagentId,
   sessionIdOfSuperagent, sessionWorkingDirectory, superagentActive, superagentResident, superagentSessionCapabilities,
   UserError, WorkspaceBindingError,
   type EngineForTeamPanel, type ResidentRoleKind, type ResidentToolPolicy, type ResidentTriggerRule,
@@ -135,6 +137,8 @@ export interface PromoteHost {
   readonly machine: { readonly stateDir: string }
   /** The main Session: it cannot itself be promoted, since Bob is not a business superagent. */
   readonly masterId: string
+  /** Optional inert person seat Session: it cannot be promoted or archived. */
+  readonly personSeatSessionId?: string
   /** Whether `ONEAGENTS_SUPERAGENT_TOKEN` is configured (fails closed `403` for external ACP presets when explicitly `false`). */
   readonly hasSuperAgentToken?: boolean
   /** Mint a brand-new native DSH Session (`session-<uuid>`) under the target `agentPreset` and optional `model`. */
@@ -171,8 +175,8 @@ export interface PromoteHost {
   resolveWorkspaceBinding?(input: { workspaceId?: string; directory?: string }): WorkspaceBinding
 }
 
-/** The Session namespaces a source Session may not come from: a companion's, and a historical worker's. */
-const UNPROMOTABLE = ['superagent-companion-', 'worker-'] as const
+/** The Session namespaces a source Session may not come from: a companion's, a historical worker's, or the person seat. */
+const UNPROMOTABLE = ['superagent-companion-', 'worker-', 'person-'] as const
 
 /** Normalize shell, Workbench, or workspace errors into `PromoteError`, preserving HTTP status and optional code. */
 function toPromoteError(error: unknown, fallbackMessage: string): PromoteError {
@@ -191,14 +195,15 @@ function toPromoteError(error: unknown, fallbackMessage: string): PromoteError {
 }
 
 /**
- * Proves a source Session may be promoted: it is named, it is not the main Session, and it is not a companion's or a
- * historical worker's.
+ * Proves a source Session may be promoted: it is named, it is not the main Session or person seat, and it is not a
+ * companion's or a historical worker's.
  * @throws PromoteError when the id is blank; `UserError` `sourceSessionNotPromotable` for a reserved namespace.
  */
-export function checkSourceSession(sourceSessionId: string, masterId: string): string {
+export function checkSourceSession(sourceSessionId: string, masterId: string, personSeatSessionId?: string): string {
   const value = sourceSessionId.trim()
   if (!value) throw new PromoteError(400, 'sourceSessionId must not be empty')
   if (value === masterId || value.startsWith('orchestrator-')) throw new UserError('sourceSessionNotPromotable', { sessionId: value })
+  if (personSeatSessionId && value === personSeatSessionId) throw new UserError('sourceSessionNotPromotable', { sessionId: value })
   if (UNPROMOTABLE.some(prefix => value.startsWith(prefix))) throw new UserError('sourceSessionNotPromotable', { sessionId: value })
   return value
 }
@@ -347,17 +352,30 @@ function assertPromotionCapabilities(target: Superagent | PromoteNewSuperagent, 
   }
 }
 
-/** Verify that `sourceSessionId` exists (live or persisted) without waking a cold Session. */
+/** Refuse subagent and side sessions whenever a source Session's header exposes `origin`. */
+function assertPromotableOrigin(sourceSessionId: string, header: unknown): void {
+  const origin = header && typeof header === 'object' ? (header as { origin?: unknown }).origin : undefined
+  if (origin === 'subagent' || origin === 'side') {
+    throw new UserError('sourceSessionNotPromotable', { sessionId: sourceSessionId })
+  }
+}
+
+/** Verify that `sourceSessionId` exists (live or persisted) and is not a subagent/side Session, without waking a cold Session. */
 async function assertSourceSessionExists(host: PromoteHost, sourceSessionId: string): Promise<void> {
   const id = sourceSessionId as SessionId
-  if (host.context.agents?.get(id)) return
+  const liveAgent = host.context.agents?.get(id)
+  if (liveAgent) {
+    assertPromotableOrigin(sourceSessionId, (liveAgent.session as { header?: unknown } | undefined)?.header)
+    return
+  }
   const persistence = host.context.sessionPersistence as unknown as {
-    stat?: (sessionId: SessionId) => Promise<unknown>
+    stat?: (sessionId: SessionId) => Promise<{ header?: unknown } | undefined>
     open?: (sessionId: SessionId, mode: 'read') => Promise<{ [Symbol.asyncDispose]?: () => PromiseLike<void>; close?: () => PromiseLike<void> }>
   } | undefined
   if (typeof persistence?.stat === 'function') {
     const info = await persistence.stat(id)
     if (!info) throw new PromoteError(404, `Session ${sourceSessionId} was not found`)
+    assertPromotableOrigin(sourceSessionId, info.header)
     return
   }
   if (typeof persistence?.open === 'function') {
@@ -375,7 +393,7 @@ async function assertSourceSessionExists(host: PromoteHost, sourceSessionId: str
     }
   }
   const controller = host.context.sessionController as {
-    resolveAgent?: (sessionId: SessionId) => Promise<{ agent: unknown } | { error: unknown }>
+    resolveAgent?: (sessionId: SessionId) => Promise<{ agent: { session?: { header?: unknown } } } | { error: unknown }>
   } | undefined
   if (typeof controller?.resolveAgent === 'function') {
     const resolved = await controller.resolveAgent(id)
@@ -387,6 +405,7 @@ async function assertSourceSessionExists(host: PromoteHost, sourceSessionId: str
       }
       throw new PromoteError(404, `Session ${sourceSessionId} was not found`)
     }
+    assertPromotableOrigin(sourceSessionId, resolved.agent?.session?.header)
   }
 }
 
@@ -405,12 +424,29 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
     throw new PromoteError(400, BIND_UNSUPPORTED_MESSAGE)
   }
   const mode: PromoteMode = 'inherit'
-  const sourceSessionId = checkSourceSession(request.sourceSessionId, host.masterId)
+  const sourceSessionId = checkSourceSession(request.sourceSessionId, host.masterId, host.personSeatSessionId)
 
-  const owner = host.store.team.superagents.list()
-    .find(superagent => superagentResident(superagent) && sessionIdOfSuperagent(superagent) === sourceSessionId)
+  const allSuperagents = host.store.team.superagents.list()
+  const owner = allSuperagents
+    .find(superagent => superagent.role !== 'human' && sessionIdOfSuperagent(superagent) === sourceSessionId)
   if (owner) {
-    throw new PromoteError(409, `Session ${sourceSessionId} already belongs to superagent ${owner.id}`)
+    if (!superagentResident(owner)) {
+      throw new PromoteError(
+        409,
+        `Session ${sourceSessionId} belongs to demoted superagent ${owner.id}; reactivate it with lead_team_update_superagent({ id: "${owner.id}", resident: true }) or PUT sessions/${sourceSessionId}/resident instead of promoting it.`,
+        'SESSION_OWNED_BY_DEMOTED_SUPERAGENT',
+      )
+    }
+    throw new PromoteError(409, `Session ${sourceSessionId} already belongs to superagent ${owner.id}`, 'SESSION_ALREADY_OWNED')
+  }
+  const historyOwner = allSuperagents
+    .find(superagent => superagent.role !== 'human' && superagent.sessionHistory?.some(record => record.sessionId === sourceSessionId))
+  if (historyOwner) {
+    throw new PromoteError(
+      409,
+      `Session ${sourceSessionId} is a retired shift of superagent ${historyOwner.id} and cannot be promoted`,
+      'SESSION_ALREADY_ROTATED',
+    )
   }
   const existingForward = host.forwardRule
     ? host.forwardRule(sourceSessionId)
@@ -503,6 +539,63 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
       : explicitBinding.workspaceId
         ?? (directory ? resolveBinding({ directory }).workspaceId : undefined)
         ?? existing?.workspaceId
+
+    // Pre-Stage 3/4 domain invariant checks (zero side effects): align with `POST /superagents` and
+    // `lead_team_create_superagent` so invalid level/parent/workspace/unique-PM cannot fail AFTER `session_rotate`.
+    const currentRoster = host.store.team.superagents.list()
+    let preflightNewId: string | undefined
+    if (existing) {
+      const nextDirectory = !isAlice && directory && directory !== existing.directory ? directory : existing.directory
+      const nextWorkspaceId = !isAlice && resolvedWorkspaceId && resolvedWorkspaceId !== existing.workspaceId
+        ? resolvedWorkspaceId
+        : existing.workspaceId
+      if (!isAlice && nextWorkspaceId !== undefined) {
+        try { checkedWorkspaceId(nextWorkspaceId) }
+        catch (error) { throw toPromoteError(error, 'Invalid workspaceId') }
+      }
+      if (!isAlice && existing.sessionCapabilities) {
+        checkedCapabilityProjectRoot(nextDirectory, existing.sessionCapabilities)
+      }
+      const draftMerged: Superagent = {
+        ...existing,
+        resident: true,
+        ...(nextDirectory !== undefined ? { directory: nextDirectory } : {}),
+        ...(nextWorkspaceId !== undefined ? { workspaceId: nextWorkspaceId } : {}),
+      }
+      assertUniqueWorkspacePm(draftMerged, currentRoster)
+    } else {
+      const created = target as PromoteNewSuperagent
+      const resolvedId = checkedSuperagentId(created.id?.trim() || newSuperagentId())
+      preflightNewId = resolvedId
+      const root = resolvedId === ALICE_ID
+      const layer = root ? 'pm' : (created.layer ?? 'pm')
+      const level = checkedSuperagentLevel(created.level ?? (root ? 0 : 1), root)
+      const explicitCapabilities = created.sessionCapabilities === undefined
+        ? undefined
+        : checkedSessionCapabilities(created.sessionCapabilities, layer)
+      checkedCapabilityProjectRoot(directory, explicitCapabilities)
+      if (created.parentSessionId !== undefined) {
+        checkedParentSessionId(created.parentSessionId, resolvedId, currentRoster, {
+          id: resolvedId, role: 'specialist', ...(root ? { isRoot: true, level: 0 } : {}),
+        })
+      }
+      if (!root && resolvedWorkspaceId !== undefined) {
+        try { checkedWorkspaceId(resolvedWorkspaceId) }
+        catch (error) { throw toPromoteError(error, 'Invalid workspaceId') }
+      }
+      const draftCheck: Superagent = {
+        id: resolvedId,
+        name: created.name,
+        role: 'specialist',
+        resident: true,
+        layer,
+        level,
+        createdAt: '',
+        ...(directory ? { directory } : {}),
+        ...(explicitCapabilities ? { sessionCapabilities: explicitCapabilities } : {}),
+      }
+      assertUniqueWorkspacePm(draftCheck, currentRoster)
+    }
 
     let shouldRotateWorkbench = false
     if (host.hasWorkbenchSourceState && host.rotateWorkbenchSession) {
@@ -654,7 +747,7 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
 
     // Case 1: New superagent with logical id (`sa-<uuid>` when omitted) and clean shell minted in `roleDir`.
     const created = target as PromoteNewSuperagent
-    const resolvedId = created.id?.trim() || newSuperagentId()
+    const resolvedId = preflightNewId ?? created.id?.trim() ?? newSuperagentId()
     const resolvedCreated: PromoteNewSuperagent = {
       ...created,
       id: resolvedId,
