@@ -286,10 +286,11 @@ describe('tool-catalog sanitization, expansion, and role resolution', () => {
   })
 
   it('computes default packs per role and keeps Companion preset backed by observability pack + skill', () => {
-    expect(defaultPackIdsForRole(DEFAULT_ONEAGENTS_TOOL_CATALOG, 'org-builder')).toEqual(['communication'])
-    expect(defaultPackIdsForRole(DEFAULT_ONEAGENTS_TOOL_CATALOG, 'specialist')).toEqual(['communication'])
+    expect(defaultPackIdsForRole(DEFAULT_ONEAGENTS_TOOL_CATALOG, 'org-builder')).toEqual(['communication', 'pm'])
+    expect(defaultPackIdsForRole(DEFAULT_ONEAGENTS_TOOL_CATALOG, 'specialist')).toEqual(['communication', 'pm'])
     expect(defaultPackIdsForRole(DEFAULT_ONEAGENTS_TOOL_CATALOG, 'companion')).toEqual(['communication', 'observability'])
-    expect(defaultPackIdsForRole(DEFAULT_ONEAGENTS_TOOL_CATALOG, 'pm')).toEqual(['communication', 'planning', 'delegation', 'observability'])
+    expect(defaultPackIdsForRole(DEFAULT_ONEAGENTS_TOOL_CATALOG, 'pm'))
+      .toEqual(['communication', 'planning', 'delegation', 'observability', 'pm'])
 
     expect(ROLE_TOOL_PRESETS.companion).toEqual({
       filesystem: 'read',

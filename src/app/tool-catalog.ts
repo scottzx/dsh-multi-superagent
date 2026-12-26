@@ -11,6 +11,7 @@ export type CapabilityPackId =
   | 'planning'
   | 'delegation'
   | 'observability'
+  | 'pm'
   | (string & {})
 
 export type CapabilityPackRole =
@@ -150,6 +151,13 @@ export const DEFAULT_ONEAGENTS_TOOL_CATALOG: OneAgentsToolCatalog = {
       description: 'Execution telemetry inspection and exemplar capture for review and RSI.',
       tools: ['observe', 'discover', 'telemetry_read', 'exemplar_capture', 'task_get', 'task_list'],
       defaultFor: ['pm', 'companion'],
+    },
+    {
+      id: 'pm',
+      title: '分层项目管理（Issue 与泛化 PR）',
+      description: '在已登记白名单 PM Scope 内管理跨会话 Issue、提交与评审泛化 PR，并支持根 PM 多级子树穿透检索',
+      tools: ['issue', 'pr'],
+      defaultFor: ['pm', 'specialist', 'org-builder', 'worker', 'short-lived'],
     },
   ],
 }
@@ -296,22 +304,23 @@ export function resolvePacks(catalog: OneAgentsToolCatalog, seedIds: readonly st
 
 /**
  * Resolve the catalog tools allowed on Bob (`org-builder`).
- * Bob strictly accepts ONLY the `'communication'` pack from the catalog (never `delegation`, `planning`, or local tools),
- * even if an external catalog tags another pack with `defaultFor: ['all']` or `defaultFor: ['org-builder']`.
+ * Bob strictly accepts ONLY the `'communication'` and `'pm'` packs from the catalog (never `delegation`, `planning`,
+ * `observability`, an unknown pack, or local tools), even if an external catalog tags another pack with
+ * `defaultFor: ['all']` or `defaultFor: ['org-builder']`.
  */
 export function resolveBobCatalogTools(catalog: OneAgentsToolCatalog): string[] {
-  const comm = catalog.packs.find(pack => pack.id.trim() === 'communication')
-  if (!comm) return []
-  if (comm.defaultFor?.length && !comm.defaultFor.includes('org-builder') && !comm.defaultFor.includes('all')) {
-    return []
-  }
+  const bobPacks = new Set(['communication', 'pm'])
   const seen = new Set<string>()
   const tools: string[] = []
-  for (const raw of comm.tools) {
-    const name = raw.trim()
-    if (!name || LOCAL_EXECUTION_TOOL_SET.has(name) || seen.has(name)) continue
-    seen.add(name)
-    tools.push(name)
+  for (const pack of catalog.packs) {
+    if (!bobPacks.has(pack.id.trim())) continue
+    if (pack.defaultFor?.length && !pack.defaultFor.includes('org-builder') && !pack.defaultFor.includes('all')) continue
+    for (const raw of pack.tools) {
+      const name = raw.trim()
+      if (!name || LOCAL_EXECUTION_TOOL_SET.has(name) || seen.has(name)) continue
+      seen.add(name)
+      tools.push(name)
+    }
   }
   return tools
 }

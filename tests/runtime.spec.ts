@@ -1551,10 +1551,11 @@ it('binds before declaring capabilities for both PM and non-PM Sessions', async 
   const declare = vi.spyOn(runtime.workbench, 'sessionCapabilityDeclare').mockResolvedValue()
   const pm = runtime.engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' })
   await runtime.ensureSuperagentSession(pm)
-  expect(runtime.store.team.superagents.get('pm')?.sessionCapabilities).toEqual({ pm: true, resident: true, homeCwd: directory })
+  expect(runtime.store.team.superagents.get('pm')?.sessionCapabilities).toEqual({ pm: true, resident: true, homeCwd: directory,
+    roleKind: 'pm', roleId: 'pm' })
   expect(bind).toHaveBeenNthCalledWith(1, { originSessionId: 'superagent-pm', host: 'dsh-superagent', sessionId: 'superagent-pm' })
   expect(declare).toHaveBeenNthCalledWith(1, { originSessionId: 'superagent-pm', host: 'dsh-superagent', sessionId: 'superagent-pm',
-    capabilities: { pm: true, resident: true, homeCwd: directory } })
+    capabilities: { pm: true, resident: true, homeCwd: directory, roleKind: 'pm', roleId: 'pm' } })
   expect(bind.mock.invocationCallOrder[0]).toBeLessThan(declare.mock.invocationCallOrder[0]!)
 
   const capabilities = { pm: false, resident: true, homeCwd: join(directory, 'project') }
@@ -1562,7 +1563,7 @@ it('binds before declaring capabilities for both PM and non-PM Sessions', async 
     sessionCapabilities: capabilities, createdAt: '' })
   await runtime.ensureSuperagentSession(worker)
   expect(declare).toHaveBeenNthCalledWith(2, { originSessionId: 'superagent-worker', host: 'dsh-superagent', sessionId: 'superagent-worker',
-    capabilities })
+    capabilities: { ...capabilities, roleKind: 'specialist', roleId: 'worker' } })
   expect(bind.mock.invocationCallOrder[1]).toBeLessThan(declare.mock.invocationCallOrder[1]!)
 })
 

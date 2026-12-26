@@ -205,7 +205,8 @@ describe('Bob, Alice, PM, and non-PM Session surfaces', () => {
     for (const name of ['orchestrator_route', ...ONEAGENTS_LAYER_B_TOOLS, ...EXECUTION_TOOLS.filter(name => !['read', 'write', 'edit', 'glob', 'grep'].includes(name))]) {
       expect(guard({ name }), name).toMatch(/Bob only builds the organization/)
     }
-    expect(bindSession).toHaveBeenCalledWith(host.masterId, { pm: false, resident: true, homeCwd: stateDir })
+    expect(bindSession).toHaveBeenCalledWith(host.masterId,
+      { pm: false, resident: true, homeCwd: stateDir, roleKind: 'bob', roleId: host.masterId })
     sessions.dispose()
   })
 
@@ -253,7 +254,7 @@ describe('Bob, Alice, PM, and non-PM Session surfaces', () => {
       expect(allows.get('superagent-worker'), name).not.toContain(name)
     }
     for (const name of GROUP_TOOLS.filter(name => !NON_PM_GROUP_TOOLS.includes(name))) expect(guard({ name }), name).toMatch(/toolPolicy/)
-    expect(bindSession).toHaveBeenCalledWith('superagent-worker', member.sessionCapabilities)
+    expect(bindSession).toHaveBeenCalledWith('superagent-worker', superagentSessionCapabilities(member, root))
     sessions.dispose()
   })
 
@@ -323,9 +324,9 @@ describe('automatic Workbench binding and role directories', () => {
     await sessions.ensure('superagent-worker', sessionWorkingDirectory(member, stateDir), 'Worker', 'superagent')
     await sessions.ensure('superagent-companion-alice', sessionWorkingDirectory(alice, stateDir), 'Legacy companion', 'superagent')
     expect(bindSession.mock.calls).toEqual([
-      [host.masterId, { pm: false, resident: true, homeCwd: stateDir }],
+      [host.masterId, { pm: false, resident: true, homeCwd: stateDir, roleKind: 'bob', roleId: host.masterId }],
       ['superagent-alice', superagentSessionCapabilities(alice, stateDir)],
-      ['superagent-worker', member.sessionCapabilities],
+      ['superagent-worker', superagentSessionCapabilities(member, stateDir)],
     ])
     sessions.dispose()
   })

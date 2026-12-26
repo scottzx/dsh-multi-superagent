@@ -6,7 +6,7 @@ import { ALICE_ID, ALL_HANDS_ID, RESERVED_SUPERAGENT_PRESETS, SUPERAGENT_HOST_PA
   checkedSuperagentId, isRootSuperagent, openTeam, sessionIdOfSuperagent, superagentActive, superagentLayerOf,
   superagentResident } from './model.ts'
 import type { ResidentRoleKind, ResidentToolPolicy, ResidentTriggerRule, SessionCapabilities, Superagent, SuperagentLayer,
-  SuperagentSessionRecord, Team, TeamTask } from './model.ts'
+  SessionCapabilityRoleKind, SuperagentSessionRecord, Team, TeamTask } from './model.ts'
 import { EnginePart, type EngineOptions } from './part.ts'
 
 /** The fixed id of the person in a team chat; there is one, and it runs no Session. */
@@ -96,9 +96,9 @@ export class Teams extends EnginePart {
    * binding: her Session lives in `<stateDir>/.1agents/roles/<id>`, never in Bob's top-level state directory.
    */
   ensureAlice(stateDir: string, defaultRootSessionId?: string): Superagent {
-    const capabilities: SessionCapabilities = { pm: true, resident: true, homeCwd: stateDir }
     const existing = this.repo.team.superagents.list().find(member => isRootSuperagent(member))
     if (existing) {
+      const capabilities: SessionCapabilities = { pm: true, resident: true, homeCwd: stateDir, roleKind: 'alice', roleId: existing.id }
       const next: Superagent = {
         ...existing,
         role: 'specialist',
@@ -117,8 +117,9 @@ export class Teams extends EnginePart {
       return next
     }
     const rootSessionId = defaultRootSessionId?.trim()
+    const rootId = rootSessionId || ALICE_ID
     return this.addSuperagent({
-      id: rootSessionId || ALICE_ID,
+      id: rootId,
       ...rootSessionId ? { sessionId: rootSessionId } : {},
       name: 'Alice',
       role: 'specialist',
@@ -127,7 +128,7 @@ export class Teams extends EnginePart {
       builtin: true,
       isRoot: true,
       resident: true,
-      sessionCapabilities: capabilities,
+      sessionCapabilities: { pm: true, resident: true, homeCwd: stateDir, roleKind: 'alice', roleId: rootId },
       persona: ALICE_PERSONA,
       createdAt: '',
     })
@@ -208,11 +209,8 @@ export class Teams extends EnginePart {
         delete next.sessionCapabilities
       } else if (change.sessionCapabilities !== undefined) {
         const checked = checkedSessionCapabilities(change.sessionCapabilities, next.layer ?? 'pm')
-        if (current.sessionCapabilities !== undefined && !sameSessionCapabilities(current.sessionCapabilities, checked)) {
-          throw new UserError('sessionCapabilitiesFrozen', { superagent: id })
-        }
-        // A same-value update is a no-op: keep the original object rather than re-signing the frozen declaration.
         if (current.sessionCapabilities === undefined) next.sessionCapabilities = checked
+        else next.sessionCapabilities = allowedSessionCapabilityUpdate(current.sessionCapabilities, checked, id)
       }
     }
     if (change.sessionId === null) delete next.sessionId
@@ -284,6 +282,8 @@ export class Teams extends EnginePart {
           pm: (next.layer ?? 'pm') === 'pm',
           resident: superagentResident(next),
           homeCwd: trimmedDir && isAbsolute(trimmedDir) ? trimmedDir : current.sessionCapabilities.homeCwd,
+          ...current.sessionCapabilities.roleKind !== undefined ? { roleKind: current.sessionCapabilities.roleKind } : {},
+          ...current.sessionCapabilities.roleId !== undefined ? { roleId: current.sessionCapabilities.roleId } : {},
         }
       }
       if (next.sessionCapabilities !== undefined) checkedSessionCapabilities(next.sessionCapabilities, next.layer ?? 'pm')
@@ -566,7 +566,14 @@ export function checkedSuperagentLevel(value: unknown, allowZero = false): numbe
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < (allowZero ? 0 : 1)) throw new UserError('invalidSuperagentLevel')
   return value
 }
-/** Validate and copy an explicit Session capability declaration, including its layer invariant. */
+/** The four Session role identity values a capability declaration may carry. */
+const SESSION_CAPABILITY_ROLE_KINDS: ReadonlySet<string> = new Set<SessionCapabilityRoleKind>(['alice', 'bob', 'pm', 'specialist'])
+/** Whether a `roleKind` agrees with the declaration's `pm` flag (`alice`/`pm` need true; `bob`/`specialist` false). */
+export function sessionCapabilityRoleKindConsistent(pm: boolean, roleKind: SessionCapabilityRoleKind | undefined): boolean {
+  if (roleKind === undefined) return true
+  return (roleKind === 'alice' || roleKind === 'pm') === pm
+}
+/** Validate and copy an explicit Session capability declaration, including its layer and roleKind invariants. */
 export function checkedSessionCapabilities(value: unknown, layer: SuperagentLayer): SessionCapabilities {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new UserError('invalidSessionCapabilities')
   const capabilities = value as Record<string, unknown>
@@ -575,17 +582,54 @@ export function checkedSessionCapabilities(value: unknown, layer: SuperagentLaye
     throw new UserError('invalidSessionCapabilities')
   }
   if (capabilities.pm !== (layer === 'pm')) throw new UserError('invalidSessionCapabilities')
-  return { pm: capabilities.pm, resident: capabilities.resident, homeCwd: capabilities.homeCwd }
+  let roleKind: SessionCapabilityRoleKind | undefined
+  if (capabilities.roleKind !== undefined) {
+    if (typeof capabilities.roleKind !== 'string' || !SESSION_CAPABILITY_ROLE_KINDS.has(capabilities.roleKind)) {
+      throw new UserError('invalidSessionCapabilities')
+    }
+    roleKind = capabilities.roleKind as SessionCapabilityRoleKind
+    if (!sessionCapabilityRoleKindConsistent(capabilities.pm, roleKind)) throw new UserError('invalidSessionCapabilities')
+  }
+  let roleId: string | undefined
+  if (capabilities.roleId !== undefined) {
+    if (typeof capabilities.roleId !== 'string') throw new UserError('invalidSessionCapabilities')
+    const trimmed = capabilities.roleId.trim()
+    if (!trimmed || trimmed.length > 128) throw new UserError('invalidSessionCapabilities')
+    roleId = trimmed
+  }
+  return {
+    pm: capabilities.pm,
+    resident: capabilities.resident,
+    homeCwd: capabilities.homeCwd,
+    ...roleKind !== undefined ? { roleKind } : {},
+    ...roleId !== undefined ? { roleId } : {},
+  }
+}
+/**
+ * Admit a new declaration against the frozen previous one: the core triple must be unchanged, and `roleKind`/`roleId`
+ * may only be filled in once from `undefined` (after that both fields are frozen and cannot change or be cleared).
+ */
+function allowedSessionCapabilityUpdate(previous: SessionCapabilities, next: SessionCapabilities, id: string): SessionCapabilities {
+  if (previous.pm !== next.pm || previous.resident !== next.resident || previous.homeCwd !== next.homeCwd) {
+    throw new UserError('sessionCapabilitiesFrozen', { superagent: id })
+  }
+  if (previous.roleKind !== undefined && previous.roleKind !== next.roleKind) {
+    throw new UserError('sessionCapabilitiesFrozen', { superagent: id })
+  }
+  if (previous.roleId !== undefined && previous.roleId !== next.roleId) {
+    throw new UserError('sessionCapabilitiesFrozen', { superagent: id })
+  }
+  return {
+    ...next,
+    ...previous.roleKind !== undefined ? { roleKind: previous.roleKind } : {},
+    ...previous.roleId !== undefined ? { roleId: previous.roleId } : {},
+  }
 }
 /** A bound project and a frozen capability stamp must name the same project root. */
 export function checkedCapabilityProjectRoot(directory: string | undefined, capabilities: SessionCapabilities | undefined): void {
   if (directory !== undefined && capabilities !== undefined && directory.trim() !== capabilities.homeCwd.trim()) {
     throw new UserError('invalidSessionCapabilities')
   }
-}
-/** Frozen declarations compare by value; key order and object identity are irrelevant. */
-function sameSessionCapabilities(left: SessionCapabilities, right: SessionCapabilities): boolean {
-  return left.pm === right.pm && left.resident === right.resident && left.homeCwd === right.homeCwd
 }
 /** Normalize an absolute directory path to its canonical workspace root, or undefined if absent or relative. */
 function canonicalAbsoluteDirectory(directory: string | undefined): string | undefined {

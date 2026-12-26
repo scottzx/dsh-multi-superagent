@@ -448,7 +448,7 @@ describe('rotateSuperagentSession core workflow', () => {
       // Verify exact bindSession capability stamp `{ pm: true, resident: true, homeCwd }`.
       expect(h.bound).toContainEqual({
         sessionId: 'session-pm-1',
-        capabilities: { pm: true, resident: true, homeCwd: h.projectDir },
+        capabilities: { pm: true, resident: true, homeCwd: h.projectDir, roleKind: 'pm', roleId: 'pm-alpha' },
       })
 
       // Verify strict ordering invariant (B-1 + M-2):

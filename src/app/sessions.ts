@@ -876,7 +876,7 @@ export class Sessions {
     // their frozen capability stamp (`{ pm: layer === 'pm', resident: true, homeCwd }`).
     const member = role === 'superagent' ? this.superagentOf(agent) : undefined
     const capabilities: SessionCapabilities | undefined = role === 'orchestrator'
-      ? { pm: false, resident: true, homeCwd: this.host.stateDir }
+      ? { pm: false, resident: true, homeCwd: this.host.stateDir, roleKind: 'bob', roleId: this.host.masterId }
       : member ? superagentSessionCapabilities(member, this.host.stateDir) : undefined
     if (role !== 'person' && capabilities && this.host.bindSession) {
       await Promise.resolve().then(() => this.host.bindSession!(id, capabilities)).catch(error => {

@@ -16,7 +16,7 @@ import { randomUUID } from 'node:crypto'
 import { readFileSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
-import type { ProcessQuestionItem, ProcessQuestionOption, ProcessRequestKind } from '../core/model.ts'
+import type { ProcessQuestionItem, ProcessQuestionOption, ProcessRequestKind, SessionCapabilityRoleKind } from '../core/model.ts'
 
 /** The loopback Workbench origin 1ACP serves when nothing configures another one. */
 export const WORKBENCH_DEFAULT_URL = 'http://127.0.0.1:36814'
@@ -202,13 +202,53 @@ export interface WorkbenchSessionBindingStatus {
   blocked?: boolean
 }
 
-/** The PM stamp declared for one Session binding. All three capability fields are required by 1ACP. */
+/** The PM stamp declared for one Session binding. All three core capability fields are required by 1ACP; the role
+ * identity fields are the optional acp-pm/v1 one-time additive backfill. */
 export interface WorkbenchSessionCapabilityDeclareRequest {
   originSessionId: string
   host: string
   sessionId: string
-  capabilities: { pm: boolean; resident: boolean; homeCwd: string }
+  capabilities: { pm: boolean; resident: boolean; homeCwd: string; roleKind?: SessionCapabilityRoleKind; roleId?: string }
 }
+
+/** One PM Scope record returned by the private `pm_scope_*` RPCs (1ACP acp-pm/v1). */
+export interface WorkbenchPmScopeRecord {
+  scopeRoot: string
+  parentScopeRoot: string | null
+  label: string
+  roleId: string | null
+  status: 'active' | 'archived'
+  linkedChildScopes: string[]
+  archiveReason?: string | null
+  lastIndexedAt?: string | null
+  createdAt?: string
+  updatedAt?: string
+  archivedAt?: string | null
+  depth?: number
+  [key: string]: unknown
+}
+/** `pm_scope_register` parameters — every field except `scopeRoot` is optional. */
+export interface WorkbenchPmScopeRegisterRequest {
+  scopeRoot: string
+  parentScopeRoot?: string
+  label?: string
+  roleId?: string
+  originSessionId?: string
+  linkedChildScopes?: string[]
+}
+/** `pm_scope_update` parameters — nullable fields clear the stored value. */
+export interface WorkbenchPmScopeUpdateRequest {
+  scopeRoot: string
+  parentScopeRoot?: string | null
+  label?: string
+  roleId?: string | null
+  originSessionId?: string
+  linkedChildScopes?: string[]
+}
+/** `pm_scope_archive` parameters. */
+export interface WorkbenchPmScopeArchiveRequest { scopeRoot: string; reason?: string; originSessionId?: string }
+/** `pm_scope_list` parameters. */
+export interface WorkbenchPmScopeListRequest { rootScope?: string; includeArchived?: boolean; originSessionId?: string }
 
 /** Parameters for the 1ACP `session_rotate` RPC that transfers in-flight work from an old shell to a newly bound shell. */
 export interface WorkbenchSessionRotateRequest {
@@ -552,6 +592,58 @@ function errorOf(body: unknown): string | undefined {
   const row = record(body)
   const nested = record(row?.error)
   return text(row?.error) ?? text(nested?.message) ?? text(row?.message) ?? text(nested?.code)
+}
+/**
+ * Whether `next` only performs the one-time additive `roleKind`/`roleId` backfill of an otherwise identical declaration.
+ * The core triple, origin and transport identity must not change; once a role field is set it cannot change or clear.
+ */
+function capabilityBackfillAllowed(previous: string, next: string): boolean {
+  try {
+    const left = JSON.parse(previous) as { originSessionId?: unknown; host?: unknown; sessionId?: unknown; capabilities?: Record<string, unknown> }
+    const right = JSON.parse(next) as typeof left
+    if (left.originSessionId !== right.originSessionId || left.host !== right.host || left.sessionId !== right.sessionId) return false
+    const before = left.capabilities, after = right.capabilities
+    if (!before || !after) return false
+    if (before.pm !== after.pm || before.resident !== after.resident || before.homeCwd !== after.homeCwd) return false
+    for (const field of ['roleKind', 'roleId'] as const) {
+      if (before[field] !== undefined && before[field] !== after[field]) return false
+    }
+    return Object.keys(after).every(key => before[key] !== undefined || key === 'roleKind' || key === 'roleId')
+  } catch { return false }
+}
+/** The echo must carry exactly the fields the client sent, field by field, with identical values (no extras, no gaps). */
+function sameCapabilityFields(echoed: Record<string, unknown>, sent: Record<string, unknown>): boolean {
+  const keys = Object.keys(sent)
+  return Object.keys(echoed).length === keys.length && keys.every(key => echoed[key] === sent[key])
+}
+/** A `pm_scope_*` ScopeRecord, or undefined when its required shape is missing. */
+function pmScopeRecordOf(raw: unknown): WorkbenchPmScopeRecord | undefined {
+  const row = record(raw)
+  const scopeRoot = text(row?.scopeRoot)
+  const status = row?.status
+  if (!row || !scopeRoot || (status !== 'active' && status !== 'archived')) return undefined
+  return {
+    ...row,
+    scopeRoot,
+    parentScopeRoot: typeof row.parentScopeRoot === 'string' ? row.parentScopeRoot : null,
+    label: typeof row.label === 'string' ? row.label : scopeRoot,
+    roleId: typeof row.roleId === 'string' ? row.roleId : null,
+    status,
+    linkedChildScopes: Array.isArray(row.linkedChildScopes)
+      ? row.linkedChildScopes.filter((item): item is string => typeof item === 'string') : [],
+  } as WorkbenchPmScopeRecord
+}
+/** A `pm_scope_list` answer: a bare array or `{ items: [] }`. */
+function pmScopeListOf(raw: unknown): WorkbenchPmScopeRecord[] | undefined {
+  const list = Array.isArray(raw) ? raw : Array.isArray(record(raw)?.items) ? record(raw)!.items as unknown[] : undefined
+  if (!list) return undefined
+  const result: WorkbenchPmScopeRecord[] = []
+  for (const item of list) {
+    const scope = pmScopeRecordOf(item)
+    if (!scope) return undefined
+    result.push(scope)
+  }
+  return result
 }
 /**
  * Whether a body names the idempotent `already_decided` outcome. The live Workbench reports it as a `status`, `code`, or
@@ -1419,22 +1511,28 @@ export class WorkbenchClient {
       throw new WorkbenchHttpError('Declaring Session capabilities requires ONEAGENTS_SUPERAGENT_TOKEN',
         0, 'missing_super_agent_token')
     }
+    const capabilities: Record<string, unknown> = {
+      pm: input.capabilities.pm,
+      resident: input.capabilities.resident,
+      homeCwd: input.capabilities.homeCwd,
+      ...input.capabilities.roleKind !== undefined ? { roleKind: input.capabilities.roleKind } : {},
+      ...input.capabilities.roleId !== undefined ? { roleId: input.capabilities.roleId } : {},
+    }
     const params = {
       originSessionId: input.originSessionId,
       host: input.host,
       sessionId: input.sessionId,
-      capabilities: {
-        pm: input.capabilities.pm,
-        resident: input.capabilities.resident,
-        homeCwd: input.capabilities.homeCwd,
-      },
+      capabilities,
     }
     const declaration = JSON.stringify(params)
     const previous = this.capabilityDeclarations.get(input.sessionId)
     if (previous !== undefined) {
       if (previous === declaration) return
-      throw new WorkbenchHttpError('Session capabilities are frozen; a different declaration requires a new session binding',
-        409, 'session_capabilities_frozen')
+      // Allow the same one-time additive roleKind/roleId backfill the gateway allows; once set, both are frozen.
+      if (!capabilityBackfillAllowed(previous, declaration)) {
+        throw new WorkbenchHttpError('Session capabilities are frozen; a different declaration requires a new session binding',
+          409, 'session_capabilities_frozen')
+      }
     }
     const { response, body } = await this.send(`${this.baseUrl}/invoke`, {
       method: 'POST',
@@ -1448,12 +1546,9 @@ export class WorkbenchClient {
         response.status, error)
     }
     const echoed = record(record(body)?.result) ?? record(body)
-    const capabilities = record(echoed?.capabilities)
-    if (echoed?.originSessionId !== params.originSessionId || !capabilities
-      || Object.keys(capabilities).length !== 3
-      || capabilities.pm !== params.capabilities.pm
-      || capabilities.resident !== params.capabilities.resident
-      || capabilities.homeCwd !== params.capabilities.homeCwd) {
+    const echoedCapabilities = record(echoed?.capabilities)
+    if (echoed?.originSessionId !== params.originSessionId || !echoedCapabilities
+      || !sameCapabilityFields(echoedCapabilities, params.capabilities)) {
       throw new WorkbenchHttpError('The A2A Workbench returned an invalid session_capability_declare response',
         response.status, 'invalid_session_capability_declaration_response')
     }
@@ -1538,6 +1633,86 @@ export class WorkbenchClient {
       ...(migrated ? { migrated } : {}),
       ...(typeof payload.successionDepth === 'number' ? { successionDepth: payload.successionDepth } : {}),
     }
+  }
+  /**
+   * One private `pm_scope_*` RPC. The SuperAgent token is mandatory and fail-closed, travels only in
+   * `x-1agents-superagent-token`, and the gateway's HTTP status and structured `PM_*` error code are preserved.
+   */
+  private async pmScopeInvoke(method: string, params: Record<string, unknown>,
+    options: WorkbenchCallOptions = {}): Promise<{ result: unknown; status: number }> {
+    if (!this.#superAgentToken) {
+      throw new WorkbenchHttpError(`Managing PM scopes requires ONEAGENTS_SUPERAGENT_TOKEN`, 0, 'missing_super_agent_token')
+    }
+    const { response, body } = await this.send(`${this.baseUrl}/invoke`, {
+      method: 'POST',
+      redirect: 'error',
+      headers: { 'content-type': 'application/json', 'x-1agents-superagent-token': this.#superAgentToken },
+      body: JSON.stringify({ method, params }),
+    }, jsonBody, options)
+    const row = record(body)
+    const nested = record(row?.error)
+    if (!response.ok || row?.error !== undefined) {
+      const code = text(nested?.code) ?? text(row?.code)
+        ?? (typeof row?.error === 'string' ? row.error : undefined) ?? errorOf(body)
+      const message = text(nested?.message) ?? text(row?.message) ?? errorOf(body)
+        ?? `The A2A Workbench refused ${method} (${response.status})`
+      throw new WorkbenchHttpError(message, response.status, code)
+    }
+    return { result: row && 'result' in row ? row.result : body, status: response.status }
+  }
+  /**
+   * Register (or re-activate) one PM Scope through 1ACP's private `pm_scope_register` RPC. Requires
+   * ONEAGENTS_SUPERAGENT_TOKEN; the gateway's HTTP status and `PM_*` code are preserved on failure.
+   */
+  async pmScopeRegister(input: WorkbenchPmScopeRegisterRequest,
+    options: WorkbenchCallOptions = {}): Promise<WorkbenchPmScopeRecord> {
+    const params: Record<string, unknown> = { scopeRoot: input.scopeRoot }
+    for (const field of ['parentScopeRoot', 'label', 'roleId', 'originSessionId', 'linkedChildScopes'] as const) {
+      if (input[field] !== undefined) params[field] = input[field]
+    }
+    const { result, status } = await this.pmScopeInvoke('pm_scope_register', params, options)
+    const scope = pmScopeRecordOf(result)
+    if (!scope) throw new WorkbenchHttpError('The A2A Workbench returned an invalid pm_scope_register response',
+      status, 'invalid_pm_scope_response')
+    return scope
+  }
+  /** Update one PM Scope's label, parent, role or linked child scopes through the private `pm_scope_update` RPC. */
+  async pmScopeUpdate(input: WorkbenchPmScopeUpdateRequest,
+    options: WorkbenchCallOptions = {}): Promise<WorkbenchPmScopeRecord> {
+    const params: Record<string, unknown> = { scopeRoot: input.scopeRoot }
+    for (const field of ['parentScopeRoot', 'label', 'roleId', 'originSessionId', 'linkedChildScopes'] as const) {
+      if (input[field] !== undefined) params[field] = input[field]
+    }
+    const { result, status } = await this.pmScopeInvoke('pm_scope_update', params, options)
+    const scope = pmScopeRecordOf(result)
+    if (!scope) throw new WorkbenchHttpError('The A2A Workbench returned an invalid pm_scope_update response',
+      status, 'invalid_pm_scope_response')
+    return scope
+  }
+  /** Archive one PM Scope (30-day or explicit archive only) through the private `pm_scope_archive` RPC. */
+  async pmScopeArchive(input: WorkbenchPmScopeArchiveRequest,
+    options: WorkbenchCallOptions = {}): Promise<WorkbenchPmScopeRecord> {
+    const params: Record<string, unknown> = { scopeRoot: input.scopeRoot }
+    if (input.reason !== undefined) params.reason = input.reason
+    if (input.originSessionId !== undefined) params.originSessionId = input.originSessionId
+    const { result, status } = await this.pmScopeInvoke('pm_scope_archive', params, options)
+    const scope = pmScopeRecordOf(result)
+    if (!scope) throw new WorkbenchHttpError('The A2A Workbench returned an invalid pm_scope_archive response',
+      status, 'invalid_pm_scope_response')
+    return scope
+  }
+  /** List the registered PM Scope forest through the private `pm_scope_list` RPC. */
+  async pmScopeList(input: WorkbenchPmScopeListRequest = {},
+    options: WorkbenchCallOptions = {}): Promise<WorkbenchPmScopeRecord[]> {
+    const params: Record<string, unknown> = {}
+    if (input.rootScope !== undefined) params.rootScope = input.rootScope
+    if (input.includeArchived !== undefined) params.includeArchived = input.includeArchived
+    if (input.originSessionId !== undefined) params.originSessionId = input.originSessionId
+    const { result, status } = await this.pmScopeInvoke('pm_scope_list', params, options)
+    const scopes = pmScopeListOf(result)
+    if (!scopes) throw new WorkbenchHttpError('The A2A Workbench returned an invalid pm_scope_list response',
+      status, 'invalid_pm_scope_response')
+    return scopes
   }
   /** Invoke one private room RPC. Room methods deliberately carry no SuperAgent capability token. */
   private async roomInvoke(method: 'room_create' | 'room_members' | 'room_post' | 'room_history',
