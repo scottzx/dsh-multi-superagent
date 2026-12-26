@@ -616,22 +616,18 @@ function sameCapabilityFields(echoed: Record<string, unknown>, sent: Record<stri
   const keys = Object.keys(sent)
   return Object.keys(echoed).length === keys.length && keys.every(key => echoed[key] === sent[key])
 }
-/** A `pm_scope_*` ScopeRecord, or undefined when its required shape is missing. */
+/** A `pm_scope_*` ScopeRecord, or undefined when any protocol-required field is missing or malformed. */
 function pmScopeRecordOf(raw: unknown): WorkbenchPmScopeRecord | undefined {
   const row = record(raw)
-  const scopeRoot = text(row?.scopeRoot)
-  const status = row?.status
-  if (!row || !scopeRoot || (status !== 'active' && status !== 'archived')) return undefined
-  return {
-    ...row,
-    scopeRoot,
-    parentScopeRoot: typeof row.parentScopeRoot === 'string' ? row.parentScopeRoot : null,
-    label: typeof row.label === 'string' ? row.label : scopeRoot,
-    roleId: typeof row.roleId === 'string' ? row.roleId : null,
-    status,
-    linkedChildScopes: Array.isArray(row.linkedChildScopes)
-      ? row.linkedChildScopes.filter((item): item is string => typeof item === 'string') : [],
-  } as WorkbenchPmScopeRecord
+  if (!row) return undefined
+  const { scopeRoot, parentScopeRoot, label, roleId, status, linkedChildScopes } = row
+  if (typeof scopeRoot !== 'string' || !scopeRoot.trim()) return undefined
+  if (!(parentScopeRoot === null || typeof parentScopeRoot === 'string')) return undefined
+  if (typeof label !== 'string') return undefined
+  if (!(roleId === null || typeof roleId === 'string')) return undefined
+  if (status !== 'active' && status !== 'archived') return undefined
+  if (!Array.isArray(linkedChildScopes) || !linkedChildScopes.every(item => typeof item === 'string')) return undefined
+  return row as unknown as WorkbenchPmScopeRecord
 }
 /** A `pm_scope_list` answer: a bare array or `{ items: [] }`. */
 function pmScopeListOf(raw: unknown): WorkbenchPmScopeRecord[] | undefined {

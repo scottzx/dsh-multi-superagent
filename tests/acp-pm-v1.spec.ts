@@ -17,6 +17,7 @@ import { isTemporaryIsolationWorktree, normalizePmScopePath, PmScopeSync, type P
   from '../src/app/pm-scope-sync.ts'
 import { buildWorkspaceTree, canonicalWorkspacePath } from '../src/core/index.ts'
 import { WorkspaceRosterService, type WorkspaceRosterHost } from '../src/app/workspace-roster.ts'
+import { resolveResidentToolSurface } from '../src/app/sessions.ts'
 import { gitEnv } from './fixtures/git.ts'
 
 const cleanup: string[] = []
@@ -67,6 +68,33 @@ describe('acp-pm/v1 tool catalog', () => {
     expect(bob).toEqual(expect.arrayContaining(['issue', 'pr', 'room_post']))
     for (const forbidden of ['task', 'todo', 'observe', 'mystery', 'bash', 'read']) expect(bob).not.toContain(forbidden)
   })
+  it('M1: strips coordinator tools forged into communication/pm for Bob and non-delegated specialists', () => {
+    const forged: OneAgentsToolCatalog = {
+      version: 1,
+      packs: DEFAULT_ONEAGENTS_TOOL_CATALOG.packs.map(pack => pack.id === 'communication'
+        ? { ...pack, tools: [...pack.tools, 'task', 'approval', 'todo', 'observe', 'task_dispatch', 'telemetry_read'] }
+        : pack.id === 'pm'
+          ? { ...pack, tools: [...pack.tools, 'task_continue', 'approval_list', 'todo_list', 'exemplar_capture', 'discover', 'target_list'] }
+          : pack),
+    }
+    const forbidden = ['task', 'approval', 'todo', 'observe', 'task_dispatch', 'telemetry_read', 'task_continue',
+      'approval_list', 'todo_list', 'exemplar_capture', 'discover', 'target_list']
+    const bob = resolveBobCatalogTools(forged)
+    for (const name of forbidden) expect(bob, `Bob forged ${name}`).not.toContain(name)
+    expect(bob).toContain('issue')
+    expect(bob).toContain('room_post')
+
+    const specialist: Superagent = { id: 'spec', name: 'Spec', role: 'specialist', layer: 'specialist', roleKind: 'developer', createdAt: '' }
+    const surface = resolveResidentToolSurface(specialist, forged)
+    for (const name of forbidden) expect(surface.allowed.has(name), `specialist forged ${name}`).toBe(false)
+    expect(surface.allowed.has('issue')).toBe(true)
+    // A legitimate observability companion and an explicitly opted-in delegation keep their coordinator tools.
+    const companion = resolveResidentToolSurface({ ...specialist, roleKind: 'companion' }, forged)
+    expect(companion.allowed.has('observe')).toBe(true)
+    const delegated = resolveResidentToolSurface({ ...specialist,
+      toolPolicy: { filesystem: 'read', shell: false, web: false, dispatch: true } }, forged)
+    expect(delegated.allowed.has('task')).toBe(true)
+  })
 })
 
 describe('acp-pm/v1 SessionCapabilities role identity', () => {
@@ -103,6 +131,23 @@ describe('acp-pm/v1 SessionCapabilities role identity', () => {
     expect(superagentSessionCapabilities(p, '/state')).toMatchObject({ roleKind: 'pm', roleId: 'p1' })
     const s = e.addSuperagent({ id: 's1', name: 'Spec', role: 'specialist', layer: 'specialist', createdAt: '' })
     expect(superagentSessionCapabilities(s, '/state')).toMatchObject({ roleKind: 'specialist', roleId: 's1' })
+  })
+  it('M2: syncs roleKind with a layer flip while keeping roleId, in both directions', () => {
+    const e = engine()
+    e.addSuperagent({ id: 'flip', name: 'Flip', role: 'specialist', layer: 'specialist', level: 1,
+      directory: '/workspace/proj', sessionCapabilities: { pm: false, resident: true, homeCwd: '/workspace/proj',
+        roleKind: 'specialist', roleId: 'flip' }, createdAt: '' })
+    const toPm = e.updateSuperagent('flip', { layer: 'pm' })
+    expect(toPm.sessionCapabilities).toEqual({ pm: true, resident: true, homeCwd: '/workspace/proj', roleKind: 'pm', roleId: 'flip' })
+    const toSpec = e.updateSuperagent('flip', { layer: 'specialist' })
+    expect(toSpec.sessionCapabilities).toEqual({ pm: false, resident: true, homeCwd: '/workspace/proj', roleKind: 'specialist', roleId: 'flip' })
+  })
+  it('S1: keeps Alice roleKind/roleId after rename and persona updates', () => {
+    const e = engine()
+    const alice = e.ensureAlice('/state', 'alice-root-session')
+    const updated = e.updateSuperagent(alice.id, { name: 'Alicia', persona: 'new persona' })
+    expect(updated.sessionCapabilities).toMatchObject({ pm: true, resident: true, homeCwd: '/state',
+      roleKind: 'alice', roleId: alice.id })
   })
 })
 
@@ -188,6 +233,22 @@ describe('acp-pm/v1 WorkbenchClient capability declare + pm_scope_* RPCs', () =>
     expect(bodyOf(calls[3]!).params).toEqual({ rootScope: '/p', includeArchived: true })
     expect(await client.pmScopeList()).toEqual([record])
   })
+  it('S4: rejects malformed pm_scope_* ScopeRecord responses with invalid_pm_scope_response', async () => {
+    const base = { scopeRoot: '/p', parentScopeRoot: null, label: 'P', roleId: 'pm-1', status: 'active', linkedChildScopes: [] }
+    const { parentScopeRoot: _parent, ...missingParent } = base
+    const variants: unknown[] = [
+      { ...base, scopeRoot: '' }, missingParent, { ...base, label: undefined }, { ...base, roleId: undefined },
+      { ...base, status: 'paused' }, { ...base, linkedChildScopes: 'nope' }, { ...base, linkedChildScopes: [1] },
+      { ...base, parentScopeRoot: 1 },
+    ]
+    for (const [index, bad] of variants.entries()) {
+      const one = transport(() => json(200, bad))
+      const failure = await rejection(wb(one.stub).pmScopeRegister({ scopeRoot: '/p' }))
+      expect(failure, `variant ${index}`).toMatchObject({ code: 'invalid_pm_scope_response' })
+    }
+    const listOne = transport(() => json(200, [variants[1]]))
+    expect(await rejection(wb(listOne.stub).pmScopeList())).toMatchObject({ code: 'invalid_pm_scope_response' })
+  })
   it('preserves the HTTP status and PM_* error code from the gateway', async () => {
     for (const [status, code] of [[409, 'PM_LINK_CYCLE'], [400, 'PM_SCOPE_UNREGISTERED'], [403, 'PM_ROLE_FORBIDDEN']] as const) {
       const { stub } = transport(() => json(status, { error: code, message: 'refused', retryable: false }))
@@ -214,15 +275,31 @@ describe('acp-pm/v1 normalizePmScopePath', () => {
     expect(normalizePmScopePath(iso, { stateDir: join(dir, 'state') })).toBeUndefined()
     const fakeSuffix = join(dir, '.worktrees', 'branch'); mkdirSync(fakeSuffix, { recursive: true })
     expect(normalizePmScopePath(fakeSuffix)).toBeUndefined()
-    const gitDir = join(dir, 'repo'); mkdirSync(gitDir); writeFileSync(join(gitDir, '.git'), 'gitdir: /nonexistent\n')
-    expect(normalizePmScopePath(gitDir)).toBeUndefined()
-    // A real linked git worktree has a .git file: it is refused rather than folded back to the main repository.
+    // A git submodule's `.git` file points at `.git/modules/<name>`: it is a normal repository and accepted.
+    const submodule = join(dir, 'submodule'); mkdirSync(submodule)
+    writeFileSync(join(submodule, '.git'), 'gitdir: ../.git/modules/sub\n')
+    expect(isTemporaryIsolationWorktree(submodule)).toBe(false)
+    expect(normalizePmScopePath(submodule)).toBe(realpathSync(submodule))
+    // A linked worktree's `.git` file points at `.git/worktrees/<name>`: refused, never folded to the main repository.
+    const linked = join(dir, 'linked-worktree'); mkdirSync(linked)
+    writeFileSync(join(linked, '.git'), 'gitdir: /repo/.git/worktrees/wt\n')
+    expect(isTemporaryIsolationWorktree(linked)).toBe(true)
+    expect(normalizePmScopePath(linked)).toBeUndefined()
+    // A real `.git` directory inside a worktree-looking path stops the walk and is accepted as an ordinary repository.
+    const nested = join(dir, '.worktrees', 'nested'); mkdirSync(join(nested, '.git'), { recursive: true })
+    expect(isTemporaryIsolationWorktree(nested)).toBe(false)
+    expect(normalizePmScopePath(nested)).toBe(nested)
+    // A real linked git worktree (git worktree add) has a proper .git file and is refused.
     const repo = join(dir, 'real-repo'); mkdirSync(repo)
     const env = gitEnv({ GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' })
     execFileSync('git', ['init', '-q', repo], { env })
     execFileSync('git', ['-C', repo, 'commit', '--allow-empty', '-q', '-m', 'init'], { env })
     const wt = join(dir, 'wt'); execFileSync('git', ['-C', repo, 'worktree', 'add', '-q', '-b', 'wt-branch', wt], { env })
     expect(normalizePmScopePath(wt)).toBeUndefined()
+    // A symlink to stateDir with a not-yet-created child still resolves the ancestor and is refused by the stateDir fence.
+    const stateDir = tempDir('acp-pm-state-')
+    const linkToState = join(dir, 'state-link'); symlinkSync(stateDir, linkToState)
+    expect(normalizePmScopePath(join(linkToState, 'new-project'), { stateDir })).toBeUndefined()
   })
 })
 
@@ -296,6 +373,58 @@ describe('acp-pm/v1 PmScopeSync', () => {
     await expect(sync2.replayOnStartup()).resolves.toBeUndefined()
     expect(warn2).toHaveBeenCalled()
   })
+  it('M5a: field-level snapshots keep session-rotate, disabled and unrelated updates at zero pm_scope_* calls', async () => {
+    const stateDir = tempDir('acp-pm-state-')
+    const root = join(tempDir('acp-pm-projects-'), 'proj'); mkdirSync(root, { recursive: true })
+    const member = pm('pm-1', root)
+    const wb = scopeWorkbench(); const sync = new PmScopeSync(hostOf(stateDir, [member], wb))
+    await sync.replayOnStartup()
+    wb.pmScopeRegister.mockClear(); wb.pmScopeUpdate.mockClear(); wb.pmScopeArchive.mockClear(); wb.pmScopeList.mockClear()
+    await sync.onSuperagentUpdated({ ...member, sessionId: 'another-session', agentPreset: 'other-preset',
+      sessionHistory: [{ sessionId: 'old', startedAt: '2026-01-01' }] })
+    await sync.onSuperagentUpdated({ ...member, disabled: { at: '2026-01-01T00:00:00.000Z', by: 'panel' } })
+    await sync.onSuperagentUpdated({ ...member, persona: 'changed', skills: ['skill'], triggers: [], avatarId: '01' })
+    expect(wb.pmScopeRegister).not.toHaveBeenCalled()
+    expect(wb.pmScopeUpdate).not.toHaveBeenCalled()
+    expect(wb.pmScopeArchive).not.toHaveBeenCalled()
+    expect(wb.pmScopeList).not.toHaveBeenCalled()
+    await sync.onSuperagentUpdated({ ...member, name: 'Renamed' })
+    expect(wb.pmScopeRegister).toHaveBeenCalledTimes(1)
+    expect(wb.pmScopeRegister).toHaveBeenLastCalledWith(expect.objectContaining({ label: 'Renamed' }))
+  })
+  it('M5b: serializes concurrent syncSuperagent and archive calls in enqueue order without interleaving', async () => {
+    const stateDir = tempDir('acp-pm-state-')
+    const root = join(tempDir('acp-pm-projects-'), 'proj'); mkdirSync(root, { recursive: true })
+    const member = pm('pm-1', root)
+    const order: string[] = []
+    let inFlight = 0; let maxInFlight = 0
+    const gate = async (name: string): Promise<WorkbenchPmScopeRecord> => {
+      inFlight += 1; maxInFlight = Math.max(maxInFlight, inFlight)
+      await new Promise(resolve => setTimeout(resolve, 10)); order.push(name); inFlight -= 1
+      return { scopeRoot: root, parentScopeRoot: null, label: 'x', roleId: null, status: 'active', linkedChildScopes: [] }
+    }
+    const wb = { hasSuperAgentToken: true, pmScopeRegister: vi.fn(async () => gate('register')),
+      pmScopeUpdate: vi.fn(async () => gate('update')), pmScopeArchive: vi.fn(async () => gate('archive')),
+      pmScopeList: vi.fn(async () => [] as WorkbenchPmScopeRecord[]) }
+    const sync = new PmScopeSync(hostOf(stateDir, [member], wb as never))
+    const first = sync.syncSuperagent(member)
+    const second = sync.archive(member)
+    await Promise.all([first, second])
+    expect(order).toEqual(['register', 'archive'])
+    expect(maxInFlight).toBe(1)
+  })
+  it('S2: missing token short-circuits syncSuperagent/archive without calling any Workbench RPC', async () => {
+    const stateDir = tempDir('acp-pm-state-')
+    const root = join(tempDir('acp-pm-projects-'), 'proj'); mkdirSync(root, { recursive: true })
+    const member = pm('pm-1', root)
+    const wb = scopeWorkbench(); wb.hasSuperAgentToken = false
+    const warn = vi.fn(); const sync = new PmScopeSync(hostOf(stateDir, [member], wb, { warn }))
+    await sync.syncSuperagent(member)
+    await sync.archive(member)
+    expect(wb.pmScopeRegister).not.toHaveBeenCalled()
+    expect(wb.pmScopeArchive).not.toHaveBeenCalled()
+    expect(warn).toHaveBeenCalled()
+  })
   it('hooks add/update/promote to register and only archive on an explicit archive, never on disabled or rotation', async () => {
     const stateDir = tempDir('acp-pm-state-')
     const root = join(tempDir('acp-pm-projects-'), 'proj'); mkdirSync(root, { recursive: true })
@@ -304,7 +433,7 @@ describe('acp-pm/v1 PmScopeSync', () => {
     await sync.onSuperagentAdded(member)
     expect(wb.pmScopeRegister).toHaveBeenCalledWith(expect.objectContaining({ scopeRoot: root, roleId: 'pm-1', label: 'PM-1' }))
     await sync.onSuperagentUpdated({ ...member, name: 'Renamed' })
-    expect(wb.pmScopeUpdate.mock.calls.some(call => (call[0] as { label?: string }).label === 'Renamed')).toBe(true)
+    expect(wb.pmScopeRegister).toHaveBeenLastCalledWith(expect.objectContaining({ scopeRoot: root, label: 'Renamed' }))
     await sync.onWorkspacePromoted(member)
     expect(wb.pmScopeArchive).not.toHaveBeenCalled()
     await sync.onWorkspaceArchived(member)
@@ -317,6 +446,76 @@ describe('acp-pm/v1 PmScopeSync', () => {
   })
 })
 
+
+function remoteScope(scopeRoot: string, extra: Partial<WorkbenchPmScopeRecord> = {}): WorkbenchPmScopeRecord {
+  return { scopeRoot, parentScopeRoot: null, label: 'x', roleId: null, status: 'active', linkedChildScopes: [], ...extra }
+}
+
+describe('acp-pm/v1 M4 diff-based relation reconciliation', () => {
+  it('clears a removed parentSessionId: old parentScopeRoot null and old parent linkedChildScopes removed', async () => {
+    const stateDir = tempDir('acp-pm-state-'); const base = tempDir('acp-pm-projects-')
+    const root = join(base, 'root'); const child = join(base, 'child'); mkdirSync(root); mkdirSync(child)
+    const roster = [pm('pm-root', root), pm('pm-child', child)]
+    const wb = scopeWorkbench()
+    wb.pmScopeList.mockResolvedValue([
+      remoteScope(root, { parentScopeRoot: null, linkedChildScopes: [child] }),
+      remoteScope(child, { parentScopeRoot: root }),
+    ])
+    const sync = new PmScopeSync(hostOf(stateDir, roster, wb))
+    await sync.replayOnStartup()
+    const updates = wb.pmScopeUpdate.mock.calls.map(call => call[0] as ScopeCall)
+    expect(updates).toContainEqual(expect.objectContaining({ scopeRoot: child, parentScopeRoot: null }))
+    expect(updates.some(call => call.scopeRoot === root && Array.isArray(call.linkedChildScopes)
+      && call.linkedChildScopes.length === 0)).toBe(true)
+  })
+  it('moves a dashed child from parent A to parent B and updates both linkedChildScopes sides', async () => {
+    const stateDir = tempDir('acp-pm-state-'); const base = tempDir('acp-pm-projects-')
+    const a = join(base, 'a'); const b = join(base, 'b'); const child = join(base, 'child')
+    mkdirSync(a); mkdirSync(b); mkdirSync(child)
+    const roster = [pm('pm-a', a), pm('pm-b', b), pm('pm-child', child, { parentSessionId: 'pm-b' })]
+    const wb = scopeWorkbench()
+    wb.pmScopeList.mockResolvedValue([
+      remoteScope(a, { linkedChildScopes: [child] }),
+      remoteScope(b, { linkedChildScopes: [] }),
+      remoteScope(child, { parentScopeRoot: a }),
+    ])
+    const sync = new PmScopeSync(hostOf(stateDir, roster, wb))
+    await sync.replayOnStartup()
+    const updates = wb.pmScopeUpdate.mock.calls.map(call => call[0] as ScopeCall)
+    expect(updates).toContainEqual(expect.objectContaining({ scopeRoot: child, parentScopeRoot: b }))
+    expect(updates.some(call => call.scopeRoot === a && Array.isArray(call.linkedChildScopes)
+      && call.linkedChildScopes.length === 0)).toBe(true)
+    expect(updates.some(call => call.scopeRoot === b && Array.isArray(call.linkedChildScopes)
+      && call.linkedChildScopes.includes(child))).toBe(true)
+  })
+  it('preserves an external CLI linkedChildScopes edge and skips updates when the snapshot already matches', async () => {
+    const stateDir = tempDir('acp-pm-state-'); const base = tempDir('acp-pm-projects-')
+    const root = join(base, 'root'); const child = join(base, 'child'); mkdirSync(root); mkdirSync(child)
+    const external = join(base, 'external-cli-scope')
+    const roster = [pm('pm-root', root), pm('pm-child', child, { parentSessionId: 'pm-root' })]
+    const wb = scopeWorkbench()
+    wb.pmScopeList.mockResolvedValue([
+      remoteScope(root, { linkedChildScopes: [external] }),
+      remoteScope(child, { parentScopeRoot: null }),
+    ])
+    const sync = new PmScopeSync(hostOf(stateDir, roster, wb))
+    await sync.replayOnStartup()
+    const linkedUpdate = wb.pmScopeUpdate.mock.calls.map(call => call[0] as ScopeCall)
+      .find(call => call.scopeRoot === root && Array.isArray(call.linkedChildScopes))
+    expect(linkedUpdate?.linkedChildScopes).toEqual(expect.arrayContaining([external, child]))
+    expect(linkedUpdate?.linkedChildScopes).toHaveLength(2)
+
+    // When the remote snapshot already equals the desired parent/linked state, nothing is written.
+    const wb2 = scopeWorkbench()
+    wb2.pmScopeList.mockResolvedValue([
+      remoteScope(root, { linkedChildScopes: [external, child] }),
+      remoteScope(child, { parentScopeRoot: root }),
+    ])
+    const sync2 = new PmScopeSync(hostOf(stateDir, roster, wb2))
+    await sync2.replayOnStartup()
+    expect(wb2.pmScopeUpdate).not.toHaveBeenCalled()
+  })
+})
 
 describe('acp-pm/v1 workspace roster PM Scope hooks', () => {
   function rosterHarness(activityCwd: string) {
@@ -336,7 +535,7 @@ describe('acp-pm/v1 workspace roster PM Scope hooks', () => {
     const host: WorkspaceRosterHost = { engine: e, kv: kv as never, rootHome: '/alice', buildTree: buildWorkspaceTree,
       workbench: { activity, decisions: vi.fn(), decideWorkspace } as never, archiveAfterMs: 1,
       pmScopeSync: { onWorkspaceArchived, onWorkspacePromoted } }
-    return { e, service: new WorkspaceRosterService(host), onWorkspaceArchived, onWorkspacePromoted }
+    return { e, service: new WorkspaceRosterService(host), onWorkspaceArchived, onWorkspacePromoted, activity }
   }
   const promoteCwd = join(tmpdir(), 'acp-pm-v1-promote-target')
   it('fires onWorkspaceArchived for a stale 30-day archive and onWorkspacePromoted for a workspace promote', async () => {
@@ -352,5 +551,25 @@ describe('acp-pm/v1 workspace roster PM Scope hooks', () => {
     await new Promise(resolve => setTimeout(resolve, 0))
     expect(result.superagent?.layer).toBe('pm')
     expect(onWorkspacePromoted).toHaveBeenCalledWith(expect.objectContaining({ id: result.superagent?.id }))
+  })
+  it('M5c: gates archive/promote by the previous status (repeat refresh only once; active activate is zero-call)', async () => {
+    const dir = tempDir('acp-pm-roster-')
+    const { e, service, onWorkspaceArchived, onWorkspacePromoted, activity } = rosterHarness(dir)
+    e.addSuperagent(pm('old-pm', dir))
+    await service.refreshActivity(); await new Promise(resolve => setTimeout(resolve, 0))
+    expect(onWorkspaceArchived).toHaveBeenCalledTimes(1)
+    await service.refreshActivity(); await new Promise(resolve => setTimeout(resolve, 0))
+    expect(onWorkspaceArchived).toHaveBeenCalledTimes(1)
+
+    activity.mockResolvedValue({ deviceId: 'local', archiveAfterMs: 1, items: [
+      { key: 'k', deviceId: 'local', cwd: canonicalWorkspacePath(dir), lastActivatedAt: '2099-01-01T00:00:00.000Z', archived: false },
+    ] })
+    await service.refreshActivity(); await new Promise(resolve => setTimeout(resolve, 0))
+    expect(onWorkspacePromoted).toHaveBeenCalledTimes(1)
+    await service.refreshActivity(); await new Promise(resolve => setTimeout(resolve, 0))
+    expect(onWorkspacePromoted).toHaveBeenCalledTimes(1)
+
+    service.activateByAbsolutePath(dir); await new Promise(resolve => setTimeout(resolve, 0))
+    expect(onWorkspacePromoted).toHaveBeenCalledTimes(1)
   })
 })

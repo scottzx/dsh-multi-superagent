@@ -180,7 +180,8 @@ export class Teams extends EnginePart {
       next.isRoot = true
       next.resident = true
       const homeCwd = this.options.stateDir ?? current.sessionCapabilities?.homeCwd
-      if (homeCwd) next.sessionCapabilities = { pm: true, resident: true, homeCwd }
+      if (homeCwd) next.sessionCapabilities = { pm: true, resident: true, homeCwd,
+        roleKind: 'alice', roleId: current.sessionCapabilities?.roleId ?? current.id }
       delete next.directory
       delete next.workspaceId
     } else if (next.role === 'human') {
@@ -278,11 +279,17 @@ export class Teams extends EnginePart {
       if (change.sessionCapabilities === undefined && current.sessionCapabilities !== undefined
         && (change.layer !== undefined || change.directory !== undefined || change.resident !== undefined)) {
         const trimmedDir = next.directory?.trim()
+        const nextPm = (next.layer ?? 'pm') === 'pm'
+        // A layer flip carries the optional role identity with it (pm <-> specialist) while roleId stays stable.
+        const nextRoleKind = current.sessionCapabilities.roleKind === undefined ? undefined
+          : change.layer !== undefined && current.sessionCapabilities.pm !== nextPm
+            ? (nextPm ? 'pm' : 'specialist')
+            : current.sessionCapabilities.roleKind
         next.sessionCapabilities = {
-          pm: (next.layer ?? 'pm') === 'pm',
+          pm: nextPm,
           resident: superagentResident(next),
           homeCwd: trimmedDir && isAbsolute(trimmedDir) ? trimmedDir : current.sessionCapabilities.homeCwd,
-          ...current.sessionCapabilities.roleKind !== undefined ? { roleKind: current.sessionCapabilities.roleKind } : {},
+          ...nextRoleKind !== undefined ? { roleKind: nextRoleKind } : {},
           ...current.sessionCapabilities.roleId !== undefined ? { roleId: current.sessionCapabilities.roleId } : {},
         }
       }

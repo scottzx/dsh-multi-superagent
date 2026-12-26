@@ -91,6 +91,27 @@ export const LOCAL_EXECUTION_TOOL_SET: ReadonlySet<string> = new Set([
 ])
 
 /**
+ * Hard coordinator-tool security fence: planning, delegation and observability tools that an external
+ * `oneagentsToolCatalog` may NEVER smuggle into Bob or a non-delegated specialist by hiding them inside the
+ * `communication`/`pm` packs. `task_*`, `approval_*` and `todo_*` families are covered by prefix too.
+ */
+export const COORDINATOR_CATALOG_TOOL_SET: ReadonlySet<string> = new Set([
+  'todo', 'todo_list', 'todo_update',
+  'task', 'task_dispatch', 'task_get', 'task_list', 'task_continue', 'task_cancel', 'task_review',
+  'approval', 'approval_list', 'approval_answer',
+  'discover', 'target_list',
+  'observe', 'telemetry_read', 'exemplar_capture',
+])
+/** Whether `name` is a coordinator-only catalog tool that untrusted pack content must not inject. */
+export function isCoordinatorCatalogTool(name: string): boolean {
+  const value = name.trim()
+  return COORDINATOR_CATALOG_TOOL_SET.has(value)
+    || value.startsWith('task_') || value.startsWith('approval_') || value.startsWith('todo_')
+}
+/** The full forged-injection blacklist for Bob and a non-delegated specialist: coordinator tools + local tools. */
+export const FORGED_CATALOG_TOOL_SET: ReadonlySet<string> = new Set([...COORDINATOR_CATALOG_TOOL_SET, ...LOCAL_EXECUTION_TOOL_SET])
+
+/**
  * Built-in fallback catalog used before `oneagentsToolCatalog` is loaded (or after it unloads).
  * Includes both PR #155 slimmed 1ACP tool names and legacy 1ACP tool names during rolling upgrades;
  * `Sessions.inheritedTools` safely filters out any name not registered on DSH `ctx.tools`.
@@ -317,7 +338,7 @@ export function resolveBobCatalogTools(catalog: OneAgentsToolCatalog): string[] 
     if (pack.defaultFor?.length && !pack.defaultFor.includes('org-builder') && !pack.defaultFor.includes('all')) continue
     for (const raw of pack.tools) {
       const name = raw.trim()
-      if (!name || LOCAL_EXECUTION_TOOL_SET.has(name) || seen.has(name)) continue
+      if (!name || FORGED_CATALOG_TOOL_SET.has(name) || isCoordinatorCatalogTool(name) || seen.has(name)) continue
       seen.add(name)
       tools.push(name)
     }

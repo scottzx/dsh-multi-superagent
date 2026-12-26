@@ -35,6 +35,7 @@ import {
   DEFAULT_ONEAGENTS_TOOL_CATALOG,
   ONEAGENTS_TOOL_CATALOG_SERVICE,
   defaultPackIdsForRole,
+  isCoordinatorCatalogTool,
   resolveBobCatalogTools,
   resolvePacks,
   sanitizeToolCatalog,
@@ -330,7 +331,15 @@ export function resolveResidentToolSurface(
   ])
   const resolved = resolvePacks(catalog, seedPacks)
 
-  const candidates: string[] = [...MEMORY_TOOLS, ...resolved.tools]
+  // A non-delegated specialist must not inherit coordinator tools smuggled into the communication/pm packs by an
+  // untrusted catalog. A legitimate observability (companion) or explicitly opted-in pack remains allowed by name.
+  const coordinatorAllowed = dispatch || resolved.packIds.includes('delegation')
+  const legitimateCoordinatorTools = coordinatorAllowed ? undefined : new Set(resolvePacks(catalog,
+    resolved.packIds.filter(id => id !== 'communication' && id !== 'pm')).tools)
+  const resolvedTools = legitimateCoordinatorTools === undefined ? resolved.tools
+    : resolved.tools.filter(name => !isCoordinatorCatalogTool(name) || legitimateCoordinatorTools.has(name))
+
+  const candidates: string[] = [...MEMORY_TOOLS, ...resolvedTools]
   if (filesystem === 'read' || filesystem === 'read-write') candidates.push(...READ_FS_TOOLS)
   if (filesystem === 'read-write') candidates.push(...WRITE_FS_TOOLS)
   if (shell) candidates.push(...SHELL_TOOLS)

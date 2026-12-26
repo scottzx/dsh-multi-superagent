@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'v
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
+import { PmScopeSync } from '../src/app/pm-scope-sync.ts'
 import { fakeA2AGateway, jobRegistry, type FakeA2AJob } from './fixtures/host.ts'
 import { fakeWorkbench } from './fixtures/workbench.ts'
 import { workingDirectoryFake } from './fixtures/working-directory.ts'
@@ -1571,8 +1572,15 @@ it('backfills historical role fields, repairs Alice to level 0/stateDir, and cle
   runtime.store.team.superagents.save({ id: 'legacy', name: 'Legacy', role: 'specialist', directory: 'relative/project', createdAt: '' })
   runtime.store.team.superagents.save({ id: 'alice', name: 'Alice', role: 'specialist', layer: 'pm', level: 1,
     directory: '/old/project', sessionCapabilities: { pm: true, resident: true, homeCwd: '/old/project' }, createdAt: '' })
+  const scopeUpdated = vi.spyOn(PmScopeSync.prototype, 'onSuperagentUpdated')
+  const scopeAdded = vi.spyOn(PmScopeSync.prototype, 'onSuperagentAdded')
+  const scopeReplay = vi.spyOn(PmScopeSync.prototype, 'replayOnStartup')
   const next = await restart()
   await next.ready
+  // The startup backfill's superagent.updated events must not preempt the replay: the gate opens only after it.
+  expect(scopeReplay).toHaveBeenCalledTimes(1)
+  expect(scopeUpdated).not.toHaveBeenCalled()
+  expect(scopeAdded).not.toHaveBeenCalled()
   expect(next.store.team.superagents.get('legacy')).toMatchObject({ layer: 'pm', level: 1,
     sessionCapabilities: { pm: true, resident: true, homeCwd: directory } })
   expect(next.store.team.superagents.get('legacy')?.directory).toBeUndefined()

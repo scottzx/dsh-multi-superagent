@@ -260,6 +260,7 @@ export class WorkspaceRosterService {
   private applyActivity(agent: Superagent, archived: boolean, lastActivatedAt: string | null): void {
     if (isRootSuperagent(agent)) return
     const stored = this.presence()[agent.id]
+    const previousStatus = stored?.status ?? agent.status ?? 'active'
     const updatedAt = stored?.updatedAt ?? agent.updatedAt
     if (archived) {
       const localStamp = newestTimestamp(stored?.updatedAt, agent.updatedAt, agent.createdAt)
@@ -273,19 +274,21 @@ export class WorkspaceRosterService {
           status: 'archived',
           updatedAt: updatedAt ?? lastActivatedAt ?? agent.createdAt,
         })
-        this.notifyPmScope('onWorkspaceArchived', agent)
+        if (previousStatus !== 'archived') this.notifyPmScope('onWorkspaceArchived', agent)
         return
       }
       const nextUpdatedAt = latestActivity ?? this.now()
       const statusChanged = (stored?.status ?? agent.status ?? 'active') !== 'active'
       if (!statusChanged && nextUpdatedAt === updatedAt && stored) return
       this.writePresence(agent.id, { status: 'active', updatedAt: nextUpdatedAt })
+      if (previousStatus === 'archived') this.notifyPmScope('onWorkspacePromoted', agent)
       return
     }
     const stamp = newer(lastActivatedAt, updatedAt) ? lastActivatedAt! : updatedAt
     const statusChanged = (stored?.status ?? agent.status ?? 'active') !== 'active'
     if (!statusChanged && stamp === updatedAt && stored) return
     this.writePresence(agent.id, { status: 'active', updatedAt: stamp ?? lastActivatedAt ?? this.now() })
+    if (previousStatus === 'archived') this.notifyPmScope('onWorkspacePromoted', agent)
   }
   /**
    * Wake the archived or active resident whose canonical workspace is `path`, preferring the workspace PM when one exists.
@@ -297,9 +300,10 @@ export class WorkspaceRosterService {
     const matches = this.residents().filter(agent => this.canonicalOf(agent) === cwd)
     const match = matches.find(agent => superagentLayerOf(agent) === 'pm') ?? matches[0]
     if (!match) return undefined
+    const previousStatus = this.presence()[match.id]?.status ?? match.status ?? 'active'
     this.writePresence(match.id, { status: 'active', updatedAt: this.now() })
     const woken = this.host.engine.superagents().find(agent => agent.id === match.id) ?? match
-    this.notifyPmScope('onWorkspacePromoted', woken)
+    if (previousStatus === 'archived') this.notifyPmScope('onWorkspacePromoted', woken)
     return woken
   }
   /** The tree and the active/archived split, from the residency projection plus the last activity read. */

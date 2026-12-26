@@ -369,7 +369,7 @@ const ResidentTriggerRuleSchema = z.object({
 const SessionCapabilitiesSchema = z.object({
   pm: z.boolean(),
   resident: z.boolean(),
-  homeCwd: z.string().trim().min(1).max(1000).refine(isAbsolute, 'homeCwd must be an absolute path'),
+  homeCwd: z.string().trim().min(1).max(4096).refine(isAbsolute, 'homeCwd must be an absolute path'),
   roleKind: z.enum(['alice', 'bob', 'pm', 'specialist']).optional(),
   roleId: z.string().trim().min(1).max(128).optional(),
 }).strict()
