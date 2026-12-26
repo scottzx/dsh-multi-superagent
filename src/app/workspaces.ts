@@ -35,7 +35,7 @@ export interface WorkspaceRegistryLike {
 }
 
 /** Whether `path` lies inside an internal superagent role directory (`/.1agents/roles/<id>` or `/.agents/role/<id>`). */
-function isInternalRoleWorkspace(path: string): boolean {
+export function isInternalRoleWorkspace(path: string): boolean {
   const segments = path.split(/[/\\]+/).filter(Boolean)
   for (let index = 0; index < segments.length - 1; index++) {
     if (segments[index] === '.1agents' && segments[index + 1] === 'roles' && index + 2 < segments.length) return true
@@ -141,6 +141,9 @@ export function resolveLocalWorkspaceBinding(
     const workspacePath = typeof found?.path === 'string' ? found.path.trim() : ''
     if (!found || !workspacePath) {
       throw new WorkspaceBindingError(`Unknown local DSH workspace: ${workspaceId}`, 400)
+    }
+    if (!isLocalProjectWorkspacePath(workspacePath, stateDir)) {
+      throw new WorkspaceBindingError(`Local DSH workspace ${workspaceId} (${workspacePath}) is an internal directory and cannot be bound as a project workspace`, 400)
     }
     if (directory && canonicalWorkspacePath(directory) !== canonicalWorkspacePath(workspacePath)) {
       throw new WorkspaceBindingError(`workspaceId (${workspacePath}) does not match directory (${directory})`, 400)
