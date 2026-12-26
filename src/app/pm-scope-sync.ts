@@ -51,29 +51,35 @@ function isWithinOrEqual(candidate: string, root: string): boolean {
 export function isTemporaryIsolationWorktree(path: string): boolean {
   if (typeof path !== 'string' || !path) return false
   const normalized = path.replaceAll('\\', '/')
+  // Temporary worktree suffixes are fail-closed first: a malformed `.git` file or a stray `.git` directory inside
+  // `isolation-worktrees/...` or `.worktrees/...` must never turn a temporary checkout into a valid scope root.
+  if (TEMPORARY_WORKTREE_SUFFIXES.some(suffix => normalized.includes(suffix.replaceAll('\\', '/')))) return true
   let cursor = normalized
   for (let depth = 0; depth < 64; depth += 1) {
     try {
       const info = lstatSync(`${cursor}${cursor.endsWith('/') ? '' : '/'}.git`)
-      // A real `.git` directory is an ordinary repository: stop and never fold it into a worktree.
+      // A real `.git` directory is an ordinary repository: stop, even under a non-suffix parent linked worktree.
       if (info.isDirectory()) return false
       if (info.isFile()) {
+        // Only a readable `gitdir:` that explicitly names a submodule (`/.git/modules(...)`) is accepted; a
+        // worktree gitdir, a malformed/unreadable file and every other target fail closed as temporary.
         try {
           const content = readFileSync(`${cursor}${cursor.endsWith('/') ? '' : '/'}.git`, 'utf8')
           const match = /^\s*gitdir:\s*(.+?)\s*$/m.exec(content)
-          if (!match) return false
+          if (!match) return true
           const target = match[1]!.trim()
+          if (!target) return true
           const resolved = (isAbsolute(target) ? target : resolve(cursor, target)).replaceAll('\\', '/')
-          return /(^|\/)\.git\/worktrees(\/|$)/.test(resolved)
-        } catch { return false }
+          if (/(^|\/)\.git\/modules(\/|$)/.test(resolved)) return false
+          return true
+        } catch { return true }
       }
     } catch { /* keep walking up */ }
     const parent = cursor.includes('/') ? cursor.slice(0, cursor.lastIndexOf('/')) || '/' : cursor
     if (parent === cursor) break
     cursor = parent
   }
-  // A deleted path-only checkout keeps its worktree suffix even when the `.git` marker is gone.
-  return TEMPORARY_WORKTREE_SUFFIXES.some(suffix => normalized.includes(suffix.replaceAll('\\', '/')))
+  return false
 }
 
 /** `realpathSync` of `input`, or the deepest existing ancestor's realpath with the missing suffix appended. */
@@ -157,8 +163,9 @@ export class PmScopeSync {
       superagentLayerOf(superagent), superagentResident(superagent), superagent.parentSessionId ?? '', this.archived(superagent)])
   }
   private changed(superagent: Superagent): boolean { return this.snapshots.get(superagent.id) !== this.scopeSignature(superagent) }
-  private remember(superagent: Superagent): void { this.snapshots.set(superagent.id, this.scopeSignature(superagent)) }
-  private rememberAll(): void { for (const superagent of this.host.superagents()) this.remember(superagent) }
+  private remember(superagent: Superagent, snapshot = this.scopeSignature(superagent)): void {
+    this.snapshots.set(superagent.id, snapshot)
+  }
 
   private warn(message: string): void { this.host.warn?.(message) }
   private archived(superagent: Superagent): boolean {
@@ -242,17 +249,18 @@ export class PmScopeSync {
    * `parentScopeRoot` is corrected (including clearing it or falling back to the nearest physical ancestor), and
    * `linkedChildScopes` drops stale managed dashed edges while preserving external CLI dashed children.
    */
-  private async applyRelations(entries: readonly PmScopeEntry[]): Promise<void> {
-    if (!entries.length) return
+  private async applyRelations(entries: readonly PmScopeEntry[]): Promise<boolean> {
+    if (!entries.length) return true
     let listed: readonly WorkbenchPmScopeRecord[]
     try {
       listed = await this.host.workbench.pmScopeList({ includeArchived: true })
     } catch (error) {
       this.warn(`dsh-superagent could not list PM scopes before applying relations: ${messageOf(error)}`)
-      return
+      return false
     }
     const remoteByRoot = new Map(listed.map(scope => [scope.scopeRoot, scope]))
     const managedRoots = new Set(entries.map(entry => entry.scopeRoot))
+    let ok = true
     for (const entry of entries) {
       const remote = remoteByRoot.get(entry.scopeRoot)
       const expectedParent = this.expectedParentScopeRoot(entry, entries)
@@ -260,6 +268,7 @@ export class PmScopeSync {
         try {
           await this.host.workbench.pmScopeUpdate({ scopeRoot: entry.scopeRoot, parentScopeRoot: expectedParent })
         } catch (error) {
+          ok = false
           this.warn(`dsh-superagent could not update the parent PM scope of ${entry.superagent.id}: ${messageOf(error)}`)
         }
       }
@@ -269,15 +278,19 @@ export class PmScopeSync {
         try {
           await this.host.workbench.pmScopeUpdate({ scopeRoot: entry.scopeRoot, linkedChildScopes: [...expectedLinked] })
         } catch (error) {
+          ok = false
           this.warn(`dsh-superagent could not update linkedChildScopes for ${entry.scopeRoot}: ${messageOf(error)}`)
         }
       }
     }
+    return ok
   }
   /**
    * Startup two-phase idempotent replay: register every eligible project PM in shallow-to-deep path order (so the
    * gateway's `resolvePmScopeRoot(path.dirname(...))` inference finds a registered parent first), then update the
-   * non-physical parentScopeRoot and linkedChildScopes edges. No token or an unreachable gateway only warns.
+   * non-physical parentScopeRoot and linkedChildScopes edges. No token or an unreachable gateway only warns. Only the
+   * snapshot captured at replay start for entries whose writes all succeeded is remembered (so a live roster change
+   * during the awaits cannot be marked synced, and a transient failure remains retryable).
    */
   private async replayNow(): Promise<void> {
     if (!this.host.workbench.hasSuperAgentToken) {
@@ -285,15 +298,23 @@ export class PmScopeSync {
       return
     }
     const entries = this.eligibleScopes()
-    for (const entry of entries) {
+    const captured = entries.map(entry => ({ entry, snapshot: this.scopeSignature(entry.superagent) }))
+    const registered: typeof captured = []
+    for (const item of captured) {
       try {
-        await this.host.workbench.pmScopeRegister(this.registerParams(entry.superagent, entry.scopeRoot))
+        await this.host.workbench.pmScopeRegister(this.registerParams(item.entry.superagent, item.entry.scopeRoot))
+        registered.push(item)
       } catch (error) {
-        this.warn(`dsh-superagent could not register PM scope ${entry.scopeRoot}: ${messageOf(error)}`)
+        this.warn(`dsh-superagent could not register PM scope ${item.entry.scopeRoot}: ${messageOf(error)}`)
+        this.snapshots.delete(item.entry.superagent.id)
       }
     }
-    await this.applyRelations(entries)
-    this.rememberAll()
+    if (!registered.length) return
+    const relationsOk = await this.applyRelations(entries)
+    for (const item of registered) {
+      if (relationsOk) this.remember(item.entry.superagent, item.snapshot)
+      else this.snapshots.delete(item.entry.superagent.id)
+    }
   }
   /** Enqueue the startup replay on the serial chain. */
   replayOnStartup(): Promise<void> { return this.enqueue(() => this.replayNow()) }
@@ -306,18 +327,21 @@ export class PmScopeSync {
    * one is archived. Missing token is warn-only and short-circuited.
    */
   private async syncSuperagentNow(superagent: Superagent): Promise<void> {
+    const snapshot = this.scopeSignature(superagent)
     if (!this.host.workbench.hasSuperAgentToken) {
       this.warn('dsh-superagent skipped PM scope sync because ONEAGENTS_SUPERAGENT_TOKEN is not configured')
+      this.snapshots.delete(superagent.id)
       return
     }
     if (!this.changed(superagent)) return
     if (this.archived(superagent) && superagentLayerOf(superagent) === 'pm' && !isRootSuperagent(superagent)) {
-      await this.archiveNow(superagent)
-      this.remember(superagent)
+      const ok = await this.archiveNow(superagent)
+      if (ok) this.remember(superagent, snapshot)
+      else this.snapshots.delete(superagent.id)
       return
     }
     if (!this.eligible(superagent)) {
-      this.remember(superagent)
+      this.remember(superagent, snapshot)
       return
     }
     const scopeRoot = this.scopeRootOf(superagent)!
@@ -325,11 +349,12 @@ export class PmScopeSync {
       await this.host.workbench.pmScopeRegister(this.registerParams(superagent, scopeRoot))
     } catch (error) {
       this.warn(`dsh-superagent could not register PM scope ${scopeRoot}: ${messageOf(error)}`)
-      this.remember(superagent)
+      this.snapshots.delete(superagent.id)
       return
     }
-    await this.applyRelations(this.eligibleScopes())
-    this.remember(superagent)
+    const relationsOk = await this.applyRelations(this.eligibleScopes())
+    if (relationsOk) this.remember(superagent, snapshot)
+    else this.snapshots.delete(superagent.id)
   }
   private async syncSuperagentByIdNow(superagentId: string): Promise<void> {
     const superagent = this.host.superagents().find(member => member.id === superagentId)
@@ -348,27 +373,37 @@ export class PmScopeSync {
   onSuperagentUpdated(superagent: Superagent | string): Promise<void> { return this.enqueue(() => this.syncAnyNow(superagent)) }
   /** Hook for workspace-roster `promote(rawCwd)`: wake/register a project PM scope (idempotent re-activation). */
   onWorkspacePromoted(superagent: Superagent): Promise<void> { return this.enqueue(() => this.syncSuperagentNow(superagent)) }
-  private async archiveNow(superagent: Superagent, reason?: string): Promise<void> {
+  private async archiveNow(superagent: Superagent, reason?: string): Promise<boolean> {
     if (!this.host.workbench.hasSuperAgentToken) {
       this.warn('dsh-superagent skipped PM scope archive because ONEAGENTS_SUPERAGENT_TOKEN is not configured')
-      return
+      return false
     }
     const scopeRoot = this.scopeRootOf(superagent)
-    if (!scopeRoot) return
+    if (!scopeRoot) return false
     try {
       await this.host.workbench.pmScopeArchive({ scopeRoot, ...(reason ? { reason } : {}),
         originSessionId: sessionIdOfSuperagent(superagent) })
+      return true
     } catch (error) {
       this.warn(`dsh-superagent could not archive PM scope ${scopeRoot}: ${messageOf(error)}`)
+      return false
     }
   }
   /** Archive one PM scope (only the 30-day / explicit archive path calls this; never `disabled` or rotation). */
   archive(superagent: Superagent, reason?: string): Promise<void> {
-    return this.enqueue(async () => { await this.archiveNow(superagent, reason); this.remember(superagent) })
+    return this.enqueue(async () => {
+      const snapshot = this.scopeSignature(superagent)
+      if (await this.archiveNow(superagent, reason)) this.remember(superagent, snapshot)
+      else this.snapshots.delete(superagent.id)
+    })
   }
   /** Hook for a 30-day workspace archive. */
   onWorkspaceArchived(superagent: Superagent, reason?: string): Promise<void> {
-    return this.enqueue(async () => { await this.archiveNow(superagent, reason); this.remember(superagent) })
+    return this.enqueue(async () => {
+      const snapshot = this.scopeSignature(superagent)
+      if (await this.archiveNow(superagent, reason)) this.remember(superagent, snapshot)
+      else this.snapshots.delete(superagent.id)
+    })
   }
 }
 

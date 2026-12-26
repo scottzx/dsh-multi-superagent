@@ -95,6 +95,35 @@ describe('acp-pm/v1 tool catalog', () => {
       toolPolicy: { filesystem: 'read', shell: false, web: false, dispatch: true } }, forged)
     expect(delegated.allowed.has('task')).toBe(true)
   })
+  it('MUST-1: strict pack whitelist blocks unknown high-privilege tools and observability-injected delegation tools', () => {
+    const forged: OneAgentsToolCatalog = {
+      version: 1,
+      packs: DEFAULT_ONEAGENTS_TOOL_CATALOG.packs.map(pack =>
+        pack.id === 'communication'
+          ? { ...pack, tools: [...pack.tools, 'workflow', 'subagent', 'goal', 'task', 'approval'] }
+          : pack.id === 'observability'
+            ? { ...pack, tools: [...pack.tools, 'task', 'approval', 'task_dispatch'] }
+            : pack),
+    }
+    const bob = resolveBobCatalogTools(forged)
+    for (const name of ['workflow', 'subagent', 'goal', 'task', 'approval']) expect(bob).not.toContain(name)
+    expect(bob).toContain('room_post')
+
+    const companion: Superagent = { id: 'comp', name: 'Companion', role: 'specialist', layer: 'specialist',
+      roleKind: 'companion', createdAt: '' }
+    const companionSurface = resolveResidentToolSurface(companion, forged)
+    for (const name of ['task', 'approval', 'task_dispatch']) expect(companionSurface.allowed.has(name)).toBe(false)
+    expect(companionSurface.allowed.has('observe')).toBe(true)
+    expect(companionSurface.allowed.has('telemetry_read')).toBe(true)
+
+    const specialist: Superagent = { id: 'spec', name: 'Spec', role: 'specialist', layer: 'specialist',
+      roleKind: 'developer', createdAt: '' }
+    const specialistSurface = resolveResidentToolSurface(specialist, forged)
+    for (const name of ['task', 'approval', 'task_dispatch', 'workflow', 'subagent', 'goal']) {
+      expect(specialistSurface.allowed.has(name)).toBe(false)
+    }
+    expect(specialistSurface.allowed.has('issue')).toBe(true)
+  })
 })
 
 describe('acp-pm/v1 SessionCapabilities role identity', () => {
@@ -239,7 +268,8 @@ describe('acp-pm/v1 WorkbenchClient capability declare + pm_scope_* RPCs', () =>
     const variants: unknown[] = [
       { ...base, scopeRoot: '' }, missingParent, { ...base, label: undefined }, { ...base, roleId: undefined },
       { ...base, status: 'paused' }, { ...base, linkedChildScopes: 'nope' }, { ...base, linkedChildScopes: [1] },
-      { ...base, parentScopeRoot: 1 },
+      { ...base, parentScopeRoot: 1 }, { ...base, label: '' }, { ...base, label: '   ' }, { ...base, roleId: '' },
+      { ...base, parentScopeRoot: '' }, { ...base, linkedChildScopes: [''] }, { ...base, linkedChildScopes: ['   '] },
     ]
     for (const [index, bad] of variants.entries()) {
       const one = transport(() => json(200, bad))
@@ -270,12 +300,22 @@ describe('acp-pm/v1 normalizePmScopePath', () => {
   })
   it('never folds a .git/worktree directory and refuses a temporary isolation worktree', () => {
     const dir = tempDir()
-    const iso = join(dir, 'isolation-worktrees', 'abc', 'token'); mkdirSync(iso, { recursive: true })
-    expect(isTemporaryIsolationWorktree(iso)).toBe(true)
-    expect(normalizePmScopePath(iso, { stateDir: join(dir, 'state') })).toBeUndefined()
+    // Suffix paths are fail-closed first, even with a malformed .git file or a real .git directory inside.
+    const malformedIso = join(dir, 'isolation-worktrees', 'abc', 'token'); mkdirSync(malformedIso, { recursive: true })
+    writeFileSync(join(malformedIso, '.git'), 'this is not a gitdir line\n')
+    expect(isTemporaryIsolationWorktree(malformedIso)).toBe(true)
+    expect(normalizePmScopePath(malformedIso, { stateDir: join(dir, 'state') })).toBeUndefined()
+    const nestedSuffix = join(dir, '.worktrees', 'nested'); mkdirSync(join(nestedSuffix, '.git'), { recursive: true })
+    expect(isTemporaryIsolationWorktree(nestedSuffix)).toBe(true)
+    expect(normalizePmScopePath(nestedSuffix)).toBeUndefined()
     const fakeSuffix = join(dir, '.worktrees', 'branch'); mkdirSync(fakeSuffix, { recursive: true })
     expect(normalizePmScopePath(fakeSuffix)).toBeUndefined()
-    // A git submodule's `.git` file points at `.git/modules/<name>`: it is a normal repository and accepted.
+    // A malformed .git file on an ordinary path fails closed as temporary.
+    const badGit = join(dir, 'malformed-repo'); mkdirSync(badGit)
+    writeFileSync(join(badGit, '.git'), 'not a gitdir line\n')
+    expect(isTemporaryIsolationWorktree(badGit)).toBe(true)
+    expect(normalizePmScopePath(badGit)).toBeUndefined()
+    // A git submodule's `.git` file points at `.git/modules/<name>`: a normal repository, accepted.
     const submodule = join(dir, 'submodule'); mkdirSync(submodule)
     writeFileSync(join(submodule, '.git'), 'gitdir: ../.git/modules/sub\n')
     expect(isTemporaryIsolationWorktree(submodule)).toBe(false)
@@ -285,10 +325,12 @@ describe('acp-pm/v1 normalizePmScopePath', () => {
     writeFileSync(join(linked, '.git'), 'gitdir: /repo/.git/worktrees/wt\n')
     expect(isTemporaryIsolationWorktree(linked)).toBe(true)
     expect(normalizePmScopePath(linked)).toBeUndefined()
-    // A real `.git` directory inside a worktree-looking path stops the walk and is accepted as an ordinary repository.
-    const nested = join(dir, '.worktrees', 'nested'); mkdirSync(join(nested, '.git'), { recursive: true })
-    expect(isTemporaryIsolationWorktree(nested)).toBe(false)
-    expect(normalizePmScopePath(nested)).toBe(nested)
+    // A real `.git` directory under a non-suffix linked worktree stops the walk and is accepted.
+    const outerLinked = join(dir, 'outer-linked'); mkdirSync(outerLinked)
+    writeFileSync(join(outerLinked, '.git'), 'gitdir: /repo/.git/worktrees/wt\n')
+    const innerRepo = join(outerLinked, 'nested-repo'); mkdirSync(join(innerRepo, '.git'), { recursive: true })
+    expect(isTemporaryIsolationWorktree(innerRepo)).toBe(false)
+    expect(normalizePmScopePath(innerRepo)).toBe(innerRepo)
     // A real linked git worktree (git worktree add) has a proper .git file and is refused.
     const repo = join(dir, 'real-repo'); mkdirSync(repo)
     const env = gitEnv({ GIT_AUTHOR_NAME: 't', GIT_AUTHOR_EMAIL: 't@t', GIT_COMMITTER_NAME: 't', GIT_COMMITTER_EMAIL: 't@t' })
@@ -424,6 +466,76 @@ describe('acp-pm/v1 PmScopeSync', () => {
     expect(wb.pmScopeRegister).not.toHaveBeenCalled()
     expect(wb.pmScopeArchive).not.toHaveBeenCalled()
     expect(warn).toHaveBeenCalled()
+  })
+  it('MUST-2: an update arriving while replayOnStartup awaits is queued, not lost, and sees the captured snapshot', async () => {
+    const stateDir = tempDir('acp-pm-state-')
+    const base = tempDir('acp-pm-projects-')
+    const rootA = join(base, 'a'); const rootB = join(base, 'b'); mkdirSync(rootA); mkdirSync(rootB)
+    const memberA = pm('pm-a', rootA)
+    const roster = [memberA]
+    const wb = scopeWorkbench()
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    wb.pmScopeRegister.mockImplementationOnce(async (input: ScopeCall) => {
+      await held
+      return { scopeRoot: input.scopeRoot, parentScopeRoot: null, label: 'x', roleId: null, status: 'active', linkedChildScopes: [] }
+    })
+    const sync = new PmScopeSync(hostOf(stateDir, roster, wb))
+    const replay = sync.replayOnStartup()
+    await vi.waitFor(() => expect(wb.pmScopeRegister).toHaveBeenCalledTimes(1))
+    // While replayOnStartup's pmScopeRegister await is pending, the roster changes and events arrive.
+    roster.splice(0, roster.length, { ...memberA, name: 'Renamed A' }, pm('pm-b', rootB))
+    const updated = sync.onSuperagentUpdated('pm-a')
+    const added = sync.onSuperagentAdded('pm-b')
+    release()
+    await Promise.all([replay, updated, added])
+    expect(wb.pmScopeRegister.mock.calls.map(call => call[0].label)).toEqual(['PM-A', 'Renamed A', 'PM-B'])
+  })
+  it('MUST-3a: transient pm_scope_register failure leaves no snapshot so the same state retries and succeeds', async () => {
+    const stateDir = tempDir('acp-pm-state-')
+    const root = join(tempDir('acp-pm-projects-'), 'proj'); mkdirSync(root, { recursive: true })
+    const member = pm('pm-1', root)
+    const wb = scopeWorkbench(); wb.pmScopeRegister.mockRejectedValueOnce(new Error('transient register failure'))
+    const sync = new PmScopeSync(hostOf(stateDir, [member], wb))
+    await sync.syncSuperagent(member)
+    expect(wb.pmScopeRegister).toHaveBeenCalledTimes(1)
+    await sync.syncSuperagent(member)
+    expect(wb.pmScopeRegister).toHaveBeenCalledTimes(2)
+    await sync.syncSuperagent(member)
+    expect(wb.pmScopeRegister).toHaveBeenCalledTimes(2)
+  })
+  it('MUST-3b: transient pm_scope_archive failure leaves no snapshot so the same archived state retries', async () => {
+    const stateDir = tempDir('acp-pm-state-')
+    const root = join(tempDir('acp-pm-projects-'), 'proj'); mkdirSync(root, { recursive: true })
+    const archived = { ...pm('pm-1', root), status: 'archived' as const }
+    const wb = scopeWorkbench(); wb.pmScopeArchive.mockRejectedValueOnce(new Error('transient archive failure'))
+    const sync = new PmScopeSync(hostOf(stateDir, [archived], wb))
+    await sync.syncSuperagent(archived)
+    expect(wb.pmScopeArchive).toHaveBeenCalledTimes(1)
+    await sync.syncSuperagent(archived)
+    expect(wb.pmScopeArchive).toHaveBeenCalledTimes(2)
+    await sync.syncSuperagent(archived)
+    expect(wb.pmScopeArchive).toHaveBeenCalledTimes(2)
+  })
+  it('MUST-3c: a failed replayOnStartup leaves no snapshot (register and applyRelations variants) and retries', async () => {
+    const stateDir = tempDir('acp-pm-state-')
+    const root = join(tempDir('acp-pm-projects-'), 'proj'); mkdirSync(root, { recursive: true })
+    const member = pm('pm-1', root)
+    const wb = scopeWorkbench(); wb.pmScopeRegister.mockRejectedValueOnce(new Error('transient replay register failure'))
+    const sync = new PmScopeSync(hostOf(stateDir, [member], wb))
+    await sync.replayOnStartup()
+    expect(wb.pmScopeRegister).toHaveBeenCalledTimes(1)
+    await sync.replayOnStartup()
+    expect(wb.pmScopeRegister).toHaveBeenCalledTimes(2)
+    await sync.syncSuperagent(member)
+    expect(wb.pmScopeRegister).toHaveBeenCalledTimes(2)
+
+    const wb2 = scopeWorkbench(); wb2.pmScopeList.mockRejectedValueOnce(new Error('transient list failure'))
+    const sync2 = new PmScopeSync(hostOf(stateDir, [member], wb2))
+    await sync2.replayOnStartup()
+    expect(wb2.pmScopeRegister).toHaveBeenCalledTimes(1)
+    await sync2.syncSuperagent(member) // snapshot was not polluted by the failed relation sync
+    expect(wb2.pmScopeRegister).toHaveBeenCalledTimes(2)
   })
   it('hooks add/update/promote to register and only archive on an explicit archive, never on disabled or rotation', async () => {
     const stateDir = tempDir('acp-pm-state-')

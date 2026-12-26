@@ -202,8 +202,8 @@ export class Runtime extends Service implements SourceHost {
   readonly acpMcp: AcpMcpServer
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
-  /** Set only after the startup PM Scope replay has finished; earlier superagent events must not preempt it. */
-  private pmScopeReady = false
+  /** Superagent events may reach PmScopeSync only once the synchronous startup steps are done and replay is about to start. */
+  private pmScopeEventsArmed = false
   /** Renders a Trigger with its source link, for an A2A prompt or a candidate card. */
   private readonly linkTrigger: (trigger: Trigger, signal?: AbortSignal) => Promise<{ source_url?: string; source_url_read?: string }>
   constructor(ctx: Context, readonly machine: Machine, restart: () => void, options: RuntimeOptions = {}) {
@@ -326,14 +326,14 @@ export class Runtime extends Service implements SourceHost {
               sessions.refreshRestrictionsFor(sessionIdOfSuperagent(updated))
             }
             this.residentTriggers.syncWatch()
-            if (this.pmScopeReady) {
+            if (this.pmScopeEventsArmed) {
               void this.pmScopeSync.onSuperagentUpdated(event.data.superagentId).catch(error => {
                 this.ctx.logger.warn('dsh-superagent PM scope sync failed after superagent update: %s', String(error))
               })
             }
           } else if (event.type === 'superagent.added') {
             this.residentTriggers.syncWatch()
-            if (this.pmScopeReady) {
+            if (this.pmScopeEventsArmed) {
               void this.pmScopeSync.onSuperagentAdded(event.data.superagentId).catch(error => {
                 this.ctx.logger.warn('dsh-superagent PM scope sync failed after superagent add: %s', String(error))
               })
@@ -829,10 +829,13 @@ export class Runtime extends Service implements SourceHost {
     // 1ACP acp-pm/v1 PM Scope startup replay, mounted after ensureSuperagentSession and the activity refresh. It is
     // idempotent and warn-only: a missing SuperAgent token or an unreachable gateway never blocks startup.
     if (!this.closing()) {
+      // Arm event forwarding right before the queue-based replay: an update arriving during its awaits queues behind
+      // replayOnStartup() (same PmScopeSync serial chain) instead of being dropped, then still sees a stale snapshot.
+      this.pmScopeEventsArmed = true
       try { await this.pmScopeSync.replayOnStartup() }
       catch (error) {
         this.ctx.logger.warn('dsh-superagent could not replay PM scopes at startup: %s', String(error))
-      } finally { this.pmScopeReady = true }
+      }
     }
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.
     if (this.closing()) return

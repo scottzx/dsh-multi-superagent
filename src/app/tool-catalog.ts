@@ -112,6 +112,26 @@ export function isCoordinatorCatalogTool(name: string): boolean {
 export const FORGED_CATALOG_TOOL_SET: ReadonlySet<string> = new Set([...COORDINATOR_CATALOG_TOOL_SET, ...LOCAL_EXECUTION_TOOL_SET])
 
 /**
+ * The strict per-pack allowlist for Bob (`org-builder`): the canonical 10 `communication` tools and only `issue` / `pr`
+ * for `pm`. Unknown high-privilege names (`workflow`, `subagent`, `goal`) or coordinator tools injected into either
+ * pack are never let through.
+ */
+export const BOB_ALLOWED_TOOLS_BY_PACK = {
+  communication: ['session_identity', 'session_bind', 'conversation_send', 'conversation_reply', 'conversation_inbox',
+    'room_create', 'room_members', 'room_post', 'room_history', 'role_rules_get'],
+  pm: ['issue', 'pr'],
+} as const satisfies Record<'communication' | 'pm', readonly string[]>
+/** The canonical read-only observability tools a non-delegated specialist/companion may inherit from that pack. */
+export const OBSERVABILITY_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
+  'observe', 'discover', 'telemetry_read', 'exemplar_capture', 'task_get', 'task_list',
+])
+/** Delegation write/approval tools a non-delegated specialist or companion may never be given. */
+export const DELEGATION_WRITE_APPROVAL_TOOLS: ReadonlySet<string> = new Set([
+  'task', 'task_dispatch', 'task_continue', 'task_cancel', 'task_review',
+  'approval', 'approval_list', 'approval_answer',
+])
+
+/**
  * Built-in fallback catalog used before `oneagentsToolCatalog` is loaded (or after it unloads).
  * Includes both PR #155 slimmed 1ACP tool names and legacy 1ACP tool names during rolling upgrades;
  * `Sessions.inheritedTools` safely filters out any name not registered on DSH `ctx.tools`.
@@ -334,11 +354,13 @@ export function resolveBobCatalogTools(catalog: OneAgentsToolCatalog): string[] 
   const seen = new Set<string>()
   const tools: string[] = []
   for (const pack of catalog.packs) {
-    if (!bobPacks.has(pack.id.trim())) continue
+    const packId = pack.id.trim()
+    if (!bobPacks.has(packId)) continue
     if (pack.defaultFor?.length && !pack.defaultFor.includes('org-builder') && !pack.defaultFor.includes('all')) continue
+    const allowed = BOB_ALLOWED_TOOLS_BY_PACK[packId as 'communication' | 'pm']
     for (const raw of pack.tools) {
       const name = raw.trim()
-      if (!name || FORGED_CATALOG_TOOL_SET.has(name) || isCoordinatorCatalogTool(name) || seen.has(name)) continue
+      if (!name || LOCAL_EXECUTION_TOOL_SET.has(name) || !allowed.includes(name as never) || seen.has(name)) continue
       seen.add(name)
       tools.push(name)
     }

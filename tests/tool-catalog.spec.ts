@@ -405,25 +405,32 @@ describe('oneagentsToolCatalog Cordis injection, live onChange hot-reload, and u
     expect(h.allows.get('session-dev')).not.toContain('todo')
     expect(h.allows.get('session-dev')).not.toContain('observe')
 
-    // Push a live `onChange` update adding `new_comm_ping` and `new_obs_metric`.
+    // Push a live `onChange` update adding canonical `room_create`/`telemetry_read` and unknown `new_comm_ping`/`new_obs_metric`.
     fake.push({
       version: 1,
       packs: SLIM_PR155_CATALOG.packs.map(pack => {
-        if (pack.id === 'communication') return { ...pack, tools: [...pack.tools, 'new_comm_ping'] }
-        if (pack.id === 'observability') return { ...pack, tools: [...pack.tools, 'new_obs_metric'] }
+        if (pack.id === 'communication') return { ...pack, tools: [...pack.tools, 'new_comm_ping', 'room_create'] }
+        if (pack.id === 'observability') return { ...pack, tools: [...pack.tools, 'new_obs_metric', 'telemetry_read'] }
         return pack
       }),
     })
 
+    // The strict whitelist still hot-refreshes canonical names on every role ...
     for (const id of [h.host.masterId, 'session-alice', 'session-pm', 'session-comp', 'session-dev']) {
-      expect(h.allows.get(id), `${id} should hot-add new_comm_ping`).toContain('new_comm_ping')
-      expect(h.guards.get(id)!({ name: 'new_comm_ping' }), `${id} guard`).toBeUndefined()
+      expect(h.allows.get(id), `${id} should hot-add canonical room_create`).toContain('room_create')
     }
-    expect(h.allows.get('session-comp')).toContain('new_obs_metric')
+    expect(h.allows.get('session-comp')).toContain('telemetry_read')
+    expect(h.allows.get('session-pm')).toContain('telemetry_read')
+    // ... while unknown names forged into communication/observability are never let through.
+    for (const id of [h.host.masterId, 'session-comp', 'session-dev']) {
+      expect(h.allows.get(id)).not.toContain('new_comm_ping')
+      expect(h.allows.get(id)).not.toContain('new_obs_metric')
+    }
+    expect(h.allows.get('session-alice')).toContain('new_comm_ping')
+    expect(h.allows.get('session-pm')).toContain('new_comm_ping')
     expect(h.allows.get('session-pm')).toContain('new_obs_metric')
-    expect(h.allows.get('session-dev')).not.toContain('new_obs_metric')
     expect(h.guards.get('session-dev')!({ name: 'new_obs_metric' })).toMatch(/toolPolicy/)
-    expect(h.allows.get(h.host.masterId)).not.toContain('new_obs_metric')
+    expect(h.guards.get(h.host.masterId)!({ name: 'new_comm_ping' })).toMatch(/Bob only builds/)
 
     // Unload service -> unsubscribes listener, resets to fallback catalog, and hot-refreshes masks.
     unprovide()

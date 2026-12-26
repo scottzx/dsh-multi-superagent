@@ -622,11 +622,12 @@ function pmScopeRecordOf(raw: unknown): WorkbenchPmScopeRecord | undefined {
   if (!row) return undefined
   const { scopeRoot, parentScopeRoot, label, roleId, status, linkedChildScopes } = row
   if (typeof scopeRoot !== 'string' || !scopeRoot.trim()) return undefined
-  if (!(parentScopeRoot === null || typeof parentScopeRoot === 'string')) return undefined
-  if (typeof label !== 'string') return undefined
-  if (!(roleId === null || typeof roleId === 'string')) return undefined
+  if (!(parentScopeRoot === null || (typeof parentScopeRoot === 'string' && parentScopeRoot.trim()))) return undefined
+  if (typeof label !== 'string' || !label.trim()) return undefined
+  if (!(roleId === null || (typeof roleId === 'string' && roleId.trim()))) return undefined
   if (status !== 'active' && status !== 'archived') return undefined
-  if (!Array.isArray(linkedChildScopes) || !linkedChildScopes.every(item => typeof item === 'string')) return undefined
+  if (!Array.isArray(linkedChildScopes)
+    || !linkedChildScopes.every(item => typeof item === 'string' && item.trim() !== '')) return undefined
   return row as unknown as WorkbenchPmScopeRecord
 }
 /** A `pm_scope_list` answer: a bare array or `{ items: [] }`. */

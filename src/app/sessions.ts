@@ -34,8 +34,10 @@ import type { DirectMessageRow } from './views/teams.ts'
 import {
   DEFAULT_ONEAGENTS_TOOL_CATALOG,
   ONEAGENTS_TOOL_CATALOG_SERVICE,
+  BOB_ALLOWED_TOOLS_BY_PACK,
+  DELEGATION_WRITE_APPROVAL_TOOLS,
+  OBSERVABILITY_ALLOWED_TOOLS,
   defaultPackIdsForRole,
-  isCoordinatorCatalogTool,
   resolveBobCatalogTools,
   resolvePacks,
   sanitizeToolCatalog,
@@ -331,13 +333,25 @@ export function resolveResidentToolSurface(
   ])
   const resolved = resolvePacks(catalog, seedPacks)
 
-  // A non-delegated specialist must not inherit coordinator tools smuggled into the communication/pm packs by an
-  // untrusted catalog. A legitimate observability (companion) or explicitly opted-in pack remains allowed by name.
-  const coordinatorAllowed = dispatch || resolved.packIds.includes('delegation')
-  const legitimateCoordinatorTools = coordinatorAllowed ? undefined : new Set(resolvePacks(catalog,
-    resolved.packIds.filter(id => id !== 'communication' && id !== 'pm')).tools)
-  const resolvedTools = legitimateCoordinatorTools === undefined ? resolved.tools
-    : resolved.tools.filter(name => !isCoordinatorCatalogTool(name) || legitimateCoordinatorTools.has(name))
+  // A non-delegated specialist/companion must never inherit delegation write/approval tools, and untrusted
+  // communication/pm/observability packs are confined to their canonical tool allowlists (no forged high-privilege names).
+  const delegationOptIn = dispatch || (preset.packs ?? []).includes('delegation')
+    || (override?.packs ?? []).includes('delegation')
+  let resolvedTools = resolved.tools
+  if (!delegationOptIn) {
+    const allowedNames = new Set<string>()
+    for (const packId of resolved.packIds) {
+      if (packId === 'communication' || packId === 'pm') {
+        for (const name of BOB_ALLOWED_TOOLS_BY_PACK[packId]) allowedNames.add(name)
+      } else if (packId === 'observability') {
+        for (const name of OBSERVABILITY_ALLOWED_TOOLS) allowedNames.add(name)
+      } else {
+        const pack = catalog.packs.find(item => item.id.trim() === packId)
+        for (const name of pack?.tools ?? []) allowedNames.add(name.trim())
+      }
+    }
+    resolvedTools = resolved.tools.filter(name => allowedNames.has(name) && !DELEGATION_WRITE_APPROVAL_TOOLS.has(name))
+  }
 
   const candidates: string[] = [...MEMORY_TOOLS, ...resolvedTools]
   if (filesystem === 'read' || filesystem === 'read-write') candidates.push(...READ_FS_TOOLS)
