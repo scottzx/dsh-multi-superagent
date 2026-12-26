@@ -34,6 +34,9 @@ import type { DirectMessageRow } from './views/teams.ts'
 import {
   DEFAULT_ONEAGENTS_TOOL_CATALOG,
   ONEAGENTS_TOOL_CATALOG_SERVICE,
+  BOB_ALLOWED_TOOLS_BY_PACK,
+  DELEGATION_WRITE_APPROVAL_TOOLS,
+  OBSERVABILITY_ALLOWED_TOOLS,
   defaultPackIdsForRole,
   resolveBobCatalogTools,
   resolvePacks,
@@ -321,16 +324,41 @@ export function resolveResidentToolSurface(
 
   // Non-PM specialists NEVER inherit `delegation` by default; `dispatch: true` or explicit `packs` must opt in.
   const packRole: CapabilityPackRole = roleKind === 'companion' ? 'companion' : 'specialist'
-  const basePacks = defaultPackIdsForRole(catalog, packRole).filter(id => id !== 'delegation')
-  const seedPacks = uniqueTools([
-    ...basePacks,
+  // Only the known role-default packs may enter `basePacks`: an untrusted catalog cannot inject an unknown `evil`
+  // pack through `defaultFor: ['specialist' | 'companion' | 'all']`. Explicit preset/override packs remain opt-in.
+  const allowedDefaultPacks = new Set<string>(roleKind === 'companion'
+    ? ['communication', 'observability'] : ['communication', 'pm'])
+  const basePacks = defaultPackIdsForRole(catalog, packRole).filter(id => allowedDefaultPacks.has(id))
+  const explicitSeedPacks = uniqueTools([
     ...(preset.packs ?? []),
     ...(override?.packs ?? []),
     ...(dispatch ? ['delegation'] : []),
   ])
+  const explicitResolved = resolvePacks(catalog, explicitSeedPacks)
+  const seedPacks = uniqueTools([...basePacks, ...explicitSeedPacks])
   const resolved = resolvePacks(catalog, seedPacks)
 
-  const candidates: string[] = [...MEMORY_TOOLS, ...resolved.tools]
+  // A non-delegated specialist/companion must never inherit delegation write/approval tools, and untrusted
+  // communication/pm/observability packs are confined to their canonical tool allowlists (no forged high-privilege names).
+  // `delegationOptIn` includes transitively expanded requires edges (e.g. a custom opt-in pack `requires: ['delegation']`).
+  const delegationOptIn = dispatch || explicitResolved.packIds.includes('delegation')
+  let resolvedTools = resolved.tools
+  if (!delegationOptIn) {
+    const allowedNames = new Set<string>()
+    for (const packId of resolved.packIds) {
+      if (packId === 'communication' || packId === 'pm') {
+        for (const name of BOB_ALLOWED_TOOLS_BY_PACK[packId]) allowedNames.add(name)
+      } else if (packId === 'observability') {
+        for (const name of OBSERVABILITY_ALLOWED_TOOLS) allowedNames.add(name)
+      } else if (explicitResolved.packIds.includes(packId)) {
+        const pack = catalog.packs.find(item => item.id.trim() === packId)
+        for (const name of pack?.tools ?? []) allowedNames.add(name.trim())
+      }
+    }
+    resolvedTools = resolved.tools.filter(name => allowedNames.has(name) && !DELEGATION_WRITE_APPROVAL_TOOLS.has(name))
+  }
+
+  const candidates: string[] = [...MEMORY_TOOLS, ...resolvedTools]
   if (filesystem === 'read' || filesystem === 'read-write') candidates.push(...READ_FS_TOOLS)
   if (filesystem === 'read-write') candidates.push(...WRITE_FS_TOOLS)
   if (shell) candidates.push(...SHELL_TOOLS)
@@ -876,7 +904,7 @@ export class Sessions {
     // their frozen capability stamp (`{ pm: layer === 'pm', resident: true, homeCwd }`).
     const member = role === 'superagent' ? this.superagentOf(agent) : undefined
     const capabilities: SessionCapabilities | undefined = role === 'orchestrator'
-      ? { pm: false, resident: true, homeCwd: this.host.stateDir }
+      ? { pm: false, resident: true, homeCwd: this.host.stateDir, roleKind: 'bob', roleId: this.host.masterId }
       : member ? superagentSessionCapabilities(member, this.host.stateDir) : undefined
     if (role !== 'person' && capabilities && this.host.bindSession) {
       await Promise.resolve().then(() => this.host.bindSession!(id, capabilities)).catch(error => {

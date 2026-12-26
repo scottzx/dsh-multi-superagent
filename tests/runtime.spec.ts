@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, expectTypeOf, it, vi } from 'v
 import type { UserMessage } from '@deepseek-ai/dsh-llm'
 import { renderPrompt } from '@deepseek-ai/dsh-system-prompt'
 import { Runtime } from '../src/app/runtime.ts'
+import { PmScopeSync } from '../src/app/pm-scope-sync.ts'
 import { fakeA2AGateway, jobRegistry, type FakeA2AJob } from './fixtures/host.ts'
 import { fakeWorkbench } from './fixtures/workbench.ts'
 import { workingDirectoryFake } from './fixtures/working-directory.ts'
@@ -1551,10 +1552,11 @@ it('binds before declaring capabilities for both PM and non-PM Sessions', async 
   const declare = vi.spyOn(runtime.workbench, 'sessionCapabilityDeclare').mockResolvedValue()
   const pm = runtime.engine.addSuperagent({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' })
   await runtime.ensureSuperagentSession(pm)
-  expect(runtime.store.team.superagents.get('pm')?.sessionCapabilities).toEqual({ pm: true, resident: true, homeCwd: directory })
+  expect(runtime.store.team.superagents.get('pm')?.sessionCapabilities).toEqual({ pm: true, resident: true, homeCwd: directory,
+    roleKind: 'pm', roleId: 'pm' })
   expect(bind).toHaveBeenNthCalledWith(1, { originSessionId: 'superagent-pm', host: 'dsh-superagent', sessionId: 'superagent-pm' })
   expect(declare).toHaveBeenNthCalledWith(1, { originSessionId: 'superagent-pm', host: 'dsh-superagent', sessionId: 'superagent-pm',
-    capabilities: { pm: true, resident: true, homeCwd: directory } })
+    capabilities: { pm: true, resident: true, homeCwd: directory, roleKind: 'pm', roleId: 'pm' } })
   expect(bind.mock.invocationCallOrder[0]).toBeLessThan(declare.mock.invocationCallOrder[0]!)
 
   const capabilities = { pm: false, resident: true, homeCwd: join(directory, 'project') }
@@ -1562,7 +1564,7 @@ it('binds before declaring capabilities for both PM and non-PM Sessions', async 
     sessionCapabilities: capabilities, createdAt: '' })
   await runtime.ensureSuperagentSession(worker)
   expect(declare).toHaveBeenNthCalledWith(2, { originSessionId: 'superagent-worker', host: 'dsh-superagent', sessionId: 'superagent-worker',
-    capabilities })
+    capabilities: { ...capabilities, roleKind: 'specialist', roleId: 'worker' } })
   expect(bind.mock.invocationCallOrder[1]).toBeLessThan(declare.mock.invocationCallOrder[1]!)
 })
 
@@ -1570,8 +1572,15 @@ it('backfills historical role fields, repairs Alice to level 0/stateDir, and cle
   runtime.store.team.superagents.save({ id: 'legacy', name: 'Legacy', role: 'specialist', directory: 'relative/project', createdAt: '' })
   runtime.store.team.superagents.save({ id: 'alice', name: 'Alice', role: 'specialist', layer: 'pm', level: 1,
     directory: '/old/project', sessionCapabilities: { pm: true, resident: true, homeCwd: '/old/project' }, createdAt: '' })
+  const scopeUpdated = vi.spyOn(PmScopeSync.prototype, 'onSuperagentUpdated')
+  const scopeAdded = vi.spyOn(PmScopeSync.prototype, 'onSuperagentAdded')
+  const scopeReplay = vi.spyOn(PmScopeSync.prototype, 'replayOnStartup')
   const next = await restart()
   await next.ready
+  // The startup backfill's superagent.updated events must not preempt the replay: the gate opens only after it.
+  expect(scopeReplay).toHaveBeenCalledTimes(1)
+  expect(scopeUpdated).not.toHaveBeenCalled()
+  expect(scopeAdded).not.toHaveBeenCalled()
   expect(next.store.team.superagents.get('legacy')).toMatchObject({ layer: 'pm', level: 1,
     sessionCapabilities: { pm: true, resident: true, homeCwd: directory } })
   expect(next.store.team.superagents.get('legacy')?.directory).toBeUndefined()

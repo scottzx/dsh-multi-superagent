@@ -293,7 +293,8 @@ describe('domain model: agentPreset & sessionHistory', () => {
     expect(updated.layer).toBe('pm')
     expect(updated.builtin).toBe(true)
     expect(updated.resident).toBe(true)
-    expect(updated.sessionCapabilities).toEqual({ pm: true, resident: true, homeCwd: '/tmp/dsh-alice-root' })
+    expect(updated.sessionCapabilities).toEqual({ pm: true, resident: true, homeCwd: '/tmp/dsh-alice-root',
+      roleKind: 'alice', roleId: alice.id })
   })
 })
 
@@ -448,7 +449,7 @@ describe('rotateSuperagentSession core workflow', () => {
       // Verify exact bindSession capability stamp `{ pm: true, resident: true, homeCwd }`.
       expect(h.bound).toContainEqual({
         sessionId: 'session-pm-1',
-        capabilities: { pm: true, resident: true, homeCwd: h.projectDir },
+        capabilities: { pm: true, resident: true, homeCwd: h.projectDir, roleKind: 'pm', roleId: 'pm-alpha' },
       })
 
       // Verify strict ordering invariant (B-1 + M-2):
@@ -1044,7 +1045,8 @@ describe('Runtime + Sessions + HTTP end-to-end rotation', () => {
       expect(aliceAfter.layer).toBe('pm')
       expect(aliceAfter.builtin).toBe(true)
       expect(aliceAfter.resident).toBe(true)
-      expect(aliceAfter.sessionCapabilities).toEqual({ pm: true, resident: true, homeCwd: host.directory })
+      expect(aliceAfter.sessionCapabilities).toEqual({ pm: true, resident: true, homeCwd: host.directory,
+        roleKind: 'alice', roleId: aliceBefore.id })
       expect(runtime.businessSessionId()).toBe(aliceNewSid)
       expect(agentPresets.get(aliceNewSid)).toBe('oneagents-acp-agy2-pm')
 

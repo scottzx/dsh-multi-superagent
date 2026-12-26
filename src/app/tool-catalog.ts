@@ -11,6 +11,7 @@ export type CapabilityPackId =
   | 'planning'
   | 'delegation'
   | 'observability'
+  | 'pm'
   | (string & {})
 
 export type CapabilityPackRole =
@@ -90,6 +91,47 @@ export const LOCAL_EXECUTION_TOOL_SET: ReadonlySet<string> = new Set([
 ])
 
 /**
+ * Hard coordinator-tool security fence: planning, delegation and observability tools that an external
+ * `oneagentsToolCatalog` may NEVER smuggle into Bob or a non-delegated specialist by hiding them inside the
+ * `communication`/`pm` packs. `task_*`, `approval_*` and `todo_*` families are covered by prefix too.
+ */
+export const COORDINATOR_CATALOG_TOOL_SET: ReadonlySet<string> = new Set([
+  'todo', 'todo_list', 'todo_update',
+  'task', 'task_dispatch', 'task_get', 'task_list', 'task_continue', 'task_cancel', 'task_review',
+  'approval', 'approval_list', 'approval_answer',
+  'discover', 'target_list',
+  'observe', 'telemetry_read', 'exemplar_capture',
+])
+/** Whether `name` is a coordinator-only catalog tool that untrusted pack content must not inject. */
+export function isCoordinatorCatalogTool(name: string): boolean {
+  const value = name.trim()
+  return COORDINATOR_CATALOG_TOOL_SET.has(value)
+    || value.startsWith('task_') || value.startsWith('approval_') || value.startsWith('todo_')
+}
+/** The full forged-injection blacklist for Bob and a non-delegated specialist: coordinator tools + local tools. */
+export const FORGED_CATALOG_TOOL_SET: ReadonlySet<string> = new Set([...COORDINATOR_CATALOG_TOOL_SET, ...LOCAL_EXECUTION_TOOL_SET])
+
+/**
+ * The strict per-pack allowlist for Bob (`org-builder`): the canonical 10 `communication` tools and only `issue` / `pr`
+ * for `pm`. Unknown high-privilege names (`workflow`, `subagent`, `goal`) or coordinator tools injected into either
+ * pack are never let through.
+ */
+export const BOB_ALLOWED_TOOLS_BY_PACK = {
+  communication: ['session_identity', 'session_bind', 'conversation_send', 'conversation_reply', 'conversation_inbox',
+    'room_create', 'room_members', 'room_post', 'room_history', 'role_rules_get'],
+  pm: ['issue', 'pr'],
+} as const satisfies Record<'communication' | 'pm', readonly string[]>
+/** The canonical read-only observability tools a non-delegated specialist/companion may inherit from that pack. */
+export const OBSERVABILITY_ALLOWED_TOOLS: ReadonlySet<string> = new Set([
+  'observe', 'discover', 'telemetry_read', 'exemplar_capture', 'task_get', 'task_list',
+])
+/** Delegation write/approval tools a non-delegated specialist or companion may never be given. */
+export const DELEGATION_WRITE_APPROVAL_TOOLS: ReadonlySet<string> = new Set([
+  'task', 'task_dispatch', 'task_continue', 'task_cancel', 'task_review',
+  'approval', 'approval_list', 'approval_answer',
+])
+
+/**
  * Built-in fallback catalog used before `oneagentsToolCatalog` is loaded (or after it unloads).
  * Includes both PR #155 slimmed 1ACP tool names and legacy 1ACP tool names during rolling upgrades;
  * `Sessions.inheritedTools` safely filters out any name not registered on DSH `ctx.tools`.
@@ -150,6 +192,13 @@ export const DEFAULT_ONEAGENTS_TOOL_CATALOG: OneAgentsToolCatalog = {
       description: 'Execution telemetry inspection and exemplar capture for review and RSI.',
       tools: ['observe', 'discover', 'telemetry_read', 'exemplar_capture', 'task_get', 'task_list'],
       defaultFor: ['pm', 'companion'],
+    },
+    {
+      id: 'pm',
+      title: '分层项目管理（Issue 与泛化 PR）',
+      description: '在已登记白名单 PM Scope 内管理跨会话 Issue、提交与评审泛化 PR，并支持根 PM 多级子树穿透检索',
+      tools: ['issue', 'pr'],
+      defaultFor: ['pm', 'specialist', 'org-builder', 'worker', 'short-lived'],
     },
   ],
 }
@@ -296,22 +345,25 @@ export function resolvePacks(catalog: OneAgentsToolCatalog, seedIds: readonly st
 
 /**
  * Resolve the catalog tools allowed on Bob (`org-builder`).
- * Bob strictly accepts ONLY the `'communication'` pack from the catalog (never `delegation`, `planning`, or local tools),
- * even if an external catalog tags another pack with `defaultFor: ['all']` or `defaultFor: ['org-builder']`.
+ * Bob strictly accepts ONLY the `'communication'` and `'pm'` packs from the catalog (never `delegation`, `planning`,
+ * `observability`, an unknown pack, or local tools), even if an external catalog tags another pack with
+ * `defaultFor: ['all']` or `defaultFor: ['org-builder']`.
  */
 export function resolveBobCatalogTools(catalog: OneAgentsToolCatalog): string[] {
-  const comm = catalog.packs.find(pack => pack.id.trim() === 'communication')
-  if (!comm) return []
-  if (comm.defaultFor?.length && !comm.defaultFor.includes('org-builder') && !comm.defaultFor.includes('all')) {
-    return []
-  }
+  const bobPacks = new Set(['communication', 'pm'])
   const seen = new Set<string>()
   const tools: string[] = []
-  for (const raw of comm.tools) {
-    const name = raw.trim()
-    if (!name || LOCAL_EXECUTION_TOOL_SET.has(name) || seen.has(name)) continue
-    seen.add(name)
-    tools.push(name)
+  for (const pack of catalog.packs) {
+    const packId = pack.id.trim()
+    if (!bobPacks.has(packId)) continue
+    if (pack.defaultFor?.length && !pack.defaultFor.includes('org-builder') && !pack.defaultFor.includes('all')) continue
+    const allowed = BOB_ALLOWED_TOOLS_BY_PACK[packId as 'communication' | 'pm']
+    for (const raw of pack.tools) {
+      const name = raw.trim()
+      if (!name || LOCAL_EXECUTION_TOOL_SET.has(name) || !allowed.includes(name as never) || seen.has(name)) continue
+      seen.add(name)
+      tools.push(name)
+    }
   }
   return tools
 }

@@ -15,9 +15,9 @@ import { existsSync, mkdirSync } from 'node:fs'
 import { isAbsolute, join } from 'node:path'
 import { lockSync } from 'proper-lockfile'
 import { ALICE_ID, Engine, buildWorkspaceTree, isRootSuperagent, key, legacySuperagentDirectories, reasonText,
-  sessionIdOfSuperagent, sessionWorkingDirectory, superagentActive, superagentLayerOf, superagentResident,
-  superagentSessionCapabilities, type EngineForSettings, type ReceiveResult, type SessionCapabilities, type Superagent,
-  type Ticket, type Trigger } from '../core/index.ts'
+  sessionCapabilityRoleKindOf, sessionIdOfSuperagent, sessionWorkingDirectory, superagentActive, superagentLayerOf,
+  superagentResident, superagentSessionCapabilities, type EngineForSettings, type ReceiveResult, type SessionCapabilities,
+  type Superagent, type Ticket, type Trigger } from '../core/index.ts'
 import { allowedSender, settingsPolicy } from '../policy.ts'
 import { SourceRegistry } from '../sources/registry.ts'
 import { Commands } from '../infra/commands.ts'
@@ -58,6 +58,7 @@ import { superagentTools } from './tools/superagent.ts'
 import { ResidentTriggerDispatcher } from './resident-triggers.ts'
 import { WorkbenchClient, WorkbenchHttpError } from './workbench-client.ts'
 import { WorkspaceRosterService } from './workspace-roster.ts'
+import { PmScopeSync } from './pm-scope-sync.ts'
 import { RoomManager } from './rooms.ts'
 import { promoteSuperagent, type PromoteRequest, type PromoteResult } from './promote.ts'
 import { RotateSessionError, rotateSuperagentSession, type RotateSessionRequest, type RotateSessionResult } from './session-rotate.ts'
@@ -184,6 +185,8 @@ export class Runtime extends Service implements SourceHost {
   readonly workbench: WorkbenchClient
   /** Resident workspaces projected from 1ACP activity, including archive and wake. */
   readonly workspaceRoster: WorkspaceRosterService
+  /** 1ACP acp-pm/v1 PM Scope sync: private pm_scope_* lifecycle hooks and the startup two-phase replay. */
+  readonly pmScopeSync: PmScopeSync
   /** Event-driven and manual trigger dispatcher for resident superagents (companions & specialists). */
   readonly residentTriggers: ResidentTriggerDispatcher
   /** The host name every automatic `session_bind` records. */
@@ -199,6 +202,8 @@ export class Runtime extends Service implements SourceHost {
   readonly acpMcp: AcpMcpServer
   /** Non-zero while a main-Session tool is executing an Engine command, suppressing self-triggered domain event notices. */
   private quiet = 0
+  /** Superagent events may reach PmScopeSync only once the synchronous startup steps are done and replay is about to start. */
+  private pmScopeEventsArmed = false
   /** Renders a Trigger with its source link, for an A2A prompt or a candidate card. */
   private readonly linkTrigger: (trigger: Trigger, signal?: AbortSignal) => Promise<{ source_url?: string; source_url_read?: string }>
   constructor(ctx: Context, readonly machine: Machine, restart: () => void, options: RuntimeOptions = {}) {
@@ -321,8 +326,18 @@ export class Runtime extends Service implements SourceHost {
               sessions.refreshRestrictionsFor(sessionIdOfSuperagent(updated))
             }
             this.residentTriggers.syncWatch()
+            if (this.pmScopeEventsArmed) {
+              void this.pmScopeSync.onSuperagentUpdated(event.data.superagentId).catch(error => {
+                this.ctx.logger.warn('dsh-superagent PM scope sync failed after superagent update: %s', String(error))
+              })
+            }
           } else if (event.type === 'superagent.added') {
             this.residentTriggers.syncWatch()
+            if (this.pmScopeEventsArmed) {
+              void this.pmScopeSync.onSuperagentAdded(event.data.superagentId).catch(error => {
+                this.ctx.logger.warn('dsh-superagent PM scope sync failed after superagent add: %s', String(error))
+              })
+            }
           }
           void this.residentTriggers.handleDomainEvent(event)
         } })
@@ -354,6 +369,14 @@ export class Runtime extends Service implements SourceHost {
         closing: () => this.closing(),
         warn: message => { this.ctx.logger.warn('%s', message) },
       })
+      this.pmScopeSync = new PmScopeSync({
+        stateDir: machine.stateDir,
+        workbench,
+        superagents: () => this.store.team.superagents.list(),
+        isArchived: superagent => superagent.status === 'archived'
+          || this.store.get(KV.workspace.residency)?.[superagent.id]?.status === 'archived',
+        warn: message => { this.ctx.logger.warn('%s', message) },
+      })
       this.workspaceRoster = new WorkspaceRosterService({
         engine, kv: store, workbench, rootHome: machine.stateDir,
         buildTree: buildWorkspaceTree, now,
@@ -364,6 +387,7 @@ export class Runtime extends Service implements SourceHost {
         birth: cwd => workbench.workspaceBirth(cwd),
         roleDirectory: superagent => sessionWorkingDirectory(superagent, this.machine.stateDir, existsSync),
         warn: message => { this.ctx.logger.warn('dsh-superagent: %s', message) },
+        pmScopeSync: this.pmScopeSync,
       })
       this.toolHost = { context: ctx, engine, store, rooms: this.rooms, prompts, sessions, settings: this.settings, assessor, resources,
         leadId: masterId, workspaceRoster: this.workspaceRoster,
@@ -734,9 +758,14 @@ export class Runtime extends Service implements SourceHost {
       const directory = superagent.directory?.trim()
       const clearRelativeDirectory = superagent.sessionCapabilities === undefined
         && directory !== undefined && (!directory || !isAbsolute(directory))
-      const sessionCapabilities = superagent.sessionCapabilities === undefined
+      const currentCapabilities = superagent.sessionCapabilities
+      const sessionCapabilities = currentCapabilities === undefined
         ? superagentSessionCapabilities({ ...superagent, directory: clearRelativeDirectory ? undefined : directory }, this.machine.stateDir)
-        : undefined
+        : currentCapabilities.roleKind === undefined || currentCapabilities.roleId === undefined
+          ? { ...currentCapabilities,
+            ...currentCapabilities.roleKind === undefined ? { roleKind: sessionCapabilityRoleKindOf(superagent) } : {},
+            ...currentCapabilities.roleId === undefined ? { roleId: superagent.id } : {} }
+          : undefined
       if (layer === undefined && level === undefined && sessionCapabilities === undefined) continue
       this.engine.updateSuperagent(superagent.id, { ...layer !== undefined ? { layer } : {},
         ...level !== undefined ? { level } : {}, ...sessionCapabilities !== undefined ? { sessionCapabilities } : {},
@@ -795,6 +824,17 @@ export class Runtime extends Service implements SourceHost {
       try { await this.workspaceRoster.refreshActivity() }
       catch (error) {
         this.ctx.logger.warn('dsh-superagent could not refresh workspace activity: %s', String(error))
+      }
+    }
+    // 1ACP acp-pm/v1 PM Scope startup replay, mounted after ensureSuperagentSession and the activity refresh. It is
+    // idempotent and warn-only: a missing SuperAgent token or an unreachable gateway never blocks startup.
+    if (!this.closing()) {
+      // Arm event forwarding right before the queue-based replay: an update arriving during its awaits queues behind
+      // replayOnStartup() (same PmScopeSync serial chain) instead of being dropped, then still sees a stale snapshot.
+      this.pmScopeEventsArmed = true
+      try { await this.pmScopeSync.replayOnStartup() }
+      catch (error) {
+        this.ctx.logger.warn('dsh-superagent could not replay PM scopes at startup: %s', String(error))
       }
     }
     // If stop() was called while awaiting setup, session creation, or policy sync, do not start background loops.

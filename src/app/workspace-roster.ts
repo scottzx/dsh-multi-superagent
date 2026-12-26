@@ -17,6 +17,7 @@ import { KV, type Key } from '../kv.ts'
 import { cleanupOrphanSession, type ReleaseSession } from './session-shell.ts'
 import { WORKSPACE_ARCHIVE_AFTER_MS, type WorkspaceActivityView, type WorkspaceDecision, type WorkspaceDecisionChoice,
   type WorkbenchClient } from './workbench-client.ts'
+import type { PmScopeSync } from './pm-scope-sync.ts'
 
 /** One superagent's workspace residency, keyed by its id. */
 export interface WorkspacePresence { status: ResidentStatus; updatedAt: string }
@@ -92,6 +93,8 @@ export interface WorkspaceRosterHost {
   birth?: (cwd: string) => Promise<unknown>
   /** Role directory for genesis files. Existing README.md and AGENTS.md are never overwritten. */
   roleDirectory?: (superagent: Superagent) => string
+  /** PM Scope lifecycle bridge (acp-pm/v1): promoted/woken PM registers its scope; a 30-day archive archives it. */
+  pmScopeSync?: Pick<PmScopeSync, 'onWorkspacePromoted' | 'onWorkspaceArchived'>
   warn?: (message: string) => void
 }
 
@@ -157,6 +160,14 @@ export class WorkspaceRosterService {
   constructor(private readonly host: WorkspaceRosterHost) {}
   private now(): string { return this.host.now?.() ?? new Date().toISOString() }
   private warn(message: string): void { this.host.warn?.(message) }
+  /** Fire the optional PM Scope hook; a failure is warned and never fails the roster operation. */
+  private notifyPmScope(hook: 'onWorkspacePromoted' | 'onWorkspaceArchived', superagent: Superagent): void {
+    const bridge = this.host.pmScopeSync
+    if (!bridge) return
+    void Promise.resolve().then(() => bridge[hook](superagent)).catch(error => {
+      this.warn(`dsh-superagent could not sync the PM scope for ${superagent.id}: ${error instanceof Error ? error.message : String(error)}`)
+    })
+  }
   private rootSuperagent(): Superagent | undefined {
     return this.host.engine.superagents().find(agent => isRootSuperagent(agent))
   }
@@ -249,6 +260,7 @@ export class WorkspaceRosterService {
   private applyActivity(agent: Superagent, archived: boolean, lastActivatedAt: string | null): void {
     if (isRootSuperagent(agent)) return
     const stored = this.presence()[agent.id]
+    const previousStatus = stored?.status ?? agent.status ?? 'active'
     const updatedAt = stored?.updatedAt ?? agent.updatedAt
     if (archived) {
       const localStamp = newestTimestamp(stored?.updatedAt, agent.updatedAt, agent.createdAt)
@@ -262,18 +274,21 @@ export class WorkspaceRosterService {
           status: 'archived',
           updatedAt: updatedAt ?? lastActivatedAt ?? agent.createdAt,
         })
+        if (previousStatus !== 'archived') this.notifyPmScope('onWorkspaceArchived', agent)
         return
       }
       const nextUpdatedAt = latestActivity ?? this.now()
       const statusChanged = (stored?.status ?? agent.status ?? 'active') !== 'active'
       if (!statusChanged && nextUpdatedAt === updatedAt && stored) return
       this.writePresence(agent.id, { status: 'active', updatedAt: nextUpdatedAt })
+      if (previousStatus === 'archived') this.notifyPmScope('onWorkspacePromoted', agent)
       return
     }
     const stamp = newer(lastActivatedAt, updatedAt) ? lastActivatedAt! : updatedAt
     const statusChanged = (stored?.status ?? agent.status ?? 'active') !== 'active'
     if (!statusChanged && stamp === updatedAt && stored) return
     this.writePresence(agent.id, { status: 'active', updatedAt: stamp ?? lastActivatedAt ?? this.now() })
+    if (previousStatus === 'archived') this.notifyPmScope('onWorkspacePromoted', agent)
   }
   /**
    * Wake the archived or active resident whose canonical workspace is `path`, preferring the workspace PM when one exists.
@@ -285,8 +300,11 @@ export class WorkspaceRosterService {
     const matches = this.residents().filter(agent => this.canonicalOf(agent) === cwd)
     const match = matches.find(agent => superagentLayerOf(agent) === 'pm') ?? matches[0]
     if (!match) return undefined
+    const previousStatus = this.presence()[match.id]?.status ?? match.status ?? 'active'
     this.writePresence(match.id, { status: 'active', updatedAt: this.now() })
-    return this.host.engine.superagents().find(agent => agent.id === match.id) ?? match
+    const woken = this.host.engine.superagents().find(agent => agent.id === match.id) ?? match
+    if (previousStatus === 'archived') this.notifyPmScope('onWorkspacePromoted', woken)
+    return woken
   }
   /** The tree and the active/archived split, from the residency projection plus the last activity read. */
   list(): WorkspaceRosterView {
@@ -350,6 +368,7 @@ export class WorkspaceRosterService {
       const current = this.host.engine.superagents().find(agent => agent.id === existing.id) ?? existing
       await this.ensure(current)
       await this.rememberBirth(current)
+      this.notifyPmScope('onWorkspacePromoted', current)
       return current
     }
     const name = roleName(cwd)
@@ -360,7 +379,7 @@ export class WorkspaceRosterService {
       id = newSuperagentId()
       const draft: Superagent = {
         id, name, role: 'specialist', resident: true, layer: 'pm', level: 1,
-        directory: cwd, sessionCapabilities: { pm: true, resident: true, homeCwd: cwd },
+        directory: cwd, sessionCapabilities: { pm: true, resident: true, homeCwd: cwd, roleKind: 'pm', roleId: id },
         status: 'active', updatedAt: this.now(), createdAt: this.now(),
       }
       const roleDir = this.host.roleDirectory?.(draft) ?? cwd
@@ -377,7 +396,7 @@ export class WorkspaceRosterService {
         ...nativeId ? { sessionId: nativeId } : {},
         resident: true,
         name, role: 'specialist', layer: 'pm', level: 1,
-        directory: cwd, sessionCapabilities: { pm: true, resident: true, homeCwd: cwd },
+        directory: cwd, sessionCapabilities: { pm: true, resident: true, homeCwd: cwd, roleKind: 'pm', roleId: id },
         status: 'active', updatedAt: this.now(), createdAt: this.now(),
       })
     } catch (error) {
@@ -392,6 +411,7 @@ export class WorkspaceRosterService {
     this.writePresence(created.id, { status: 'active', updatedAt: created.updatedAt ?? this.now() })
     await this.ensure(created)
     await this.rememberBirth(created)
+    this.notifyPmScope('onWorkspacePromoted', created)
     return created
   }
   /** Replace the routing card without sending a message to the parent conversation. */
