@@ -241,7 +241,8 @@ export class Runtime extends Service implements SourceHost {
       const links: LinkHost = { store, links: this.sourceLinks, commands, sources, lifetime: this.lifetime }
       const link = (trigger: Trigger, signal?: AbortSignal) => sourceLink(links, trigger, signal)
       this.linkTrigger = link
-      const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId, context: ctx,
+      const resources: ResourceHost = { store, pages: new TextCache(4_000_000), prompts, commands, masterId,
+        personSeatSessionId, context: ctx,
         promptVersion: id => this.sessions.promptVersion(id), mayRead: (id, revision) => this.sessions.mayRead(id, revision),
         feishuPageSize: () => feishuSettings(sources).readPageSize, sourceLink: link,
         listLocalWorkspaces: () => this.listLocalWorkspaces() }
@@ -357,7 +358,9 @@ export class Runtime extends Service implements SourceHost {
       this.workspaceRoster = new WorkspaceRosterService({
         engine, kv: store, workbench, rootHome: machine.stateDir,
         buildTree: buildWorkspaceTree, now,
-        createNativeSession: (cwd, title) => this.createNativeResidentSession(cwd, title),
+        get hasSuperAgentToken() { return workbench.hasSuperAgentToken },
+        createNativeSession: (cwd, title, options) => this.createNativeResidentSession(cwd, title, options),
+        bindSession: (sessionId, capabilities, options) => this.bindSession(sessionId, capabilities, options),
         releaseSession: (sessionId, options) => this.releaseSession(sessionId, options),
         archiveSession: sessionId => safeArchiveSession({ context: this.ctx }, sessionId, 'orphan workspace PM'),
         ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
@@ -369,8 +372,12 @@ export class Runtime extends Service implements SourceHost {
         leadId: masterId, workspaceRoster: this.workspaceRoster,
         stateDir: machine.stateDir, baseCwd: () => runtime.masterCwd(),
         requestPass: () => { passes.request() }, sendReplies: () => outbox.sent(),
-        createNativeSession: (cwd, title) => this.createNativeResidentSession(cwd, title),
+        get hasSuperAgentToken() { return workbench.hasSuperAgentToken },
+        createNativeSession: (cwd, title, options) => this.createNativeResidentSession(cwd, title, options),
+        bindSession: (sessionId, capabilities, options) => this.bindSession(sessionId, capabilities, options),
         ensureSuperagentSession: superagent => this.ensureSuperagentSession(superagent),
+        promote: request => this.promote(request),
+        rotateSession: (superagentId, request) => this.rotateSession(superagentId, request),
         releaseSession: (sessionId, options) => this.releaseSession(sessionId, options),
         archiveSession: sessionId => safeArchiveSession({ context: this.ctx }, sessionId, 'orphan created'),
         resolveWorkspaceBinding: input => this.resolveWorkspaceBinding(input),

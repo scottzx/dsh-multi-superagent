@@ -50,11 +50,15 @@ interface Skill { name: string; description: string; content: string }
  * Bob's three organization file tools (`lead_file_tree`, `lead_file_mkdir`, `lead_file_move`) add about 2.2k characters
  * of tool schema and 82 characters of prompt; the measured orchestrator surface is 37,939 (20,213 + 17,726), so 38,250
  * keeps the same roughly 1% headroom instead of hiding the intentional increase.
+ * Bob's shell lifecycle tools (`lead_team_promote_session`, `lead_team_rotate_session`), `agent_preset`/`model` options
+ * on `lead_team_create_superagent` and `organization_promote_workspace`, and `orchestrator_read` `presets`/`sessions`
+ * resources add about 4.9k characters of tool schema; the measured orchestrator surface is ~42,900, so 43,500 keeps
+ * ~1.4% headroom.
  * The worker budget became the resident specialist's when the local executor was deleted: a specialist kept the orchestration,
  * delegation and coach tools that the lead and its temporary workers used to split, and has no execution tools of its own.
  * Its prompt and tool schema measure 37,151 characters (24,443 + 12,708), so 39,000 leaves the same ~5% headroom.
  */
-const BUDGET: Record<Role, number> = { orchestrator: 38_250, alice: 64_500, superagent: 39_000 }
+const BUDGET: Record<Role, number> = { orchestrator: 43_500, alice: 64_500, superagent: 39_000 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts'
 const EXECUTOR = 'src/executor/a2a.ts', ERRORS = 'src/core/errors.ts'
@@ -415,7 +419,12 @@ function failures(): Map<string, string> {
 it('collects Bob, Alice and PM tools, prompts and inputs, and the prompt a ticket runs remotely', () => {
   expect([...toolsOf('alice').keys()]).toEqual(expect.arrayContaining(['orchestrator_route', 'orchestrator_eval_decide', 'orchestrator_reply']))
   expect([...toolsOf('orchestrator').keys()]).toEqual(expect.arrayContaining(['orchestrator_read', 'orchestrator_settings_save',
-    'orchestrator_prompts_save', 'lead_team_create_superagent', 'organization_promote_workspace']))
+    'orchestrator_prompts_save', 'lead_team_create_superagent', 'lead_team_promote_session', 'lead_team_rotate_session',
+    'organization_promote_workspace']))
+  for (const name of ['lead_team_promote_session', 'lead_team_rotate_session']) {
+    expect(toolsOf('alice').has(name), name).toBe(false)
+    expect(toolsOf('superagent').has(name), name).toBe(false)
+  }
   for (const name of ['orchestrator_route', 'orchestrator_eval_decide', 'orchestrator_reply']) {
     expect(toolsOf('orchestrator').has(name), name).toBe(false)
   }

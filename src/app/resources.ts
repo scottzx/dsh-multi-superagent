@@ -1,7 +1,9 @@
 /** Serves paginated context resources to orchestrator_read so large bodies stay out of model prompts until requested. */
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session'
-import { ALICE_ID, UserError, buildWorkspaceTree, isRootSuperagent, key, latestAssignment, latestReport, reached,
-  runningAssignment, sessionIdOfSuperagent, superagentLayerOf, superagentResident, threadKey, type Ticket,
+import { isAbsolute } from 'node:path'
+import { ALICE_ID, RESERVED_SUPERAGENT_PRESETS, UserError, buildWorkspaceTree, canonicalWorkspacePath,
+  isExternalAcpPreset, isRootSuperagent, key, latestAssignment, latestReport, reached, runningAssignment,
+  sessionIdOfSuperagent, superagentLayerOf, superagentResident, threadKey, type Ticket,
   type Trigger } from '../core/index.ts'
 import { batchOf, inputMessage, triggerMessage, workerSessionId } from '../executor/messages.ts'
 import { readGithub } from '../sources/github-read.ts'
@@ -18,7 +20,7 @@ import { readModelCatalog } from './role-models.ts'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Commands } from '../infra/commands.ts'
 import type { PromptVersion, Prompts } from './prompts.ts'
-import type { Sessions } from './sessions.ts'
+import { SUPERAGENT_PRESET, type Sessions } from './sessions.ts'
 import type { Settings } from './settings.ts'
 import { KV } from '../kv.ts'
 import type { Store } from './store.ts'
@@ -33,8 +35,10 @@ export const RESOURCES: readonly { name: string; holds: string; executor?: true 
   { name: 'thread/<key>', holds: 'one thread: its label and link, its tickets and latest decisions, and its triggers, newest first', executor: true },
   { name: 'decisions', holds: 'decisions, newest first' },
   { name: 'decision/<id>', holds: 'one decision with its audit' },
-  { name: 'superagents', holds: 'every superagent: id, name, role, resident, isRoot, layer, roleKind, level, hierarchy, toolPolicy, triggers, directory, workspaceId, host and Session' },
+  { name: 'superagents', holds: 'every superagent: id, name, role, resident, isRoot, layer, roleKind, level, hierarchy, toolPolicy, triggers, directory, workspaceId, host, agentPreset and Session' },
   { name: 'workspaces', holds: 'local DSH project workspaces (id, title, path, resident_pm_id, resident_pm_name)' },
+  { name: 'presets', holds: 'selectable DSH/ACP agent presets (id, name, description, kind, allows_model, default)' },
+  { name: 'sessions', holds: 'promotable ordinary DSH sessions (session_id, title, cwd, workspace_id, agent_preset, running, updated_at)' },
   { name: 'teams', holds: 'every team: its id, name, kind, the room it talks in, its owner and its members' },
   { name: 'ticket/<id>', holds: 'a ticket\'s card, the trigger, decision and threads it is tied to, its latest assignments with the start of each '
     + 'report, and its inputs, newest first', executor: true },
@@ -62,12 +66,259 @@ export const RESOURCES: readonly { name: string; holds: string; executor?: true 
 export const resourceGrammar = (executor: boolean): string => RESOURCES.filter(resource => !executor || resource.executor)
   .map(resource => `${resource.name}: ${resource.holds}`).join('; ')
 
+/** One selectable agent preset surfaced by `orchestrator_read presets` (excluding reserved internal and broken presets). */
+export interface SelectablePresetRow {
+  id: string
+  name?: string
+  description?: string
+  kind: 'dsh' | 'acp'
+  allows_model: boolean
+  default?: true
+}
+/** One promotable ordinary DSH session surfaced by `orchestrator_read sessions`. */
+export interface PromotableSessionRow {
+  session_id: string
+  title?: string
+  cwd?: string
+  workspace_id?: string
+  agent_preset?: string
+  running: boolean
+  updated_at?: string
+}
+
+const RESERVED_PRESET_SET = new Set<string>(RESERVED_SUPERAGENT_PRESETS)
+
+/** List selectable DSH/ACP agent presets from `ctx.agentPresets`, filtering reserved internal and broken presets. */
+export async function listSelectablePresets(context: Context | undefined): Promise<SelectablePresetRow[]> {
+  const registry = (context as { get?(name: string): unknown } | undefined)?.get?.('agentPresets') as {
+    list?: () => Promise<readonly { id?: unknown; name?: unknown; description?: unknown; order?: unknown; broken?: unknown }[]>
+  } | undefined
+  if (typeof registry?.list !== 'function') {
+    return [{
+      id: SUPERAGENT_PRESET,
+      name: 'SA · 业务主理',
+      kind: 'dsh',
+      allows_model: true,
+      default: true,
+    }]
+  }
+  const raw = await registry.list() ?? []
+  const seen = new Set<string>()
+  const sortable: { order: number; row: SelectablePresetRow }[] = []
+  for (const item of raw) {
+    const id = typeof item?.id === 'string' ? item.id.trim() : ''
+    if (!id || seen.has(id) || RESERVED_PRESET_SET.has(id) || item?.broken) continue
+    seen.add(id)
+    const name = typeof item.name === 'string' && item.name.trim() ? item.name.trim() : undefined
+    const description = typeof item.description === 'string' && item.description.trim() ? item.description.trim() : undefined
+    const order = typeof item.order === 'number' && Number.isFinite(item.order) ? item.order : 0
+    const external = isExternalAcpPreset(id)
+    sortable.push({
+      order,
+      row: {
+        id,
+        ...name ? { name } : {},
+        ...description ? { description } : {},
+        kind: external ? 'acp' : 'dsh',
+        allows_model: !external,
+        ...id === SUPERAGENT_PRESET ? { default: true as const } : {},
+      },
+    })
+  }
+  sortable.sort((left, right) => left.order - right.order || left.row.id.localeCompare(right.row.id))
+  return sortable.map(entry => entry.row)
+}
+
+interface RawSessionCandidate {
+  sessionId: string
+  title?: string
+  cwd?: string
+  agentPreset?: string
+  origin?: string
+  running: boolean
+  updatedAtMs?: number
+}
+
+function parseTimestampMs(value: unknown): number | undefined {
+  if (typeof value === 'number' && Number.isFinite(value)) return value
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Date.parse(value)
+    if (Number.isFinite(parsed)) return parsed
+  }
+  return undefined
+}
+
+/**
+ * List ordinary DSH sessions eligible for `lead_team_promote_session`, excluding internal plugin sessions,
+ * subagent/side sessions, archived sessions, forwarded/retired shells, and sessions already owned by an active resident.
+ */
+export async function listPromotableSessions(options: {
+  context: Context | undefined
+  store: Pick<Store, 'team'> & Partial<Pick<Store, 'get'>>
+  masterId: string
+  personSeatSessionId?: string
+  localWorkspaces?: readonly LocalWorkspaceRow[]
+  signal?: AbortSignal
+}): Promise<PromotableSessionRow[]> {
+  const { context, store, masterId, personSeatSessionId, localWorkspaces = [], signal } = options
+  const residentSessionIds = new Set(
+    store.team.superagents.list()
+      .filter(member => member.role !== 'human' && superagentResident(member))
+      .map(sessionIdOfSuperagent),
+  )
+  const forwards = store.get?.(KV.sessions.forwards) ?? {}
+  const registry = (context as { workspaceRegistry?: {
+    archivedSessionIds?: readonly string[]
+    list?: () => readonly { id?: string; path?: string; sessionIds?: readonly string[] }[]
+  } } | undefined)?.workspaceRegistry
+  const archivedIds = new Set<string>(Array.isArray(registry?.archivedSessionIds) ? registry.archivedSessionIds.map(String) : [])
+
+  const localWorkspaceIds = new Set(localWorkspaces.map(item => item.id))
+  const workspaceIdByPath = new Map<string, string>()
+  for (const workspace of localWorkspaces) {
+    if (isAbsolute(workspace.path)) workspaceIdByPath.set(canonicalWorkspacePath(workspace.path), workspace.id)
+  }
+  const workspaceIdBySession = new Map<string, string>()
+  if (typeof registry?.list === 'function') {
+    try {
+      for (const entry of registry.list() ?? []) {
+        const wsId = typeof entry?.id === 'string' ? entry.id.trim() : ''
+        if (!wsId) continue
+        if (localWorkspaceIds.size > 0 && !localWorkspaceIds.has(wsId)) continue
+        for (const sid of entry.sessionIds ?? []) {
+          const normalized = String(sid).trim()
+          if (normalized && !workspaceIdBySession.has(normalized)) workspaceIdBySession.set(normalized, wsId)
+        }
+      }
+    } catch { /* partial mock */ }
+  }
+
+  const candidates = new Map<string, RawSessionCandidate>()
+  const controller = (context as { sessionController?: {
+    list?: (request: Record<string, never>, signal: AbortSignal) => Promise<{ items: readonly {
+      sessionId: string
+      updatedAt?: number
+      running?: boolean
+      origin?: string
+      cwd?: string
+      projections?: { values?: Record<string, unknown> }
+    }[] }>
+  } } | undefined)?.sessionController
+
+  if (typeof controller?.list === 'function') {
+    const { items } = await controller.list({}, signal ?? new AbortController().signal)
+    for (const item of items ?? []) {
+      const sessionId = typeof item.sessionId === 'string' ? item.sessionId.trim() : ''
+      if (!sessionId || candidates.has(sessionId)) continue
+      const values = item.projections?.values
+      const title = typeof values?.title === 'string' && values.title.trim() ? values.title.trim() : undefined
+      const agentPreset = typeof values?.agentPreset === 'string' && values.agentPreset.trim() ? values.agentPreset.trim() : undefined
+      const cwd = typeof item.cwd === 'string' && item.cwd.trim() ? item.cwd.trim() : undefined
+      candidates.set(sessionId, {
+        sessionId,
+        ...title ? { title } : {},
+        ...cwd ? { cwd } : {},
+        ...agentPreset ? { agentPreset } : {},
+        ...typeof item.origin === 'string' ? { origin: item.origin } : {},
+        running: Boolean(item.running),
+        updatedAtMs: parseTimestampMs(item.updatedAt),
+      })
+    }
+  } else {
+    const persistence = (context as { sessionPersistence?: {
+      list?: (opts?: { signal?: AbortSignal }) => Promise<readonly {
+        header?: { id?: string; cwd?: string; origin?: string; createdAt?: unknown; agentPreset?: unknown }
+      }[]>
+    } } | undefined)?.sessionPersistence
+    if (typeof persistence?.list === 'function') {
+      const stored = await persistence.list(signal ? { signal } : undefined)
+      for (const snap of stored ?? []) {
+        const header = snap?.header
+        const sessionId = typeof header?.id === 'string' ? header.id.trim() : ''
+        if (!sessionId || candidates.has(sessionId)) continue
+        const cwd = typeof header?.cwd === 'string' && header.cwd.trim() ? header.cwd.trim() : undefined
+        const agentPreset = typeof header?.agentPreset === 'string' && header.agentPreset.trim() ? header.agentPreset.trim() : undefined
+        candidates.set(sessionId, {
+          sessionId,
+          ...cwd ? { cwd } : {},
+          ...agentPreset ? { agentPreset } : {},
+          ...typeof header?.origin === 'string' ? { origin: header.origin } : {},
+          running: false,
+          updatedAtMs: parseTimestampMs(header?.createdAt),
+        })
+      }
+    }
+    const agents = (context as {
+      agents?: { list?: () => readonly unknown[] } | Map<string, unknown>
+      workingDirectory?: { get?: (session: unknown) => string | undefined }
+    } | undefined)?.agents
+    const liveList: readonly unknown[] = typeof (agents as { list?: () => readonly unknown[] } | undefined)?.list === 'function'
+      ? (agents as { list: () => readonly unknown[] }).list()
+      : agents instanceof Map
+        ? [...agents.values()]
+        : []
+    const workingDirectory = (context as { workingDirectory?: { get?: (session: unknown) => string | undefined } } | undefined)?.workingDirectory
+    for (const rawAgent of liveList) {
+      const agent = rawAgent as {
+        id?: string
+        status?: string
+        session?: { id?: string; header?: { id?: string; cwd?: string; origin?: string; createdAt?: unknown; agentPreset?: unknown } }
+      }
+      const sessionId = typeof agent?.id === 'string' ? agent.id.trim()
+        : typeof agent?.session?.id === 'string' ? agent.session.id.trim() : ''
+      if (!sessionId) continue
+      const header = agent?.session?.header
+      let cwd: string | undefined
+      try { cwd = agent?.session ? workingDirectory?.get?.(agent.session)?.trim() || undefined : undefined } catch { /* ignore */ }
+      if (!cwd && typeof header?.cwd === 'string' && header.cwd.trim()) cwd = header.cwd.trim()
+      const agentPreset = typeof header?.agentPreset === 'string' && header.agentPreset.trim() ? header.agentPreset.trim() : undefined
+      const existing = candidates.get(sessionId)
+      candidates.set(sessionId, {
+        ...existing,
+        sessionId,
+        ...cwd ? { cwd } : {},
+        ...agentPreset ? { agentPreset } : {},
+        ...typeof header?.origin === 'string' ? { origin: header.origin } : {},
+        running: agent?.status === 'running',
+        updatedAtMs: existing?.updatedAtMs ?? parseTimestampMs(header?.createdAt),
+      })
+    }
+  }
+
+  const rows: { updatedAtMs: number; row: PromotableSessionRow }[] = []
+  for (const candidate of candidates.values()) {
+    const sid = candidate.sessionId
+    if (sid === masterId || sid.startsWith('orchestrator-')) continue
+    if ((personSeatSessionId && sid === personSeatSessionId) || sid.startsWith('person-')) continue
+    if (sid.startsWith('worker-') || sid.startsWith('superagent-companion-')) continue
+    if (candidate.origin === 'subagent' || candidate.origin === 'side') continue
+    if (archivedIds.has(sid) || Boolean(forwards[sid]) || residentSessionIds.has(sid)) continue
+    const workspaceId = workspaceIdBySession.get(sid)
+      ?? (candidate.cwd && isAbsolute(candidate.cwd) ? workspaceIdByPath.get(canonicalWorkspacePath(candidate.cwd)) : undefined)
+    rows.push({
+      updatedAtMs: candidate.updatedAtMs ?? Number.NEGATIVE_INFINITY,
+      row: {
+        session_id: sid,
+        ...candidate.title ? { title: candidate.title } : {},
+        ...candidate.cwd ? { cwd: candidate.cwd } : {},
+        ...workspaceId ? { workspace_id: workspaceId } : {},
+        ...candidate.agentPreset ? { agent_preset: candidate.agentPreset } : {},
+        running: candidate.running,
+        ...candidate.updatedAtMs !== undefined ? { updated_at: new Date(candidate.updatedAtMs).toISOString() } : {},
+      },
+    })
+  }
+  rows.sort((left, right) => right.updatedAtMs - left.updatedAtMs || left.row.session_id.localeCompare(right.row.session_id))
+  return rows.map(entry => entry.row)
+}
+
 export interface ResourceHost {
   readonly store: Pick<Store, 'get' | 'settings' | 'triggers' | 'tickets' | 'threads' | 'read' | 'decisions' | 'replyStatus' | 'team'>
   readonly pages: TextCache
   readonly prompts: Pick<Prompts, 'current' | 'version' | 'history' | 'skills' | 'defaultChanged'>
   readonly commands: Commands
   readonly masterId: string
+  readonly personSeatSessionId?: string
   readonly context: Context
   promptVersion(sessionId: string): PromptVersion
   /** Whether a Session may read `revision` (the revision it currently runs under or any revision it ran under previously). */
@@ -76,6 +327,10 @@ export interface ResourceHost {
   sourceLink(trigger: Trigger, signal?: AbortSignal): Promise<{ source_url?: string; source_url_read?: string }>
   /** List local DSH project workspaces outside `stateDir`, annotated with resident PM occupancy. */
   listLocalWorkspaces?(): LocalWorkspaceRow[]
+  /** Optional override listing selectable DSH/ACP agent presets for `orchestrator_read presets`. */
+  listAgentPresets?(): Promise<SelectablePresetRow[]>
+  /** Optional override listing promotable ordinary DSH sessions for `orchestrator_read sessions`. */
+  listPromotableSessions?(signal?: AbortSignal): Promise<PromotableSessionRow[]>
 }
 export interface MainResourceHost extends ResourceHost {
   readonly sessions: Pick<Sessions, 'status' | 'modelRetry'>
@@ -240,6 +495,7 @@ const ROUTES: readonly Route[] = [
         ...rootMember ? { isRoot: true } : {},
         ...member.legacyId ? { legacyId: member.legacyId } : {},
         layer: superagentLayerOf(member), level: member.level ?? 1, sessionId: sessionIdOfSuperagent(member),
+        ...member.agentPreset ? { agentPreset: member.agentPreset } : {},
         ...member.roleKind !== undefined ? { roleKind: member.roleKind } : {},
         ...member.parentSessionId ? { parentSessionId: member.parentSessionId } : {},
         ...effectiveParentSessionId ? { effectiveParentSessionId } : {},
@@ -265,6 +521,27 @@ const ROUTES: readonly Route[] = [
       ...workspace.residentPmId ? { resident_pm_id: workspace.residentPmId } : {},
       ...workspace.residentPmName ? { resident_pm_name: workspace.residentPmName } : {},
     }))
+    return list(read, (offset, count) => rows.slice(offset, offset + count))
+  }],
+  ['presets', async read => {
+    const host = main(read)
+    const rows = host.listAgentPresets
+      ? await host.listAgentPresets()
+      : await listSelectablePresets(host.context)
+    return list(read, (offset, count) => rows.slice(offset, offset + count))
+  }],
+  ['sessions', async read => {
+    const host = main(read)
+    const rows = host.listPromotableSessions
+      ? await host.listPromotableSessions(read.signal)
+      : await listPromotableSessions({
+        context: host.context,
+        store: host.store,
+        masterId: host.masterId,
+        ...host.personSeatSessionId ? { personSeatSessionId: host.personSeatSessionId } : {},
+        localWorkspaces: host.listLocalWorkspaces?.() ?? [],
+        ...read.signal ? { signal: read.signal } : {},
+      })
     return list(read, (offset, count) => rows.slice(offset, offset + count))
   }],
   ['teams', read => {

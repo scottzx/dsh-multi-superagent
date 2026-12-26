@@ -35,7 +35,8 @@ describe('Step2 room-backed organization tools', () => {
     engine.addSuperagent(pm('owner'))
     engine.addSuperagent({ id: 'worker', name: 'Worker', role: 'specialist', layer: 'specialist', level: 2, createdAt: '' })
     const lead = leadTeamTools({ engine, store: { team: repo.team }, rooms, leadId: 'bob' }).map(tool => tool.name)
-    expect(lead).toEqual(['lead_team_create_superagent', 'lead_team_list_superagents', 'lead_team_update_superagent',
+    expect(lead).toEqual(['lead_team_create_superagent', 'lead_team_promote_session', 'lead_team_rotate_session',
+      'lead_team_list_superagents', 'lead_team_update_superagent',
       'lead_team_create', 'lead_team_set_owner', 'lead_team_dissolve', 'lead_team_read'])
     expect(superagentTools({ engine, rooms, superagent: engine.superagent('owner')! }).map(tool => tool.name).sort())
       .toEqual(['superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent'])

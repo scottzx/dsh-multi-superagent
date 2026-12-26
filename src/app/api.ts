@@ -426,7 +426,7 @@ export interface Api {
   }
   'GET workspace-decisions': { response: WorkspaceDecisionsView }
   'POST workspace-decisions/:id': {
-    body: { choice: 'promote' | 'stage1-template' | 'ignore'; silenceMs?: number; note?: string }
+    body: { choice: 'promote' | 'stage1-template' | 'ignore'; silenceMs?: number; note?: string; agentPreset?: string; model?: RoleModel }
     response: WorkspaceDecisionResult
   }
   'GET workspace-signals': { response: { signals: Array<{ id: string; kind: string; cwd: string; status: string; atomicTaskId?: string }> } }

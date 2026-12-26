@@ -2,12 +2,21 @@
 import { existsSync, mkdirSync } from 'node:fs'
 import { isAbsolute } from 'node:path'
 import { z } from 'zod'
-import { ALL_HANDS_ID, SUPERAGENT_HOST_PATTERN, UserError, WorkspaceBindingError, isRootSuperagent, key,
+import { ALL_HANDS_ID, SUPERAGENT_HOST_PATTERN, UserError, WorkspaceBindingError, assertUniqueWorkspacePm,
+  checkedCapabilityProjectRoot, checkedParentSessionId, checkedSessionCapabilities, checkedSuperagentHost,
+  checkedSuperagentId, checkedSuperagentLevel, checkedWorkspaceId, isExternalAcpPreset, isRootSuperagent, key,
   newSuperagentId, sessionIdOfSuperagent, sessionWorkingDirectory, superagentActive, superagentLayerOf,
-  superagentResident, type EngineForLead, type EngineForSpecialist, type Superagent } from '../../core/index.ts'
+  superagentResident, superagentSessionCapabilities, type EngineForLead, type EngineForSpecialist,
+  type SessionCapabilities, type Superagent } from '../../core/index.ts'
+import type { PromoteRequest, PromoteResult } from '../promote.ts'
+import { PromoteError } from '../promote.ts'
 import type { RoomManager } from '../rooms.ts'
-import { cleanupOrphanSession, type ReleaseSession } from '../session-shell.ts'
+import { RotateSessionError, type RotateSessionRequest, type RotateSessionResult } from '../session-rotate.ts'
+import { ShellError, cleanupOrphanSession, normalizeShellErrorStatus, validatePresetAndModel,
+  type BindSessionOptions, type ReleaseSession } from '../session-shell.ts'
+import type { EnsureSessionOptions } from '../sessions.ts'
 import type { Store } from '../store.ts'
+import { WorkbenchHttpError, WorkbenchUnavailableError } from '../workbench-client.ts'
 import { resolveWorkspaceUpdate, type WorkspaceBinding } from '../workspaces.ts'
 import { tool, type Tool } from './tool.ts'
 
@@ -20,10 +29,18 @@ export interface LeadTeamToolsHost {
   readonly leadId: string
   /** Optional deployment state directory used to compute role directories before minting new Sessions. */
   readonly stateDir?: string
+  /** Whether `ONEAGENTS_SUPERAGENT_TOKEN` is configured (fails closed `403` for external ACP presets when `false`). */
+  readonly hasSuperAgentToken?: boolean
   /** Mint a native DSH `session-<uuid>` when hiring a new resident superagent. */
-  createNativeSession?(cwd: string | undefined, title: string): Promise<string | undefined>
+  createNativeSession?(cwd: string | undefined, title: string, options?: EnsureSessionOptions): Promise<string | undefined>
+  /** Bind a newly minted Session and declare its frozen capability stamp before roster commit. */
+  bindSession?(sessionId: string, capabilities: SessionCapabilities, options?: BindSessionOptions): Promise<void>
   /** Provision a specialist's workspace brief and DSH Session so it is immediately ready to open and receive messages. */
   ensureSuperagentSession?(superagent: Superagent): Promise<void>
+  /** Promote an ordinary DSH Session into a new or existing resident superagent via memory inheritance. */
+  promote?(request: PromoteRequest): Promise<PromoteResult>
+  /** Rotate an active resident superagent onto a fresh Session shell (changing preset/model or starting a new shift). */
+  rotateSession?(superagentId: string, request: Omit<RotateSessionRequest, 'superagentId'>): Promise<RotateSessionResult>
   /** Release a live Session when a role is demoted or rolled back. */
   releaseSession?: ReleaseSession
   /** Archive a newly minted orphan Session if hiring fails before persistence. */
@@ -64,6 +81,12 @@ const DirectorySchema = z.string().trim().min(1).max(1000).optional()
   .describe('The absolute path of the project this specialist is responsible for. It does not change where its Session works.')
 const WorkspaceIdSchema = z.string().trim().min(1).max(200)
 const SuperagentHostSchema = z.string().trim().regex(SUPERAGENT_HOST_PATTERN, 'host must match host:<remote> (e.g. host:macbook)')
+export const AgentPresetSchema = z.string().trim().min(1).max(200)
+export const SuperagentModelSchema = z.object({
+  provider: z.string().trim().min(1).max(200),
+  model: z.string().trim().min(1).max(200),
+  reasoningEffort: z.string().trim().min(1).max(80).optional(),
+}).strict()
 const RepoSchema = z.string().trim().regex(/^([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)?$/)
 const PersonaSchema = z.string().trim().min(1).max(4000)
 const SkillSchema = z.string().trim().min(1).max(80)
@@ -107,7 +130,7 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
   return [
     tool({
       name: 'lead_team_create_superagent',
-      description: 'Hire a business superagent (ID auto-generated; never ask for id). Read orchestrator_read workspaces first to bind workspace_id. PMs (layer pm) never edit files or run commands; they use capability packs (communication, planning, delegation, observability, optional tool_policy.packs). Joins all-hands unless join_all_hands=false. Never hire Alice.',
+      description: 'Hire a business superagent (ID auto-generated; never ask for id). Read orchestrator_read workspaces first for workspace_id and presets for agent_preset (model is native-DSH only). PMs never edit files or run commands; they use capability packs. Joins all-hands unless join_all_hands=false. Never hire Alice.',
       schema: z.object({ name: z.string().trim().min(1).max(160),
         layer: LayerSchema.optional(), level: LevelSchema.optional(), role_kind: RoleKindSchema.optional(),
         tool_policy: ToolPolicyInputSchema.optional(), parent_session_id: MemberSchema.optional(),
@@ -121,10 +144,20 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
           .describe('Reserved 1ACP host:<remote> slot; omit for local host.'),
         directory: DirectorySchema,
         repository: RepoSchema.optional(), feishu_cli: z.string().trim().max(1000).optional(),
-        acp_role_id: MemberSchema.optional(), companion_role_id: MemberSchema.optional() }).strict(),
+        acp_role_id: MemberSchema.optional(), companion_role_id: MemberSchema.optional(),
+        agent_preset: AgentPresetSchema.optional().describe('Selectable preset from orchestrator_read presets.'),
+        model: SuperagentModelSchema.optional().describe('Native DSH model only; refused for external ACP presets.') }).strict(),
       execute: async args => {
         const toolPolicy = args.tool_policy !== undefined ? ToolPolicySchema.parse(args.tool_policy) : undefined
         const triggers = args.triggers !== undefined ? z.array(TriggerRuleSchema).max(32).parse(args.triggers) : undefined
+        const { targetPreset, model } = validatePresetAndModel(args.agent_preset, args.model)
+        if (isExternalAcpPreset(targetPreset) && host.hasSuperAgentToken === false) {
+          throw new ShellError(
+            403,
+            'Creating a superagent with an external ACP preset requires ONEAGENTS_SUPERAGENT_TOKEN',
+            'superagent_capability_auth_required',
+          )
+        }
         const resolvedWorkspace = host.resolveWorkspaceBinding
           ? host.resolveWorkspaceBinding({
             ...args.workspace_id ? { workspaceId: args.workspace_id } : {},
@@ -133,28 +166,76 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
           : args.workspace_id
             ? (() => { throw new WorkspaceBindingError(`Unknown local DSH workspace: ${args.workspace_id}`, 400) })()
             : { ...args.directory ? { directory: args.directory } : {} }
-        const resolvedId = newSuperagentId()
+        const resolvedId = checkedSuperagentId(newSuperagentId())
+        const existingList = host.store.team.superagents.list()
+        const layer = args.layer ?? 'pm'
+        const level = checkedSuperagentLevel(args.level ?? 1, false)
+        const explicitCapabilities = args.session_capabilities === undefined
+          ? undefined
+          : checkedSessionCapabilities(args.session_capabilities, layer)
+        checkedCapabilityProjectRoot(resolvedWorkspace.directory, explicitCapabilities)
+        if (args.parent_session_id !== undefined) {
+          checkedParentSessionId(args.parent_session_id, resolvedId, existingList, { id: resolvedId, role: 'specialist' })
+        }
+        if (resolvedWorkspace.workspaceId !== undefined) {
+          checkedWorkspaceId(resolvedWorkspace.workspaceId)
+        }
+        if (args.host !== undefined) {
+          checkedSuperagentHost(args.host)
+        }
         const draftSuperagent: Superagent = {
           id: resolvedId,
           name: args.name,
           role: 'specialist',
           resident: true,
+          layer,
+          level,
           createdAt: '',
-          ...args.layer !== undefined ? { layer: args.layer } : {},
           ...resolvedWorkspace.directory ? { directory: resolvedWorkspace.directory } : {},
-          ...args.session_capabilities ? { sessionCapabilities: args.session_capabilities } : {},
+          ...explicitCapabilities ? { sessionCapabilities: explicitCapabilities } : {},
         }
+        assertUniqueWorkspacePm(draftSuperagent, existingList)
         const roleDir = host.stateDir
           ? sessionWorkingDirectory(draftSuperagent, host.stateDir, existsSync)
           : resolvedWorkspace.directory
+        const capabilities = explicitCapabilities ?? (host.stateDir ? superagentSessionCapabilities(draftSuperagent, host.stateDir) : undefined)
         if (roleDir && isAbsolute(roleDir) && !existsSync(roleDir)) mkdirSync(roleDir, { recursive: true })
         const nativeSessionId = host.createNativeSession
-          ? await host.createNativeSession(roleDir, args.name)
+          ? await host.createNativeSession(roleDir, args.name, {
+              agentPreset: targetPreset,
+              ...(model ? { model } : {}),
+            })
           : undefined
+        if (nativeSessionId && host.bindSession && capabilities) {
+          const allowMissingToken = !isExternalAcpPreset(targetPreset)
+          try {
+            if (allowMissingToken && host.hasSuperAgentToken === false) {
+              await host.bindSession(nativeSessionId, capabilities, { allowMissingToken: true })
+            } else {
+              await host.bindSession(nativeSessionId, capabilities)
+            }
+          } catch (error) {
+            await cleanupOrphanSession(
+              { releaseSession: host.releaseSession, archiveSession: host.archiveSession },
+              nativeSessionId,
+              undefined,
+              'orphan created',
+            )
+            if (error instanceof ShellError) throw error
+            if (error instanceof WorkbenchHttpError) {
+              throw new ShellError(normalizeShellErrorStatus(error.status), error.message, error.code)
+            }
+            if (error instanceof WorkbenchUnavailableError) {
+              throw new ShellError(502, error.message, 'WORKBENCH_UNAVAILABLE')
+            }
+            throw error
+          }
+        }
         let superagent: Superagent
         try {
           superagent = engine.addSuperagent({ id: resolvedId,
             ...nativeSessionId ? { sessionId: nativeSessionId } : {},
+            ...(args.agent_preset !== undefined ? { agentPreset: targetPreset } : {}),
             resident: true,
             name: args.name, role: 'specialist',
             ...args.layer !== undefined ? { layer: args.layer } : {}, ...args.level !== undefined ? { level: args.level } : {},
@@ -185,6 +266,97 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
         await host.ensureSuperagentSession?.(superagent)
         const allHands = engine.team(ALL_HANDS_ID)
         return { superagent, ...allHands ? { all_hands: { id: allHands.id, name: allHands.name, lead_id: allHands.leadId } } : {} }
+      },
+    }),
+    tool({
+      name: 'lead_team_promote_session',
+      description: 'Promote an ordinary DSH Session (from orchestrator_read sessions) into a new resident superagent (ID auto-generated) or merge its memory into target_superagent_id, archiving the source Session.',
+      schema: z.object({
+        source_session_id: z.string().trim().min(1).max(400),
+        target_superagent_id: MemberSchema.optional().describe('Merge into an existing superagent; omit when creating a new one.'),
+        name: z.string().trim().min(1).max(160).optional(),
+        layer: LayerSchema.optional(),
+        level: LevelSchema.optional(),
+        role_kind: RoleKindSchema.optional(),
+        tool_policy: ToolPolicyInputSchema.optional(),
+        parent_session_id: MemberSchema.optional(),
+        triggers: TriggersInputSchema.optional(),
+        join_all_hands: z.boolean().optional(),
+        session_capabilities: SessionCapabilitiesSchema.optional(),
+        capabilities: z.array(CapabilitySchema).max(16).optional(),
+        persona: PersonaSchema.optional(),
+        skills: z.array(SkillSchema).max(16).optional(),
+        workspace_id: WorkspaceIdSchema.optional(),
+        host: SuperagentHostSchema.optional(),
+        directory: DirectorySchema,
+        repository: RepoSchema.optional(),
+        feishu_cli: z.string().trim().max(1000).optional(),
+        acp_role_id: MemberSchema.optional(),
+        companion_role_id: MemberSchema.optional(),
+        agent_preset: AgentPresetSchema.optional(),
+        model: SuperagentModelSchema.optional(),
+      }).strict(),
+      execute: async args => {
+        if (!host.promote) throw new PromoteError(501, 'This deployment cannot promote a Session', 'PROMOTE_UNSUPPORTED')
+        if (args.target_superagent_id && (args.name !== undefined || args.agent_preset !== undefined || args.model !== undefined)) {
+          throw new PromoteError(400, 'Pass either target_superagent_id, or fields (name, agent_preset, model) for a new superagent, not both')
+        }
+        if (!args.target_superagent_id && !args.name) {
+          throw new PromoteError(400, 'Promotion requires either target_superagent_id or name for a new superagent')
+        }
+        const toolPolicy = args.tool_policy !== undefined ? ToolPolicySchema.parse(args.tool_policy) : undefined
+        const triggers = args.triggers !== undefined ? z.array(TriggerRuleSchema).max(32).parse(args.triggers) : undefined
+        return await host.promote({
+          sourceSessionId: args.source_session_id,
+          mode: 'inherit',
+          ...args.target_superagent_id ? { targetSuperagentId: args.target_superagent_id } : {
+            newSuperagent: {
+              name: args.name!,
+              ...args.layer !== undefined ? { layer: args.layer } : {},
+              ...args.level !== undefined ? { level: args.level } : {},
+              ...args.role_kind !== undefined ? { roleKind: args.role_kind } : {},
+              ...toolPolicy !== undefined ? { toolPolicy } : {},
+              ...args.parent_session_id !== undefined ? { parentSessionId: args.parent_session_id } : {},
+              ...triggers !== undefined ? { triggers } : {},
+              ...args.join_all_hands !== undefined ? { joinAllHands: args.join_all_hands } : {},
+              ...args.session_capabilities ? { sessionCapabilities: args.session_capabilities } : {},
+              ...args.capabilities ? { capabilities: args.capabilities } : {},
+              ...args.persona ? { persona: args.persona } : {},
+              ...args.skills ? { skills: args.skills } : {},
+              ...args.repository ? { repository: args.repository } : {},
+              ...args.feishu_cli ? { feishuCli: args.feishu_cli } : {},
+              ...args.acp_role_id ? { acpRoleId: args.acp_role_id } : {},
+              ...args.companion_role_id ? { companionRoleId: args.companion_role_id } : {},
+              ...args.agent_preset !== undefined ? { agentPreset: args.agent_preset } : {},
+              ...args.model !== undefined ? { model: args.model } : {},
+            },
+          },
+          ...args.directory ? { directory: args.directory } : {},
+          ...args.workspace_id ? { workspaceId: args.workspace_id } : {},
+          ...args.host ? { host: args.host } : {},
+        })
+      },
+    }),
+    tool({
+      name: 'lead_team_rotate_session',
+      description: 'Rotate an active resident superagent onto a fresh Session shell (change agent_preset/model or start a new shift) while preserving its ID, memory, and in-flight 1ACP work.',
+      schema: z.object({
+        superagent_id: MemberSchema.describe('Superagent id, legacyId, or current sessionId.'),
+        agent_preset: AgentPresetSchema.optional().describe('Target preset from orchestrator_read presets; defaults to current preset.'),
+        model: SuperagentModelSchema.optional().describe('Native DSH model only; refused for external ACP presets.'),
+        reason: z.string().trim().min(1).max(500).optional(),
+        client_request_id: z.string().trim().min(1).max(200).optional(),
+      }).strict(),
+      execute: async args => {
+        if (!host.rotateSession) {
+          throw new RotateSessionError(501, 'This deployment cannot rotate a superagent Session', 'ROTATE_UNSUPPORTED')
+        }
+        return await host.rotateSession(args.superagent_id, {
+          ...args.agent_preset !== undefined ? { agentPreset: args.agent_preset } : {},
+          ...args.model !== undefined ? { model: args.model } : {},
+          ...args.reason !== undefined ? { reason: args.reason } : {},
+          ...args.client_request_id !== undefined ? { clientRequestId: args.client_request_id } : {},
+        })
       },
     }),
     tool({

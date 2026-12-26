@@ -251,9 +251,9 @@ export interface SuperagentSessionRecord {
 - `dsh-superagent` 在收到 `agent-preset/selected(sessionId, preset)` 时，**仅当 `preset !== expectedPreset` 时才调用 `agentPresets.select(agent, expectedPreset)` 纠偏**；当事件中的 `preset` 已等于 `expectedPreset` 时立即静默放行，与 `1acp` 的 `selectAcpRoute` 互不拉扯。
 - 对已写入 `KV.sessions.forwards` 的旧壳不再做预设纠偏。
 
-### 4.3 HTTP API：`POST /superagents/:id/rotate-session`
+### 4.3 HTTP API 与 Bob 工具入口：`POST /superagents/:id/rotate-session` / `lead_team_rotate_session`
 
-提供单一入口触发单向换壳轮转，兼容面板操作与自动化脚本调用：
+提供单一状态机触发单向换壳轮转，同时对 HTTP 面板/脚本（`POST /superagents/:id/rotate-session`）与组织总管 Bob 工具面（`lead_team_rotate_session`，配合 `orchestrator_read presets` / `orchestrator_read superagents`；以及新建/晋升侧的 `lead_team_create_superagent`、`lead_team_promote_session`、`organization_promote_workspace` 与 `orchestrator_read sessions`）保持一致契约：
 
 **请求体（JSON）**：
 

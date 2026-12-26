@@ -1067,8 +1067,18 @@ function routes(runtime: HttpHost): Routes {
         choice: z.enum(['promote', 'stage1-template', 'ignore']),
         silenceMs: z.number().int().positive().max(366 * 24 * 60 * 60 * 1000).optional(),
         note: z.string().trim().max(2000).optional(),
+        agentPreset: z.string().trim().min(1).max(200).optional(),
+        model: RoleModelSchema.optional(),
       }).strict().parse(await body())
-      return runtime.workspaceRoster.decide(params.id, request.choice, request.silenceMs, request.note)
+      const promoteOptions = request.agentPreset !== undefined || request.model !== undefined
+        ? {
+            ...request.agentPreset !== undefined ? { agentPreset: request.agentPreset } : {},
+            ...request.model !== undefined ? { model: request.model } : {},
+          }
+        : undefined
+      return promoteOptions
+        ? runtime.workspaceRoster.decide(params.id, request.choice, request.silenceMs, request.note, promoteOptions)
+        : runtime.workspaceRoster.decide(params.id, request.choice, request.silenceMs, request.note)
     },
     'GET rooms': ({ query }) => ({
       rooms: runtime.rooms.visibleRooms(viewerSessionIds(runtime, query.sessionId), fallbackTeams(runtime)).map(access => ({
