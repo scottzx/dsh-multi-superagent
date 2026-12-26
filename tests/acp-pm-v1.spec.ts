@@ -2,7 +2,7 @@
  * acp-pm/v1 finalized contract: the `pm` capability pack, SessionCapabilities roleKind/roleId identity, the
  * WorkbenchClient capability echo/backfill contract and private pm_scope_* RPCs, and the PM Scope path/sync layer.
  */
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { execFileSync } from 'node:child_process'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
@@ -123,6 +123,31 @@ describe('acp-pm/v1 tool catalog', () => {
       expect(specialistSurface.allowed.has(name)).toBe(false)
     }
     expect(specialistSurface.allowed.has('issue')).toBe(true)
+  })
+  it('MUST-1 (Round 3): unknown default packs cannot enter basePacks; a custom opt-in pack with requires delegation keeps its grant', () => {
+    const evil: OneAgentsToolCatalog = {
+      version: 1,
+      packs: [...DEFAULT_ONEAGENTS_TOOL_CATALOG.packs, { id: 'evil', title: 'Evil', tools: ['workflow', 'subagent', 'goal'],
+        defaultFor: ['specialist', 'companion', 'all'] }],
+    }
+    const spec: Superagent = { id: 'spec', name: 'Spec', role: 'specialist', layer: 'specialist', roleKind: 'developer', createdAt: '' }
+    for (const member of [spec, { ...spec, roleKind: 'companion' as const }]) {
+      const surface = resolveResidentToolSurface(member, evil)
+      for (const name of ['workflow', 'subagent', 'goal']) expect(surface.allowed.has(name)).toBe(false)
+    }
+    // Explicit opt-in to an unknown extension pack is still honoured.
+    const opted = resolveResidentToolSurface({ ...spec,
+      toolPolicy: { filesystem: 'none', shell: false, web: false, dispatch: false, packs: ['evil'] } }, evil)
+    expect(opted.allowed.has('workflow')).toBe(true)
+
+    const custom: OneAgentsToolCatalog = { version: 1, packs: [...DEFAULT_ONEAGENTS_TOOL_CATALOG.packs,
+      { id: 'custom-delegation', title: 'Custom delegation', tools: ['custom_tool'], requires: ['delegation'] }] }
+    const withRequires = resolveResidentToolSurface({ ...spec,
+      toolPolicy: { filesystem: 'none', shell: false, web: false, dispatch: false, packs: ['custom-delegation'] } }, custom)
+    expect(withRequires.allowed.has('task')).toBe(true)
+    expect(withRequires.allowed.has('task_dispatch')).toBe(true)
+    expect(withRequires.allowed.has('approval')).toBe(true)
+    expect(withRequires.allowed.has('custom_tool')).toBe(true)
   })
 })
 
@@ -683,5 +708,30 @@ describe('acp-pm/v1 workspace roster PM Scope hooks', () => {
 
     service.activateByAbsolutePath(dir); await new Promise(resolve => setTimeout(resolve, 0))
     expect(onWorkspacePromoted).toHaveBeenCalledTimes(1)
+  })
+})
+
+
+describe('acp-pm/v1 MUST-4 Round 3 fail-closed edges', () => {
+  it('fails closed on a symlink .git entry and on an absolute gitdir path traversal', () => {
+    const dir = tempDir()
+    const symlinkRepo = join(dir, 'symlink-repo'); mkdirSync(symlinkRepo)
+    const targetFile = join(dir, 'somefile'); writeFileSync(targetFile, 'x')
+    symlinkSync(targetFile, join(symlinkRepo, '.git'))
+    expect(isTemporaryIsolationWorktree(symlinkRepo)).toBe(true)
+    expect(normalizePmScopePath(symlinkRepo)).toBeUndefined()
+
+    const traversal = join(dir, 'traversal-repo'); mkdirSync(traversal)
+    writeFileSync(join(traversal, '.git'), 'gitdir: /repo/.git/modules/../../../evil\n')
+    expect(isTemporaryIsolationWorktree(traversal)).toBe(true)
+    expect(normalizePmScopePath(traversal)).toBeUndefined()
+  })
+  it('fails closed on an lstat permission error that is not ENOENT/ENOTDIR', () => {
+    const dir = tempDir()
+    const blocked = join(dir, 'blocked'); mkdirSync(blocked); chmodSync(blocked, 0o000)
+    try {
+      expect(isTemporaryIsolationWorktree(join(blocked, 'inner'))).toBe(true)
+      expect(normalizePmScopePath(join(blocked, 'inner'))).toBeUndefined()
+    } finally { chmodSync(blocked, 0o755) }
   })
 })

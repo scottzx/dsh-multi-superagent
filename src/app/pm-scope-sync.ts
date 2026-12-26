@@ -61,20 +61,26 @@ export function isTemporaryIsolationWorktree(path: string): boolean {
       // A real `.git` directory is an ordinary repository: stop, even under a non-suffix parent linked worktree.
       if (info.isDirectory()) return false
       if (info.isFile()) {
-        // Only a readable `gitdir:` that explicitly names a submodule (`/.git/modules(...)`) is accepted; a
-        // worktree gitdir, a malformed/unreadable file and every other target fail closed as temporary.
+        // Only a readable `gitdir:` that explicitly names a submodule (`/.git/modules(...)` after normalization) is
+        // accepted; a worktree gitdir, a malformed/unreadable file and every other target fail closed as temporary.
         try {
           const content = readFileSync(`${cursor}${cursor.endsWith('/') ? '' : '/'}.git`, 'utf8')
           const match = /^\s*gitdir:\s*(.+?)\s*$/m.exec(content)
           if (!match) return true
           const target = match[1]!.trim()
           if (!target) return true
-          const resolved = (isAbsolute(target) ? target : resolve(cursor, target)).replaceAll('\\', '/')
+          const resolved = realpathOrNearestAncestor(resolve(cursor, target)).replaceAll('\\', '/')
           if (/(^|\/)\.git\/modules(\/|$)/.test(resolved)) return false
           return true
         } catch { return true }
       }
-    } catch { /* keep walking up */ }
+      // Any other .git type (symlink, FIFO, socket, ...) fails closed.
+      return true
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException | undefined)?.code
+      if (code !== 'ENOENT' && code !== 'ENOTDIR') return true
+      // The entry (or an ancestor) simply does not exist: keep walking up.
+    }
     const parent = cursor.includes('/') ? cursor.slice(0, cursor.lastIndexOf('/')) || '/' : cursor
     if (parent === cursor) break
     cursor = parent

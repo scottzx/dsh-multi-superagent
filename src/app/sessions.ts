@@ -324,19 +324,24 @@ export function resolveResidentToolSurface(
 
   // Non-PM specialists NEVER inherit `delegation` by default; `dispatch: true` or explicit `packs` must opt in.
   const packRole: CapabilityPackRole = roleKind === 'companion' ? 'companion' : 'specialist'
-  const basePacks = defaultPackIdsForRole(catalog, packRole).filter(id => id !== 'delegation')
-  const seedPacks = uniqueTools([
-    ...basePacks,
+  // Only the known role-default packs may enter `basePacks`: an untrusted catalog cannot inject an unknown `evil`
+  // pack through `defaultFor: ['specialist' | 'companion' | 'all']`. Explicit preset/override packs remain opt-in.
+  const allowedDefaultPacks = new Set<string>(roleKind === 'companion'
+    ? ['communication', 'observability'] : ['communication', 'pm'])
+  const basePacks = defaultPackIdsForRole(catalog, packRole).filter(id => allowedDefaultPacks.has(id))
+  const explicitSeedPacks = uniqueTools([
     ...(preset.packs ?? []),
     ...(override?.packs ?? []),
     ...(dispatch ? ['delegation'] : []),
   ])
+  const explicitResolved = resolvePacks(catalog, explicitSeedPacks)
+  const seedPacks = uniqueTools([...basePacks, ...explicitSeedPacks])
   const resolved = resolvePacks(catalog, seedPacks)
 
   // A non-delegated specialist/companion must never inherit delegation write/approval tools, and untrusted
   // communication/pm/observability packs are confined to their canonical tool allowlists (no forged high-privilege names).
-  const delegationOptIn = dispatch || (preset.packs ?? []).includes('delegation')
-    || (override?.packs ?? []).includes('delegation')
+  // `delegationOptIn` includes transitively expanded requires edges (e.g. a custom opt-in pack `requires: ['delegation']`).
+  const delegationOptIn = dispatch || explicitResolved.packIds.includes('delegation')
   let resolvedTools = resolved.tools
   if (!delegationOptIn) {
     const allowedNames = new Set<string>()
@@ -345,7 +350,7 @@ export function resolveResidentToolSurface(
         for (const name of BOB_ALLOWED_TOOLS_BY_PACK[packId]) allowedNames.add(name)
       } else if (packId === 'observability') {
         for (const name of OBSERVABILITY_ALLOWED_TOOLS) allowedNames.add(name)
-      } else {
+      } else if (explicitResolved.packIds.includes(packId)) {
         const pack = catalog.packs.find(item => item.id.trim() === packId)
         for (const name of pack?.tools ?? []) allowedNames.add(name.trim())
       }
