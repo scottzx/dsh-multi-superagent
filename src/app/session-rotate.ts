@@ -29,7 +29,7 @@ import {
 import { KV, type SessionForwardRule, type SessionRotationIdempotencyRecord } from '../kv.ts'
 import type { RoleModel } from '../policy.ts'
 import {
-  extractSessionHandoff, formatShellHandoffInjection, formatShellMemoryMarkdown, safeSessionFileSegment,
+  extractSessionHandoff, formatCleanRotationInjection, formatShellHandoffInjection, formatShellMemoryMarkdown, safeSessionFileSegment,
   writeShellMemoryFile, type SessionHandoff,
 } from './session-handoff.ts'
 import {
@@ -45,6 +45,10 @@ import {
 } from './workbench-client.ts'
 
 export type { RotateWorkbenchInput }
+
+/** Supported handoff strategies for session rotation. */
+export const ROTATE_HANDOFF_MODES = ['summary', 'work-only', 'none'] as const
+export type RotateHandoffMode = (typeof ROTATE_HANDOFF_MODES)[number]
 
 /** Reserved internal presets forbidden as a rotation target for business superagents. */
 export const FORBIDDEN_ROTATE_PRESETS = RESERVED_SUPERAGENT_PRESETS
@@ -76,6 +80,8 @@ export interface RotateSessionRequest {
   reason?: string
   /** Optional idempotency key enforced locally (`KV.sessions.rotations`) and forwarded to 1ACP `session_rotate`. */
   clientRequestId?: string
+  /** Optional handoff mode controlling whether prior transcript summary or active 1ACP work is carried over (default `'summary'`). */
+  handoffMode?: RotateHandoffMode
 }
 
 /** Outcome of a completed session rotation. */
@@ -88,6 +94,7 @@ export interface RotateSessionResult {
   rotatedAt: string
   archived: boolean
   memoryFilePath: string
+  handoffMode: RotateHandoffMode
   workbenchRotated: boolean
   workbenchResult?: WorkbenchSessionRotateResult
   sessionHistory: SuperagentSessionRecord[]
@@ -209,6 +216,7 @@ function computeRequestDigest(input: {
   targetPreset: string
   model?: RoleModel
   reason?: string
+  handoffMode: RotateHandoffMode
 }): string {
   const canonical = JSON.stringify({
     superagentId: input.superagentId,
@@ -221,6 +229,7 @@ function computeRequestDigest(input: {
         }
       : null,
     reason: input.reason ?? null,
+    ...(input.handoffMode === 'summary' ? {} : { handoffMode: input.handoffMode }),
   })
   return createHash('sha256').update(canonical).digest('hex')
 }
@@ -314,6 +323,14 @@ export async function rotateSuperagentSession(
     throw new RotateSessionError(409, `Superagent ${superagent.id} is disabled; enable it before rotating its Session`, 'SUPERAGENT_DISABLED')
   }
 
+  if (request.handoffMode !== undefined && !(ROTATE_HANDOFF_MODES as readonly string[]).includes(request.handoffMode)) {
+    throw new RotateSessionError(
+      400,
+      `Invalid handoffMode "${String(request.handoffMode)}"; expected one of: ${ROTATE_HANDOFF_MODES.join(', ')}`,
+      'INVALID_HANDOFF_MODE',
+    )
+  }
+  const handoffMode: RotateHandoffMode = request.handoffMode ?? 'summary'
   const { targetPreset, model } = validatePresetAndModel(request.agentPreset, request.model, superagent.agentPreset)
   const reason = request.reason?.trim() || undefined
   const requestDigest = computeRequestDigest({
@@ -321,11 +338,14 @@ export async function rotateSuperagentSession(
     targetPreset,
     ...(model ? { model } : {}),
     ...(reason ? { reason } : {}),
+    handoffMode,
   })
 
   if (storedIdempotent) {
     if (storedIdempotent.requestDigest === requestDigest) {
-      return storedIdempotent.result
+      return storedIdempotent.result.handoffMode
+        ? storedIdempotent.result
+        : { ...storedIdempotent.result, handoffMode: 'summary' }
     }
     throw new RotateSessionError(
       409,
@@ -351,13 +371,16 @@ export async function rotateSuperagentSession(
     const roleDir = sessionWorkingDirectory(superagent, host.machine.stateDir, existsSync)
     const capabilities = superagentSessionCapabilities(superagent, host.machine.stateDir)
 
-    // Step 2: Extract deterministic handoff snapshot (0 extra LLM turns) + best-effort active 1ACP work summary.
-    // Do NOT release `oldSessionId` here so the old shell remains intact if Step 3 or Step 4 fails.
-    const handoff = host.extractHandoff
-      ? await host.extractHandoff(oldSessionId)
-      : await extractSessionHandoff(host.context, oldSessionId)
+    // Step 2: Extract deterministic handoff snapshot (0 extra LLM turns) + best-effort active 1ACP work summary
+    // according to `handoffMode`. Do NOT release `oldSessionId` here so the old shell remains intact if Step 3 or Step 4 fails.
+    let handoff: SessionHandoff | undefined
+    if (handoffMode === 'summary') {
+      handoff = host.extractHandoff
+        ? await host.extractHandoff(oldSessionId)
+        : await extractSessionHandoff(host.context, oldSessionId)
+    }
     let activeWorkSummary: string | undefined
-    if (host.readActiveWorkSummary) {
+    if (handoffMode !== 'none' && host.readActiveWorkSummary) {
       try {
         const summary = await host.readActiveWorkSummary(oldSessionId)
         if (typeof summary === 'string' && summary.trim()) activeWorkSummary = summary.trim()
@@ -419,7 +442,7 @@ export async function rotateSuperagentSession(
     safeReleaseSession(host, oldSessionId, true)
 
     // 5.2 Immediately commit local roster switch `{ sessionId, agentPreset, sessionHistory }`.
-    const previousPreset = superagent.agentPreset?.trim() || handoff.agentPreset?.trim() || undefined
+    const previousPreset = superagent.agentPreset?.trim() || handoff?.agentPreset?.trim() || undefined
     const previousStartedAt = superagent.sessionHistory?.at(-1)?.rotatedAt || superagent.createdAt || rotatedAt
     const nextHistory: SuperagentSessionRecord[] = [
       ...(superagent.sessionHistory ?? []),
@@ -459,6 +482,7 @@ export async function rotateSuperagentSession(
       rotatedAt,
       archived,
       memoryFilePath,
+      handoffMode,
       workbenchRotated: workbenchResult !== undefined,
       ...(workbenchResult ? { workbenchResult } : {}),
       sessionHistory: history,
@@ -487,6 +511,7 @@ export async function rotateSuperagentSession(
     }
 
     const writeMemory = host.writeRotatedMemory ?? writeRotatedMemoryFile
+    const summaryHandoff = handoffMode === 'summary' ? handoff : undefined
     const { memoryFilePath, archived } = await finalizeShellPostCommit(host, {
       superagent: updated,
       targetSessionId: newSessionId,
@@ -494,11 +519,29 @@ export async function rotateSuperagentSession(
       injectionRequestId: `rotate-handoff:${oldSessionId}:${newSessionId}`,
       archiveLabel: 'rotated previous',
       logLabel: 'rotated',
-      writeMemory: () => writeMemory(roleDir, handoff, meta),
-      formatInjection: path => formatRotationInjection(handoff, {
-        ...meta,
-        ...(path ? { memoryFilePath: path } : {}),
-      }),
+      ...(summaryHandoff ? { writeMemory: () => writeMemory(roleDir, summaryHandoff, meta) } : {}),
+      ...(summaryHandoff
+        ? {
+            formatInjection: (path: string) => formatRotationInjection(summaryHandoff, {
+              ...meta,
+              ...(path ? { memoryFilePath: path } : {}),
+            }),
+          }
+        : handoffMode === 'work-only'
+          ? {
+              formatInjection: () => formatCleanRotationInjection({
+                timestamp: rotatedAt,
+                superagentId: superagent.id,
+                superagentName: superagent.name,
+                fromSessionId: oldSessionId,
+                toSessionId: newSessionId,
+                ...(previousPreset ? { fromAgentPreset: previousPreset } : {}),
+                toAgentPreset: targetPreset,
+                ...(reason ? { reason } : {}),
+                ...(activeWorkSummary ? { activeWorkSummary } : {}),
+              }),
+            }
+          : {}),
     })
 
     if (archived) {

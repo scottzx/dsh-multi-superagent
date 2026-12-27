@@ -595,6 +595,26 @@ export function formatShellHandoffInjection(
   return { summary, text: sections.join('\n\n') }
 }
 
+/** Build the concise silent `agent.inject` payload (zero LLM turn) for a clean (`work-only`) session rotation omitting prior chat history. */
+export function formatCleanRotationInjection(meta: Omit<ShellHandoffMemoryInput, 'kind' | 'memoryFilePath'>): { summary: string; text: string } {
+  const summary = `Session rotated from ${meta.fromSessionId} (clean shift, work-only${meta.toAgentPreset ? `, ${meta.toAgentPreset}` : ''})`
+  const headerLines = [
+    `[Session Rotated — Clean Shift (work-only) from ${meta.fromSessionId}]`,
+    `Superagent: ${meta.superagentName ?? meta.superagentId} (${meta.superagentId})`,
+    `Rotated at: ${meta.timestamp}`,
+    `Previous Session: ${meta.fromSessionId}${meta.fromAgentPreset ? ` (preset: ${meta.fromAgentPreset})` : ''}`,
+    `Current Session: ${meta.toSessionId}${meta.toAgentPreset ? ` (preset: ${meta.toAgentPreset})` : ''}`,
+    ...meta.reason ? [`Reason: ${meta.reason}`] : [],
+    'Handoff Mode: work-only (prior conversation transcript intentionally omitted)',
+    'Note: Clean rotation — prior conversation history was intentionally omitted to prevent carrying over stale or polluted context. Your previous Session shift has been archived and future messages addressed to it will be automatically forwarded here. You keep this role\'s long-term files (AGENTS.md and tdai-memory) and all migrated 1ACP state (todos, in-flight tasks, approvals, cases, and room memberships). Call todo(action="list") to review your current todo board.',
+  ]
+  const sections = [headerLines.join('\n')]
+  if (meta.activeWorkSummary?.trim()) {
+    sections.push(`## In-Flight 1ACP Work\n\n${meta.activeWorkSummary.trim()}`)
+  }
+  return { summary, text: sections.join('\n\n') }
+}
+
 /** Format durable markdown written to `<roleDir>/tdai-memory/inherited-<safeSourceId>.md`. */
 export function formatInheritedMemoryMarkdown(handoff: SessionHandoff, meta: HandoffMetadata): string {
   return formatShellMemoryMarkdown(handoff, {

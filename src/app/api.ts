@@ -16,7 +16,7 @@ import type { WorkbenchAnswerOutcomeInput, WorkbenchAnswerResult, WorkbenchAppro
 import type { ResidentRoleKind, ResidentToolPolicy, ResidentTriggerAction, ResidentTriggerRule, SessionCapabilities,
   SuperagentLayer, TeamKind } from '../core/model.ts'
 import type { RoleModel } from '../policy.ts'
-import type { RotateSessionResult } from './session-rotate.ts'
+import type { RotateHandoffMode, RotateSessionResult } from './session-rotate.ts'
 import type { WorkspaceDecisionResult, WorkspaceRosterView } from './workspace-roster.ts'
 import type { WorkspaceDecisionsView } from './workbench-client.ts'
 import type { CapabilityPack, CapabilityPackId, CapabilityPackRole, OneAgentsToolCatalog, ToolCatalogSnapshot } from './tool-catalog.ts'
@@ -350,6 +350,7 @@ export interface Api {
       model?: RoleModel
       reason?: string
       clientRequestId?: string
+      handoffMode?: RotateHandoffMode
     }
     response: RotateSessionResult
   }

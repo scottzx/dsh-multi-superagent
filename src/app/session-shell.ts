@@ -251,7 +251,7 @@ export interface FinalizeShellPostCommitParams {
   archiveLabel: string
   logLabel: string
   writeMemory?: () => string
-  formatInjection: (memoryFilePath: string) => { summary: string; text: string }
+  formatInjection?: (memoryFilePath: string) => { summary: string; text: string } | undefined
 }
 
 /**
@@ -283,14 +283,18 @@ export async function finalizeShellPostCommit(
     )
   }
 
-  try {
-    const injection = params.formatInjection(memoryFilePath)
-    await host.injectContext(params.targetSessionId, params.injectionRequestId, injection.text, injection.summary)
-  } catch (error) {
-    host.context.logger?.warn?.(
-      'dsh-superagent could not inject %s handoff into %s: %s',
-      params.logLabel, params.targetSessionId, String(error),
-    )
+  if (params.formatInjection) {
+    try {
+      const injection = params.formatInjection(memoryFilePath)
+      if (injection) {
+        await host.injectContext(params.targetSessionId, params.injectionRequestId, injection.text, injection.summary)
+      }
+    } catch (error) {
+      host.context.logger?.warn?.(
+        'dsh-superagent could not inject %s handoff into %s: %s',
+        params.logLabel, params.targetSessionId, String(error),
+      )
+    }
   }
 
   const archived = await safeArchiveSession(host, params.sourceSessionId, params.archiveLabel)
