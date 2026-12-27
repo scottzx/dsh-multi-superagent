@@ -29,6 +29,7 @@ import type { Store } from './store.ts'
 import { KV, type SessionForwardRule } from '../kv.ts'
 import { PromoteError } from './promote.ts'
 import { bobWritePathAllowed, residentWritePathAllowed } from './organization-paths.ts'
+import { SUPERAGENT_WORKSPACE_READ_TOOLS } from './tools/files.ts'
 import type { RegisterTool, Tool } from './tools/tool.ts'
 import type { DirectMessageRow } from './views/teams.ts'
 import {
@@ -149,6 +150,7 @@ export const SHELL_TOOLS = ['bash', 'pwsh', 'jobs', 'pty', 'pty_panel'] as const
 /** Web research tools granted to specialists with `web: true`. */
 export const WEB_TOOLS = ['web_search', 'web_fetch'] as const
 const READ_FS_TOOL_SET = new Set<string>(READ_FS_TOOLS)
+const WORKSPACE_READ_TOOL_SET = new Set<string>(SUPERAGENT_WORKSPACE_READ_TOOLS)
 const WRITE_FS_TOOL_SET = new Set<string>(WRITE_FS_TOOLS)
 const SHELL_TOOL_SET = new Set<string>(SHELL_TOOLS)
 const WEB_TOOL_SET = new Set<string>(WEB_TOOLS)
@@ -286,9 +288,12 @@ export function resolveResidentToolSurface(
     const deniedTools = uniqueTools(member.toolPolicy?.deniedTools ?? [])
     const denied = new Set(deniedTools)
     const inherited = uniqueTools([...MEMORY_TOOLS, ...PM_RETAINED_HOST_TOOLS, ...resolved.tools]).filter(name => !denied.has(name))
-    const own = root
-      ? [...PM_GROUP_TOOLS.filter(name => name !== 'superagent_team_spawn_subagent'), ...ALICE_BUSINESS_TOOL_SET]
-      : [...PM_GROUP_TOOLS]
+    const own = [
+      ...(root
+        ? [...PM_GROUP_TOOLS.filter(name => name !== 'superagent_team_spawn_subagent'), ...ALICE_BUSINESS_TOOL_SET]
+        : [...PM_GROUP_TOOLS]),
+      ...SUPERAGENT_WORKSPACE_READ_TOOLS.filter(name => !denied.has(name)),
+    ]
     return {
       layer: 'pm',
       policy: {
@@ -338,6 +343,9 @@ export function resolveResidentToolSurface(
   if (specificTools.length) candidates.push(...specificTools)
 
   const inherited = uniqueTools(candidates).filter(name => !denied.has(name))
+  const own = (filesystem === 'read' || filesystem === 'read-write')
+    ? SUPERAGENT_WORKSPACE_READ_TOOLS.filter(name => !denied.has(name))
+    : []
   return {
     layer: 'specialist',
     policy: {
@@ -353,7 +361,7 @@ export function resolveResidentToolSurface(
     packs: resolved.packIds,
     skillIds: resolved.skillIds,
     inherited,
-    allowed: new Set<string>(inherited),
+    allowed: new Set<string>([...inherited, ...own]),
     writeFenceToWorkspace,
   }
 }
@@ -402,11 +410,11 @@ function toolTargetPath(args: unknown): string | undefined {
 
 const PERSON_INERT = 'This person seat is inert. It cannot run tools or start a model turn.'
 const SUPERAGENT_DISABLED = 'This superagent is disabled; new work waits until it is enabled'
-const SUPERAGENT_DELEGATE_ONLY = 'A resident PM does not run commands, edit files, or research locally. Use your mounted communication, planning, delegation, and observability capability-pack tools per their live schemas to collaborate in rooms, track goals and todos, delegate implementation and research to workers, review deliveries, and handle approvals; that keeps this context clean.'
+const SUPERAGENT_DELEGATE_ONLY = 'A resident PM does not run commands, edit files, or use host search/read tools locally. Use superagent_workspace_tree / superagent_workspace_read for quick bounded read-only orientation inside your bound project workspace, and use your mounted communication, planning, delegation, and observability capability-pack tools per their live schemas to collaborate in rooms, track goals and todos, delegate implementation and research to workers, review deliveries, and handle approvals; that keeps this context clean.'
 
 function specialistPermissionCategory(tool: string, catalog: OneAgentsToolCatalog): string {
   if (WRITE_FS_TOOL_SET.has(tool)) return 'filesystem write (filesystem: "read-write")'
-  if (READ_FS_TOOL_SET.has(tool)) return 'filesystem read (filesystem: "read" or "read-write")'
+  if (READ_FS_TOOL_SET.has(tool) || WORKSPACE_READ_TOOL_SET.has(tool)) return 'filesystem read (filesystem: "read" or "read-write")'
   if (SHELL_TOOL_SET.has(tool)) return 'local shell (shell: true)'
   if (WEB_TOOL_SET.has(tool)) return 'web access (web: true)'
   const delegationTools = resolvePacks(catalog, ['delegation']).tools
@@ -442,7 +450,12 @@ export function superagentToolGuard(input: SuperagentToolGuardInput): string | u
   const catalog = input.catalog ?? DEFAULT_ONEAGENTS_TOOL_CATALOG
   const surface = resolveResidentToolSurface(input.member, catalog)
   if (!surface.allowed.has(input.tool)) {
-    if (surface.layer === 'pm') return SUPERAGENT_DELEGATE_ONLY
+    if (surface.layer === 'pm') {
+      if (surface.policy.deniedTools?.includes(input.tool)) {
+        return `Tool "${input.tool}" is disabled by this role's toolPolicy.deniedTools.`
+      }
+      return SUPERAGENT_DELEGATE_ONLY
+    }
     return `This resident specialist is not granted "${input.tool}" (${specialistPermissionCategory(input.tool, catalog)}). Enable this permission in the resident's role configuration (toolPolicy) if needed.`
   }
   if (surface.layer === 'specialist' && WRITE_FS_TOOL_SET.has(input.tool) && surface.writeFenceToWorkspace) {

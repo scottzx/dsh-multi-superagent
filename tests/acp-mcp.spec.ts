@@ -282,7 +282,8 @@ describe('the Streamable HTTP MCP surface', () => {
       const names = tools.map(tool => tool.name)
       // Only this plugin's organization tools are served here. Room conversation and task execution are inherited from
       // 1ACP Layer A/B and are never duplicated, and the retired delegation/coach proxies must not come back.
-      for (const name of ['superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent']) {
+      for (const name of ['superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent',
+        'superagent_workspace_tree', 'superagent_workspace_read']) {
         expect(names, name).toContain(name)
       }
       for (const name of ['superagent_team_message', 'superagent_team_read', 'superagent_team_report', 'superagent_team_propose',
@@ -410,8 +411,9 @@ describe('the ACP MCP server as a tool runner', () => {
     const host = await startRuntime()
     try {
       host.runtime.engine.addSuperagent({ id: 'acp-pm', name: 'ACP PM', role: 'specialist', sessionId: FORKED, createdAt: '' })
-      // An active superagent may call its orchestration tools and is steered to delegate anything else.
+      // An active superagent may call its orchestration tools and workspace read tools, and is steered to delegate anything else.
       expect(superagentToolRefusal(host.runtime.store, 'acp-pm', 'superagent_team_add_member')).toBeUndefined()
+      expect(superagentToolRefusal(host.runtime.store, 'acp-pm', 'superagent_workspace_read')).toBeUndefined()
       expect(superagentToolRefusal(host.runtime.store, 'acp-pm', 'bash')).toMatch(/capability-pack/)
       // Disabling it refuses everything, which is the same answer its native Session's `tools.guard` gives.
       host.runtime.engine.updateSuperagent('acp-pm', { disabled: { at: '2026-12-01T00:00:00Z', by: 'panel' } })
@@ -442,5 +444,78 @@ describe('the ACP MCP server as a tool runner', () => {
     expect(status).toBe(200)
     // The defect is reported against the id it carried, so the agent can settle that request instead of timing it out.
     expect(JSON.parse(text)).toMatchObject({ jsonrpc: '2.0', id: 5, error: { code: -32603, message: expect.stringContaining('registry exploded') } })
+  })
+
+  it('serves superagent_workspace_tree and superagent_workspace_read over ACP MCP with boundary, sensitive-file, and role-policy enforcement', async () => {
+    const { mkdirSync, mkdtempSync, rmSync, writeFileSync } = await import('node:fs')
+    const { tmpdir } = await import('node:os')
+    const { join } = await import('node:path')
+    const ws = mkdtempSync(join(tmpdir(), 'acp-mcp-ws-'))
+    const outside = mkdtempSync(join(tmpdir(), 'acp-mcp-out-'))
+    mkdirSync(join(ws, 'src'), { recursive: true })
+    writeFileSync(join(ws, 'src', 'index.ts'), 'export const hello = 1\n', 'utf8')
+    writeFileSync(join(ws, '.env'), 'SECRET=nope\n', 'utf8')
+    writeFileSync(join(outside, 'secret.txt'), 'outside\n', 'utf8')
+    const host = await startRuntime()
+    try {
+      const pmId = 'acp-ws-pm'
+      const pmSid = 'session-acp-ws-pm'
+      const specId = 'acp-ws-none'
+      const specSid = 'session-acp-ws-none'
+      host.runtime.engine.addSuperagent({
+        id: pmId, name: 'WS PM', role: 'specialist', layer: 'pm', sessionId: pmSid, directory: ws, createdAt: '',
+      })
+      host.runtime.engine.addSuperagent({
+        id: specId, name: 'NoFS Spec', role: 'specialist', layer: 'specialist', roleKind: 'custom', sessionId: specSid, directory: ws, createdAt: '',
+      })
+      const callFor = (sid: string, method: string, params?: Record<string, unknown>) =>
+        host.httpRequest('POST', MCP_PATH, {
+          headers: { authorization: `Bearer ${host.runtime.acpMcp.token(sid)}`, 'x-superagent-session': sid, 'content-type': 'application/json' },
+          body: { jsonrpc: '2.0', id: 1, method, ...params ? { params } : {} },
+        })
+
+      // PM lists and invokes both workspace tools successfully.
+      const pmList = ((await callFor(pmSid, 'tools/list')).body as { result: { tools: { name: string }[] } }).result.tools.map(t => t.name)
+      expect(pmList).toEqual(expect.arrayContaining(['superagent_workspace_tree', 'superagent_workspace_read']))
+
+      const treeRes = (await callFor(pmSid, 'tools/call', { name: 'superagent_workspace_tree', arguments: {} })).body as {
+        result: { isError?: boolean; content: { text: string }[] }
+      }
+      expect(treeRes.result.isError).toBeUndefined()
+      expect(JSON.parse(treeRes.result.content[0]!.text)).toMatchObject({ relative_path: '.', counts: { directories: 1, files: 2 } })
+
+      const readRes = (await callFor(pmSid, 'tools/call', { name: 'superagent_workspace_read', arguments: { path: 'src/index.ts' } })).body as {
+        result: { isError?: boolean; content: { text: string }[] }
+      }
+      expect(readRes.result.isError).toBeUndefined()
+      expect(JSON.parse(readRes.result.content[0]!.text)).toMatchObject({ relative_path: 'src/index.ts', content: 'export const hello = 1' })
+
+      // Outside path and sensitive files are refused as MCP tool errors.
+      const outsideRes = (await callFor(pmSid, 'tools/call', { name: 'superagent_workspace_read', arguments: { path: join(outside, 'secret.txt') } })).body as {
+        result: { isError?: boolean; content: { text: string }[] }
+      }
+      expect(outsideRes.result.isError).toBe(true)
+      expect(outsideRes.result.content[0]!.text).toMatch(/outside/)
+
+      const envRes = (await callFor(pmSid, 'tools/call', { name: 'superagent_workspace_read', arguments: { path: '.env' } })).body as {
+        result: { isError?: boolean; content: { text: string }[] }
+      }
+      expect(envRes.result.isError).toBe(true)
+      expect(envRes.result.content[0]!.text).toMatch(/sensitive/i)
+
+      // A custom specialist with filesystem: 'none' does not see or execute the workspace read tools.
+      const specList = ((await callFor(specSid, 'tools/list')).body as { result: { tools: { name: string }[] } }).result.tools.map(t => t.name)
+      expect(specList).not.toContain('superagent_workspace_tree')
+      expect(specList).not.toContain('superagent_workspace_read')
+      const specCall = (await callFor(specSid, 'tools/call', { name: 'superagent_workspace_read', arguments: { path: 'src/index.ts' } })).body as {
+        error?: { code: number; message: string }
+      }
+      expect(specCall.error?.code).toBe(-32602)
+      expect(superagentToolRefusal(host.runtime.store, specId, 'superagent_workspace_read')).toMatch(/filesystem read/)
+    } finally {
+      await host.stop()
+      rmSync(ws, { recursive: true, force: true })
+      rmSync(outside, { recursive: true, force: true })
+    }
   })
 })

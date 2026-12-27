@@ -22,6 +22,7 @@ const LOCAL_TOOLS = ['bash', 'pwsh', 'read', 'read_image', 'write', 'edit', 'glo
   'job_output', 'job_list', 'job_kill', 'subagent', 'plugin_manager']
 const EXECUTION_TOOLS = LOCAL_TOOLS
 const GROUP_TOOLS = ['superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent']
+const WORKSPACE_READ_TOOLS = ['superagent_workspace_tree', 'superagent_workspace_read']
 const ALICE_GROUP_TOOLS = GROUP_TOOLS.filter(name => name !== 'superagent_team_spawn_subagent')
 const NON_PM_GROUP_TOOLS: string[] = []
 const RETIRED_TOOLS = ['superagent_delegate', 'superagent_ticket_inspect', 'superagent_ticket_approve',
@@ -213,9 +214,9 @@ describe('Bob, Alice, PM, and non-PM Session surfaces', () => {
     const { sessions, stateDir, allows, guards, registered, bindSession } = harness()
     await sessions.ensure('superagent-alice', sessionWorkingDirectory(alice, stateDir), 'Alice', 'superagent')
     expect(new Set(allows.get('superagent-alice'))).toEqual(new Set([...MEMORY_TOOLS, 'web_fetch', 'skill', ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]))
-    expect(registered.get('superagent-alice')).toEqual([...ALICE_GROUP_TOOLS, 'orchestrator_route'])
+    expect(registered.get('superagent-alice')).toEqual([...ALICE_GROUP_TOOLS, ...WORKSPACE_READ_TOOLS, 'orchestrator_route'])
     const guard = guards.get('superagent-alice')!
-    for (const name of [...ALICE_GROUP_TOOLS, 'orchestrator_route', ...MEMORY_TOOLS, 'web_fetch', 'skill', ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
+    for (const name of [...ALICE_GROUP_TOOLS, ...WORKSPACE_READ_TOOLS, 'orchestrator_route', ...MEMORY_TOOLS, 'web_fetch', 'skill', ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
       expect(guard({ name }), name).toBeUndefined()
     }
     expect(guard({ name: 'superagent_team_spawn_subagent' })).toMatch(/Bob handles hiring/)
@@ -228,9 +229,9 @@ describe('Bob, Alice, PM, and non-PM Session surfaces', () => {
     const { sessions, stateDir, allows, guards, registered } = harness({ roster: [{ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' }] })
     await sessions.ensure('superagent-pm', sessionWorkingDirectory({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' }, stateDir), 'PM', 'superagent')
     expect(new Set(allows.get('superagent-pm'))).toEqual(new Set([...MEMORY_TOOLS, 'web_fetch', 'skill', ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]))
-    expect(registered.get('superagent-pm')).toEqual(['superagent_team_add_member', 'superagent_team_spawn_subagent', 'superagent_team_remove_member'])
+    expect(registered.get('superagent-pm')).toEqual(['superagent_team_add_member', 'superagent_team_spawn_subagent', 'superagent_team_remove_member', ...WORKSPACE_READ_TOOLS])
     const guard = guards.get('superagent-pm')!
-    for (const name of [...GROUP_TOOLS, ...MEMORY_TOOLS, 'web_fetch', 'skill', 'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit', ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
+    for (const name of [...GROUP_TOOLS, ...WORKSPACE_READ_TOOLS, ...MEMORY_TOOLS, 'web_fetch', 'skill', 'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit', ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
       expect(guard({ name }), name).toBeUndefined()
     }
     sessions.dispose()
@@ -248,7 +249,7 @@ describe('Bob, Alice, PM, and non-PM Session surfaces', () => {
     for (const name of [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS]) {
       expect(guard({ name }), name).toBeUndefined()
     }
-    for (const name of [...LOCAL_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
+    for (const name of [...LOCAL_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS, ...WORKSPACE_READ_TOOLS]) {
       expect(guard({ name }), name).toMatch(/toolPolicy/)
       expect(allows.get('superagent-worker'), name).not.toContain(name)
     }
@@ -257,12 +258,29 @@ describe('Bob, Alice, PM, and non-PM Session surfaces', () => {
     sessions.dispose()
   })
 
+  it('gives a filesystem=read specialist the workspace read-only tools alongside inherited host read tools', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'sessions-architect-'))
+    cleanup.push(root)
+    const architect: Superagent = {
+      id: 'arch', name: 'Architect', role: 'specialist', layer: 'specialist', roleKind: 'architect', level: 2,
+      sessionCapabilities: { pm: false, resident: true, homeCwd: join(root, 'project') }, createdAt: '',
+    }
+    const { sessions, allows, guards, registered } = harness({ roster: [architect] })
+    await sessions.ensure('superagent-arch', sessionWorkingDirectory(architect, root), 'Architect', 'superagent')
+    expect(registered.get('superagent-arch')).toEqual(WORKSPACE_READ_TOOLS)
+    for (const name of WORKSPACE_READ_TOOLS) {
+      expect(allows.get('superagent-arch'), name).not.toContain(name)
+      expect(guards.get('superagent-arch')!({ name }), name).toBeUndefined()
+    }
+    sessions.dispose()
+  })
+
   it('selects the shared guard set by layer and still fails closed for a disabled or missing member', () => {
     const root = mkdtempSync(join(tmpdir(), 'sessions-worker-'))
     cleanup.push(root)
     const { host } = harness({ roster: [alice, worker(root)] })
     const store = host.store as unknown as Parameters<typeof superagentToolRefusal>[0]
-    for (const name of [...ALICE_GROUP_TOOLS, 'orchestrator_route', ...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
+    for (const name of [...ALICE_GROUP_TOOLS, ...WORKSPACE_READ_TOOLS, 'orchestrator_route', ...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) {
       expect(superagentToolRefusal(store, 'alice', name), name).toBeUndefined()
     }
     expect(superagentToolRefusal(store, 'alice', 'superagent_team_spawn_subagent')).toMatch(/Bob handles hiring/)
@@ -270,7 +288,7 @@ describe('Bob, Alice, PM, and non-PM Session surfaces', () => {
     for (const name of [...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS]) {
       expect(superagentToolRefusal(store, 'worker', name), name).toBeUndefined()
     }
-    for (const name of [...LOCAL_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS]) expect(superagentToolRefusal(store, 'worker', name), name).toMatch(/toolPolicy/)
+    for (const name of [...LOCAL_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS, ...WORKSPACE_READ_TOOLS]) expect(superagentToolRefusal(store, 'worker', name), name).toMatch(/toolPolicy/)
     expect(superagentToolRefusal(store, 'nobody', 'read')).toMatch(/disabled/)
   })
 })
@@ -282,9 +300,9 @@ describe('the plugin-owned group tool builder', () => {
   }).map(item => item.name)
 
   it('keeps Alice\'s PM surface without spawning, while ordinary PMs keep it', () => {
-    expect(surface(alice).sort()).toEqual(ALICE_GROUP_TOOLS.slice().sort())
-    expect(surface(alice, true).sort()).toEqual([...ALICE_GROUP_TOOLS, 'superagent_team_create_group'].sort())
-    expect(surface({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' }).sort()).toEqual(GROUP_TOOLS.slice().sort())
+    expect(surface(alice).sort()).toEqual([...ALICE_GROUP_TOOLS, ...WORKSPACE_READ_TOOLS].sort())
+    expect(surface(alice, true).sort()).toEqual([...ALICE_GROUP_TOOLS, ...WORKSPACE_READ_TOOLS, 'superagent_team_create_group'].sort())
+    expect(surface({ id: 'pm', name: 'PM', role: 'specialist', createdAt: '' }).sort()).toEqual([...GROUP_TOOLS, ...WORKSPACE_READ_TOOLS].sort())
     for (const name of [...ONEAGENTS_LAYER_A_TOOLS, ...ONEAGENTS_LAYER_B_TOOLS, ...RETIRED_TOOLS]) {
       expect(surface(alice), name).not.toContain(name)
     }
@@ -308,7 +326,7 @@ describe('the plugin-owned group tool builder', () => {
     await server.handle(req as never, res as never)
     expect(status).toBe(200)
     const names = (JSON.parse(text) as { result: { tools: { name: string }[] } }).result.tools.map(item => item.name)
-    expect(names.sort()).toEqual(ALICE_GROUP_TOOLS.slice().sort())
+    expect(names.sort()).toEqual([...ALICE_GROUP_TOOLS, ...WORKSPACE_READ_TOOLS].sort())
   })
 })
 

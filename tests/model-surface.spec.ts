@@ -50,11 +50,14 @@ interface Skill { name: string; description: string; content: string }
  * Bob's three organization file tools (`lead_file_tree`, `lead_file_mkdir`, `lead_file_move`) add about 2.2k characters
  * of tool schema and 82 characters of prompt; the measured orchestrator surface is 37,939 (20,213 + 17,726), so 38,250
  * keeps the same roughly 1% headroom instead of hiding the intentional increase.
+ * Read-only workspace orientation tools (`superagent_workspace_tree`, `superagent_workspace_read`) and the updated
+ * `prompts/superagent.md` guidance raise Alice's measured surface to 65,341 (49,855 prompt + 15,486 tools); 66,000 keeps
+ * roughly 1% headroom instead of hiding the intentional increase.
  * The worker budget became the resident specialist's when the local executor was deleted: a specialist kept the orchestration,
  * delegation and coach tools that the lead and its temporary workers used to split, and has no execution tools of its own.
  * Its prompt and tool schema measure 37,151 characters (24,443 + 12,708), so 39,000 leaves the same ~5% headroom.
  */
-const BUDGET: Record<Role, number> = { orchestrator: 38_250, alice: 64_500, superagent: 39_000 }
+const BUDGET: Record<Role, number> = { orchestrator: 38_250, alice: 66_000, superagent: 39_000 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts'
 const EXECUTOR = 'src/executor/a2a.ts', ERRORS = 'src/core/errors.ts'

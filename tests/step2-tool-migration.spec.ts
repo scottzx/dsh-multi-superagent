@@ -38,7 +38,8 @@ describe('Step2 room-backed organization tools', () => {
     expect(lead).toEqual(['lead_team_create_superagent', 'lead_team_list_superagents', 'lead_team_update_superagent',
       'lead_team_create', 'lead_team_set_owner', 'lead_team_dissolve', 'lead_team_read'])
     expect(superagentTools({ engine, rooms, superagent: engine.superagent('owner')! }).map(tool => tool.name).sort())
-      .toEqual(['superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent'])
+      .toEqual(['superagent_team_add_member', 'superagent_team_remove_member', 'superagent_team_spawn_subagent',
+        'superagent_workspace_read', 'superagent_workspace_tree'])
     expect(superagentTools({ engine, rooms, superagent: engine.superagent('worker')!, allowGroupCreation: true })).toEqual([])
     expect(superagentTools({ engine, rooms, superagent: engine.superagent('owner')!, allowGroupCreation: true })
       .map(tool => tool.name)).toContain('superagent_team_create_group')
