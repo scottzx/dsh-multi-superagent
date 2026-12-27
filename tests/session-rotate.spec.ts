@@ -8,6 +8,7 @@
  * - HTTP `POST superagents/:id/rotate-session`, `PATCH`/`POST superagents/:id` (`agentPreset`), and `SuperagentRow` projection
  */
 import { describe, expect, it, vi } from 'vitest'
+import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -24,8 +25,9 @@ import { SUPERAGENT_PRESET, type EnsureSessionOptions } from '../src/app/session
 import type { SessionHandoff } from '../src/app/session-handoff.ts'
 import {
   RotateSessionError, formatRotatedMemoryMarkdown, rotateSuperagentSession, safeRotatedFilename,
-  writeRotatedMemoryFile, type RotateSessionHost, type RotateWorkbenchInput,
+  writeRotatedMemoryFile, type RotateSessionHost, type RotateSessionResult, type RotateWorkbenchInput,
 } from '../src/app/session-rotate.ts'
+import { finalizeShellPostCommit } from '../src/app/session-shell.ts'
 import { superagentList, teamList, teamRoomRoster } from '../src/app/views/teams.ts'
 import {
   WorkbenchClient, WorkbenchHttpError, type WorkbenchClientOptions, type WorkbenchSessionRotateResult,
@@ -432,6 +434,7 @@ describe('rotateSuperagentSession core workflow', () => {
       expect(hop1.previousAgentPreset).toBe('oneagents-acp-agy2-pm')
       expect(hop1.agentPreset).toBe(SUPERAGENT_PRESET)
       expect(hop1.archived).toBe(true)
+      expect(hop1.handoffMode).toBe('summary')
       expect(hop1.workbenchRotated).toBe(true)
       expect(hop1.workbenchResult?.migrated?.jobs).toEqual(['job-1', 'job-2'])
       expect(hop1.workbenchResult?.successionDepth).toBe(1)
@@ -1446,6 +1449,386 @@ describe('Runtime + Sessions + HTTP end-to-end rotation', () => {
       // Unknown superagent continues to return 404 on legacy POST.
       const missingPost = await api('POST', 'superagents/nonexistent-pm-id', { name: 'Ghost' })
       expect(missingPost.status).toBe(404)
+    } finally {
+      await host.stop()
+    }
+  })
+
+  it('supports handoffMode "work-only" (with and without activeWorkSummary) and "none" without transcript leakage or memory writes', async () => {
+    // 1. work-only WITH activeWorkSummary
+    {
+      const h = rotateHarness({
+        initialPreset: 'oneagents-acp-agy2-pm',
+        activeWorkSummary: '### Active Tasks\n- `job-99` Ship clean shift (working, worker-a)',
+      })
+      const writeSpy = vi.fn(() => { throw new Error('must not write memory') })
+      h.host.writeRotatedMemory = writeSpy
+      try {
+        const res = await rotateSuperagentSession(h.host, {
+          superagentId: 'pm-alpha',
+          agentPreset: SUPERAGENT_PRESET,
+          reason: 'de-pollute context',
+          handoffMode: 'work-only',
+          clientRequestId: 'clean-wo-1',
+        })
+        expect(res.handoffMode).toBe('work-only')
+        expect(res.memoryFilePath).toBe('')
+        expect(res.workbenchRotated).toBe(true)
+        expect(res.archived).toBe(true)
+        expect(res.previousAgentPreset).toBe('oneagents-acp-agy2-pm')
+        expect(res.agentPreset).toBe(SUPERAGENT_PRESET)
+
+        expect(h.host.extractHandoff).not.toHaveBeenCalled()
+        expect(writeSpy).not.toHaveBeenCalled()
+        expect(h.host.readActiveWorkSummary).toHaveBeenCalledWith('session-pm-0')
+        expect(h.bound).toHaveLength(1)
+        expect(h.rotatedRpc).toHaveLength(1)
+        expect(h.ensured).toHaveLength(1)
+        expect(h.archived).toEqual(['session-pm-0'])
+        expect(h.released).toEqual([{ sessionId: 'session-pm-0', keepInbox: true }])
+        expect(h.host.forwardRule!('session-pm-0')?.targetSessionId).toBe('session-pm-1')
+        expect(h.engine.superagent('pm-alpha')).toMatchObject({
+          sessionId: 'session-pm-1',
+          agentPreset: SUPERAGENT_PRESET,
+        })
+        expect(h.engine.superagent('pm-alpha')?.sessionHistory).toEqual([{
+          sessionId: 'session-pm-0',
+          agentPreset: 'oneagents-acp-agy2-pm',
+          startedAt: '2026-12-20T00:00:00.000Z',
+          rotatedAt: res.rotatedAt,
+          reason: 'de-pollute context',
+          clientRequestId: 'clean-wo-1',
+          archived: true,
+        }])
+
+        expect(h.injected).toHaveLength(1)
+        const inj = h.injected[0]!
+        expect(inj.sessionId).toBe('session-pm-1')
+        expect(inj.summary).toBe(`Session rotated from session-pm-0 (clean shift, work-only, ${SUPERAGENT_PRESET})`)
+        expect(inj.text).toContain('[Session Rotated — Clean Shift (work-only) from session-pm-0]')
+        expect(inj.text).toContain('Reason: de-pollute context')
+        expect(inj.text).toContain('Handoff Mode: work-only (prior conversation transcript intentionally omitted)')
+        expect(inj.text).toContain('todo(action="list")')
+        expect(inj.text).toContain('## In-Flight 1ACP Work')
+        expect(inj.text).toContain('job-99')
+        expect(inj.text).not.toContain('Keep shipping.')
+        expect(inj.text).not.toContain('Handoff from session-pm-0')
+        expect(existsSync(join(h.pmRoleDir, 'tdai-memory', safeRotatedFilename('session-pm-0')))).toBe(false)
+      } finally {
+        h.cleanup()
+      }
+    }
+
+    // 2. work-only WITHOUT activeWorkSummary
+    {
+      const h = rotateHarness({ activeWorkSummary: undefined })
+      const writeSpy = vi.fn(() => { throw new Error('must not write memory') })
+      h.host.writeRotatedMemory = writeSpy
+      try {
+        const res = await rotateSuperagentSession(h.host, {
+          superagentId: 'pm-alpha',
+          handoffMode: 'work-only',
+        })
+        expect(res.handoffMode).toBe('work-only')
+        expect(res.memoryFilePath).toBe('')
+        expect(res.workbenchRotated).toBe(true)
+        expect(res.previousAgentPreset).toBeUndefined()
+        expect(h.host.extractHandoff).not.toHaveBeenCalled()
+        expect(writeSpy).not.toHaveBeenCalled()
+        expect(h.host.readActiveWorkSummary).toHaveBeenCalledWith('session-pm-0')
+        expect(h.injected).toHaveLength(1)
+        expect(h.injected[0]!.text).toContain('[Session Rotated — Clean Shift (work-only) from session-pm-0]')
+        expect(h.injected[0]!.text).toContain('todo(action="list")')
+        expect(h.injected[0]!.text).not.toContain('## In-Flight 1ACP Work')
+        expect(h.injected[0]!.text).not.toContain('Keep shipping.')
+      } finally {
+        h.cleanup()
+      }
+    }
+
+    // 3. none — zero extract, zero active work read, zero memory write, zero inject
+    {
+      const h = rotateHarness({
+        initialPreset: 'oneagents-acp-agy2-pm',
+        activeWorkSummary: '### Active Tasks\n- `job-ignored` Must not be read',
+      })
+      const writeSpy = vi.fn(() => { throw new Error('must not write memory') })
+      h.host.writeRotatedMemory = writeSpy
+      try {
+        const res = await rotateSuperagentSession(h.host, {
+          superagentId: 'pm-alpha',
+          agentPreset: SUPERAGENT_PRESET,
+          handoffMode: 'none',
+        })
+        expect(res.handoffMode).toBe('none')
+        expect(res.memoryFilePath).toBe('')
+        expect(res.workbenchRotated).toBe(true)
+        expect(res.archived).toBe(true)
+        expect(h.host.extractHandoff).not.toHaveBeenCalled()
+        expect(h.host.readActiveWorkSummary).not.toHaveBeenCalled()
+        expect(writeSpy).not.toHaveBeenCalled()
+        expect(h.injected).toHaveLength(0)
+
+        expect(h.bound).toHaveLength(1)
+        expect(h.rotatedRpc).toHaveLength(1)
+        expect(h.released).toEqual([{ sessionId: 'session-pm-0', keepInbox: true }])
+        expect(h.host.forwardRule!('session-pm-0')?.targetSessionId).toBe('session-pm-1')
+        expect(h.ensured).toHaveLength(1)
+        expect(h.archived).toEqual(['session-pm-0'])
+        expect(h.engine.superagent('pm-alpha')).toMatchObject({
+          sessionId: 'session-pm-1',
+          agentPreset: SUPERAGENT_PRESET,
+        })
+        expect(h.engine.superagent('pm-alpha')?.sessionHistory).toHaveLength(1)
+        expect(h.engine.superagent('pm-alpha')?.sessionHistory?.[0]).toMatchObject({
+          sessionId: 'session-pm-0',
+          agentPreset: 'oneagents-acp-agy2-pm',
+          rotatedAt: res.rotatedAt,
+          archived: true,
+        })
+        expect(existsSync(join(h.pmRoleDir, 'tdai-memory', safeRotatedFilename('session-pm-0')))).toBe(false)
+      } finally {
+        h.cleanup()
+      }
+    }
+  })
+
+  it('validates invalid handoffMode and includes handoffMode in idempotency digest', async () => {
+    const h = rotateHarness({ initialPreset: SUPERAGENT_PRESET })
+    try {
+      await expect(rotateSuperagentSession(h.host, {
+        superagentId: 'pm-alpha',
+        handoffMode: 'bogus' as never,
+      })).rejects.toMatchObject({
+        status: 400,
+        code: 'INVALID_HANDOFF_MODE',
+      })
+      expect(h.minted).toHaveLength(0)
+
+      // Omitting handoffMode hashes identically to handoffMode: 'summary'
+      const first = await rotateSuperagentSession(h.host, {
+        superagentId: 'pm-alpha',
+        agentPreset: 'oneagents-acp-agy2-pm',
+        reason: 'default-summary',
+        clientRequestId: 'mode-idem-1',
+      })
+      expect(first.handoffMode).toBe('summary')
+
+      const replaySummary = await rotateSuperagentSession(h.host, {
+        superagentId: 'pm-alpha',
+        agentPreset: 'oneagents-acp-agy2-pm',
+        reason: 'default-summary',
+        handoffMode: 'summary',
+        clientRequestId: 'mode-idem-1',
+      })
+      expect(replaySummary).toEqual(first)
+      expect(h.minted).toHaveLength(1)
+
+      // Replaying same clientRequestId with 'work-only' or 'none' fails with 409 IDEMPOTENCY_CONFLICT
+      for (const mode of ['work-only', 'none'] as const) {
+        await expect(rotateSuperagentSession(h.host, {
+          superagentId: 'pm-alpha',
+          agentPreset: 'oneagents-acp-agy2-pm',
+          reason: 'default-summary',
+          handoffMode: mode,
+          clientRequestId: 'mode-idem-1',
+        })).rejects.toMatchObject({
+          status: 409,
+          code: 'IDEMPOTENCY_CONFLICT',
+        })
+      }
+      expect(h.minted).toHaveLength(1)
+
+      // Pre-upgrade KV.sessions.rotations compatibility: digest hashed WITHOUT handoffMode and stored result omits handoffMode
+      const legacyDigest = createHash('sha256').update(JSON.stringify({
+        superagentId: 'pm-alpha',
+        targetPreset: 'oneagents-acp-agy2-pm',
+        model: null,
+        reason: 'pre-upgrade',
+      })).digest('hex')
+      const legacyResultWithoutMode = {
+        id: 'pm-alpha',
+        previousSessionId: 'session-pm-0',
+        sessionId: 'session-pm-1',
+        previousAgentPreset: SUPERAGENT_PRESET,
+        agentPreset: 'oneagents-acp-agy2-pm',
+        rotatedAt: '2026-12-22T00:00:00.000Z',
+        archived: true,
+        memoryFilePath: '/tmp/legacy-rotated.md',
+        workbenchRotated: true,
+        sessionHistory: [],
+      } as unknown as RotateSessionResult
+      const existingRotations = h.store.get<Record<string, unknown>>(KV.sessions.rotations) ?? {}
+      h.store.set(KV.sessions.rotations, {
+        ...existingRotations,
+        'legacy-key-1': {
+          requestDigest: legacyDigest,
+          result: legacyResultWithoutMode,
+          recordedAt: '2026-12-22T00:00:00.000Z',
+        },
+      })
+
+      const legacyReplayOmitted = await rotateSuperagentSession(h.host, {
+        superagentId: 'pm-alpha',
+        agentPreset: 'oneagents-acp-agy2-pm',
+        reason: 'pre-upgrade',
+        clientRequestId: 'legacy-key-1',
+      })
+      expect(legacyReplayOmitted).toEqual({ ...legacyResultWithoutMode, handoffMode: 'summary' })
+
+      const legacyReplaySummary = await rotateSuperagentSession(h.host, {
+        superagentId: 'pm-alpha',
+        agentPreset: 'oneagents-acp-agy2-pm',
+        reason: 'pre-upgrade',
+        handoffMode: 'summary',
+        clientRequestId: 'legacy-key-1',
+      })
+      expect(legacyReplaySummary).toEqual({ ...legacyResultWithoutMode, handoffMode: 'summary' })
+
+      for (const mode of ['work-only', 'none'] as const) {
+        await expect(rotateSuperagentSession(h.host, {
+          superagentId: 'pm-alpha',
+          agentPreset: 'oneagents-acp-agy2-pm',
+          reason: 'pre-upgrade',
+          handoffMode: mode,
+          clientRequestId: 'legacy-key-1',
+        })).rejects.toMatchObject({
+          status: 409,
+          code: 'IDEMPOTENCY_CONFLICT',
+        })
+      }
+      expect(h.minted).toHaveLength(1)
+    } finally {
+      h.cleanup()
+    }
+  })
+
+  it('skips injectContext in finalizeShellPostCommit when formatInjection returns undefined', async () => {
+    const ensureSuperagentSession = vi.fn(async () => {})
+    const injectContext = vi.fn(async () => {})
+    const archiveSession = vi.fn(async () => true)
+    const result = await finalizeShellPostCommit(
+      {
+        context: { logger: { warn: vi.fn() } } as never,
+        ensureSuperagentSession,
+        injectContext,
+        archiveSession,
+      },
+      {
+        superagent: { id: 'pm-alpha', name: 'Alpha PM', role: 'specialist', createdAt: '' },
+        targetSessionId: 'session-new',
+        sourceSessionId: 'session-old',
+        injectionRequestId: 'req-skip-inject',
+        archiveLabel: 'old',
+        logLabel: 'rotated',
+        formatInjection: () => undefined,
+      },
+    )
+    expect(result).toEqual({ memoryFilePath: '', archived: true })
+    expect(injectContext).not.toHaveBeenCalled()
+    expect(ensureSuperagentSession).toHaveBeenCalledTimes(1)
+    expect(archiveSession).toHaveBeenCalledWith('session-old')
+  })
+
+  it('routes handoffMode through HTTP POST superagents/:id/rotate-session with strict validation', async () => {
+    const extractSpy = vi.fn(async (sourceSessionId: string): Promise<SessionHandoff> => ({
+      sourceSessionId,
+      extractor: 'fallback',
+      totalTurns: 2,
+      includedTurns: 2,
+      charCount: 30,
+      markdown: '# Old chat secret transcript',
+    }))
+    let taskQueryCount = 0
+    const customWorkbench = fakeWorkbench({
+      superAgentToken: 'live-sa-token',
+      fetch: async (input, init) => {
+        const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url)
+        if (url.pathname === '/invoke') {
+          const payload = JSON.parse(String(init?.body ?? '{}')) as { method: string; params: Record<string, unknown> }
+          if (payload.method === 'session_bind') return jsonResponse(200, { result: { ok: true } })
+          if (payload.method === 'session_capability_declare') {
+            return jsonResponse(200, {
+              result: { originSessionId: payload.params.originSessionId, capabilities: payload.params.capabilities },
+            })
+          }
+          if (payload.method === 'session_rotate') {
+            return jsonResponse(200, {
+              result: {
+                ok: true,
+                fromOriginSessionId: payload.params.fromOriginSessionId,
+                toOriginSessionId: payload.params.toOriginSessionId,
+                host: payload.params.host,
+                clientRequestId: payload.params.clientRequestId,
+              },
+            })
+          }
+        }
+        if (url.pathname === '/workbench/tasks') {
+          taskQueryCount += 1
+          return jsonResponse(200, {
+            tasks: [{ jobId: 'job-http-clean-1', title: 'Clean shift task', executionStatus: 'working', roleId: 'dev' }],
+            total: 1,
+          })
+        }
+        if (url.pathname === '/workbench/approvals') return jsonResponse(200, { items: [], total: 0 })
+        if (url.pathname === '/workbench/activity') return jsonResponse(200, { deviceId: 'dev-1', archiveAfterMs: 2592000000, items: [] })
+        if (url.pathname === '/workbench/activity/decisions') return jsonResponse(200, { decisions: [] })
+        return jsonResponse(404, { error: 'not_found' })
+      },
+    })
+    const host = await startRuntime(undefined, {
+      nativeSessions: true,
+      workbench: customWorkbench,
+      extractHandoff: extractSpy,
+    })
+    try {
+      const { runtime, agents, api } = host
+      const alice = runtime.store.team.superagents.list().find(m => isRootSuperagent(m))!
+
+      // Invalid handoffMode rejected by strict Zod with HTTP 400
+      const invalidRes = await api('POST', `superagents/${encodeURIComponent(alice.id)}/rotate-session`, {
+        handoffMode: 'invalid-mode',
+      })
+      expect(invalidRes.status).toBe(400)
+      expect(extractSpy).not.toHaveBeenCalled()
+
+      // work-only via HTTP
+      const tasksBeforeWo = taskQueryCount
+      const woRes = await api('POST', `superagents/${encodeURIComponent(alice.id)}/rotate-session`, {
+        handoffMode: 'work-only',
+        reason: 'clean-http-wo',
+      })
+      expect(woRes.status).toBe(200)
+      expect(woRes.body.handoffMode).toBe('work-only')
+      expect(woRes.body.memoryFilePath).toBe('')
+      expect(woRes.body.workbenchRotated).toBe(true)
+      expect(extractSpy).not.toHaveBeenCalled()
+      expect(taskQueryCount).toBeGreaterThan(tasksBeforeWo)
+      expect(existsSync(join(host.directory, 'tdai-memory', safeRotatedFilename(String(woRes.body.previousSessionId))))).toBe(false)
+      const woAgent = agents.get(String(woRes.body.sessionId))!
+      expect(woAgent.inject).toHaveBeenCalledTimes(1)
+      const woMsg = woAgent.inject.mock.calls[0]![0] as UserMessage
+      const woText = woMsg.content.map(b => b.type === 'text' ? b.text : '').join('')
+      expect(woText).toContain('job-http-clean-1')
+      expect(woText).toContain('todo(action="list")')
+      expect(woText).not.toContain('Old chat secret transcript')
+
+      // none via HTTP
+      const tasksBeforeNone = taskQueryCount
+      const noneRes = await api('POST', `superagents/${encodeURIComponent(alice.id)}/rotate-session`, {
+        handoffMode: 'none',
+        reason: 'clean-http-none',
+      })
+      expect(noneRes.status).toBe(200)
+      expect(noneRes.body.handoffMode).toBe('none')
+      expect(noneRes.body.memoryFilePath).toBe('')
+      expect(noneRes.body.workbenchRotated).toBe(true)
+      expect(extractSpy).not.toHaveBeenCalled()
+      expect(taskQueryCount).toBe(tasksBeforeNone)
+      expect(existsSync(join(host.directory, 'tdai-memory', safeRotatedFilename(String(noneRes.body.previousSessionId))))).toBe(false)
+      const noneAgent = agents.get(String(noneRes.body.sessionId))!
+      expect(noneAgent.inject).not.toHaveBeenCalled()
     } finally {
       await host.stop()
     }

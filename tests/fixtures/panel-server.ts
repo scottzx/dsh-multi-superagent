@@ -665,6 +665,7 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
     server.superagents = { superagents: server.superagents.superagents.map(row => row.id === member.id
       ? { ...row, sessionId: nextSessionId, agentPreset: nextPreset, sessionHistory: nextHistory }
       : row) }
+    const handoffMode = body.handoffMode ?? 'summary'
     return {
       id: member.id,
       previousSessionId,
@@ -673,7 +674,8 @@ const ROUTES: { [K in keyof Api]: Route<K> } = {
       agentPreset: nextPreset,
       rotatedAt,
       archived: true,
-      memoryFilePath: `/tmp/tdai-memory/rotated-from-${previousSessionId}.md`,
+      memoryFilePath: handoffMode === 'summary' ? `/tmp/tdai-memory/rotated-from-${previousSessionId}.md` : '',
+      handoffMode,
       workbenchRotated: true,
       sessionHistory: nextHistory,
     }

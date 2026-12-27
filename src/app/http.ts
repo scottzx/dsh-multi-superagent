@@ -56,7 +56,7 @@ import { AgentsMdConflict } from './profiles.ts'
 import { roomTeamMessages, superagentList, teamDetail, teamList, teamRoomRoster } from './views/teams.ts'
 import { TeamMessageDelivery, type TeamDeliveryRequest } from './delivery.ts'
 import { BIND_UNSUPPORTED_MESSAGE, PromoteError, checkSourceSession, type PromoteRequest, type PromoteResult, type ReleaseSession } from './promote.ts'
-import { RotateSessionError, type RotateSessionRequest, type RotateSessionResult } from './session-rotate.ts'
+import { ROTATE_HANDOFF_MODES, RotateSessionError, type RotateSessionRequest, type RotateSessionResult } from './session-rotate.ts'
 import { ShellError, cleanupOrphanSession, normalizeShellErrorStatus, validatePresetAndModel, type BindSessionOptions } from './session-shell.ts'
 import { WorkspaceRosterError, type WorkspaceRosterService } from './workspace-roster.ts'
 import { resolveWorkspaceUpdate, type LocalWorkspaceRow, type WorkspaceBinding } from './workspaces.ts'
@@ -1592,6 +1592,7 @@ function routes(runtime: HttpHost): Routes {
         model: RoleModelSchema.optional(),
         reason: z.string().trim().min(1).max(500).optional(),
         clientRequestId: z.string().trim().min(1).max(200).optional(),
+        handoffMode: z.enum(ROTATE_HANDOFF_MODES).optional(),
       }).strict().parse(await body())
       if (!runtime.rotateSession) throw new RouteError(501, 'This deployment cannot rotate a superagent Session')
       return await runtime.rotateSession(params.id, args)
