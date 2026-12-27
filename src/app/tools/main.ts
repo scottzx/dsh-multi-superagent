@@ -3,19 +3,23 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { z } from 'zod'
 import { ALL_HANDS_ID, UserError, followupOwners, key, openTeam, reasonText, sessionIdOfSuperagent, superagentActive,
-  type Decision, type DecisionKind, type EngineForLead, type EngineForMainSession, type EngineForPeople, type Superagent } from '../../core/index.ts'
+  type Decision, type DecisionKind, type EngineForLead, type EngineForMainSession, type EngineForPeople,
+  type SessionCapabilities, type Superagent } from '../../core/index.ts'
 import { IM_WORDS, NOTE_WORDS, wordCount } from '../../infra/text.ts'
 import { AssessmentSchema, EvalReadSchema, WorktreeNameSchema, type IntakeRouting, type MasterAssessor } from '../assessment.ts'
 import { ticketCard } from '../cards.ts'
+import type { PromoteRequest, PromoteResult } from '../promote.ts'
 import { PromptConfigSchema, savePrompts, type Prompts } from '../prompts.ts'
 import { readResource, type MainResourceHost, type ResourceHost } from '../resources.ts'
 import type { RoomManager } from '../rooms.ts'
-import type { Sessions } from '../sessions.ts'
+import type { RotateSessionRequest, RotateSessionResult } from '../session-rotate.ts'
+import type { BindSessionOptions } from '../session-shell.ts'
+import type { EnsureSessionOptions, Sessions } from '../sessions.ts'
 import type { Settings } from '../settings.ts'
 import type { Store } from '../store.ts'
 import { AcknowledgementSchema, readTool, tool, type Tool } from './tool.ts'
 import { bobFileTools } from './files.ts'
-import { leadTeamTools } from './superagent.ts'
+import { AgentPresetSchema, SuperagentModelSchema, leadTeamTools } from './superagent.ts'
 import type { WorkspaceRosterService } from '../workspace-roster.ts'
 import type { WorkspaceBinding } from '../workspaces.ts'
 
@@ -43,10 +47,18 @@ export interface MainToolsHost {
   /** Schedules a pass to carry out work queued by an Engine command (such as an Eval or ticket resume). */
   requestPass(): void
   sendReplies(): Promise<void>
+  /** Whether `ONEAGENTS_SUPERAGENT_TOKEN` is configured (fails closed `403` for external ACP presets when `false`). */
+  readonly hasSuperAgentToken?: boolean
   /** Mint a native DSH `session-<uuid>` when hiring a new resident superagent. */
-  createNativeSession?(cwd: string | undefined, title: string): Promise<string | undefined>
+  createNativeSession?(cwd: string | undefined, title: string, options?: EnsureSessionOptions): Promise<string | undefined>
+  /** Bind a newly minted Session and declare its frozen capability stamp before roster commit. */
+  bindSession?(sessionId: string, capabilities: SessionCapabilities, options?: BindSessionOptions): Promise<void>
   /** Provision a specialist's workspace brief and DSH Session so it is immediately ready to open and receive messages. */
   ensureSuperagentSession?(superagent: Superagent): Promise<void>
+  /** Promote an ordinary DSH Session into a new or existing resident superagent via memory inheritance. */
+  promote?(request: PromoteRequest): Promise<PromoteResult>
+  /** Rotate an active resident superagent onto a fresh Session shell. */
+  rotateSession?(superagentId: string, request: Omit<RotateSessionRequest, 'superagentId'>): Promise<RotateSessionResult>
   /** Release a live Session when a role is demoted or rolled back. */
   releaseSession?(sessionId: string, options?: { keepInbox?: boolean }): void
   /** Archive a newly minted orphan Session when hiring fails before persistence. */
@@ -401,11 +413,21 @@ export function bobOrganizationTools(host: MainToolsHost, agent: Agent): Tool[] 
     }),
     tool({
       name: 'organization_promote_workspace',
-      description: 'Promote a workspace decision into a resident PM role, or wake the role already bound to that workspace. This is organization building, not business dispatch; use the decision_id from the workspace roster.',
-      schema: z.object({ decision_id: z.string().trim().min(1).max(200) }).strict(),
+      description: 'Promote a workspace decision into a resident PM role (optional agent_preset/model for a new PM), or wake the PM already bound to that workspace. Use decision_id from the workspace roster.',
+      schema: z.object({
+        decision_id: z.string().trim().min(1).max(200),
+        agent_preset: AgentPresetSchema.optional().describe('Optional preset from orchestrator_read presets.'),
+        model: SuperagentModelSchema.optional().describe('Native DSH model only; refused for external ACP presets.'),
+      }).strict(),
       execute: async args => {
         if (!host.workspaceRoster) throw new Error('Workspace organization tools are unavailable')
-        return await host.workspaceRoster.decide(args.decision_id, 'promote')
+        if (args.agent_preset === undefined && args.model === undefined) {
+          return await host.workspaceRoster.decide(args.decision_id, 'promote')
+        }
+        return await host.workspaceRoster.decide(args.decision_id, 'promote', undefined, undefined, {
+          ...args.agent_preset !== undefined ? { agentPreset: args.agent_preset } : {},
+          ...args.model !== undefined ? { model: args.model } : {},
+        })
       },
     }),
     tool({
@@ -435,8 +457,12 @@ export function bobOrganizationTools(host: MainToolsHost, agent: Agent): Tool[] 
     }),
     ...bobFileTools({ stateDir: host.stateDir, baseCwd: host.baseCwd }),
     ...leadTeamTools({ engine: host.engine, store: host.store, rooms: host.rooms, leadId: host.leadId, stateDir: host.stateDir,
+      ...host.hasSuperAgentToken !== undefined ? { hasSuperAgentToken: host.hasSuperAgentToken } : {},
       ...host.createNativeSession ? { createNativeSession: host.createNativeSession } : {},
+      ...host.bindSession ? { bindSession: host.bindSession } : {},
       ...host.ensureSuperagentSession ? { ensureSuperagentSession: host.ensureSuperagentSession } : {},
+      ...host.promote ? { promote: host.promote } : {},
+      ...host.rotateSession ? { rotateSession: host.rotateSession } : {},
       ...host.releaseSession ? { releaseSession: host.releaseSession } : {},
       ...host.archiveSession ? { archiveSession: host.archiveSession } : {},
       ...host.resolveWorkspaceBinding ? { resolveWorkspaceBinding: host.resolveWorkspaceBinding } : {},

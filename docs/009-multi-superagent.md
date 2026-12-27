@@ -150,9 +150,12 @@ saves, `lead_team_*`, or local file writes. Bob instead has the organization, pr
 bounded organization-file access. Local shell execution remains refused.
 
 Alice and Bob read the roster and the conversations with `orchestrator_read`: the `superagents` resource names every
-superagent's real Session, including one promoted from an ordinary `session-<uuid>`, and the `teams` resource names every
-group's room. A Session's inherited-tool mask is recomputed whenever DSH's tool set changes, so the Layer A and Layer B
-tools 1ACP registers after the Session was decorated become callable without a restart.
+superagent's real Session (including one promoted from an ordinary `session-<uuid>`) and configured `agentPreset`,
+`presets` lists selectable DSH/ACP presets, `sessions` lists promotable ordinary DSH sessions, and the `teams` resource
+names every group's room. Bob can hire (`lead_team_create_superagent`), promote (`lead_team_promote_session`,
+`organization_promote_workspace`), and rotate (`lead_team_rotate_session`) resident shells with matching `agent_preset` /
+`model` and pre-bind validation. A Session's inherited-tool mask is recomputed whenever DSH's tool set changes, so the
+Layer A and Layer B tools 1ACP registers after the Session was decorated become callable without a restart.
 
 ## Direct external-event delivery
 
