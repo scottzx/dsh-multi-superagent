@@ -598,7 +598,7 @@ describe('promoteSuperagent (memory inheritance + forwarding + auto-archive)', (
       expect(promotion.workbenchResult?.migrated?.jobs).toEqual(['job-99'])
       expect(bound).toEqual([{
         sessionId: 'session-superagent-1',
-        capabilities: { pm: true, resident: true, homeCwd: h.projectB },
+        capabilities: { pm: true, resident: true, homeCwd: h.projectB, roleKind: 'pm', roleId: promotion.id },
       }])
       const idxMint = h.sequence.indexOf('createNativeSession:session-superagent-1')
       const idxBind = h.sequence.indexOf('bindSession:session-superagent-1')

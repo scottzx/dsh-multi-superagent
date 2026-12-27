@@ -59,14 +59,15 @@ describe('stage 1 explicit role model', () => {
   it('reads historical entries as level-1 PMs and derives compatibility capabilities without writing them', () => {
     const legacy: Superagent = { id: 'pm', name: 'PM', role: 'specialist', capabilities: ['plan'], createdAt: '' }
     expect(superagentLayerOf(legacy)).toBe('pm')
-    expect(superagentSessionCapabilities(legacy, '/state')).toEqual({ pm: true, resident: true, homeCwd: '/state' })
+    expect(superagentSessionCapabilities(legacy, '/state')).toEqual({ pm: true, resident: true, homeCwd: '/state',
+      roleKind: 'pm', roleId: 'pm' })
     expect(legacy.sessionCapabilities).toBeUndefined()
     expect(superagentSessionCapabilities({ ...legacy, directory: '/srv/project' }, '/state')).toEqual({
-      pm: true, resident: true, homeCwd: '/srv/project' })
+      pm: true, resident: true, homeCwd: '/srv/project', roleKind: 'pm', roleId: 'pm' })
     expect(superagentSessionCapabilities({ ...legacy, layer: 'specialist' }, '/state')).toEqual({ pm: false, resident: true,
-      homeCwd: '/state' })
+      homeCwd: '/state', roleKind: 'specialist', roleId: 'pm' })
     expect(superagentSessionCapabilities({ ...legacy, directory: 'relative/project' }, '/state')).toEqual({ pm: true, resident: true,
-      homeCwd: '/state' })
+      homeCwd: '/state', roleKind: 'pm', roleId: 'pm' })
   })
 
   it('uses the shared project role directory for PMs and specialists, with the legacy fallback when unbound', () => {

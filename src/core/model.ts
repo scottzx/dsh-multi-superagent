@@ -584,8 +584,21 @@ export const ROLE_TOOL_PRESETS: Readonly<Record<ResidentRoleKind, ResidentToolPo
   },
   custom: { filesystem: 'none', shell: false, web: false, dispatch: false, writeFenceToWorkspace: true },
 }
-/** The Session capabilities declared by a superagent; once stored, this value is frozen. */
-export interface SessionCapabilities { pm: boolean; resident: boolean; homeCwd: string }
+/** The explicit role classification stamped on a Session capabilities declaration (`session_capability_declare`). */
+export type SessionCapabilityRoleKind = 'alice' | 'bob' | 'pm' | 'specialist'
+/**
+ * The Session capabilities declared by a superagent; once stored, this value is frozen. `roleKind`/`roleId` are an
+ * optional one-time additive backfill: a legacy declaration without them may be completed once, then frozen too.
+ */
+export interface SessionCapabilities {
+  pm: boolean
+  resident: boolean
+  homeCwd: string
+  /** Optional role identity: alice/pm imply `pm: true`; bob/specialist imply `pm: false`. */
+  roleKind?: SessionCapabilityRoleKind
+  /** Optional stable role id (`superagent.id`, or Bob's `masterId`), 1..128 trimmed characters. */
+  roleId?: string
+}
 /** The id of Alice, the business superagent every deployment starts with. Her name can change; she cannot be removed. */
 export const ALICE_ID = 'alice'
 /**
@@ -778,9 +791,21 @@ export const sessionWorkingDirectory = (
  * state directory is the default project root, so its homeCwd is the root itself rather than a legacy role directory. This
  * helper is pure: it never writes the derived value back to the roster.
  */
-export const superagentSessionCapabilities = (superagent: Superagent, stateDir: string): SessionCapabilities =>
-  superagent.sessionCapabilities ?? { pm: superagentLayerOf(superagent) === 'pm', resident: true,
-    homeCwd: superagent.directory && isAbsolute(superagent.directory) ? superagent.directory : stateDir }
+export const sessionCapabilityRoleKindOf = (superagent: Pick<Superagent, 'id' | 'role' | 'isRoot' | 'level' | 'legacyId' | 'layer'>): SessionCapabilityRoleKind =>
+  isRootSuperagent(superagent) ? 'alice' : superagentLayerOf(superagent) === 'pm' ? 'pm' : 'specialist'
+export const superagentSessionCapabilities = (superagent: Superagent, stateDir: string): SessionCapabilities => {
+  const derived: SessionCapabilities = superagent.sessionCapabilities ?? {
+    pm: superagentLayerOf(superagent) === 'pm', resident: true,
+    homeCwd: superagent.directory && isAbsolute(superagent.directory) ? superagent.directory : stateDir,
+  }
+  // A legacy declaration may lack the role identity; supply the canonical one without saving it back (the startup or
+  // update boundary performs the one-time explicit backfill).
+  return {
+    ...derived,
+    ...derived.roleKind === undefined ? { roleKind: sessionCapabilityRoleKindOf(superagent) } : {},
+    ...derived.roleId === undefined ? { roleId: superagent.id } : {},
+  }
+}
 /**
  * The directories a superagent's own files lived in before the role directory existed, in the order they are tried: the
  * default one under `superagents/`, then the `specialists/` one Alice used. They hold the briefs of older deployments.

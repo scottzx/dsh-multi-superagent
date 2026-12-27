@@ -8,7 +8,7 @@ export { Engine, type AssignmentFacts, type DelegationFacts, type EngineForExecu
 export { HUMAN_ID, RESERVED_SESSION_PREFIXES, Teams, WorkspaceBindingError, assertUniqueWorkspacePm, checkedAgentPreset,
   checkedCapabilityProjectRoot, checkedParentSessionId, checkedSessionCapabilities, checkedSessionId,
   checkedSuperagentHost, checkedSuperagentLevel, checkedWorkspaceId, clashesWithCompanion,
-  normalizeSessionHistory, type SubagentSpawnSpec, type SuperagentChange } from './team.ts'
+  normalizeSessionHistory, sessionCapabilityRoleKindConsistent, type SubagentSpawnSpec, type SuperagentChange } from './team.ts'
 export { UserError, USER_ERRORS, type UserErrorCode } from './errors.ts'
 export { REASONS, reasonText, said, type Reason, type ReasonCode } from './reasons.ts'
 export { MemoryRepositories } from './memory.ts'

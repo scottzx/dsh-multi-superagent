@@ -229,7 +229,7 @@ describe('resolveResidentToolSurface & tool permission matrix', () => {
       id: 'session-spec-none', name: 'Custom', role: 'specialist', layer: 'specialist', createdAt: '',
     }
     const customSurface = resolveResidentToolSurface(customNone)
-    expect(new Set(customSurface.inherited)).toEqual(new Set([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS]))
+    expect(new Set(customSurface.inherited)).toEqual(new Set([...MEMORY_TOOLS, ...ONEAGENTS_LAYER_A_TOOLS, 'issue', 'pr']))
     expect(customSurface.allowed.has('superagent_workspace_tree')).toBe(false)
     expect(customSurface.allowed.has('superagent_workspace_read')).toBe(false)
     expect(superagentToolGuard({ member: customNone, tool: 'read' })).toMatch(/toolPolicy/)
@@ -465,7 +465,7 @@ describe('native guard vs /orchestrator/mcp parity, hot refresh, and createNativ
     h.sessions.dispose()
   })
 
-  it('mints native session-<uuid> via Sessions.createNative omitting sessionId and declares strict 3-field capabilities', async () => {
+  it('mints native session-<uuid> via Sessions.createNative omitting sessionId and declares the role identity capabilities', async () => {
     const roster: Superagent[] = []
     const h = createSessionHarness(roster)
     const { sessionId, agent } = await h.sessions.createNative(h.stateDir, 'Native Dev', 'superagent', mintedId => {
@@ -480,8 +480,9 @@ describe('native guard vs /orchestrator/mcp parity, hot refresh, and createNativ
     expect(h.createCalls).toHaveLength(1)
     expect(h.createCalls[0]).not.toHaveProperty('sessionId')
     expect(h.renames).toContainEqual({ sessionId: 'session-native-1', title: 'Native Dev' })
-    // Cross-repo 1ACP session_capability_declare contract remains strictly { pm, resident, homeCwd }.
-    expect(h.bindSession).toHaveBeenCalledWith('session-native-1', { pm: false, resident: true, homeCwd: h.stateDir })
+    // Cross-repo 1ACP session_capability_declare contract adds the acp-pm/v1 optional roleKind/roleId identity.
+    expect(h.bindSession).toHaveBeenCalledWith('session-native-1',
+      { pm: false, resident: true, homeCwd: h.stateDir, roleKind: 'specialist', roleId: 'session-native-1' })
     h.sessions.dispose()
   })
 })
