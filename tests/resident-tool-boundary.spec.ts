@@ -16,6 +16,7 @@ import { registerHttp, type HttpHost } from '../src/app/http.ts'
 import { defaultPrompts } from '../src/app/prompts.ts'
 import { readResource, type MainResourceHost } from '../src/app/resources.ts'
 import {
+  DSH_TIMELINE_HOST_TOOLS,
   ONEAGENTS_LAYER_A_TOOLS,
   ONEAGENTS_LAYER_B_TOOLS,
   PM_RETAINED_HOST_TOOLS,
@@ -174,7 +175,8 @@ describe('resolveResidentToolSurface & tool permission matrix', () => {
     }
 
     // Explicitly retained host tools (`PM_RETAINED_HOST_TOOLS`) vs strictly forbidden local FS/shell/`web_search`.
-    const expectedRetained = ['web_fetch', 'skill', 'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit']
+    const expectedRetained = ['web_fetch', 'skill', 'schedule_create', 'schedule_list', 'schedule_view', 'schedule_edit',
+      ...DSH_TIMELINE_HOST_TOOLS]
     expect([...PM_RETAINED_HOST_TOOLS]).toEqual(expectedRetained)
     const retainedSet = new Set<string>(PM_RETAINED_HOST_TOOLS)
     const disallowedLocalTools = ALL_LOCAL_TOOLS.filter(name => !retainedSet.has(name))

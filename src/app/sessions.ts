@@ -189,7 +189,6 @@ const SYNTHETIC_FORWARD_SKIP_KINDS = new Set([
 /** Host prompt sections stripped from resident PM sessions so disabled local/orchestration guidance cannot mislead them. */
 export const PM_STRIPPED_PROMPT_SECTIONS = [
   'deployment:persona-prefix',
-  'timeline:planning',
   'tool:bash',
   'tool:pwsh',
   'tool:read',
@@ -207,7 +206,10 @@ export const PM_STRIPPED_PROMPT_SECTIONS = [
   'tool:goal',
 ] as const
 
-/** Host tools explicitly retained for resident PM sessions (url fetch, skill loader, and host schedule CRUD). */
+/** DSH native Timeline host tools retained for resident PM sessions when the host mounts `@deepseek-ai/dsh-timeline`. */
+export const DSH_TIMELINE_HOST_TOOLS = ['timeline_tree', 'timeline_tasks', 'timeline_pull', 'timeline_read', 'timeline_reply'] as const
+
+/** Host tools explicitly retained for resident PM sessions (url fetch, skill loader, host schedule CRUD, and native Timeline). */
 export const PM_RETAINED_HOST_TOOLS = [
   'web_fetch',
   'skill',
@@ -215,6 +217,7 @@ export const PM_RETAINED_HOST_TOOLS = [
   'schedule_list',
   'schedule_view',
   'schedule_edit',
+  ...DSH_TIMELINE_HOST_TOOLS,
 ] as const
 
 /** Host prompt section name prefixes stripped from resident PM sessions. */
@@ -273,8 +276,9 @@ function uniqueTools(names: readonly string[]): string[] {
 /**
  * Resolve the effective tool surface for a resident superagent against `catalog`:
  * - `layer === 'pm'` strictly refuses local `fs`/`shell`/`web_search` tools; inherits `MEMORY_TOOLS` + explicitly
- *   retained host tools (`PM_RETAINED_HOST_TOOLS`: `web_fetch`, `skill`, `schedule_*`) + PM default and opted-in
- *   capability packs (minus `deniedTools`) + PM group tools (Alice adds business tools, without spawn).
+ *   retained host tools (`PM_RETAINED_HOST_TOOLS`: `web_fetch`, `skill`, `schedule_*`, `timeline_*` when the host mounts
+ *   `@deepseek-ai/dsh-timeline`) + PM default and opted-in capability packs (minus `deniedTools`) + PM group tools
+ *   (Alice adds business tools, without spawn).
  * - `layer === 'specialist'` merges `ROLE_TOOL_PRESETS[member.roleKind ?? 'custom']` with `member.toolPolicy` overrides on
  *   top of `MEMORY_TOOLS` + role default/opted-in packs (never granting `delegation` by default; `dispatch: true` adds
  *   `'delegation'`, transitively pulling `'planning'`), plus local fs/shell/web/specificTools minus `deniedTools`.
@@ -465,8 +469,8 @@ export interface SuperagentToolGuardInput {
 
 /**
  * Why a superagent tool call is refused, or undefined when it may run.
- * - PMs keep memory, PM/opted-in capability packs, and PM organization tools (Alice adds business tools, never spawn) and
- *   never run local tools.
+ * - PMs keep memory, explicitly retained host tools (including native `timeline_*`), PM/opted-in capability packs, and
+ *   PM organization tools (Alice adds business tools, never spawn) and never run local tools.
  * - Specialists are bounded by `resolveResidentToolSurface(member, catalog)`, with `WRITE_FS_TOOLS` fenced to their
  *   workspace/role directory unless `writeFenceToWorkspace === false`.
  */

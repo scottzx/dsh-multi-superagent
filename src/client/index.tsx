@@ -17,7 +17,7 @@ import { notifyWorkspaceChanged, useA2ALive } from './a2a-live.ts'
 import { App } from './app.tsx'
 import { Button, Icon } from './controls.tsx'
 import { PluginConfig, usePageForm } from './deployment.tsx'
-import { DirectRoomEmbed, primeDirectRoom } from './direct-room.tsx'
+import { DirectRoomEmbed, primeDirectRoom, type DirectRoomSidebarRight } from './direct-room.tsx'
 import { prefetchRoomSnapshot } from './room-live.ts'
 import { getDirectMode, setDirectMode, subscribeDirectMode, toggleDirectMode, useDirectMode } from './direct-mode.ts'
 import { GroupChatPage } from './group-chat.tsx'
@@ -422,8 +422,10 @@ function useSelectedGroup(): string | undefined {
 }
 
 type MountedSessionSource = { getSnapshot?: () => string | undefined; subscribe?: (listener: () => void) => () => void }
+type ScopedSidebarRight = DirectRoomSidebarRight & { mounted?: MountedSessionSource }
 const lastMountedSessions = new WeakMap<object, string>()
 let injectedMountedSession: MountedSessionSource | undefined
+let injectedSidebarRight: DirectRoomSidebarRight | undefined
 const mountedSessionListeners = new Set<() => void>()
 function notifyMountedSession(): void {
   for (const listener of [...mountedSessionListeners]) listener()
@@ -440,6 +442,22 @@ function readMountedSessionFrom(source: MountedSessionSource | undefined): strin
 function mountedSessionSource(ctx: ClientContext): MountedSessionSource | undefined {
   try { return injectedMountedSession ?? (ctx.get?.('sidebarRight') as { mounted?: MountedSessionSource } | undefined)?.mounted }
   catch { return injectedMountedSession }
+}
+/** The sidebar-right service DSH provides on a scoped fiber (with the root context as a test/local fallback). */
+function currentSidebarRight(ctx: ClientContext): DirectRoomSidebarRight | undefined {
+  try { return injectedSidebarRight ?? (ctx.get?.('sidebarRight') as DirectRoomSidebarRight | undefined) }
+  catch { return injectedSidebarRight }
+}
+/** Read the sidebar-right service reactively: a scoped service may arrive after the direct view mounted. */
+export function useSidebarRight(ctx: ClientContext): DirectRoomSidebarRight | undefined {
+  const [sidebarRight, setSidebarRight] = useState(() => currentSidebarRight(ctx))
+  useEffect(() => {
+    const sync = () => setSidebarRight(currentSidebarRight(ctx))
+    mountedSessionListeners.add(sync)
+    sync()
+    return () => { mountedSessionListeners.delete(sync) }
+  }, [ctx])
+  return sidebarRight
 }
 function readMountedSession(ctx: ClientContext): string | undefined {
   return readMountedSessionFrom(mountedSessionSource(ctx))
@@ -465,11 +483,12 @@ export function installMountedSessionSource(ctx: ClientContext): () => void {
   let disposed = false
   try {
     const fiber = ctx.inject(['sidebarRight'], (child: unknown) => {
-      const scoped = child as { sidebarRight?: { mounted?: MountedSessionSource }; get?: (name: string) => unknown }
-      const source = scoped.sidebarRight?.mounted
-        ?? (scoped.get?.('sidebarRight') as { mounted?: MountedSessionSource } | undefined)?.mounted
+      const scoped = child as { sidebarRight?: ScopedSidebarRight; get?: (name: string) => unknown }
+      const service = scoped.sidebarRight ?? (scoped.get?.('sidebarRight') as ScopedSidebarRight | undefined)
+      const source = service?.mounted
       if (disposed) return
       injectedMountedSession = source
+      injectedSidebarRight = service
       unsubscribe?.()
       unsubscribe = undefined
       const sync = () => { readMountedSessionFrom(source); notifyMountedSession() }
@@ -481,6 +500,7 @@ export function installMountedSessionSource(ctx: ClientContext): () => void {
       unsubscribe?.()
       fiber?.dispose?.()
       injectedMountedSession = undefined
+      injectedSidebarRight = undefined
     }
   } catch {
     return () => {}
@@ -814,6 +834,7 @@ type InspectorTabRecord = { id: string; kind: string }
 type InspectorSidebarRight = {
   openTab?: (kind: string, options?: { replaceTab?: string }) => void
   focus?: (tabId: string) => void
+  active?: () => InspectorTabRecord | undefined
   tabsIn?: (sessionId: string) => readonly InspectorTabRecord[]
   isExpanded?: () => boolean
   mounted?: { getSnapshot?: () => string | undefined; subscribe?: (listener: () => void) => () => void }
@@ -841,6 +862,7 @@ export function installInspectorTabPresence(sb: InspectorSidebarRight | undefine
   // Bind the receiver: these methods read `this.adopted` on the real controller.
   const openTab = sb.openTab.bind(sb)
   const tabsIn = sb.tabsIn.bind(sb)
+  const active = typeof sb.active === 'function' ? sb.active.bind(sb) : undefined
   let applying = false
   let disposed = false
   const reported = new Set<string>()
@@ -875,11 +897,17 @@ export function installInspectorTabPresence(sb: InspectorSidebarRight | undefine
     if (tabs.some(tab => tab.kind === INSPECTOR_TAB_KIND)) return
     applying = true
     try {
+      // Capture what was active before placement: reopening the guide or focusing our own tab must not steal
+      // the user's focus from an unrelated tab (timeline, files, terminal, ...).
+      let prevActive: InspectorTabRecord | undefined
+      try { prevActive = active?.() } catch (error) { report('active', error) }
       const guide = tabs.find(tab => tab.kind === 'guide')
       openTab(INSPECTOR_TAB_KIND, guide ? { replaceTab: guide.id } : undefined)
       if (guide) openTab('guide')
       const mine = tabsIn(sessionId).find(tab => tab.kind === INSPECTOR_TAB_KIND)
-      if (mine) sb.focus?.(mine.id)
+      const keepPriorFocus = prevActive !== undefined && prevActive.kind !== 'guide' && prevActive.kind !== INSPECTOR_TAB_KIND
+      if (keepPriorFocus) sb.focus?.(prevActive!.id)
+      else if (mine) sb.focus?.(mine.id)
     } catch (error) {
       report('placement', error)
     } finally { applying = false }
@@ -1034,8 +1062,10 @@ function MountedDirectEmbed({ ctx, t, superagentId, sessionId }: {
 }) {
   const openSession = useOpenSession(ctx, t)
   const navigate = usePanelNavigate(ctx)
+  const sidebarRight = useSidebarRight(ctx)
   return <PanelProvider t={t} openSession={openSession} navigate={navigate}>
-    <DirectRoomEmbed superagentId={superagentId} sessionId={sessionId} sessions={ctx.sessions} status={sessionStatus(ctx)} />
+    <DirectRoomEmbed superagentId={superagentId} sessionId={sessionId} sessions={ctx.sessions}
+      status={sessionStatus(ctx)} sidebarRight={sidebarRight} />
   </PanelProvider>
 }
 

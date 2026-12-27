@@ -1,5 +1,6 @@
 /** Native-Session-embedded 1:1 Direct Room for resident PM conversations backed by a durable 1ACP room. */
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import type { ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
 import type { ApiResponse, RoomMessageView, RoomTopicMeta } from '../app/api.ts'
@@ -27,6 +28,209 @@ type StatusSourceLike = {
   getSnapshot?: () => ReadonlyMap<string, SessionStatusEntry> | undefined
   subscribe(listener: () => void): () => void
 }
+
+/** The optional sidebar-right face the direct view's Timeline dock uses to open the native Timeline tab. */
+export type DirectRoomSidebarRight = {
+  openTabIn?: (sessionId: string, kind: string) => void
+  openTab?: (kind: string) => void
+}
+/** Sessions face used by the direct view: the live list plus the optional retained-binding reader. */
+export type DirectRoomSessions = Pick<ISessions, 'list'> & { binding?: ISessions['binding'] }
+
+type DirectTimelineTask = {
+  id?: string
+  parent?: string | null
+  title?: string
+  status?: string
+  done?: readonly number[] | null
+  timeShare?: number
+}
+type DirectTimelineTree = { id?: string; title?: string; tasks?: readonly DirectTimelineTask[] }
+type DirectTimelineView = { activeTreeId?: string | null; trees?: readonly DirectTimelineTree[] }
+type DirectTimelineFace = { getSnapshot?: () => unknown; subscribe?: (listener: () => void) => (() => void) | void }
+type DirectTimelineStatus = 'blocked' | 'active' | 'done' | 'pending'
+type DirectTimelineMeasure = { progress: number; status: DirectTimelineStatus; counts: Record<DirectTimelineStatus, number> }
+
+function directTimelineFace(pmSessionId: string, sessions: DirectRoomSessions | undefined): DirectTimelineFace | undefined {
+  if (!pmSessionId) return undefined
+  try {
+    const face = sessions?.binding?.(pmSessionId as never)?.session?.projections?.faceOf?.('timeline')
+    return face == null ? undefined : face as unknown as DirectTimelineFace
+  } catch {
+    return undefined
+  }
+}
+
+/** Defensively read the active PM session's native Timeline projection and follow its updates. */
+function useDirectTimelineView(pmSessionId: string, sessions: DirectRoomSessions | undefined): DirectTimelineView | undefined {
+  useTick(sessions?.list)
+  const [, setVersion] = useState(0)
+  const face = directTimelineFace(pmSessionId, sessions)
+  useEffect(() => {
+    if (typeof face?.subscribe !== 'function') return undefined
+    let unsubscribe: (() => void) | void
+    try { unsubscribe = face.subscribe(() => setVersion(value => value + 1)) } catch { return undefined }
+    return () => { try { if (typeof unsubscribe === 'function') unsubscribe() } catch {} }
+  }, [face, pmSessionId, sessions?.list])
+  try {
+    const snapshot = face?.getSnapshot?.()
+    return snapshot !== null && typeof snapshot === 'object' ? snapshot as DirectTimelineView : undefined
+  } catch {
+    return undefined
+  }
+}
+
+function emptyDirectTimelineCounts(): Record<DirectTimelineStatus, number> {
+  return { blocked: 0, active: 0, done: 0, pending: 0 }
+}
+
+function directTimelineStatusOf(value: unknown): DirectTimelineStatus {
+  return value === 'blocked' || value === 'active' || value === 'done' ? value : 'pending'
+}
+
+function directTimelineWeight(task: DirectTimelineTask): number {
+  const share = task.timeShare
+  if (typeof share !== 'number' || !Number.isFinite(share)) return 1
+  return share > 0 ? share : 0
+}
+
+function directTimelineLeaf(task: DirectTimelineTask): DirectTimelineMeasure {
+  const status = directTimelineStatusOf(task.status)
+  let progress = 0
+  if (status === 'done') progress = 1
+  else if (Array.isArray(task.done) && task.done.length >= 2) {
+    const count = Number(task.done[0])
+    const total = Number(task.done[1])
+    if (Number.isFinite(total) && total > 0) progress = Math.min(1, Math.max(0, (Number.isFinite(count) ? count : 0) / total))
+  }
+  const counts = emptyDirectTimelineCounts()
+  counts[status] = 1
+  return { progress, status, counts }
+}
+
+function directTimelineCombine(measures: readonly DirectTimelineMeasure[], weights: readonly number[]): DirectTimelineMeasure {
+  const counts = emptyDirectTimelineCounts()
+  let total = 0
+  let weighted = 0
+  let equal = 0
+  for (let index = 0; index < measures.length; index += 1) {
+    const measure = measures[index]!
+    const weight = weights[index] ?? 1
+    total += weight
+    weighted += weight * measure.progress
+    equal += measure.progress
+    for (const key of ['blocked', 'active', 'done', 'pending'] as const) counts[key] += measure.counts[key]
+  }
+  const statuses = measures.map(measure => measure.status)
+  const status: DirectTimelineStatus = statuses.includes('blocked')
+    ? 'blocked'
+    : statuses.includes('active')
+      ? 'active'
+      : statuses.length > 0 && statuses.every(state => state === 'done') ? 'done' : 'pending'
+  // A layer whose weights are all zero falls back to equal weights instead of dividing 0 by 0.
+  const progress = measures.length === 0 ? 0 : total > 0 ? weighted / total : equal / measures.length
+  return { progress: Math.min(1, Math.max(0, progress)), status, counts }
+}
+
+/**
+ * Weighted total progress of one Timeline tree (retired tasks skipped; missing/non-finite timeShare counts as 1 and
+ * explicit non-positive shares as 0). Dangling, retired-parent, and self-parent live tasks are roots; cycles are broken
+ * at the first unvisited live task and back edges contribute an empty measure without double-counting a branch.
+ */
+export function measureDirectTimeline(tasks: readonly DirectTimelineTask[] | undefined): DirectTimelineMeasure {
+  const live = (tasks ?? []).filter(task => task.status !== 'retired')
+  if (live.length === 0) return { progress: 0, status: 'pending', counts: emptyDirectTimelineCounts() }
+  const liveIds = new Set<string>()
+  for (const task of live) {
+    if (typeof task.id === 'string' && task.id.length > 0) liveIds.add(task.id)
+  }
+  const children = new Map<string, DirectTimelineTask[]>()
+  const roots: DirectTimelineTask[] = []
+  for (const task of live) {
+    const parentId = typeof task.parent === 'string' && task.parent.length > 0 ? task.parent : null
+    const selfId = typeof task.id === 'string' && task.id.length > 0 ? task.id : null
+    if (parentId === null || parentId === selfId || !liveIds.has(parentId)) {
+      roots.push(task)
+      continue
+    }
+    const bucket = children.get(parentId) ?? []
+    bucket.push(task)
+    children.set(parentId, bucket)
+  }
+  const memo = new Map<DirectTimelineTask, DirectTimelineMeasure>()
+  const visiting = new Set<DirectTimelineTask>()
+  const visit = (task: DirectTimelineTask): DirectTimelineMeasure => {
+    const cached = memo.get(task)
+    if (cached !== undefined) return cached
+    if (visiting.has(task)) return { progress: 0, status: 'pending', counts: emptyDirectTimelineCounts() }
+    visiting.add(task)
+    const kids = typeof task.id === 'string' ? children.get(task.id) : undefined
+    let measure = kids?.length
+      ? directTimelineCombine(kids.map(kid => visit(kid)), kids.map(directTimelineWeight))
+      : directTimelineLeaf(task)
+    // A blocked parent must stay visible even while its children are still pending.
+    if (kids?.length && directTimelineStatusOf(task.status) === 'blocked') measure = { ...measure, status: 'blocked' }
+    visiting.delete(task)
+    memo.set(task, measure)
+    return measure
+  }
+  const measures = roots.map(visit)
+  const weights = roots.map(directTimelineWeight)
+  for (const task of live) {
+    if (memo.has(task)) continue
+    measures.push(visit(task))
+    weights.push(directTimelineWeight(task))
+  }
+  return directTimelineCombine(measures, weights)
+}
+
+function directTimelinePercent(value: number): string {
+  const clamped = Math.min(1, Math.max(0, value))
+  const percent = clamped * 100
+  return Math.min(percent, clamped < 1 ? 99.99 : 100).toFixed(2)
+}
+
+const DIRECT_TIMELINE_STATUS_KEYS = {
+  blocked: 'directTimelineDockStatusBlocked',
+  active: 'directTimelineDockStatusActive',
+  done: 'directTimelineDockStatusDone',
+  pending: 'directTimelineDockStatusPending',
+} as const
+
+/** A compact DSH-native-styled progress dock for the active Timeline tree, above the direct-room composer. */
+export function DirectTimelineDock({ pmSessionId, sessions, sidebarRight }: {
+  pmSessionId: string
+  sessions?: DirectRoomSessions
+  sidebarRight?: DirectRoomSidebarRight
+}): ReactNode {
+  const { t } = usePanel()
+  const view = useDirectTimelineView(pmSessionId, sessions)
+  const activeTree = view?.trees?.find(tree => tree.id === view.activeTreeId)
+  if (activeTree === undefined) return null
+  const tasks = activeTree.tasks ?? []
+  if (tasks.length > 0 && tasks.every(task => task.status === 'retired')) return null
+  const summary = measureDirectTimeline(tasks)
+  const title = activeTree.title?.trim() || t('directTimelineDockUntitled')
+  const percent = directTimelinePercent(summary.progress)
+  const openTimeline = () => {
+    if (!sidebarRight) return
+    if (typeof sidebarRight.openTabIn === 'function') sidebarRight.openTabIn(pmSessionId, 'timeline')
+    else if (typeof sidebarRight.openTab === 'function') sidebarRight.openTab('timeline')
+  }
+  return <button type="button" className="dt-dr-timeline-dock" data-testid="dt-direct-timeline-dock"
+    data-status={summary.status} data-progress={summary.progress.toFixed(4)}
+    aria-label={t('directTimelineDockOpen', { title })} onClick={openTimeline}>
+    <span className="dt-dr-timeline-dock-title">{title}</span>
+    <span className="dt-dr-timeline-dock-track" role="progressbar" aria-label={t('directTimelineDockProgress')}
+      aria-valuemin={0} aria-valuemax={100} aria-valuenow={Number(percent)}
+      aria-valuetext={t('directTimelineDockPercent', { percent })}>
+      <span className="dt-dr-timeline-dock-fill" style={{ width: `${percent}%` }} />
+    </span>
+    <span className="dt-dr-timeline-dock-percent">{t('directTimelineDockPercent', { percent })}</span>
+    <span className="dt-dr-timeline-dock-status">{t(DIRECT_TIMELINE_STATUS_KEYS[summary.status])}</span>
+  </button>
+}
+
 const AWAITING_REPLY_TIMEOUT_MS = 20_000
 const HUMAN_ID = 'me'
 
@@ -91,11 +295,12 @@ function findScrollHost(anchor: HTMLElement | null, sessionId: string): { conten
  * `[data-conversation-scroll]` right above `composerSeat` while the `chat` view is active. DSH's native header
  * (`会话面板`, `更多操作`, `打开侧边栏`), `ChatAside`, and right sidebar stay 100% live and interactive.
  */
-export function DirectRoomEmbed({ superagentId, sessionId, sessions, status }: {
+export function DirectRoomEmbed({ superagentId, sessionId, sessions, status, sidebarRight }: {
   superagentId: string
   sessionId: string
-  sessions?: Pick<ISessions, 'list'>
+  sessions?: DirectRoomSessions
   status?: StatusSourceLike
+  sidebarRight?: DirectRoomSidebarRight
 }) {
   const { t, call, notify } = usePanel()
   const isComposingEvent = useDshCompositionGuard()
@@ -639,10 +844,13 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status }: {
     <style>{groupChatStyles}</style>
     <div ref={anchorRef} className="dt-dr-composer-host" data-direct-room-composer="true">
       {roomId ? (
-        <RoomComposer mode="direct" targetName={pmName} roomId={roomId} disabled={!!pmMember.disabled}
-          onOpenNative={switchToNative} onRefresh={room.reload} onPosted={onPosted}
-          topicId={activeTopicId ?? undefined} allowTopicTitle={activeTopicId === null}
-          topicTitleLabel={activeTopicId ? topicTitleOf(activeTopic) : undefined} />
+        <>
+          <DirectTimelineDock pmSessionId={pmSessionId} sessions={sessions} sidebarRight={sidebarRight} />
+          <RoomComposer mode="direct" targetName={pmName} roomId={roomId} disabled={!!pmMember.disabled}
+            onOpenNative={switchToNative} onRefresh={room.reload} onPosted={onPosted}
+            topicId={activeTopicId ?? undefined} allowTopicTitle={activeTopicId === null}
+            topicTitleLabel={activeTopicId ? topicTitleOf(activeTopic) : undefined} />
+        </>
       ) : (
         <div className="dt-dr-inline-status" role="status">
           <span>{ensured.error ? t('directUnavailable') : t('loading')}</span>

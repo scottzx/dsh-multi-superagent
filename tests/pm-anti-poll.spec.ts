@@ -10,13 +10,16 @@ import {
   pollTargetKey,
 } from '../src/app/pm-anti-poll.ts'
 import {
+  DSH_TIMELINE_HOST_TOOLS,
   ONEAGENTS_LAYER_A_TOOLS,
   ONEAGENTS_LAYER_B_TOOLS,
+  PM_RETAINED_HOST_TOOLS,
   PM_STRIPPED_PROMPT_SECTIONS,
   PM_STRIPPED_PROMPT_SECTION_PREFIXES,
   Sessions,
   filterPmPromptPresentation,
   isPmStrippedPromptSection,
+  resolveResidentToolSurface,
   type SessionsHost,
 } from '../src/app/sessions.ts'
 import { ONEAGENTS_TOOL_CATALOG_SERVICE, type OneAgentsToolCatalog } from '../src/app/tool-catalog.ts'
@@ -87,7 +90,7 @@ function samplePresentation(): PromptPresentation {
       { name: 'deployment:persona-prefix', order: 0, text: 'Leaked persona prefix' },
       { name: 'timeline:planning', order: 500, text: 'Leaked timeline planning' },
       ...PM_STRIPPED_PROMPT_SECTIONS
-        .filter(name => name !== 'deployment:persona-prefix' && name !== 'timeline:planning')
+        .filter(name => name !== 'deployment:persona-prefix')
         .map((name, idx) => ({ name, order: 1000 + idx, text: `Guidance for ${name}` })),
       { name: 'computer-use:dsh-cua', order: 3000, text: 'Leaked CUA guidance' },
       { name: 'computer-use:desktop', order: 3001, text: 'Leaked desktop CUA guidance' },
@@ -118,6 +121,7 @@ function createSessionsHarness(options: {
   const roster = [...options.roster]
   const agents = new Map<string, TestAgent>()
   const guards = new Map<string, (execution: { name: string; arguments?: unknown; callId?: string }) => string | undefined>()
+  const allows = new Map<string, string[]>()
   const sectionSpecs = new Map<string, { name: string; complete?: boolean }>()
   const ctx = new Context()
   const workingDirectory = workingDirectoryFake()
@@ -140,7 +144,10 @@ function createSessionsHarness(options: {
       options.beforeDecorate?.(sessionId, agentCtx)
       agentCtx.reflect.provide('tools', {
         get: (name: string, scope?: object) => (scope === preset || scope === undefined) && ALL_POOL_TOOLS.includes(name) ? { name } : undefined,
-        restrict: () => () => {},
+        restrict: (rule: { allow: string[] }) => {
+          allows.set(sessionId, rule.allow)
+          return () => {}
+        },
         guard: (check: (execution: { name: string; arguments?: unknown; callId?: string }) => string | undefined) => {
           guards.set(sessionId, check)
           return () => { guards.delete(sessionId) }
@@ -258,7 +265,7 @@ function createSessionsHarness(options: {
     )
   }
 
-  return { ctx, sessions, agents, guards, sectionSpecs, warn, emit, invokeTool, assemblePrompt, roster }
+  return { ctx, sessions, agents, guards, allows, sectionSpecs, warn, emit, invokeTool, assemblePrompt, roster }
 }
 
 describe('PM prompt de-pollution (system-prompt/assemble)', () => {
@@ -286,6 +293,7 @@ describe('PM prompt de-pollution (system-prompt/assemble)', () => {
 
     expect(names).toEqual([
       'harness:identity',
+      'timeline:planning',
       'agent-instructions',
       'time-context',
       'dsh-superagent-policy',
@@ -340,6 +348,7 @@ describe('PM prompt de-pollution (system-prompt/assemble)', () => {
     const pmNames = pmAssembled.sections.map(s => s.name)
     expect(pmNames).toEqual([
       'harness:identity',
+      'timeline:planning',
       'agent-instructions',
       'time-context',
       'dsh-superagent-policy',
@@ -349,7 +358,7 @@ describe('PM prompt de-pollution (system-prompt/assemble)', () => {
     expect(pmNames).not.toContain('tool:jobs')
     expect(pmNames).not.toContain('computer-use:dsh-cua')
     expect(pmNames).not.toContain('deployment:persona-prefix')
-    expect(pmNames).not.toContain('timeline:planning')
+    expect(pmNames).toContain('timeline:planning')
 
     // Also verify tdai-memory registering AFTER decorate (as in real setTimeout(0)) works identically.
     const pm2: Superagent = { id: 'pm2', name: 'PM2', role: 'specialist', layer: 'pm', createdAt: '' }
@@ -362,6 +371,7 @@ describe('PM prompt de-pollution (system-prompt/assemble)', () => {
     const pm2Assembled = await h.assemblePrompt('superagent-pm2')
     expect(pm2Assembled.sections.map(s => s.name)).toEqual([
       'harness:identity',
+      'timeline:planning',
       'agent-instructions',
       'time-context',
       'dsh-superagent-policy',
@@ -394,6 +404,69 @@ describe('PM prompt de-pollution (system-prompt/assemble)', () => {
     h.sessions.releaseById('session-dev')
     const afterRelease = await h.assemblePrompt('session-dev')
     expect(afterRelease.sections.map(s => s.name)).toContain('tool:jobs')
+  })
+})
+
+describe('PM native Timeline retention', () => {
+  it('keeps timeline:planning in the PM prompt and retains all five DSH timeline host tools', () => {
+    expect(PM_STRIPPED_PROMPT_SECTIONS).not.toContain('timeline:planning')
+    expect(isPmStrippedPromptSection('timeline:planning')).toBe(false)
+    expect([...DSH_TIMELINE_HOST_TOOLS]).toEqual(['timeline_tree', 'timeline_tasks', 'timeline_pull', 'timeline_read', 'timeline_reply'])
+    for (const name of DSH_TIMELINE_HOST_TOOLS) expect(PM_RETAINED_HOST_TOOLS).toContain(name)
+  })
+
+  it('resolves all five timeline tools for a PM and still honors deniedTools', () => {
+    const pm: Superagent = { id: 'pm', name: 'PM', role: 'specialist', layer: 'pm', createdAt: '' }
+    const surface = resolveResidentToolSurface(pm)
+    for (const name of DSH_TIMELINE_HOST_TOOLS) {
+      expect(surface.inherited, name).toContain(name)
+      expect(surface.allowed.has(name), name).toBe(true)
+    }
+    const denied = resolveResidentToolSurface({
+      ...pm,
+      toolPolicy: { filesystem: 'none', shell: false, web: false, dispatch: true, deniedTools: ['timeline_tasks'] },
+    })
+    expect(denied.inherited).not.toContain('timeline_tasks')
+    expect(denied.allowed.has('timeline_tasks')).toBe(false)
+    for (const name of DSH_TIMELINE_HOST_TOOLS.filter(name => name !== 'timeline_tasks')) {
+      expect(denied.allowed.has(name), name).toBe(true)
+    }
+  })
+
+  it('classifies every timeline_* tool as other, never poll', () => {
+    for (const name of DSH_TIMELINE_HOST_TOOLS) expect(classifyPmTool(name, { treeId: 'tree-1' })).toBe('other')
+    expect(classifyPmTool('timeline_tasks', { action: 'list' })).toBe('other')
+  })
+
+  it('filters all five timeline tools out of the inherited mask when the host has not registered Timeline', async () => {
+    const pm: Superagent = { id: 'pm', name: 'PM', role: 'specialist', layer: 'pm', createdAt: '' }
+    const h = createSessionsHarness({ roster: [pm], catalog: SLIM_CATALOG })
+    try {
+      await h.sessions.ensure('superagent-pm', '/srv/pm', 'PM', 'superagent')
+      const allowed = h.allows.get('superagent-pm') ?? []
+      expect(allowed).toContain('web_fetch')
+      for (const name of DSH_TIMELINE_HOST_TOOLS) expect(allowed, name).not.toContain(name)
+    } finally {
+      h.sessions.dispose()
+    }
+  })
+
+  it('documents the three-layer division with a Timeline authoritative ledger and its non-Timeline fallback', () => {
+    expect(superagentPrompt).toContain('三层分工')
+    expect(superagentPrompt).toContain('timeline_*')
+    expect(superagentPrompt).toContain('todo')
+    expect(superagentPrompt).toContain('task(action="dispatch")')
+    expect(superagentPrompt).toContain('authoritative planning ledger (权威规划账本)')
+    expect(superagentPrompt).toContain('timeline_tree')
+    expect(superagentPrompt).toContain('timeline_tasks')
+    expect(superagentPrompt).toContain('task(action="dispatch", todoId="<taskId>")')
+    expect(superagentPrompt).toContain('when attaching extension configuration such as `gates` / `acceptance`')
+    expect(superagentPrompt).toContain('pass an inline `todo` whose `todoId` is still that node ID')
+    expect(superagentPrompt).toContain('1ACP automatically binds the node 1:1')
+    expect(superagentPrompt).toContain('writes back `active` / `done` / `blocked` status')
+    expect(superagentPrompt).toContain('do not duplicate the plan in `todo(action="update")`')
+    expect(superagentPrompt).toContain('When the host does not enable Timeline, fall back to the original 1ACP `todo` + `task` flow')
+    expect(superagentPrompt).toContain('prefer inlining the todo in `task(action="dispatch")`')
   })
 })
 

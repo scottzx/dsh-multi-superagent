@@ -97,9 +97,11 @@
 }
 ```
 
-### 2.5 PM 会话双面裁剪 `timeline_*`
+### 2.5 PM 在 `agent.ctx.tools` 掩码下保留 `timeline_*` 与三层分工
 
-当会话通过 `session_capability_declare` 声明 `pm: true` 时，`1acp` 在 **HTTP MCP 与 stdio 双面**统一裁剪所有 `timeline_*` 工具，使 PM 统一使用 1ACP `todo` + `task` 规划与派单体系（与本仓 `src/app/sessions.ts` 中 `PM_STRIPPED_PROMPT_SECTIONS` 剥离 `timeline:planning` 保持完全一致）。
+PM 会话不再裁剪 DSH 原生 Timeline：`src/app/sessions.ts` 从 `PM_STRIPPED_PROMPT_SECTIONS` 移除 `timeline:planning`，并将 `DSH_TIMELINE_HOST_TOOLS`（`timeline_tree`、`timeline_tasks`、`timeline_pull`、`timeline_read`、`timeline_reply`）并入 `PM_RETAINED_HOST_TOOLS`。PM 在 `agent.ctx.tools` 掩码下保留宿主实际注册的 `timeline_*`（宿主未启用 `@deepseek-ai/dsh-timeline` 时安全无副作用），且仍尊重 `member.toolPolicy.deniedTools` 的显式拒绝；经 1ACP `timeline-bridge.ts` 检查 `agent.ctx.tools` 的 ACP PM 同样保留这些工具。PM 遵守三层分工：房间/Issue/话题管项目级需求与架构讨论；挂载了 DSH 原生 `timeline_*` 时，用会话任务树管理过程拆解、优先级与进度里程碑（派单后可将 jobId 记入叶子 note）；1ACP `todo` + `task` 专管跨会话 A2A 派单、隔离、独立 CR 与门禁验收（优先在 `task(action="dispatch")` 内联 todo）。
+
+按 1ACP M5（1B + 2A）契约，启用 Timeline 时以会话任务树作为权威任务树账本，1ACP 扩展账本按需 1:1 绑定到活动树的叶子节点（物化为 `tl:<treeId>:<taskId>`），并在派单/续派、验收、取消与失败时尽力回写 `active`/`done`/`blocked` 状态（静默跳过 `paused`/`retired`，不把 `done` 退回 `active`/`blocked`）。
 
 ---
 
@@ -137,7 +139,7 @@
 
 > **核心不变量**：`dsh-superagent` 必须在触发新壳**首次 ACP 握手 / `tools/list` / prompt 之前**，完成 `session_bind` 与 `session_capability_declare(pm: true)`，再调用 `session_rotate`。
 
-若违反该顺序（例如先拉起 ACP 子进程并完成 `tools/list`，事后才补声明 `pm: true` 或轮转），新壳将在首次握手中拿到未裁剪 `timeline_*` 或缺失 Layer B 的错误工具表，或触发 `409 TARGET_NOT_BOUND` / `409 TARGET_NOT_EMPTY`。
+若违反该顺序（例如先拉起 ACP 子进程并完成 `tools/list`，事后才补声明 `pm: true` 或轮转），新壳将在首次握手中拿到缺失 Layer B 或缺少 `agent.ctx.tools` 掩码下应保留的 `timeline_*` 的错误工具表，或触发 `409 TARGET_NOT_BOUND` / `409 TARGET_NOT_EMPTY`。PM 在 `agent.ctx.tools` 掩码下保留 `timeline_*`（宿主启用 `@deepseek-ai/dsh-timeline` 时）并遵守三层分工：房间/Issue/话题管项目级需求与架构讨论；会话任务树管过程拆解、优先级与进度里程碑；1ACP `todo` + `task` 专管跨会话 A2A 派单、隔离、独立 CR 与门禁验收。
 
 ```mermaid
 sequenceDiagram
@@ -321,7 +323,7 @@ flowchart TD
 
 | 编号 | 联调场景 | 操作步骤 | 双边验收标准（全项通过方为 PASS） |
 |---|---|---|---|
-| **E2E-1** | **ACP Profile 受控启动与 `dsh-pm` 围栏** | 1. 使用 `agy2-pm`（`customAgent: "dsh-pm"`, `appDataDir: "antigravity-cli-pm"`, `home: "~/.1agents/acp-profiles/agy2"`）启动 PM 壳<br/>2. 负向测试：传入非法正则字符、非 `antigravity` 代理带 `launch`、裸 `args`、`--dangerously-skip-permissions`<br/>3. 核验 `tools/list` 与 PM 发起一次复杂 MCP 调用（如 `task` / `todo`） | 1. 服务端严格拼装 `['--agent', 'dsh-pm', '--app-data-dir', 'antigravity-cli-pm']`；所有负向入参被 fail-closed 拒绝<br/>2. 复用 `agy2` 登录态且读取隔离的 `antigravity-cli-pm/settings.json`<br/>3. 模型仅见 `read_file` + 白名单 MCP，无 `run_command`/`write_file`/`edit_file`/`invoke_subagent`/`swarm`<br/>4. HTTP MCP 与 stdio 双面均无 `timeline_*`；模型能凭 2 行绝对路径提示读取 `<profileHome>/.gemini/antigravity-cli-pm/mcp/<serverName>/<toolName>.json` 正确调用复杂 MCP |
+| **E2E-1** | **ACP Profile 受控启动与 `dsh-pm` 围栏** | 1. 使用 `agy2-pm`（`customAgent: "dsh-pm"`, `appDataDir: "antigravity-cli-pm"`, `home: "~/.1agents/acp-profiles/agy2"`）启动 PM 壳<br/>2. 负向测试：传入非法正则字符、非 `antigravity` 代理带 `launch`、裸 `args`、`--dangerously-skip-permissions`<br/>3. 核验 `tools/list` 与 PM 发起一次复杂 MCP 调用（如 `task` / `todo`） | 1. 服务端严格拼装 `['--agent', 'dsh-pm', '--app-data-dir', 'antigravity-cli-pm']`；所有负向入参被 fail-closed 拒绝<br/>2. 复用 `agy2` 登录态且读取隔离的 `antigravity-cli-pm/settings.json`<br/>3. 模型仅见 `read_file` + 白名单 MCP，无 `run_command`/`write_file`/`edit_file`/`invoke_subagent`/`swarm`<br/>4. HTTP MCP 与 stdio 双面均在 `agent.ctx.tools` 掩码下保留 `timeline_*`（宿主启用 `@deepseek-ai/dsh-timeline` 时），PM 遵守三层分工；模型能凭 2 行绝对路径提示读取 `<profileHome>/.gemini/antigravity-cli-pm/mcp/<serverName>/<toolName>.json` 正确调用复杂 MCP |
 | **E2E-2** | **空载 PM 0 任务平滑轮转与多跳班次链** | 对 0 任务的 PM 依次执行 `agy#1 → standard#2 → agy#3` 两次 `POST /superagents/:id/rotate-session` | 1. 两次轮转均 `200 OK`，新壳在首次 ACP 握手/`tools/list`/prompt 之前完成 `session_bind` + `session_capability_declare(pm: true)` + `session_rotate`<br/>2. `Superagent.id`、`AGENTS.md`、`<project>/.1agents/roles/<id>/`、`tdai-memory` `agent:<id>` 零迁移自动继承<br/>3. 旧壳归档后约 2s（`DSH_ACP_ARCHIVE_SWEEP_MS`）旧 ACP 子进程与槽位被回收<br/>4. `Superagent.sessionHistory[]` 完整记录 `#1`、`#2` 班次供回看 |
 | **E2E-3** | **带活跃与未结清态的原子迁移 + 历史只读追溯** | 在旧壳制造混合状态：① 1 个运行中 job、② 1 个已终态但待验收/未 ack job、③ 1 个已完全结清历史 job、④ 活跃 `asyncTodos` 项、⑤ 1 条待审 `processRequests` 与未 ack 通知；执行轮转 | 1. ①②④⑤ 全部原子迁给 `toOriginSessionId`，新壳能正常收通知、答审批、推进 Todo 与完成验收<br/>2. ③ 已结清历史单保持原 `fromOriginSessionId` 不可变，新壳沿无环 `sessionSuccession` 链（上限 32）可只读查询详情 |
 | **E2E-4** | **防脑裂、在途消息兜底与 Preset 零拉扯** | 1. 轮转后手工向旧壳注入消息，并手工取消旧壳归档后尝试触发模型步与 1ACP 写/派单调用<br/>2. 在 `agy` 壳与 `standard` 壳上观察 `agent-preset/selected` 事件 | 1. 在途与延迟消息经 `KV.sessions.forwards` 自动转发至新壳，旧壳 `agent/pre-step` 拒绝步进<br/>2. 1ACP 网关因 `rotatedOutTo` 拒绝旧壳派单与写操作<br/>3. `dsh-superagent` 尊重 `Superagent.agentPreset`，与 `1acp` `selectAcpRoute` 无循环拉扯 |

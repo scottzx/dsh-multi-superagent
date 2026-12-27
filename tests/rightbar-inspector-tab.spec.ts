@@ -18,6 +18,11 @@ function fakeSidebarRight(initial: Tab[]) {
   const controller = {
     tabs: initial,
     expanded: true,
+    activeId: initial[0]?.id as string | undefined,
+    active: vi.fn(function (this: { tabs: Tab[]; activeId?: string }) {
+      if (!this) throw new TypeError('active called with an undefined receiver')
+      return this.tabs.find(tab => tab.id === this.activeId)
+    }),
     openTab: vi.fn(function (this: { tabs: Tab[] }, kind: string, options?: { replaceTab?: string }) {
       if (!this) throw new TypeError("Cannot read properties of undefined (reading 'adopted')")
       calls.push({ name: 'openTab', args: [kind, options] })
@@ -52,6 +57,7 @@ function fakeSidebarRight(initial: Tab[]) {
     get tabs() { return controller.tabs },
     set tabs(value: Tab[]) { controller.tabs = value; changed() },
     set expanded(value: boolean) { controller.expanded = value },
+    setActive(id: string | undefined) { controller.activeId = id },
     hasListener: () => listeners.size > 0,
     controller,
   }
@@ -108,6 +114,47 @@ it('seeds the inspector in the guide slot (tab 0), restores the guide as a peer,
     expect(state.tabs[0]!.kind).toBe(INSPECTOR_TAB_KIND)
   } finally { dispose() }
   expect(state.hasListener()).toBe(false)
+})
+
+it('keeps focus on an active timeline tab after seeding the inspector', async () => {
+  const state = fakeSidebarRight([{ id: 'tl-1', kind: 'timeline' }])
+  state.setActive('tl-1')
+  const dispose = installInspectorTabPresence(state.controller)
+  try {
+    await settle()
+    const mine = state.tabs.find(tab => tab.kind === INSPECTOR_TAB_KIND)
+    expect(mine).toBeDefined()
+    expect(state.focus).toHaveBeenCalledTimes(1)
+    expect(state.focus).toHaveBeenCalledWith('tl-1')
+    expect(state.focus).not.toHaveBeenCalledWith(mine!.id)
+  } finally { dispose() }
+})
+
+it('keeps focus on a timeline tab while replacing the guide slot', async () => {
+  const state = fakeSidebarRight([{ id: 'guide-1', kind: 'guide' }, { id: 'tl-1', kind: 'timeline' }])
+  state.setActive('tl-1')
+  const dispose = installInspectorTabPresence(state.controller)
+  try {
+    await settle()
+    expect(state.tabs.some(tab => tab.kind === INSPECTOR_TAB_KIND)).toBe(true)
+    expect(state.focus).toHaveBeenCalledTimes(1)
+    expect(state.focus).toHaveBeenCalledWith('tl-1')
+  } finally { dispose() }
+})
+
+it('still seeds the inspector when active() throws', async () => {
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {})
+  try {
+    const state = fakeSidebarRight([{ id: 'guide-1', kind: 'guide' }])
+    state.controller.active.mockImplementation(() => { throw new Error('active exploded') })
+    const dispose = installInspectorTabPresence(state.controller)
+    try {
+      await settle()
+      expect(state.tabs.map(tab => tab.kind)).toEqual([INSPECTOR_TAB_KIND, 'guide'])
+      expect(errors.mock.calls.some(call => String(call[0]).includes('inspector tab active'))).toBe(true)
+      expect(state.focus).toHaveBeenCalledTimes(1)
+    } finally { dispose() }
+  } finally { errors.mockRestore() }
 })
 
 it('waits for expansion (never auto-expands a collapsed rightbar) and tolerates an empty surface', async () => {

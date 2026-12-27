@@ -53,6 +53,9 @@ interface Skill { name: string; description: string; content: string }
  * Read-only workspace orientation tools (`superagent_workspace_tree`, `superagent_workspace_read`) and the updated
  * `prompts/superagent.md` guidance raise Alice's measured surface to 65,341 (49,855 prompt + 15,486 tools); 66,000 keeps
  * roughly 1% headroom instead of hiding the intentional increase.
+ * Merging acp-pm/v1 `issue`/`pr` capability tools and the restored native `timeline_*` PM-visible tools plus the M5
+ * authoritative-ledger guidance raises Alice's measured surface to 66,880 (50,982 prompt + 15,898 tools); 67,500 keeps
+ * the same roughly 1% headroom instead of hiding the intentional increase.
  * Bob's shell lifecycle tools (`lead_team_promote_session`, `lead_team_rotate_session`), `agent_preset`/`model` options
  * on `lead_team_create_superagent` and `organization_promote_workspace`, and `orchestrator_read` `presets`/`sessions`
  * resources add about 4.9k characters of tool schema; the measured orchestrator surface is ~42,900, so 43,500 keeps
@@ -61,7 +64,7 @@ interface Skill { name: string; description: string; content: string }
  * delegation and coach tools that the lead and its temporary workers used to split, and has no execution tools of its own.
  * Its prompt and tool schema measure 37,151 characters (24,443 + 12,708), so 39,000 leaves the same ~5% headroom.
  */
-const BUDGET: Record<Role, number> = { orchestrator: 43_500, alice: 66_000, superagent: 39_000 }
+const BUDGET: Record<Role, number> = { orchestrator: 43_500, alice: 67_500, superagent: 39_000 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts'
 const EXECUTOR = 'src/executor/a2a.ts', ERRORS = 'src/core/errors.ts'

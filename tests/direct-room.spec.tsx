@@ -6,8 +6,8 @@ import { createRoot } from 'react-dom/client'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { clearDirectModeCache, getDirectMode, setDirectMode } from '../src/client/direct-mode.ts'
 import { setDshPrimitivesForTest } from '../src/client/dsh-primitives.tsx'
-import { DirectModeToggleAction } from '../src/client/index.tsx'
-import { DirectRoomEmbed, clearDirectRoomCache, primeDirectRoom } from '../src/client/direct-room.tsx'
+import { DirectModeToggleAction, installMountedSessionSource, useSidebarRight } from '../src/client/index.tsx'
+import { DirectRoomEmbed, DirectTimelineDock, clearDirectRoomCache, measureDirectTimeline, primeDirectRoom } from '../src/client/direct-room.tsx'
 import { MessageTurn } from '../src/client/group-chat.tsx'
 import { zh } from '../src/client/locales.ts'
 import { PanelProvider, publishSharedPanelState } from '../src/client/provider.tsx'
@@ -1049,4 +1049,327 @@ it('offers the older-history button in the lobby when the loaded window starts a
   await settle()
   expect(server.requests.some(request => request.method === 'GET'
     && request.path.startsWith('rooms/room-direct-pm-1acp/messages?before=5'))).toBe(true)
+})
+
+function directTimelineView(tasks: unknown[], title = '发布计划'): unknown {
+  return { activeTreeId: 'tree-1', trees: [{ id: 'tree-1', title, tasks }] }
+}
+
+/** Minimal sessions face exposing one binding whose timeline projection is a plain observable. */
+function directTimelineSessions(initial: unknown, sessionId = 'session-pm-1acp') {
+  let snapshot = initial
+  const listeners = new Set<() => void>()
+  const face = {
+    getSnapshot: () => snapshot,
+    subscribe: (listener: () => void) => {
+      listeners.add(listener)
+      return () => { listeners.delete(listener) }
+    },
+  }
+  const sessions = {
+    list: { getSnapshot: () => ({}), subscribe: () => () => {} },
+    binding: (id: string) => id === sessionId
+      ? { session: { projections: { faceOf: (key: string) => key === 'timeline' ? face : undefined } } }
+      : undefined,
+  }
+  return {
+    sessions: sessions as never,
+    binding: sessions.binding,
+    list: sessions.list,
+    set(next: unknown) { snapshot = next; for (const listener of [...listeners]) listener() },
+    listenerCount: () => listeners.size,
+  }
+}
+
+it('DirectTimelineDock renders null without a timeline projection or without an active tree', async () => {
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  cleanup = () => { act(() => { root.unmount() }); host.remove() }
+
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}><DirectTimelineDock pmSessionId="session-pm-1acp" /></PanelProvider>)
+  })
+  await settle()
+  expect(host.querySelector('[data-testid="dt-direct-timeline-dock"]')).toBeNull()
+
+  const empty = directTimelineSessions({ activeTreeId: null, trees: [{ id: 'tree-1', title: '发布计划', tasks: [] }] })
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectTimelineDock pmSessionId="session-pm-1acp" sessions={empty.sessions} />
+    </PanelProvider>)
+  })
+  await settle()
+  expect(host.querySelector('[data-testid="dt-direct-timeline-dock"]')).toBeNull()
+
+  const allRetired = directTimelineSessions(directTimelineView([
+    { id: 'gone', parent: null, title: '已废弃', status: 'retired', done: [1, 1], timeShare: 1 },
+  ]))
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectTimelineDock pmSessionId="session-pm-1acp" sessions={allRetired.sessions} />
+    </PanelProvider>)
+  })
+  await settle()
+  expect(host.querySelector('[data-testid="dt-direct-timeline-dock"]')).toBeNull()
+})
+
+it('DirectTimelineDock renders the active tree title and weighted recursive progress', async () => {
+  const tasks = [
+    { id: 'g', parent: null, title: '阶段组', status: 'active', done: [0, 1], timeShare: 1 },
+    { id: 'a', parent: 'g', title: '实现', status: 'active', done: [1, 2], timeShare: 3 },
+    { id: 'b', parent: 'g', title: '验证', status: 'done', done: [0, 1], timeShare: 1 },
+    { id: 'c', parent: null, title: '收尾', status: 'pending', done: [0, 1], timeShare: 1 },
+    { id: 'r', parent: null, title: '已废弃', status: 'retired', done: [1, 1], timeShare: 100 },
+  ]
+  const summary = measureDirectTimeline(tasks)
+  expect(summary.progress).toBeCloseTo(0.3125)
+  expect(summary.status).toBe('active')
+  expect(summary.counts).toEqual({ blocked: 0, active: 1, done: 1, pending: 1 })
+
+  const sessions = directTimelineSessions(directTimelineView(tasks))
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  cleanup = () => { act(() => { root.unmount() }); host.remove() }
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectTimelineDock pmSessionId="session-pm-1acp" sessions={sessions.sessions} />
+    </PanelProvider>)
+  })
+  await settle()
+
+  const dock = host.querySelector<HTMLElement>('[data-testid="dt-direct-timeline-dock"]')!
+  expect(dock).not.toBeNull()
+  expect(dock.textContent).toContain('发布计划')
+  expect(dock.textContent).toContain('31.25%')
+  expect(dock.dataset.status).toBe('active')
+  expect(dock.dataset.progress).toBe('0.3125')
+  const bar = dock.querySelector('[role="progressbar"]')!
+  expect(bar.getAttribute('aria-valuenow')).toBe('31.25')
+  expect(bar.getAttribute('aria-valuemin')).toBe('0')
+  expect(bar.getAttribute('aria-valuemax')).toBe('100')
+})
+
+it('DirectTimelineDock follows projection subscription updates and unsubscribes on unmount', async () => {
+  const sessions = directTimelineSessions(directTimelineView([{ id: 'a', parent: null, title: '旧任务', status: 'pending', done: [0, 1], timeShare: 1 }], '旧计划'))
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  let unmounted = false
+  cleanup = () => { if (!unmounted) act(() => { root.unmount() }); host.remove() }
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectTimelineDock pmSessionId="session-pm-1acp" sessions={sessions.sessions} />
+    </PanelProvider>)
+  })
+  await settle()
+  expect(host.querySelector('[data-testid="dt-direct-timeline-dock"]')?.textContent).toContain('旧计划')
+  expect(sessions.listenerCount()).toBe(1)
+
+  await act(async () => {
+    sessions.set(directTimelineView([{ id: 'a', parent: null, title: '新任务', status: 'done', done: [1, 1], timeShare: 1 }], '新计划'))
+  })
+  await settle()
+  expect(host.querySelector('[data-testid="dt-direct-timeline-dock"]')?.textContent).toContain('新计划')
+  expect(host.querySelector('[data-testid="dt-direct-timeline-dock"]')?.textContent).toContain('100.00%')
+
+  act(() => { root.unmount() })
+  unmounted = true
+  expect(sessions.listenerCount()).toBe(0)
+})
+
+it('DirectTimelineDock calls sidebarRight.openTabIn(pmSessionId, "timeline") with the correct this, and falls back to openTab', async () => {
+  const calls: unknown[] = []
+  let seenThis: unknown
+  const sidebarRight = {
+    openTabIn(sessionId: string, kind: string) {
+      seenThis = this
+      calls.push([sessionId, kind])
+    },
+    openTab(kind: string) { calls.push(['openTab', kind]) },
+  }
+  const sessions = directTimelineSessions(directTimelineView([{ id: 'a', parent: null, title: '任务', status: 'active', done: [1, 2], timeShare: 1 }]))
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  cleanup = () => { act(() => { root.unmount() }); host.remove() }
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectTimelineDock pmSessionId="session-pm-1acp" sessions={sessions.sessions} sidebarRight={sidebarRight} />
+    </PanelProvider>)
+  })
+  await settle()
+  await act(async () => {
+    host.querySelector<HTMLButtonElement>('[data-testid="dt-direct-timeline-dock"]')!.click()
+  })
+  expect(calls).toEqual([['session-pm-1acp', 'timeline']])
+  expect(seenThis).toBe(sidebarRight)
+
+  const fallbackCalls: unknown[] = []
+  const fallback = {
+    openTab(kind: string) { fallbackCalls.push(kind) },
+  }
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectTimelineDock pmSessionId="session-pm-1acp" sessions={sessions.sessions} sidebarRight={fallback} />
+    </PanelProvider>)
+  })
+  await settle()
+  await act(async () => {
+    host.querySelector<HTMLButtonElement>('[data-testid="dt-direct-timeline-dock"]')!.click()
+  })
+  expect(fallbackCalls).toEqual(['timeline'])
+})
+
+it('treats dangling, retired-parent, and self-parent live tasks as roots', () => {
+  const dangling = measureDirectTimeline([
+    { id: 'root', parent: null, status: 'done', done: [1, 1], timeShare: 1 },
+    { id: 'orphan', parent: 'missing', status: 'active', done: [1, 2], timeShare: 1 },
+  ])
+  expect(dangling.progress).toBeCloseTo(0.75)
+  expect(dangling.status).toBe('active')
+  expect(dangling.counts).toEqual({ blocked: 0, active: 1, done: 1, pending: 0 })
+
+  const retiredParent = measureDirectTimeline([
+    { id: 'p', parent: null, status: 'retired', done: [0, 1], timeShare: 100 },
+    { id: 'child', parent: 'p', status: 'active', done: [1, 4], timeShare: 1 },
+  ])
+  expect(retiredParent.progress).toBeCloseTo(0.25)
+  expect(retiredParent.status).toBe('active')
+  expect(retiredParent.counts).toEqual({ blocked: 0, active: 1, done: 0, pending: 0 })
+
+  const self = measureDirectTimeline([{ id: 'self', parent: 'self', status: 'done', done: [0, 1], timeShare: 1 }])
+  expect(self.progress).toBe(1)
+  expect(self.counts.done).toBe(1)
+})
+
+it('breaks an A<->B cycle at one live root, keeps its attached child, and still surfaces a blocked parent', () => {
+  const cycle = measureDirectTimeline([
+    { id: 'a', parent: 'b', status: 'active', done: [0, 1], timeShare: 1 },
+    { id: 'b', parent: 'a', status: 'active', done: [0, 1], timeShare: 1 },
+    { id: 'c', parent: 'a', status: 'done', done: [1, 1], timeShare: 1 },
+  ])
+  expect(cycle.progress).toBeCloseTo(0.5)
+  expect(cycle.counts).toEqual({ blocked: 0, active: 0, done: 1, pending: 0 })
+
+  const blocked = measureDirectTimeline([
+    { id: 'group', parent: null, status: 'blocked', done: [0, 1], timeShare: 1 },
+    { id: 'kid', parent: 'group', status: 'pending', done: [0, 3], timeShare: 1 },
+  ])
+  expect(blocked.status).toBe('blocked')
+  expect(blocked.counts.pending).toBe(1)
+
+  const priority = measureDirectTimeline([
+    { id: 'blocked', parent: null, status: 'blocked', done: [0, 1], timeShare: 1 },
+    { id: 'active', parent: null, status: 'active', done: [1, 2], timeShare: 1 },
+  ])
+  expect(priority.status).toBe('blocked')
+})
+
+it('weights missing/non-finite timeShare as 1 and explicit non-positive shares as 0, with an equal-weight fallback', () => {
+  const nonFinite = measureDirectTimeline([
+    { id: 'missing', parent: null, status: 'pending', done: [1, 2] },
+    { id: 'nan', parent: null, status: 'pending', done: [0, 1], timeShare: Number.NaN },
+    { id: 'inf', parent: null, status: 'pending', done: [1, 1], timeShare: Number.POSITIVE_INFINITY },
+    { id: 'zero', parent: null, status: 'pending', done: [1, 1], timeShare: 0 },
+    { id: 'negative', parent: null, status: 'pending', done: [1, 1], timeShare: -2 },
+  ])
+  expect(nonFinite.progress).toBeCloseTo(0.5)
+  expect(nonFinite.counts).toEqual({ blocked: 0, active: 0, done: 0, pending: 5 })
+
+  const allZero = measureDirectTimeline([
+    { id: 'a', parent: null, status: 'done', done: [0, 1], timeShare: 0 },
+    { id: 'b', parent: null, status: 'pending', done: [0, 1], timeShare: 0 },
+  ])
+  expect(allZero.progress).toBeCloseTo(0.5)
+  expect(allZero.counts).toEqual({ blocked: 0, active: 0, done: 1, pending: 1 })
+})
+
+it('unsubscribes the old projection and rebinds when pmSessionId changes', async () => {
+  const a = directTimelineSessions(directTimelineView([
+    { id: 'a', parent: null, title: '任务', status: 'active', done: [1, 2], timeShare: 1 },
+  ], 'A 计划'), 'session-a')
+  const b = directTimelineSessions(directTimelineView([
+    { id: 'b', parent: null, title: '任务', status: 'done', done: [1, 1], timeShare: 1 },
+  ], 'B 计划'), 'session-b')
+  const combined = {
+    list: a.list,
+    binding: (id: string) => id === 'session-a' ? a.binding(id) : b.binding(id),
+  }
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  cleanup = () => { act(() => { root.unmount() }); host.remove() }
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectTimelineDock pmSessionId="session-a" sessions={combined as never} />
+    </PanelProvider>)
+  })
+  await settle()
+  expect(host.querySelector('[data-testid="dt-direct-timeline-dock"]')?.textContent).toContain('A 计划')
+  expect(a.listenerCount()).toBe(1)
+  expect(b.listenerCount()).toBe(0)
+
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectTimelineDock pmSessionId="session-b" sessions={combined as never} />
+    </PanelProvider>)
+  })
+  await settle()
+  expect(host.querySelector('[data-testid="dt-direct-timeline-dock"]')?.textContent).toContain('B 计划')
+  expect(a.listenerCount()).toBe(0)
+  expect(b.listenerCount()).toBe(1)
+  await act(async () => {
+    b.set(directTimelineView([
+      { id: 'b', parent: null, title: '任务', status: 'done', done: [1, 1], timeShare: 1 },
+    ], 'B 计划更新'))
+  })
+  await settle()
+  expect(host.querySelector('[data-testid="dt-direct-timeline-dock"]')?.textContent).toContain('B 计划更新')
+
+  act(() => { root.unmount() })
+  expect(b.listenerCount()).toBe(0)
+})
+
+it('reactively forwards a late scoped sidebarRight injection to the Dock', async () => {
+  let injectCallback: ((child: unknown) => void) | undefined
+  const calls: unknown[] = []
+  const service = {
+    openTabIn(sessionId: string, kind: string) { calls.push([sessionId, kind]) },
+  }
+  const ctx = {
+    get: () => undefined,
+    inject: (_deps: string[], callback: (child: unknown) => void) => {
+      injectCallback = callback
+      return { dispose: () => {} }
+    },
+  }
+  const disposeSource = installMountedSessionSource(ctx as never)
+  const sessions = directTimelineSessions(directTimelineView([
+    { id: 'a', parent: null, title: '任务', status: 'active', done: [1, 2], timeShare: 1 },
+  ]))
+  const host = document.createElement('div')
+  document.body.append(host)
+  const root = createRoot(host)
+  cleanup = () => { act(() => { root.unmount() }); host.remove(); disposeSource() }
+  const Probe = () => {
+    const sidebarRight = useSidebarRight(ctx as never)
+    return <DirectTimelineDock pmSessionId="session-pm-1acp" sessions={sessions.sessions} sidebarRight={sidebarRight} />
+  }
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}><Probe /></PanelProvider>)
+  })
+  await settle()
+  const before = host.querySelector<HTMLButtonElement>('[data-testid="dt-direct-timeline-dock"]')!
+  await act(async () => { before.click() })
+  expect(calls).toEqual([])
+
+  expect(injectCallback).toBeTypeOf('function')
+  await act(async () => { injectCallback!({ sidebarRight: service }) })
+  await settle()
+  await act(async () => {
+    host.querySelector<HTMLButtonElement>('[data-testid="dt-direct-timeline-dock"]')!.click()
+  })
+  expect(calls).toEqual([['session-pm-1acp', 'timeline']])
 })
