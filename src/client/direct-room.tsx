@@ -1,5 +1,5 @@
 /** Native-Session-embedded 1:1 Direct Room for resident PM conversations backed by a durable 1ACP room. */
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { ISessions } from '@deepseek-ai/dsh-api-session-controller/client'
@@ -18,8 +18,20 @@ import { isRootRow } from './resident-form.tsx'
 import { RoomComposer } from './room-composer.tsx'
 import { useRoomLive } from './room-live.ts'
 import { RoomTurnNavigator, useTurnNavigation } from './room-turn-nav.tsx'
-import { buildRoomTopics, effectiveTopicId, isTopicUnread, markTopicRead, type RoomTopic } from './room-topics.ts'
-import { markRoomRead } from './room-unread.ts'
+import {
+  buildRoomTopics,
+  effectiveTopicId,
+  getTopicReadWatermark,
+  isTopicUnread,
+  markAllTopicsRead,
+  markTopicRead,
+  markTopicUnread,
+  seedTopicBaselines,
+  subscribeTopicUnread,
+  topicUnreadCount,
+  type RoomTopic,
+} from './room-topics.ts'
+import { getRoomReadSeq, markRoomRead } from './room-unread.ts'
 import { mergeRoomMessages, roomMembersToRoster, roomMessageToRow } from './room-view.ts'
 import { runningSubagentCountFor, type SessionCatalogLike, type SessionStatusEntry } from './session-status-dot.tsx'
 import groupChatStyles from './group-chat.css?raw'
@@ -385,9 +397,13 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status, sid
   const [headerAvatarTarget, setHeaderAvatarTarget] = useState<HTMLElement | null>(null)
   // `null` is the topic lobby; a non-null id opens exactly one flat topic in the focused floor view.
   const [activeTopicId, setActiveTopicId] = useState<string | null>(null)
+  const [topicEntryWatermark, setTopicEntryWatermark] = useState<number | null>(null)
+  const [, setTopicUnreadRevision] = useState(0)
   const [renamingTopicId, setRenamingTopicId] = useState<string | null>(null)
   const [renameValue, setRenameValue] = useState('')
   const skipRenameCommit = useRef(false)
+
+  useEffect(() => subscribeTopicUnread(() => setTopicUnreadRevision(value => value + 1)), [])
 
   // Keep transcript portal mounted only on the active `chat` view (or blank PM session before tabs exist).
   useLayoutEffect(() => {
@@ -455,6 +471,7 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status, sid
     setDismissedRequests(new Set())
     setAwaitingReply(false)
     setActiveTopicId(null)
+    setTopicEntryWatermark(null)
     setRenamingTopicId(null)
     setRenameValue('')
     sawRunningWhileAwaiting.current = false
@@ -501,6 +518,13 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status, sid
     () => activeTopicId ? messages.filter(message => (message.topicId ?? message.id) === activeTopicId) : [],
     [messages, activeTopicId],
   )
+  const unreadDividerIndex = useMemo(() => {
+    if (!activeTopicId || topicEntryWatermark === null) return -1
+    const index = topicMessages.findIndex(message =>
+      message.from !== HUMAN_ID && typeof message.seq === 'number' && message.seq > topicEntryWatermark)
+    // Only separate earlier read floors from later new ones; a new first floor needs no divider.
+    return index > 0 ? index : -1
+  }, [activeTopicId, topicMessages, topicEntryWatermark])
   const assistantMessageCount = useMemo(
     () => messages.filter(message => message.from !== HUMAN_ID).length,
     [messages],
@@ -517,8 +541,10 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status, sid
     return max
   }, [room.messages, postedMessages, roomId])
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (roomId && portalTarget && maxSeq > 0) {
+      const roomBaseline = getRoomReadSeq(roomId)
+      seedTopicBaselines(roomId, roomBaseline ?? maxSeq)
       markRoomRead(roomId, maxSeq)
     }
   }, [roomId, portalTarget, maxSeq])
@@ -531,20 +557,27 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status, sid
   }, [roomId, activeTopicId, topics])
 
   useEffect(() => {
-    if (activeTopicId && !activeTopic && topics.length > 0) setActiveTopicId(null)
+    if (activeTopicId && !activeTopic && topics.length > 0) {
+      setActiveTopicId(null)
+      setTopicEntryWatermark(null)
+    }
   }, [activeTopicId, activeTopic, topics.length])
 
-  // Switching floors starts at the latest message of the newly opened topic; the lobby always reads from its top.
+  // Entering a floor or returning to the lobby always anchors at the latest content.
   useEffect(() => {
-    if (activeTopicId === null) {
-      stick.current = false
-      setScrolledUp(false)
-      if (scrollRef.current) scrollRef.current.scrollTop = 0
-      return
-    }
     stick.current = true
     setScrolledUp(false)
   }, [activeTopicId])
+
+  const openTopic = useCallback((topicId: string) => {
+    setTopicEntryWatermark(roomId ? getTopicReadWatermark(roomId, topicId) : null)
+    setActiveTopicId(topicId)
+  }, [roomId])
+
+  const leaveTopic = useCallback(() => {
+    setTopicEntryWatermark(null)
+    setActiveTopicId(null)
+  }, [])
 
   const onPosted = useCallback((message: RoomMessageView) => {
     setPostedMessages(previous => mergeRoomMessages(previous, [message]))
@@ -554,8 +587,12 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status, sid
     stick.current = true
     setScrolledUp(false)
     // A lobby post opens its new topic immediately; a reply inside a topic keeps that topic open.
-    if (activeTopicId === null) setActiveTopicId(effectiveTopicId(message))
-  }, [assistantMessageCount, activeTopicId])
+    if (activeTopicId === null) {
+      const topicId = effectiveTopicId(message)
+      setTopicEntryWatermark(roomId ? getTopicReadWatermark(roomId, topicId) : null)
+      setActiveTopicId(topicId)
+    }
+  }, [assistantMessageCount, activeTopicId, roomId])
 
   const startRename = useCallback((topic: RoomTopic) => {
     skipRenameCommit.current = false
@@ -646,10 +683,10 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status, sid
   }, [awaitingReply, assistantMessageCount, working])
 
   useEffect(() => {
-    if (activeTopicId !== null && stick.current && typeof bottom.current?.scrollIntoView === 'function') {
+    if (stick.current && typeof bottom.current?.scrollIntoView === 'function') {
       bottom.current.scrollIntoView({ block: 'end' })
     }
-  }, [messageCount, activeTopicId, roomId, portalTarget, isRunning])
+  }, [messageCount, topics.length, activeTopicId, roomId, portalTarget, isRunning])
 
   const visibleMessages = activeTopicId ? topicMessages : []
   const { activeIndex, setActiveIndex, registerTurnEl, updateActiveTurnFromScroll, jumpToTurn } = useTurnNavigation(
@@ -672,11 +709,11 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status, sid
     const onKeyDown = (event: globalThis.KeyboardEvent) => {
       if (event.isComposing || event.keyCode === 229) return
       if (event.key !== 'Escape' || event.defaultPrevented || renamingTopicId) return
-      setActiveTopicId(null)
+      leaveTopic()
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [activeTopicId, renamingTopicId])
+  }, [activeTopicId, renamingTopicId, leaveTopic])
 
   const rowById = useMemo(() => new Map(messages.map(message => [message.id, message])), [messages])
   const topicTitleOf = (topic: RoomTopic | undefined): string => topic?.title || t('topicUntitled')
@@ -693,6 +730,12 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status, sid
   )
 
   const switchToNative = useCallback(() => setDirectMode(pmSessionId, 'native'), [pmSessionId])
+  const lobbyUnreadCount = topics.reduce(
+    (sum, topic) => isTopicUnread(roomId, topic.topicId, topic.latestAgentSeq)
+      ? sum + topicUnreadCount(roomId, topic)
+      : sum,
+    0,
+  )
 
   const overlay = portalTarget ? createPortal(
     <div className="dt-dr-overlay" data-direct-room="true" data-direct-superagent={pmMember.id}
@@ -729,7 +772,7 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status, sid
           </div>}
           {activeTopicId && <div className="dt-dr-topic-bar" data-testid="dt-topic-focus" data-topic-id={activeTopicId}>
             <button type="button" className="dt-dr-topic-back" data-testid="dt-topic-back"
-              onClick={() => setActiveTopicId(null)}>{t('topicBackAll')}</button>
+              onClick={leaveTopic}>{t('topicBackAll')}</button>
             {renamingTopicId === activeTopicId
               ? renameField(activeTopicId)
               : <button type="button" className="dt-dr-topic-title-btn" data-testid="dt-topic-title"
@@ -750,12 +793,17 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status, sid
             {activeTopicId ? (
               topicMessages.length ? <div role="list" className="dt-gc-track">
                 {room.hasMoreOlder && <button type="button" className="dt-dr-load-older" data-testid="dt-topic-load-older"
-                  onClick={() => { void room.loadOlder() }}>{t('topicLoadOlder')}</button>}
-                {topicMessages.map((message, index) => <div className="dt-dr-floor" key={message.id}>
-                  <span className="dt-dr-floor-no" aria-hidden="true">{index + 1}</span>
-                  <MessageTurn message={message} members={members} workingMemberIds={pulse.workingMemberIds}
-                    showAvatar={false} direct turnRef={registerTurnEl(message.id)} />
-                </div>)}
+                  onClick={() => { stick.current = false; void room.loadOlder() }}>{t('topicLoadOlder')}</button>}
+                {topicMessages.map((message, index) => <Fragment key={message.id}>
+                  {index === unreadDividerIndex && <div className="dt-dr-unread-divider" data-testid="dt-topic-unread-divider" role="separator" aria-label={t('topicNewMessagesDivider')}>
+                    {t('topicNewMessagesDivider')}
+                  </div>}
+                  <div className="dt-dr-floor">
+                    <span className="dt-dr-floor-no" aria-hidden="true">{index + 1}</span>
+                    <MessageTurn message={message} members={members} workingMemberIds={pulse.workingMemberIds}
+                      showAvatar={false} direct turnRef={registerTurnEl(message.id)} />
+                  </div>
+                </Fragment>)}
                 {isRunning && <div role="listitem" className="dt-dr-running" aria-live="polite" data-testid="dt-direct-running">
                   <DshStateDot state="ongoing" size={14} />
                   <DshTextShimmer active>{runningLabel}</DshTextShimmer>
@@ -768,17 +816,34 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status, sid
             ) : <div className="dt-dr-lobby" data-testid="dt-direct-lobby">
               {topics.length ? <>
                 <div className="dt-dr-lobby-head">
-                  <h2 className="dt-dr-lobby-title">{t('topicLobbyTitle')}</h2>
-                  <span className="dt-dr-lobby-count">{t('topicCount', { count: topics.length })}</span>
+                  <div className="dt-dr-lobby-heading">
+                    <h2 className="dt-dr-lobby-title">{t('topicLobbyTitle')}</h2>
+                    <span className="dt-dr-lobby-count">{t('topicCount', { count: topics.length })}</span>
+                  </div>
+                  {lobbyUnreadCount > 0 && <div className="dt-dr-lobby-actions">
+                    <span className="dt-dr-lobby-unread-count" data-testid="dt-lobby-unread-count">
+                      {t('topicLobbyUnreadCount', { count: lobbyUnreadCount })}
+                    </span>
+                    <button type="button" className="dt-dr-lobby-mark-all" data-testid="dt-topic-mark-all-read"
+                      onClick={() => markAllTopicsRead(roomId, topics)}>{t('topicMarkAllRead')}</button>
+                  </div>}
                 </div>
+                {room.hasMoreOlder && <button type="button" className="dt-dr-load-older" data-testid="dt-topic-load-older"
+                  onClick={() => { stick.current = false; void room.loadOlder() }}>{t('topicLobbyLoadOlder')}</button>}
                 <div role="list" className="dt-dr-topic-list">
                   {topics.map(topic => {
                     const unread = isTopicUnread(roomId, topic.topicId, topic.latestAgentSeq)
-                    return <div role="listitem" key={topic.topicId} className="dt-dr-topic-card" data-topic-id={topic.topicId}>
+                    const unreadCount = unread ? topicUnreadCount(roomId, topic) : 0
+                    return <div role="listitem" key={topic.topicId}
+                      className={`dt-dr-topic-card ${unread ? 'dt-dr-topic-card-unread' : 'dt-dr-topic-card-read'}`}
+                      data-topic-id={topic.topicId} data-unread={unread ? 'true' : undefined}>
                       {renamingTopicId === topic.topicId ? <div className="dt-dr-topic-rename">{renameField(topic.topicId)}</div> : <>
-                        <button type="button" className="dt-dr-topic-open" onClick={() => setActiveTopicId(topic.topicId)}>
+                        <button type="button" className="dt-dr-topic-open" onClick={() => openTopic(topic.topicId)}>
                           <span className="dt-dr-topic-head">
                             {unread && <span className="dt-dr-topic-unread" data-testid="dt-topic-unread" role="img" aria-label={t('topicUnread')} />}
+                            {unread && <span className="dt-dr-topic-unread-badge" data-testid="dt-topic-unread-badge">
+                              {t('topicUnreadBadge', { count: unreadCount })}
+                            </span>}
                             <span className="dt-dr-topic-name" data-testid="dt-topic-name">{topicTitleOf(topic)}</span>
                             {topic.createdByAgent && <span className="dt-dr-topic-pm" data-testid="dt-topic-pm">{t('topicStartedByPm')}</span>}
                           </span>
@@ -788,14 +853,22 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status, sid
                             <span>#{topic.latestSeq}</span>
                           </span>
                         </button>
-                        <button type="button" className="dt-dr-topic-edit" data-testid="dt-topic-rename" aria-label={t('topicRename')}
-                          title={t('topicRename')} onClick={() => startRename(topic)}><Icon name="edit" size={14} /></button>
+                        <div className="dt-dr-topic-actions">
+                          {topic.latestAgentSeq > 0 && <button type="button" className="dt-dr-topic-toggle-read"
+                            data-testid="dt-topic-toggle-read"
+                            aria-label={unread ? t('topicMarkRead') : t('topicMarkUnread')}
+                            title={unread ? t('topicMarkRead') : t('topicMarkUnread')}
+                            onClick={() => {
+                              if (unread) markTopicRead(roomId, topic.topicId, topic.latestAgentSeq)
+                              else markTopicUnread(roomId, topic.topicId, topic.latestAgentSeq)
+                            }}>{unread ? t('topicMarkRead') : t('topicMarkUnread')}</button>}
+                          <button type="button" className="dt-dr-topic-edit" data-testid="dt-topic-rename" aria-label={t('topicRename')}
+                            title={t('topicRename')} onClick={() => startRename(topic)}><Icon name="edit" size={14} /></button>
+                        </div>
                       </>}
                     </div>
                   })}
                 </div>
-                {room.hasMoreOlder && <button type="button" className="dt-dr-load-older" data-testid="dt-topic-load-older"
-                  onClick={() => { void room.loadOlder() }}>{t('topicLoadOlder')}</button>}
                 {isRunning && <div role="listitem" className="dt-dr-running dt-dr-lobby-running" aria-live="polite" data-testid="dt-direct-running">
                   <DshStateDot state="ongoing" size={14} />
                   <DshTextShimmer active>{runningLabel}</DshTextShimmer>
@@ -809,6 +882,7 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status, sid
                   <DshTextShimmer active>{runningLabel}</DshTextShimmer>
                 </div>}
               </div>}
+              <div ref={bottom} />
             </div>}
           </div>
 
@@ -822,7 +896,7 @@ export function DirectRoomEmbed({ superagentId, sessionId, sessions, status, sid
             resetKey={`${roomId}:${activeTopicId ?? 'lobby'}`}
           />
 
-          {scrolledUp && activeTopicId && <DshScrollToBottomButton onClick={jumpToBottom} label={t('groupScrollBottom')} />}
+          {scrolledUp && <DshScrollToBottomButton onClick={jumpToBottom} label={t('groupScrollBottom')} />}
         </>}
       </div>
 

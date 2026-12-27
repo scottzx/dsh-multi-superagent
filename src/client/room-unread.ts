@@ -29,13 +29,17 @@ function emitUnread(): void {
   }
 }
 
+function emptyUnreadMap(): Record<string, number> {
+  return Object.create(null) as Record<string, number>
+}
+
 function readMap(): Record<string, number> {
   try {
     const raw = store.get(ROOM_UNREAD_STORAGE_KEY)
-    if (!raw) return {}
+    if (!raw) return emptyUnreadMap()
     const parsed = JSON.parse(raw) as Record<string, unknown>
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
-    const out: Record<string, number> = {}
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return emptyUnreadMap()
+    const out = emptyUnreadMap()
     for (const [roomId, value] of Object.entries(parsed)) {
       if (typeof value === 'number' && Number.isFinite(value) && value >= 0) {
         out[roomId] = value
@@ -43,13 +47,20 @@ function readMap(): Record<string, number> {
     }
     return out
   } catch {
-    return {}
+    return emptyUnreadMap()
   }
 }
 
 function writeMap(next: Record<string, number>): void {
   store.set(ROOM_UNREAD_STORAGE_KEY, JSON.stringify(next))
   emitUnread()
+}
+
+/** The stored room-level read watermark, or `undefined` when this room has no saved baseline yet. */
+export function getRoomReadSeq(roomId: string): number | undefined {
+  if (!roomId) return undefined
+  const map = readMap()
+  return Object.prototype.hasOwnProperty.call(map, roomId) ? map[roomId] : undefined
 }
 
 /** Replace the persistence store. Tests use an in-memory store; `localStorage` is the default. */
@@ -66,9 +77,10 @@ export function resetRoomUnreadMemory(): void {
 export function markRoomRead(roomId: string, seq: number): void {
   if (!roomId || !Number.isFinite(seq) || seq <= 0) return
   const map = readMap()
-  const prev = map[roomId]
-  if (prev !== undefined && seq <= prev) return
-  map[roomId] = prev === undefined ? seq : Math.max(prev, seq)
+  const hasPrev = Object.prototype.hasOwnProperty.call(map, roomId)
+  const prev = hasPrev ? map[roomId] : undefined
+  if (hasPrev && prev !== undefined && seq <= prev) return
+  map[roomId] = hasPrev && prev !== undefined ? Math.max(prev, seq) : seq
   writeMap(map)
 }
 

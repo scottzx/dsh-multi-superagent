@@ -14,8 +14,8 @@ import { PanelProvider, publishSharedPanelState } from '../src/client/provider.t
 import { Roster } from '../src/client/roster.tsx'
 import { clearRoomComposerDrafts } from '../src/client/room-composer.tsx'
 import { clearRoomLiveCache } from '../src/client/room-live.ts'
-import { clearTopicUnreadCache } from '../src/client/room-topics.ts'
-import { ROOM_UNREAD_STORAGE_KEY, resetRoomUnreadMemory } from '../src/client/room-unread.ts'
+import { clearTopicUnreadCache, getTopicReadWatermark, seedTopicBaselines, TOPIC_UNREAD_STORAGE_KEY } from '../src/client/room-topics.ts'
+import { ROOM_UNREAD_STORAGE_KEY, getRoomReadSeq, markRoomRead, resetRoomUnreadMemory } from '../src/client/room-unread.ts'
 import { stripTrailingRoomMention } from '../src/client/room-view.ts'
 import { settle, translator, type, usePanel } from './fixtures/panel.tsx'
 import { server } from './fixtures/panel-server.ts'
@@ -116,6 +116,16 @@ async function enterTopic(scaffold: { scroll: HTMLElement }, topicId = 'm1'): Pr
   const open = scaffold.scroll.querySelector<HTMLButtonElement>(`.dt-dr-topic-card[data-topic-id="${topicId}"] .dt-dr-topic-open`)
   expect(open).not.toBeNull()
   await act(async () => { open!.click() })
+  await settle()
+}
+
+/** Reload the live room snapshot through the composer's `/refresh` slash command. */
+async function refreshRoom(scaffold: { composerSeat: HTMLElement }): Promise<void> {
+  const textarea = scaffold.composerSeat.querySelector<HTMLTextAreaElement>('textarea.dt-gc-textarea')!
+  await type(textarea, '/refresh')
+  await act(async () => {
+    textarea.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }))
+  })
   await settle()
 }
 
@@ -708,6 +718,20 @@ it('renders native DshScrollToBottomButton when scrolled up in Direct Room and h
   })
   await settle()
 
+  // Scrolling up in the lobby also reveals the native button.
+  const lobbyOverlay = scaffold.scroll.querySelector('.dt-dr-overlay')!
+  const lobbyScrollEl = lobbyOverlay.querySelector<HTMLDivElement>('.dt-gc-scroll')!
+  Object.defineProperty(lobbyScrollEl, 'scrollHeight', { value: 1200, configurable: true })
+  Object.defineProperty(lobbyScrollEl, 'clientHeight', { value: 400, configurable: true })
+  Object.defineProperty(lobbyScrollEl, 'scrollTop', { value: 100, writable: true, configurable: true })
+  await act(async () => {
+    lobbyScrollEl.dispatchEvent(new Event('scroll'))
+  })
+  const lobbyButton = lobbyOverlay.querySelector<HTMLButtonElement>('.dt-gc-to-bottom-slot > button.dt-gc-to-bottom')
+  expect(lobbyButton).not.toBeNull()
+  await act(async () => { lobbyButton!.click() })
+  expect(lobbyOverlay.querySelector('.dt-gc-to-bottom')).toBeNull()
+
   await enterTopic(scaffold)
   const overlay = scaffold.scroll.querySelector('.dt-dr-overlay')!
   expect(overlay.querySelector('.dt-gc-to-bottom')).toBeNull()
@@ -809,7 +833,7 @@ it('portals the kitten thumbnail icon into the native conversation header titleC
   expect(css).toContain('.dt-dr-header-avatar .dt-kitten-sq-svg { display: block; width: 100%; height: 100%; }')
 })
 
-it('shows the topic lobby newest-first with PM tags, local unread dots, inline rename, and Esc back from a floor', async () => {
+it('shows the topic lobby oldest-first with PM tags, local unread dots, inline rename, and Esc back from a floor', async () => {
   const room = server.rooms['room-direct-pm-1acp']!
   room.messages = [
     { messageId: 'm1', seq: 1, roomId: room.roomId, sender: { kind: 'person', name: 'You' },
@@ -824,6 +848,8 @@ it('shows the topic lobby newest-first with PM tags, local unread dots, inline r
       sender: { kind: 'session', sessionId: 'session-pm-1acp', superagentId: 'pm-1acp', name: '1ACP PM' },
       text: '补充细节', createdAt: '2026-12-21T08:04:00Z' },
   ]
+  // Explicit empty-room baseline: agent floors stay unread instead of being seeded away on mount.
+  seedTopicBaselines(room.roomId, 0)
   const scaffold = mountNativeSessionScaffold('session-pm-1acp')
   const root = createRoot(scaffold.composerSeat)
   cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
@@ -835,15 +861,18 @@ it('shows the topic lobby newest-first with PM tags, local unread dots, inline r
   await settle()
 
   const cards = [...scaffold.scroll.querySelectorAll<HTMLElement>('.dt-dr-topic-card')]
-  expect(cards.map(card => card.dataset.topicId)).toEqual(['m3', 'm1'])
-  expect(cards[0]!.querySelector('[data-testid="dt-topic-pm"]')?.textContent).toBe(zh.topicStartedByPm)
-  expect(cards[1]!.querySelector('[data-testid="dt-topic-pm"]')).toBeNull()
+  expect(cards.map(card => card.dataset.topicId)).toEqual(['m1', 'm3'])
+  expect(cards[0]!.querySelector('[data-testid="dt-topic-pm"]')).toBeNull()
+  expect(cards[1]!.querySelector('[data-testid="dt-topic-pm"]')?.textContent).toBe(zh.topicStartedByPm)
   expect(cards[0]!.querySelector('[data-testid="dt-topic-unread"]')).not.toBeNull()
-  expect(cards[1]!.textContent).toContain('好的，已开始。')
+  expect(cards[1]!.querySelector('[data-testid="dt-topic-unread"]')).not.toBeNull()
+  expect(cards[0]!.querySelector('.dt-dr-topic-unread-badge')?.textContent).toBe('1')
+  expect(cards[1]!.querySelector('.dt-dr-topic-unread-badge')?.textContent).toBe('2')
+  expect(cards[0]!.textContent).toContain('好的，已开始。')
   expect(scaffold.composerSeat.querySelector('.dt-gc-topic-title')).not.toBeNull()
 
-  // Opening the newest topic enters the focused floor view.
-  await act(async () => { cards[0]!.querySelector<HTMLButtonElement>('.dt-dr-topic-open')!.click() })
+  // Opening the newest (bottom) topic enters the focused floor view.
+  await act(async () => { cards[1]!.querySelector<HTMLButtonElement>('.dt-dr-topic-open')!.click() })
   await settle()
   const overlay = scaffold.scroll.querySelector('.dt-dr-overlay')!
   expect(overlay.getAttribute('data-active-topic')).toBe('m3')
@@ -934,7 +963,7 @@ it('replies inside an existing topic with its topicId and never a topicTitle', a
   expect(post?.body).not.toHaveProperty('topicTitle')
 })
 
-it('keeps the lobby at the top and only scrolls the focused floor view to its bottom sentinel', async () => {
+it('sticks both the lobby and the focused floor view to their bottom sentinel', async () => {
   const scrollIntoView = vi.fn()
   const original = HTMLElement.prototype.scrollIntoView
   HTMLElement.prototype.scrollIntoView = scrollIntoView
@@ -951,10 +980,11 @@ it('keeps the lobby at the top and only scrolls the focused floor view to its bo
 
     expect(scaffold.scroll.querySelector('[data-testid="dt-direct-lobby"]')).not.toBeNull()
     expect(scaffold.scroll.querySelector('.dt-gc-track')).toBeNull()
-    expect(scrollIntoView).not.toHaveBeenCalled()
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: 'end' })
 
+    scrollIntoView.mockClear()
     await enterTopic(scaffold)
-    expect(scrollIntoView).toHaveBeenCalled()
+    expect(scrollIntoView).toHaveBeenCalledWith({ block: 'end' })
   } finally {
     HTMLElement.prototype.scrollIntoView = original
   }
@@ -1045,6 +1075,9 @@ it('offers the older-history button in the lobby when the loaded window starts a
   const button = scaffold.scroll.querySelector<HTMLButtonElement>(
     '[data-testid="dt-direct-lobby"] [data-testid="dt-topic-load-older"]')
   expect(button).not.toBeNull()
+  expect(button?.textContent).toBe(zh.topicLobbyLoadOlder)
+  expect(button?.previousElementSibling?.classList.contains('dt-dr-lobby-head')).toBe(true)
+  expect(button?.nextElementSibling?.classList.contains('dt-dr-topic-list')).toBe(true)
   await act(async () => { button!.click() })
   await settle()
   expect(server.requests.some(request => request.method === 'GET'
@@ -1372,4 +1405,303 @@ it('reactively forwards a late scoped sidebarRight injection to the Dock', async
     host.querySelector<HTMLButtonElement>('[data-testid="dt-direct-timeline-dock"]')!.click()
   })
   expect(calls).toEqual([['session-pm-1acp', 'timeline']])
+})
+
+it('styles unread topic cards, toggles read state without opening, and marks all topics read', async () => {
+  const room = server.rooms['room-direct-pm-1acp']!
+  room.messages = [
+    { messageId: 'm1', seq: 1, roomId: room.roomId, sender: { kind: 'person', name: 'You' },
+      text: '帮我查看发布', createdAt: '2026-12-21T08:01:00Z' },
+    { messageId: 'm2', seq: 2, topicId: 'm1', roomId: room.roomId,
+      sender: { kind: 'session', sessionId: 'session-pm-1acp', superagentId: 'pm-1acp', name: '1ACP PM' },
+      text: '好的，已开始。', createdAt: '2026-12-21T08:02:00Z' },
+    { messageId: 'm3', seq: 3, roomId: room.roomId,
+      sender: { kind: 'session', sessionId: 'session-pm-1acp', superagentId: 'pm-1acp', name: '1ACP PM' },
+      text: 'PM 新话题：下一步计划', createdAt: '2026-12-21T08:03:00Z' },
+    { messageId: 'm4', seq: 4, topicId: 'm3', roomId: room.roomId,
+      sender: { kind: 'session', sessionId: 'session-pm-1acp', superagentId: 'pm-1acp', name: '1ACP PM' },
+      text: '补充细节', createdAt: '2026-12-21T08:04:00Z' },
+  ]
+  seedTopicBaselines(room.roomId, 0)
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
+    </PanelProvider>)
+  })
+  await settle()
+
+  const cards = () => [...scaffold.scroll.querySelectorAll<HTMLElement>('.dt-dr-topic-card')]
+  let [older, newer] = cards()
+  expect(older!.classList.contains('dt-dr-topic-card-unread')).toBe(true)
+  expect(older!.classList.contains('dt-dr-topic-card-read')).toBe(false)
+  expect(older!.dataset.unread).toBe('true')
+  expect(newer!.classList.contains('dt-dr-topic-card-unread')).toBe(true)
+  expect(newer!.querySelector('[data-testid="dt-topic-unread-badge"]')?.textContent).toBe('2')
+  expect(scaffold.scroll.querySelector('[data-testid="dt-lobby-unread-count"]')?.textContent)
+    .toBe(zh.topicLobbyUnreadCount.replace('{count}', '3'))
+  expect(scaffold.scroll.querySelector('[data-testid="dt-topic-mark-all-read"]')?.textContent)
+    .toBe(zh.topicMarkAllRead)
+
+  // The card toggle flips read state without entering the topic.
+  await act(async () => { newer!.querySelector<HTMLButtonElement>('[data-testid="dt-topic-toggle-read"]')!.click() })
+  await settle()
+  let updated = cards().find(card => card.dataset.topicId === 'm3')!
+  expect(updated.classList.contains('dt-dr-topic-card-read')).toBe(true)
+  expect(updated.dataset.unread).toBeUndefined()
+  expect(updated.querySelector('[data-testid="dt-topic-unread"]')).toBeNull()
+  expect(updated.querySelector('[data-testid="dt-topic-unread-badge"]')).toBeNull()
+  expect(scaffold.scroll.querySelector('[data-testid="dt-topic-focus"]')).toBeNull()
+
+  await act(async () => { updated.querySelector<HTMLButtonElement>('[data-testid="dt-topic-toggle-read"]')!.click() })
+  await settle()
+  updated = cards().find(card => card.dataset.topicId === 'm3')!
+  expect(updated.classList.contains('dt-dr-topic-card-unread')).toBe(true)
+  expect(updated.querySelector('[data-testid="dt-topic-unread-badge"]')?.textContent).toBe('1')
+
+  await act(async () => { scaffold.scroll.querySelector<HTMLButtonElement>('[data-testid="dt-topic-mark-all-read"]')!.click() })
+  await settle()
+  expect(cards().every(card => card.classList.contains('dt-dr-topic-card-read'))).toBe(true)
+  expect(cards().every(card => card.dataset.unread === undefined)).toBe(true)
+  expect(scaffold.scroll.querySelector('[data-testid="dt-lobby-unread-count"]')).toBeNull()
+  expect(scaffold.scroll.querySelector('[data-testid="dt-topic-mark-all-read"]')).toBeNull()
+  const stored = JSON.parse(localStorage.getItem(TOPIC_UNREAD_STORAGE_KEY) ?? '{}') as
+    Record<string, { baseline: number; topics: Record<string, number> }>
+  expect(stored['room-direct-pm-1acp']).toEqual({ baseline: 4, topics: { m3: 4 } })
+})
+
+it('shows the new-messages divider at the first unread agent floor and hides it after re-entry', async () => {
+  const room = server.rooms['room-direct-pm-1acp']!
+  seedTopicBaselines(room.roomId, 0)
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
+    </PanelProvider>)
+  })
+  await settle()
+
+  await enterTopic(scaffold, 'm1')
+  const divider = scaffold.scroll.querySelector<HTMLElement>('[data-testid="dt-topic-unread-divider"]')!
+  expect(divider).not.toBeNull()
+  expect(divider.getAttribute('role')).toBe('separator')
+  expect(divider.getAttribute('aria-label')).toBe(zh.topicNewMessagesDivider)
+  expect(divider.textContent).toContain(zh.topicNewMessagesDivider)
+  const floors = [...scaffold.scroll.querySelectorAll<HTMLElement>('.dt-dr-floor')]
+  expect(floors).toHaveLength(2)
+  expect([...scaffold.scroll.querySelectorAll('.dt-dr-floor-no')].map(el => el.textContent)).toEqual(['1', '2'])
+  expect(divider.nextElementSibling).toBe(floors[1])
+
+  await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })) })
+  await settle()
+  await enterTopic(scaffold, 'm1')
+  expect(scaffold.scroll.querySelector('[data-testid="dt-topic-unread-divider"]')).toBeNull()
+})
+
+it('seeds the topic baseline from the room read seq before marking the room read on mount', async () => {
+  markRoomRead('room-direct-pm-1acp', 1)
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
+    </PanelProvider>)
+  })
+  await settle()
+
+  const stored = JSON.parse(localStorage.getItem(TOPIC_UNREAD_STORAGE_KEY) ?? '{}') as
+    Record<string, { baseline: number; topics: Record<string, number> }>
+  expect(stored['room-direct-pm-1acp']).toEqual({ baseline: 1, topics: {} })
+  const roomRead = JSON.parse(localStorage.getItem(ROOM_UNREAD_STORAGE_KEY) ?? '{}') as Record<string, number>
+  expect(roomRead['room-direct-pm-1acp']).toBe(2)
+  expect(scaffold.scroll.querySelector<HTMLElement>('.dt-dr-topic-card')?.dataset.unread).toBe('true')
+})
+
+it('cold-starts at the loaded max sequence so only later agent floors light up unread', async () => {
+  const room = server.rooms['room-direct-pm-1acp']!
+  room.messages = [
+    { messageId: 'm1', seq: 1, roomId: room.roomId, sender: { kind: 'person', name: 'You' },
+      text: '帮我查看发布', createdAt: '2026-12-21T08:01:00Z' },
+    { messageId: 'm2', seq: 2, topicId: 'm1', roomId: room.roomId,
+      sender: { kind: 'session', sessionId: 'session-pm-1acp', superagentId: 'pm-1acp', name: '1ACP PM' },
+      text: '好的，已开始。', createdAt: '2026-12-21T08:02:00Z' },
+    { messageId: 'm3', seq: 3, roomId: room.roomId,
+      sender: { kind: 'session', sessionId: 'session-pm-1acp', superagentId: 'pm-1acp', name: '1ACP PM' },
+      text: 'PM 新话题：下一步计划', createdAt: '2026-12-21T08:03:00Z' },
+    { messageId: 'm4', seq: 4, topicId: 'm3', roomId: room.roomId,
+      sender: { kind: 'session', sessionId: 'session-pm-1acp', superagentId: 'pm-1acp', name: '1ACP PM' },
+      text: '补充细节', createdAt: '2026-12-21T08:04:00Z' },
+  ]
+  expect(getRoomReadSeq(room.roomId)).toBeUndefined()
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
+    </PanelProvider>)
+  })
+  await settle()
+
+  const cards = () => [...scaffold.scroll.querySelectorAll<HTMLElement>('.dt-dr-topic-card')]
+  expect(cards()).toHaveLength(2)
+  expect(cards().every(card => card.classList.contains('dt-dr-topic-card-read'))).toBe(true)
+  expect(cards().every(card => card.dataset.unread === undefined)).toBe(true)
+  expect(scaffold.scroll.querySelector('[data-testid="dt-topic-unread"]')).toBeNull()
+  const stored = JSON.parse(localStorage.getItem(TOPIC_UNREAD_STORAGE_KEY) ?? '{}') as
+    Record<string, { baseline: number; topics: Record<string, number> }>
+  expect(stored['room-direct-pm-1acp']).toEqual({ baseline: 4, topics: {} })
+  expect(getRoomReadSeq(room.roomId)).toBe(4)
+
+  room.messages.push({ messageId: 'm5', seq: 5, topicId: 'm1', roomId: room.roomId,
+    sender: { kind: 'session', sessionId: 'session-pm-1acp', superagentId: 'pm-1acp', name: '1ACP PM' },
+    text: '新的后续回复', createdAt: '2026-12-21T08:05:00Z' })
+  await refreshRoom(scaffold)
+
+  expect(getRoomReadSeq(room.roomId)).toBe(5)
+  const target = cards().find(card => card.dataset.topicId === 'm1')!
+  expect(target.dataset.unread).toBe('true')
+  expect(target.querySelector('[data-testid="dt-topic-unread"]')).not.toBeNull()
+  expect(target.querySelector('.dt-dr-topic-unread-badge')?.textContent).toBe('1')
+  expect(cards().find(card => card.dataset.topicId === 'm3')!.dataset.unread).toBeUndefined()
+})
+
+it('turns off bottom sticking before loading older topics so the prepended page does not scroll', async () => {
+  const room = server.rooms['room-direct-pm-1acp']!
+  room.messages = [
+    { messageId: 'm5', seq: 5, roomId: room.roomId,
+      sender: { kind: 'session', sessionId: 'session-pm-1acp', superagentId: 'pm-1acp', name: '1ACP PM' },
+      text: '新话题', createdAt: '2026-12-21T08:05:00Z' },
+    { messageId: 'm6', seq: 6, topicId: 'm5', roomId: room.roomId,
+      sender: { kind: 'session', sessionId: 'session-pm-1acp', superagentId: 'pm-1acp', name: '1ACP PM' },
+      text: '补充', createdAt: '2026-12-21T08:06:00Z' },
+  ]
+  const scrollIntoView = vi.fn()
+  const original = HTMLElement.prototype.scrollIntoView
+  HTMLElement.prototype.scrollIntoView = scrollIntoView
+  try {
+    const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+    const root = createRoot(scaffold.composerSeat)
+    cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+    await act(async () => {
+      root.render(<PanelProvider t={translator(zh)}>
+        <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
+      </PanelProvider>)
+    })
+    await settle()
+    expect(scrollIntoView).toHaveBeenCalled()
+    scrollIntoView.mockClear()
+
+    // The older page becomes available on the server and `before=5` returns its four floors.
+    room.messages = [
+      { messageId: 'm1', seq: 1, roomId: room.roomId, sender: { kind: 'person', name: 'You' },
+        text: '更早的话题', createdAt: '2026-12-21T08:01:00Z' },
+      { messageId: 'm2', seq: 2, topicId: 'm1', roomId: room.roomId,
+        sender: { kind: 'session', sessionId: 'session-pm-1acp', superagentId: 'pm-1acp', name: '1ACP PM' },
+        text: '更早的回复', createdAt: '2026-12-21T08:02:00Z' },
+      { messageId: 'm3', seq: 3, roomId: room.roomId,
+        sender: { kind: 'session', sessionId: 'session-pm-1acp', superagentId: 'pm-1acp', name: '1ACP PM' },
+        text: '另一个更早的话题', createdAt: '2026-12-21T08:03:00Z' },
+      { messageId: 'm4', seq: 4, topicId: 'm3', roomId: room.roomId,
+        sender: { kind: 'session', sessionId: 'session-pm-1acp', superagentId: 'pm-1acp', name: '1ACP PM' },
+        text: '更早的补充', createdAt: '2026-12-21T08:04:00Z' },
+      ...room.messages,
+    ]
+    const button = scaffold.scroll.querySelector<HTMLButtonElement>(
+      '[data-testid="dt-direct-lobby"] [data-testid="dt-topic-load-older"]')!
+    await act(async () => { button.click() })
+    await settle()
+
+    expect(server.requests.some(request => request.method === 'GET'
+      && request.path.startsWith('rooms/room-direct-pm-1acp/messages?before=5'))).toBe(true)
+    expect(scaffold.scroll.querySelectorAll('.dt-dr-topic-card')).toHaveLength(3)
+    expect(scrollIntoView).not.toHaveBeenCalled()
+  } finally {
+    HTMLElement.prototype.scrollIntoView = original
+  }
+})
+
+it('keeps a topic unread when a new agent floor arrives while the lobby is open', async () => {
+  const room = server.rooms['room-direct-pm-1acp']!
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
+    </PanelProvider>)
+  })
+  await settle()
+  expect(scaffold.scroll.querySelector<HTMLElement>('.dt-dr-topic-card')?.dataset.unread).toBeUndefined()
+
+  room.messages.push({ messageId: 'm3', seq: 3, roomId: room.roomId,
+    sender: { kind: 'session', sessionId: 'session-pm-1acp', superagentId: 'pm-1acp', name: '1ACP PM' },
+    text: '大厅里的新回复', createdAt: '2026-12-21T08:03:00Z' })
+  await refreshRoom(scaffold)
+
+  const card = scaffold.scroll.querySelector<HTMLElement>('.dt-dr-topic-card[data-topic-id="m3"]')!
+  expect(card.dataset.unread).toBe('true')
+  expect(card.classList.contains('dt-dr-topic-card-unread')).toBe(true)
+  expect(card.querySelector('[data-testid="dt-topic-unread"]')).not.toBeNull()
+  expect(card.querySelector('.dt-dr-topic-unread-badge')?.textContent).toBe('1')
+})
+
+it('advances the focused topic watermark for a new agent floor and shows it read back in the lobby', async () => {
+  const room = server.rooms['room-direct-pm-1acp']!
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
+    </PanelProvider>)
+  })
+  await settle()
+  await enterTopic(scaffold, 'm1')
+
+  room.messages.push({ messageId: 'm3', seq: 3, topicId: 'm1', roomId: room.roomId,
+    sender: { kind: 'session', sessionId: 'session-pm-1acp', superagentId: 'pm-1acp', name: '1ACP PM' },
+    text: '专注帖里的新回复', createdAt: '2026-12-21T08:03:00Z' })
+  await refreshRoom(scaffold)
+  expect(getTopicReadWatermark(room.roomId, 'm1')).toBe(3)
+  expect(scaffold.scroll.querySelectorAll('.dt-dr-floor')).toHaveLength(3)
+
+  await act(async () => { window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })) })
+  await settle()
+  const card = scaffold.scroll.querySelector<HTMLElement>('.dt-dr-topic-card[data-topic-id="m1"]')!
+  expect(card.dataset.unread).toBeUndefined()
+  expect(card.classList.contains('dt-dr-topic-card-read')).toBe(true)
+  expect(card.querySelector('[data-testid="dt-topic-unread"]')).toBeNull()
+  expect(scaffold.scroll.querySelector('[data-testid="dt-lobby-unread-count"]')).toBeNull()
+})
+
+it('does not render the new-messages divider when the first floor is already unread', async () => {
+  const room = server.rooms['room-direct-pm-1acp']!
+  room.messages = [
+    { messageId: 'm3', seq: 3, roomId: room.roomId,
+      sender: { kind: 'session', sessionId: 'session-pm-1acp', superagentId: 'pm-1acp', name: '1ACP PM' },
+      text: 'PM 发起的话题', createdAt: '2026-12-21T08:03:00Z' },
+    { messageId: 'm4', seq: 4, topicId: 'm3', roomId: room.roomId,
+      sender: { kind: 'session', sessionId: 'session-pm-1acp', superagentId: 'pm-1acp', name: '1ACP PM' },
+      text: '补充', createdAt: '2026-12-21T08:04:00Z' },
+  ]
+  seedTopicBaselines(room.roomId, 0)
+  const scaffold = mountNativeSessionScaffold('session-pm-1acp')
+  const root = createRoot(scaffold.composerSeat)
+  cleanup = () => { act(() => { root.unmount() }); scaffold.content.parentElement?.remove() }
+  await act(async () => {
+    root.render(<PanelProvider t={translator(zh)}>
+      <DirectRoomEmbed superagentId="pm-1acp" sessionId="session-pm-1acp" />
+    </PanelProvider>)
+  })
+  await settle()
+
+  await enterTopic(scaffold, 'm3')
+  expect(scaffold.scroll.querySelectorAll('.dt-dr-floor')).toHaveLength(2)
+  expect(scaffold.scroll.querySelector('[data-testid="dt-topic-unread-divider"]')).toBeNull()
 })

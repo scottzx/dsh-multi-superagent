@@ -4,6 +4,8 @@ import type { RoomUnreadSummaryRow } from '../src/app/api.ts'
 import {
   ROOM_ACTIVITY_EVENT,
   ROOM_UNREAD_EVENT,
+  ROOM_UNREAD_STORAGE_KEY,
+  getRoomReadSeq,
   isRoomExplicitUnread,
   markRoomRead,
   notifyRoomActivity,
@@ -65,6 +67,49 @@ describe('room-unread store', () => {
     const nextDirect: RoomUnreadSummaryRow = { ...directRow, latestSeq: 6, latestAgentSeq: 6 }
     seedRoomBaselines([nextDirect])
     expect(isRoomExplicitUnread(directRow.roomId, nextDirect, false)).toBe(true)
+  })
+
+  it('exposes a room read seq only when the room has its own stored entry', () => {
+    expect(getRoomReadSeq('room-direct-pm')).toBeUndefined()
+    markRoomRead('room-direct-pm', 4)
+    expect(getRoomReadSeq('room-direct-pm')).toBe(4)
+    expect(getRoomReadSeq('missing')).toBeUndefined()
+    expect(getRoomReadSeq('__proto__')).toBeUndefined()
+    markRoomRead('__proto__', 2)
+    expect(getRoomReadSeq('__proto__')).toBe(2)
+    expect(getRoomReadSeq('toString')).toBeUndefined()
+  })
+
+  it('writes prototype-like room ids from a truly empty store without pollution or inherited reads', () => {
+    const fresh = memoryStore()
+    roomUnreadStore(fresh)
+    // No resetRoomUnreadMemory here: the store starts with no entry at all, so get returns null.
+    expect(fresh.raw.has(ROOM_UNREAD_STORAGE_KEY)).toBe(false)
+    expect(getRoomReadSeq('__proto__')).toBeUndefined()
+    expect(getRoomReadSeq('constructor')).toBeUndefined()
+
+    markRoomRead('__proto__', 5)
+    markRoomRead('constructor', 7)
+    expect(getRoomReadSeq('__proto__')).toBe(5)
+    expect(getRoomReadSeq('constructor')).toBe(7)
+    expect(getRoomReadSeq('toString')).toBeUndefined()
+    expect(getRoomReadSeq('valueOf')).toBeUndefined()
+
+    const raw = fresh.raw.get(ROOM_UNREAD_STORAGE_KEY)
+    expect(raw).toBeDefined()
+    const parsed = JSON.parse(raw!) as Record<string, number>
+    expect(Object.prototype.hasOwnProperty.call(parsed, '__proto__')).toBe(true)
+    expect(Object.prototype.hasOwnProperty.call(parsed, 'constructor')).toBe(true)
+    expect(Object.getOwnPropertyDescriptor(parsed, '__proto__')?.value).toBe(5)
+    expect(Object.getOwnPropertyDescriptor(parsed, 'constructor')?.value).toBe(7)
+    expect(Object.getPrototypeOf(parsed)).toBe(Object.prototype)
+
+    // Monotonic guards still apply to prototype-named rooms.
+    markRoomRead('__proto__', 3)
+    expect(getRoomReadSeq('__proto__')).toBe(5)
+    markRoomRead('__proto__', 6)
+    expect(getRoomReadSeq('__proto__')).toBe(6)
+    expect(getRoomReadSeq('toString')).toBeUndefined()
   })
 
   it('lights up direct room agent messages after baseline, suppresses while viewing, and clears with markRoomRead', () => {

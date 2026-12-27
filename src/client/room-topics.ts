@@ -93,7 +93,8 @@ function bySeq(left: RoomMessageView, right: RoomMessageView): number {
 const isAgentMessage = (message: RoomMessageView): boolean => message.sender?.kind !== 'person'
 
 /**
- * Group room messages into flat topics, newest reply first. The topic's 1st floor is its lowest sequence;
+ * Group room messages into flat topics, oldest activity first so the newest topic sits at the bottom.
+ * The topic's 1st floor is its lowest sequence and its floors stay ascending;
  * manual naming metadata (keyed by effective topic id) wins over the 1st floor's own `topicTitle`.
  */
 export function buildRoomTopics(
@@ -128,18 +129,29 @@ export function buildRoomTopics(
       latestMessage,
     })
   }
-  return result.sort((left, right) => right.latestSeq - left.latestSeq || left.topicId.localeCompare(right.topicId))
+  return result.sort((left, right) => left.latestSeq - right.latestSeq || left.topicId.localeCompare(right.topicId))
 }
 
 /* ----------------------------------------------------------------------------------------------------------------
- * Local topic unread watermarks. Stored per browser tab in sessionStorage: roomId -> topicId -> last read seq.
+ * Local topic unread watermarks. Stored per browser in localStorage as roomId -> { baseline, topics }.
+ * `baseline` applies to topics without an explicit entry; `topics` stores explicit per-topic watermarks.
+ * Legacy flat roomId -> topicId -> seq records are read with baseline 0.
  * -------------------------------------------------------------------------------------------------------------- */
 
 export const TOPIC_UNREAD_STORAGE_KEY = 'dsh-superagent.topic-read-seq.v1'
 
-type TopicWatermarks = Record<string, Record<string, number>>
+interface TopicUnreadRoom {
+  baseline: number
+  topics: Record<string, number>
+}
+
+type TopicWatermarks = Record<string, TopicUnreadRoom>
 
 let cache: TopicWatermarks | undefined
+
+function emptyRecord<T>(): Record<string, T> {
+  return Object.create(null) as Record<string, T>
+}
 
 function storage(): {
   getItem(key: string): string | null
@@ -147,32 +159,94 @@ function storage(): {
   removeItem(key: string): void
 } | undefined {
   try {
-    return typeof sessionStorage === 'undefined' ? undefined : sessionStorage
+    return typeof localStorage === 'undefined' ? undefined : localStorage
   } catch {
     return undefined
   }
 }
 
-function loadWatermarks(): TopicWatermarks {
-  if (cache) return cache
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
+function isWatermark(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+}
+
+function cloneTopics(topics: Record<string, number>): Record<string, number> {
+  const next = emptyRecord<number>()
+  for (const [topicId, seq] of Object.entries(topics)) next[topicId] = seq
+  return next
+}
+
+function withRoom(watermarks: TopicWatermarks, roomId: string, room: TopicUnreadRoom): TopicWatermarks {
+  const next = emptyRecord<TopicUnreadRoom>()
+  for (const [key, value] of Object.entries(watermarks)) next[key] = value
+  next[roomId] = room
+  return next
+}
+
+function ownSeq(topics: Record<string, number>, topicId: string): number | undefined {
+  return Object.prototype.hasOwnProperty.call(topics, topicId) ? topics[topicId] : undefined
+}
+
+function emitTopicUnread(): void {
+  if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+    window.dispatchEvent(new Event(TOPIC_UNREAD_EVENT))
+  }
+}
+
+/** Notify topic-lobby listeners that local read/unread state changed. */
+export const TOPIC_UNREAD_EVENT = 'dsh-superagent:topic-unread'
+
+/** Subscribe to local topic read/unread watermark changes. */
+export function subscribeTopicUnread(listener: () => void): () => void {
+  if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return () => {}
+  const onStorage = (event: StorageEvent) => {
+    if (event.key !== TOPIC_UNREAD_STORAGE_KEY && event.key !== null) return
+    cache = undefined
+    listener()
+  }
+  window.addEventListener(TOPIC_UNREAD_EVENT, listener)
+  window.addEventListener('storage', onStorage)
+  return () => {
+    window.removeEventListener(TOPIC_UNREAD_EVENT, listener)
+    window.removeEventListener('storage', onStorage)
+  }
+}
+
+function loadWatermarks(fresh = false): TopicWatermarks {
+  if (cache && !fresh) return cache
+  const next = emptyRecord<TopicUnreadRoom>()
   try {
     const raw = storage()?.getItem(TOPIC_UNREAD_STORAGE_KEY)
-    if (!raw) return (cache = {})
+    if (!raw) return (cache = next)
     const parsed = JSON.parse(raw) as unknown
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return (cache = {})
-    const next: TopicWatermarks = {}
-    for (const [roomId, value] of Object.entries(parsed as Record<string, unknown>)) {
-      if (!value || typeof value !== 'object' || Array.isArray(value)) continue
-      const room: Record<string, number> = {}
-      for (const [topicId, seq] of Object.entries(value as Record<string, unknown>)) {
-        if (typeof seq === 'number' && Number.isFinite(seq) && seq >= 0) room[topicId] = seq
+    if (!isRecord(parsed)) return (cache = next)
+    for (const [roomId, value] of Object.entries(parsed)) {
+      if (!isRecord(value)) continue
+      const topics = emptyRecord<number>()
+      const storedTopics = Object.prototype.hasOwnProperty.call(value, 'topics') ? value.topics : undefined
+      if (isRecord(storedTopics)) {
+        for (const [topicId, seq] of Object.entries(storedTopics)) {
+          if (isWatermark(seq)) topics[topicId] = seq
+        }
+        next[roomId] = {
+          baseline: isWatermark(value.baseline) ? value.baseline : 0,
+          topics,
+        }
+        continue
       }
-      next[roomId] = room
+      // Legacy flat table: topicId -> seq with no room baseline.
+      for (const [topicId, seq] of Object.entries(value)) {
+        if (isWatermark(seq)) topics[topicId] = seq
+      }
+      next[roomId] = { baseline: 0, topics }
     }
-    return (cache = next)
   } catch {
-    return (cache = {})
+    // Ignore malformed storage.
   }
+  return (cache = next)
 }
 
 function saveWatermarks(watermarks: TopicWatermarks): void {
@@ -182,25 +256,111 @@ function saveWatermarks(watermarks: TopicWatermarks): void {
   } catch {
     // A local read watermark is a UI convenience; a full or private storage cache must not break the room.
   }
+  emitTopicUnread()
 }
 
-/** Advance a topic's local read watermark monotonically. Non-positive or non-finite sequences are ignored. */
-export function markTopicRead(roomId: string, topicId: string, seq: number): void {
-  if (!roomId || !topicId || !Number.isFinite(seq) || seq <= 0) return
-  const watermarks = loadWatermarks()
-  const room = { ...(watermarks[roomId] ?? {}) }
-  if (room[topicId] !== undefined && seq <= room[topicId]!) return
-  room[topicId] = seq
-  saveWatermarks({ ...watermarks, [roomId]: room })
+/** The effective local read watermark for one topic: explicit `topics[id]`, else the room baseline, else 0. */
+export function getTopicReadWatermark(roomId: string, topicId: string): number {
+  if (!roomId || !topicId) return 0
+  const room = loadWatermarks()[roomId]
+  if (!room) return 0
+  const explicit = ownSeq(room.topics, topicId)
+  return explicit !== undefined ? explicit : room.baseline
 }
 
-/** Whether the topic's latest agent floor has moved past this browser tab's local read watermark. */
+/**
+ * Seed a room's topic baseline once so first load or an upgrade does not falsely light up historical
+ * messages. An empty room id or an existing room record is a no-op.
+ */
+export function seedTopicBaselines(roomId: string, roomReadSeq?: number): void {
+  if (!roomId) return
+  const watermarks = loadWatermarks(true)
+  if (Object.prototype.hasOwnProperty.call(watermarks, roomId)) return
+  const baseline = typeof roomReadSeq === 'number' && Number.isFinite(roomReadSeq) && roomReadSeq > 0 ? roomReadSeq : 0
+  saveWatermarks(withRoom(watermarks, roomId, { baseline, topics: emptyRecord<number>() }))
+}
+
+/**
+ * Count the agent floors past a topic's effective read watermark. A topic whose latest agent floor
+ * moved past the watermark always reports at least one unread floor.
+ */
+export function topicUnreadCount(
+  roomId: string,
+  topic: Pick<RoomTopic, 'topicId' | 'messages' | 'latestAgentSeq'>,
+): number {
+  if (!roomId || !topic.topicId || !Number.isFinite(topic.latestAgentSeq)) return 0
+  const watermark = getTopicReadWatermark(roomId, topic.topicId)
+  if (topic.latestAgentSeq <= watermark) return 0
+  let count = 0
+  for (const message of topic.messages) {
+    if (message.sender?.kind === 'person') continue
+    const seq = message.seq
+    if (typeof seq === 'number' && Number.isFinite(seq) && seq > watermark) count += 1
+  }
+  return Math.max(1, count)
+}
+
+/** Whether the topic's latest agent floor has moved past its effective local read watermark. */
 export function isTopicUnread(roomId: string, topicId: string, latestAgentSeq: number): boolean {
   if (!roomId || !topicId || !Number.isFinite(latestAgentSeq) || latestAgentSeq <= 0) return false
-  return latestAgentSeq > (loadWatermarks()[roomId]?.[topicId] ?? 0)
+  return latestAgentSeq > getTopicReadWatermark(roomId, topicId)
 }
 
-/** Drop the in-memory watermark cache and this tab's stored topic watermarks (used by tests and room resets). */
+/**
+ * Advance a topic's local read watermark monotonically. A positive sequence beyond the effective
+ * watermark (or beyond an existing explicit entry) is stored explicitly; other values are ignored.
+ */
+export function markTopicRead(roomId: string, topicId: string, seq: number): void {
+  if (!roomId || !topicId || !Number.isFinite(seq) || seq <= 0) return
+  const watermarks = loadWatermarks(true)
+  const room = watermarks[roomId]
+  const explicit = room ? ownSeq(room.topics, topicId) : undefined
+  const effective = explicit !== undefined ? explicit : room?.baseline ?? 0
+  if (!(seq > effective) && !(explicit !== undefined && explicit < seq)) return
+  const topics = cloneTopics(room?.topics ?? emptyRecord<number>())
+  topics[topicId] = seq
+  saveWatermarks(withRoom(watermarks, roomId, { baseline: room?.baseline ?? 0, topics }))
+}
+
+/** Mark a read topic unread by parking its explicit watermark just before the latest agent floor. */
+export function markTopicUnread(roomId: string, topicId: string, latestAgentSeq: number): void {
+  if (!roomId || !topicId || !Number.isFinite(latestAgentSeq) || latestAgentSeq <= 0) return
+  const watermarks = loadWatermarks(true)
+  const room = watermarks[roomId]
+  const explicit = room ? ownSeq(room.topics, topicId) : undefined
+  const effective = explicit !== undefined ? explicit : room?.baseline ?? 0
+  if (latestAgentSeq > effective) return
+  const topics = cloneTopics(room?.topics ?? emptyRecord<number>())
+  topics[topicId] = Math.max(0, latestAgentSeq - 1)
+  saveWatermarks(withRoom(watermarks, roomId, { baseline: room?.baseline ?? 0, topics }))
+}
+
+/**
+ * Mark the whole lobby read: raise the baseline to the highest valid topic `latestSeq`, lift any lower
+ * explicit topic entries to it, and only write when something actually changed.
+ */
+export function markAllTopicsRead(roomId: string, topics: readonly Pick<RoomTopic, 'latestSeq'>[]): void {
+  if (!roomId) return
+  const watermarks = loadWatermarks(true)
+  const room = watermarks[roomId]
+  const baseline = room?.baseline ?? 0
+  let target = baseline
+  for (const topic of topics) {
+    if (Number.isFinite(topic.latestSeq) && topic.latestSeq > target) target = topic.latestSeq
+  }
+  const nextTopics = cloneTopics(room?.topics ?? emptyRecord<number>())
+  let changed = target > baseline
+  for (const [topicId, seq] of Object.entries(nextTopics)) {
+    if (seq < target) {
+      nextTopics[topicId] = target
+      changed = true
+    }
+  }
+  if (!changed) return
+  saveWatermarks(withRoom(watermarks, roomId, { baseline: target, topics: nextTopics }))
+}
+
+/** Drop the in-memory cache and stored topic watermarks (used by tests and room resets). */
 export function clearTopicUnreadCache(): void {
   cache = undefined
   try {
@@ -208,4 +368,5 @@ export function clearTopicUnreadCache(): void {
   } catch {
     // Ignore storage errors.
   }
+  emitTopicUnread()
 }
