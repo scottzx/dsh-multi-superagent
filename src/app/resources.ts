@@ -150,6 +150,93 @@ interface RawSessionCandidate {
   updatedAtMs?: number
 }
 
+interface LiveAgentLike {
+  id?: string
+  status?: string
+  session?: { id?: string; header?: { id?: string; cwd?: string; origin?: string; createdAt?: unknown; agentPreset?: unknown } }
+}
+
+interface SessionQueryLike {
+  listSessions?: (signal?: AbortSignal) => Promise<readonly {
+    header?: { id?: string; createdAt?: unknown; cwd?: string; origin?: string; agentPreset?: unknown }
+    live?: boolean
+  }[]>
+  getListMetadata?: (session: unknown) => { blank?: boolean; lastPromptAt?: unknown } | undefined
+}
+
+interface SessionProjectionsLike {
+  summaryKeys?: () => Iterable<string>
+  getProjections?: (session: unknown, keys: Iterable<string>) => { values?: Record<string, unknown> } | { error: unknown } | undefined
+  getProjectionsFromCache?: (
+    header: unknown,
+    keys: Iterable<string>,
+    options?: { acceptLowerFormatVersion?: boolean },
+  ) => { values?: Record<string, unknown> } | undefined
+}
+
+function optionalService<T>(context: Context | undefined, name: string): T | undefined {
+  if (!context) return undefined
+  const getter = (context as { get?(key: string): unknown }).get
+  if (typeof getter === 'function') {
+    try {
+      const resolved = getter.call(context, name)
+      if (resolved !== undefined) return resolved as T
+    } catch { /* ignore partial mock */ }
+  }
+  try {
+    return (context as unknown as Record<string, unknown>)[name] as T | undefined
+  } catch {
+    return undefined
+  }
+}
+
+function nonEmptyString(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined
+}
+
+function warnSessionListFailure(context: Context | undefined, source: string, error: unknown): void {
+  try {
+    const logger = optionalService<{ warn?: (...args: unknown[]) => void }>(context, 'logger')
+    logger?.warn?.('dsh-superagent listPromotableSessions failed via %s; falling back: %s', source, String(error))
+  } catch { /* ignore logger failures */ }
+}
+
+function collectLiveAgents(context: Context | undefined): {
+  list: LiveAgentLike[]
+  byId: Map<string, LiveAgentLike>
+  getById: (sessionId: string) => LiveAgentLike | undefined
+} {
+  const byId = new Map<string, LiveAgentLike>()
+  const list: LiveAgentLike[] = []
+  const agents = optionalService<{ list?: () => readonly unknown[]; get?: (id: string) => unknown } | Map<string, unknown>>(context, 'agents')
+  let rawList: readonly unknown[] = []
+  try {
+    if (typeof (agents as { list?: () => readonly unknown[] } | undefined)?.list === 'function') {
+      rawList = (agents as { list: () => readonly unknown[] }).list() ?? []
+    } else if (agents instanceof Map) {
+      rawList = [...agents.values()]
+    }
+  } catch { /* ignore partial mock */ }
+  for (const raw of rawList) {
+    const agent = raw as LiveAgentLike
+    const sid = nonEmptyString(agent?.id) ?? nonEmptyString(agent?.session?.id)
+    if (!sid) continue
+    list.push(agent)
+    if (!byId.has(sid)) byId.set(sid, agent)
+  }
+  const getById = (sessionId: string): LiveAgentLike | undefined => {
+    const cached = byId.get(sessionId)
+    if (cached) return cached
+    if (typeof (agents as { get?: (id: string) => unknown } | undefined)?.get === 'function') {
+      try {
+        return (agents as { get: (id: string) => unknown }).get(sessionId) as LiveAgentLike | undefined
+      } catch { /* ignore */ }
+    }
+    return undefined
+  }
+  return { list, byId, getById }
+}
+
 function parseTimestampMs(value: unknown): number | undefined {
   if (typeof value === 'number' && Number.isFinite(value)) return value
   if (typeof value === 'string' && value.trim()) {
@@ -163,6 +250,10 @@ function parseTimestampMs(value: unknown): number | undefined {
  * List ordinary DSH sessions eligible for `lead_team_promote_session`, excluding internal plugin sessions,
  * subagent/side sessions, archived sessions, forwarded/retired shells, residual role-dir or reserved-preset shells,
  * and sessions owned by any non-human roster entry (active, demoted, or historical `sessionHistory`).
+ *
+ * Prefers the cold-safe `ctx.sessionQuery.listSessions(signal)` service (reading cached projections without waking
+ * cold Sessions or requiring Typert `remoteAccess`), falling back on absence or operational errors to
+ * `sessionController.list` and finally `sessionPersistence.list` + live `ctx.agents`.
  */
 export async function listPromotableSessions(options: {
   context: Context | undefined
@@ -185,11 +276,15 @@ export async function listPromotableSessions(options: {
     }
   }
   const forwards = store.get?.(KV.sessions.forwards) ?? {}
-  const registry = (context as { workspaceRegistry?: {
+  const registry = optionalService<{
     archivedSessionIds?: readonly string[]
     list?: () => readonly { id?: string; path?: string; sessionIds?: readonly string[] }[]
-  } } | undefined)?.workspaceRegistry
-  const archivedIds = new Set<string>(Array.isArray(registry?.archivedSessionIds) ? registry.archivedSessionIds.map(String) : [])
+  }>(context, 'workspaceRegistry')
+  let archivedList: readonly unknown[] = []
+  try {
+    if (Array.isArray(registry?.archivedSessionIds)) archivedList = registry.archivedSessionIds
+  } catch { /* partial mock */ }
+  const archivedIds = new Set<string>(archivedList.map(String))
 
   const localWorkspaceIds = new Set(localWorkspaces.map(item => item.id))
   const workspaceIdByPath = new Map<string, string>()
@@ -216,84 +311,177 @@ export async function listPromotableSessions(options: {
   }
 
   const candidates = new Map<string, RawSessionCandidate>()
-  const controller = (context as { sessionController?: {
-    list?: (request: Record<string, never>, signal: AbortSignal) => Promise<{ items: readonly {
-      sessionId: string
-      updatedAt?: number
-      running?: boolean
-      origin?: string
-      cwd?: string
-      projections?: { values?: Record<string, unknown> }
-    }[] }>
-  } } | undefined)?.sessionController
+  const workingDirectory = optionalService<{ get?: (session: unknown) => string | undefined }>(context, 'workingDirectory')
+  let populated = false
 
-  if (typeof controller?.list === 'function') {
-    const { items } = await controller.list({}, signal ?? new AbortController().signal)
-    for (const item of items ?? []) {
-      const sessionId = typeof item.sessionId === 'string' ? item.sessionId.trim() : ''
-      if (!sessionId || candidates.has(sessionId)) continue
-      const values = item.projections?.values
-      const title = typeof values?.title === 'string' && values.title.trim() ? values.title.trim() : undefined
-      const agentPreset = typeof values?.agentPreset === 'string' && values.agentPreset.trim() ? values.agentPreset.trim() : undefined
-      const cwd = typeof item.cwd === 'string' && item.cwd.trim() ? item.cwd.trim() : undefined
-      candidates.set(sessionId, {
-        sessionId,
-        ...title ? { title } : {},
-        ...cwd ? { cwd } : {},
-        ...agentPreset ? { agentPreset } : {},
-        ...typeof item.origin === 'string' ? { origin: item.origin } : {},
-        running: Boolean(item.running),
-        updatedAtMs: parseTimestampMs(item.updatedAt),
-      })
-    }
-  } else {
-    const persistence = (context as { sessionPersistence?: {
-      list?: (opts?: { signal?: AbortSignal }) => Promise<readonly {
-        header?: { id?: string; cwd?: string; origin?: string; createdAt?: unknown; agentPreset?: unknown }
-      }[]>
-    } } | undefined)?.sessionPersistence
-    if (typeof persistence?.list === 'function') {
-      const stored = await persistence.list(signal ? { signal } : undefined)
-      for (const snap of stored ?? []) {
-        const header = snap?.header
-        const sessionId = typeof header?.id === 'string' ? header.id.trim() : ''
+  // 1. Prefer cold-safe `ctx.sessionQuery.listSessions(signal)` (never activates cold Agents or requires Typert remoteAccess).
+  const sessionQuery = optionalService<SessionQueryLike>(context, 'sessionQuery')
+  if (typeof sessionQuery?.listSessions === 'function') {
+    try {
+      const records = await sessionQuery.listSessions(signal)
+      const sessionsService = optionalService<{ get?: (id: string) => unknown }>(context, 'sessions')
+      const projections = optionalService<SessionProjectionsLike>(context, 'sessionProjections')
+      const liveAgents = collectLiveAgents(context)
+      let summaryKeys: Iterable<string> = ['title', 'agentPreset', 'sessionListMetadata']
+      if (typeof projections?.summaryKeys === 'function') {
+        try { summaryKeys = projections.summaryKeys() } catch { /* ignore */ }
+      }
+      for (const record of records ?? []) {
+        const header = record?.header
+        const sessionId = nonEmptyString(header?.id)
         if (!sessionId || candidates.has(sessionId)) continue
-        const cwd = typeof header?.cwd === 'string' && header.cwd.trim() ? header.cwd.trim() : undefined
-        const agentPreset = typeof header?.agentPreset === 'string' && header.agentPreset.trim() ? header.agentPreset.trim() : undefined
+
+        const liveAgent = liveAgents.getById(sessionId)
+        let liveSession: unknown
+        if (typeof sessionsService?.get === 'function') {
+          try { liveSession = sessionsService.get(sessionId) } catch { /* ignore */ }
+        }
+        if (liveSession === undefined) liveSession = liveAgent?.session
+
+        let title: string | undefined
+        let agentPreset = nonEmptyString(header?.agentPreset)
+        let lastPromptAt: number | undefined
+
+        if (liveSession !== undefined) {
+          if (typeof sessionQuery.getListMetadata === 'function') {
+            try {
+              lastPromptAt = parseTimestampMs(sessionQuery.getListMetadata(liveSession)?.lastPromptAt)
+            } catch { /* ignore */ }
+          }
+          if (typeof projections?.getProjections === 'function') {
+            try {
+              const snap = projections.getProjections(liveSession, summaryKeys)
+              if (snap && !('error' in snap) && snap.values) {
+                title = nonEmptyString(snap.values.title)
+                if (!agentPreset) agentPreset = nonEmptyString(snap.values.agentPreset)
+                if (lastPromptAt === undefined) {
+                  const meta = snap.values.sessionListMetadata as { lastPromptAt?: unknown } | undefined
+                  lastPromptAt = parseTimestampMs(meta?.lastPromptAt)
+                }
+              }
+            } catch { /* ignore */ }
+          }
+        } else if (typeof projections?.getProjectionsFromCache === 'function') {
+          try {
+            const cached = projections.getProjectionsFromCache(header, summaryKeys)
+              ?? projections.getProjectionsFromCache(header, ['title'], { acceptLowerFormatVersion: true })
+            const values = cached?.values
+            if (values) {
+              title = nonEmptyString(values.title)
+              if (!agentPreset) agentPreset = nonEmptyString(values.agentPreset)
+              const meta = values.sessionListMetadata as { lastPromptAt?: unknown } | undefined
+              lastPromptAt = parseTimestampMs(meta?.lastPromptAt)
+            }
+          } catch { /* ignore */ }
+        }
+
+        let cwd = nonEmptyString(header?.cwd)
+        if (!cwd && liveAgent?.session) {
+          try { cwd = nonEmptyString(workingDirectory?.get?.(liveAgent.session)) } catch { /* ignore */ }
+        }
+        const createdAtMs = parseTimestampMs(header?.createdAt)
+        const updatedAtMs = createdAtMs !== undefined && lastPromptAt !== undefined
+          ? Math.max(createdAtMs, lastPromptAt)
+          : lastPromptAt ?? createdAtMs
+
         candidates.set(sessionId, {
           sessionId,
+          ...title ? { title } : {},
           ...cwd ? { cwd } : {},
           ...agentPreset ? { agentPreset } : {},
           ...typeof header?.origin === 'string' ? { origin: header.origin } : {},
-          running: false,
-          updatedAtMs: parseTimestampMs(header?.createdAt),
+          running: liveAgent?.status === 'running',
+          ...updatedAtMs !== undefined ? { updatedAtMs } : {},
         })
       }
+      populated = true
+    } catch (error) {
+      if (signal?.aborted) throw error
+      candidates.clear()
+      warnSessionListFailure(context, 'sessionQuery.listSessions', error)
     }
-    const agents = (context as {
-      agents?: { list?: () => readonly unknown[] } | Map<string, unknown>
-      workingDirectory?: { get?: (session: unknown) => string | undefined }
-    } | undefined)?.agents
-    const liveList: readonly unknown[] = typeof (agents as { list?: () => readonly unknown[] } | undefined)?.list === 'function'
-      ? (agents as { list: () => readonly unknown[] }).list()
-      : agents instanceof Map
-        ? [...agents.values()]
-        : []
-    const workingDirectory = (context as { workingDirectory?: { get?: (session: unknown) => string | undefined } } | undefined)?.workingDirectory
-    for (const rawAgent of liveList) {
-      const agent = rawAgent as {
-        id?: string
-        status?: string
-        session?: { id?: string; header?: { id?: string; cwd?: string; origin?: string; createdAt?: unknown; agentPreset?: unknown } }
+  }
+
+  // 2. Fallback to `sessionController.list` when `sessionQuery` is unavailable or threw.
+  if (!populated) {
+    const controller = optionalService<{
+      list?: (request: Record<string, never>, signal: AbortSignal) => Promise<{ items: readonly {
+        sessionId: string
+        updatedAt?: number
+        running?: boolean
+        origin?: string
+        cwd?: string
+        projections?: { values?: Record<string, unknown> }
+      }[] }>
+    }>(context, 'sessionController')
+    if (typeof controller?.list === 'function') {
+      try {
+        const { items } = await controller.list({}, signal ?? new AbortController().signal)
+        for (const item of items ?? []) {
+          const sessionId = nonEmptyString(item.sessionId)
+          if (!sessionId || candidates.has(sessionId)) continue
+          const values = item.projections?.values
+          const title = nonEmptyString(values?.title)
+          const agentPreset = nonEmptyString(values?.agentPreset)
+          const cwd = nonEmptyString(item.cwd)
+          candidates.set(sessionId, {
+            sessionId,
+            ...title ? { title } : {},
+            ...cwd ? { cwd } : {},
+            ...agentPreset ? { agentPreset } : {},
+            ...typeof item.origin === 'string' ? { origin: item.origin } : {},
+            running: Boolean(item.running),
+            updatedAtMs: parseTimestampMs(item.updatedAt),
+          })
+        }
+        populated = true
+      } catch (error) {
+        if (signal?.aborted) throw error
+        candidates.clear()
+        warnSessionListFailure(context, 'sessionController.list', error)
       }
-      const sessionId = typeof agent?.id === 'string' ? agent.id.trim()
-        : typeof agent?.session?.id === 'string' ? agent.session.id.trim() : ''
+    }
+  }
+
+  // 3. Final fallback: merge `sessionPersistence.list` (cold) with live `ctx.agents`, tolerating persistence failures.
+  if (!populated) {
+    const persistence = optionalService<{
+      list?: (opts?: { signal?: AbortSignal }) => Promise<readonly {
+        header?: { id?: string; cwd?: string; origin?: string; createdAt?: unknown; agentPreset?: unknown }
+      }[]>
+    }>(context, 'sessionPersistence')
+    if (typeof persistence?.list === 'function') {
+      try {
+        const stored = await persistence.list(signal ? { signal } : undefined)
+        for (const snap of stored ?? []) {
+          const header = snap?.header
+          const sessionId = nonEmptyString(header?.id)
+          if (!sessionId || candidates.has(sessionId)) continue
+          const cwd = nonEmptyString(header?.cwd)
+          const agentPreset = nonEmptyString(header?.agentPreset)
+          candidates.set(sessionId, {
+            sessionId,
+            ...cwd ? { cwd } : {},
+            ...agentPreset ? { agentPreset } : {},
+            ...typeof header?.origin === 'string' ? { origin: header.origin } : {},
+            running: false,
+            updatedAtMs: parseTimestampMs(header?.createdAt),
+          })
+        }
+      } catch (error) {
+        if (signal?.aborted) throw error
+        warnSessionListFailure(context, 'sessionPersistence.list', error)
+      }
+    }
+    const liveAgents = collectLiveAgents(context)
+    for (const agent of liveAgents.list) {
+      const sessionId = nonEmptyString(agent?.id) ?? nonEmptyString(agent?.session?.id)
       if (!sessionId) continue
       const header = agent?.session?.header
       let cwd: string | undefined
-      try { cwd = agent?.session ? workingDirectory?.get?.(agent.session)?.trim() || undefined : undefined } catch { /* ignore */ }
-      if (!cwd && typeof header?.cwd === 'string' && header.cwd.trim()) cwd = header.cwd.trim()
-      const agentPreset = typeof header?.agentPreset === 'string' && header.agentPreset.trim() ? header.agentPreset.trim() : undefined
+      try { cwd = agent?.session ? nonEmptyString(workingDirectory?.get?.(agent.session)) : undefined } catch { /* ignore */ }
+      if (!cwd) cwd = nonEmptyString(header?.cwd)
+      const agentPreset = nonEmptyString(header?.agentPreset)
       const existing = candidates.get(sessionId)
       candidates.set(sessionId, {
         ...existing,

@@ -11,7 +11,7 @@ import { ALL_HANDS_ID, ROLE_TOOL_PRESETS, SUPERAGENT_HOST_PATTERN, UserError, Wo
 import type { PromoteRequest, PromoteResult } from '../promote.ts'
 import { PromoteError } from '../promote.ts'
 import type { RoomManager } from '../rooms.ts'
-import { RotateSessionError, type RotateSessionRequest, type RotateSessionResult } from '../session-rotate.ts'
+import { ROTATE_HANDOFF_MODES, RotateSessionError, type RotateSessionRequest, type RotateSessionResult } from '../session-rotate.ts'
 import { ShellError, cleanupOrphanSession, normalizeShellErrorStatus, validatePresetAndModel,
   type BindSessionOptions, type ReleaseSession } from '../session-shell.ts'
 import type { EnsureSessionOptions } from '../sessions.ts'
@@ -206,7 +206,10 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
         const roleDir = host.stateDir
           ? sessionWorkingDirectory(draftSuperagent, host.stateDir, existsSync)
           : resolvedWorkspace.directory
-        const capabilities = explicitCapabilities ?? (host.stateDir ? superagentSessionCapabilities(draftSuperagent, host.stateDir) : undefined)
+        const capabilitiesHomeFallback = host.stateDir ?? explicitCapabilities?.homeCwd
+        const capabilities = capabilitiesHomeFallback
+          ? superagentSessionCapabilities(draftSuperagent, capabilitiesHomeFallback)
+          : undefined
         if (roleDir && isAbsolute(roleDir) && !existsSync(roleDir)) mkdirSync(roleDir, { recursive: true })
         const nativeSessionId = host.createNativeSession
           ? await host.createNativeSession(roleDir, args.name, {
@@ -252,7 +255,7 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
             ...args.parent_session_id !== undefined ? { parentSessionId: args.parent_session_id } : {},
             ...triggers !== undefined ? { triggers } : {},
             ...args.join_all_hands !== undefined ? { joinAllHands: args.join_all_hands } : {},
-            ...args.session_capabilities ? { sessionCapabilities: args.session_capabilities } : {},
+            ...explicitCapabilities ? { sessionCapabilities: explicitCapabilities } : {},
             ...args.capabilities ? { capabilities: args.capabilities } : {},
             ...args.persona ? { persona: args.persona } : {}, ...args.skills ? { skills: args.skills } : {},
             ...resolvedWorkspace.directory ? { directory: resolvedWorkspace.directory } : {},
@@ -361,6 +364,8 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
         model: SuperagentModelSchema.optional().describe('Native DSH model only; refused for external ACP presets.'),
         reason: z.string().trim().min(1).max(500).optional(),
         client_request_id: z.string().trim().min(1).max(200).optional(),
+        handoff_mode: z.enum(ROTATE_HANDOFF_MODES).optional()
+          .describe('Handoff carryover strategy: summary (default), work-only (active 1ACP work only), or none (clean shift).'),
       }).strict(),
       execute: async args => {
         if (!host.rotateSession) {
@@ -371,6 +376,7 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
           ...args.model !== undefined ? { model: args.model } : {},
           ...args.reason !== undefined ? { reason: args.reason } : {},
           ...args.client_request_id !== undefined ? { clientRequestId: args.client_request_id } : {},
+          ...args.handoff_mode !== undefined ? { handoffMode: args.handoff_mode } : {},
         })
       },
     }),

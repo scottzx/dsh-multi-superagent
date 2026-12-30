@@ -373,6 +373,11 @@ const SessionCapabilitiesSchema = z.object({
   roleKind: z.enum(['alice', 'bob', 'pm', 'specialist']).optional(),
   roleId: z.string().trim().min(1).max(128).optional(),
 }).strict()
+const HTTP_PROMOTE_CREATE_ONLY_FIELDS = [
+  'id', 'name', 'layer', 'level', 'roleKind', 'toolPolicy', 'parentSessionId', 'triggers', 'joinAllHands',
+  'skills', 'sessionCapabilities', 'capabilities', 'persona', 'repository', 'feishuCli', 'acpRoleId',
+  'companionRoleId', 'agentPreset', 'model',
+] as const
 const WorkspaceIdSchema = z.string().trim().min(1).max(200)
 const SuperagentHostSchema = z.string().trim().regex(SUPERAGENT_HOST_PATTERN, 'host must match host:<remote> (e.g. host:macbook)')
 const AvatarIdSchema = z.string().trim().refine(isValidAvatarId, 'avatarId must be one of 01..20')
@@ -1473,7 +1478,10 @@ function routes(runtime: HttpHost): Routes {
       }
       assertUniqueWorkspacePm(draftSuperagent, existingList)
       const roleDir = stateDir ? sessionWorkingDirectory(draftSuperagent, stateDir, existsSync) : resolvedWorkspace.directory
-      const capabilities = explicitCapabilities ?? (stateDir ? superagentSessionCapabilities(draftSuperagent, stateDir) : undefined)
+      const capabilitiesHomeFallback = stateDir ?? explicitCapabilities?.homeCwd
+      const capabilities = capabilitiesHomeFallback
+        ? superagentSessionCapabilities(draftSuperagent, capabilitiesHomeFallback)
+        : undefined
       if (roleDir && isAbsolute(roleDir) && !existsSync(roleDir)) mkdirSync(roleDir, { recursive: true })
       const nativeSessionId = runtime.createNativeSession
         ? await runtime.createNativeSession(roleDir, args.name, {
@@ -1519,7 +1527,7 @@ function routes(runtime: HttpHost): Routes {
           ...args.parentSessionId !== undefined ? { parentSessionId: args.parentSessionId } : {},
           ...args.triggers !== undefined ? { triggers: args.triggers } : {},
           ...args.joinAllHands !== undefined ? { joinAllHands: args.joinAllHands } : {},
-          ...args.sessionCapabilities ? { sessionCapabilities: args.sessionCapabilities } : {},
+          ...explicitCapabilities ? { sessionCapabilities: explicitCapabilities } : {},
           ...args.capabilities ? { capabilities: args.capabilities } : {}, ...args.persona ? { persona: args.persona } : {},
           ...args.skills ? { skills: args.skills } : {},
           ...resolvedWorkspace.directory ? { directory: resolvedWorkspace.directory } : {},
@@ -1571,9 +1579,16 @@ function routes(runtime: HttpHost): Routes {
       }).strict().parse(await body())
       if (args.mode === 'bind') throw new RouteError(400, BIND_UNSUPPORTED_MESSAGE)
       if (!runtime.promote) throw new RouteError(501, 'This deployment cannot promote a Session')
-      // The two target forms are exclusive; `resolveTarget` refuses them together too, so refuse here instead of dropping one.
-      if (args.targetSuperagentId && (args.id !== undefined || args.name !== undefined || args.agentPreset !== undefined || args.model !== undefined)) {
-        throw new RouteError(400, 'Name either targetSuperagentId, or fields (id, name, agentPreset, model) for a new superagent, not both')
+      // The two target forms are exclusive; refuse any create-only field alongside targetSuperagentId instead of silently dropping it.
+      if (args.targetSuperagentId) {
+        const conflicting = HTTP_PROMOTE_CREATE_ONLY_FIELDS.filter(field => args[field] !== undefined)
+        if (conflicting.length > 0) {
+          throw new PromoteError(
+            400,
+            `Cannot pass create-only field(s) (${conflicting.join(', ')}) with targetSuperagentId; merge accepts only sourceSessionId, targetSuperagentId, workspaceId, directory, and host. Use PATCH superagents/${args.targetSuperagentId} to update role attributes.`,
+            'PROMOTE_MERGE_FIELD_CONFLICT',
+          )
+        }
       }
       return await runtime.promote({ sourceSessionId: args.sourceSessionId, mode: 'inherit',
         ...args.targetSuperagentId ? { targetSuperagentId: args.targetSuperagentId } : {},

@@ -244,7 +244,9 @@ export function liveDirectory(host: PromoteHost, sessionId: string): string | un
 export function resolveTarget(host: Pick<PromoteHost, 'store'>, request: PromoteRequest, sessionId?: string):
   Superagent | PromoteNewSuperagent {
   const targetId = request.targetSuperagentId?.trim()
-  if (targetId && request.newSuperagent) throw new PromoteError(400, 'Name either targetSuperagentId, or id and name for a new superagent, not both')
+  if (targetId && request.newSuperagent) {
+    throw new PromoteError(400, 'Name either targetSuperagentId, or id and name for a new superagent, not both', 'PROMOTE_MERGE_FIELD_CONFLICT')
+  }
   if (!targetId && !request.newSuperagent) throw new PromoteError(400, 'A promotion needs targetSuperagentId, or id and name for a new superagent')
   const superagents = host.store.team.superagents.list()
   if (targetId) {
@@ -544,6 +546,7 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
     // `lead_team_create_superagent` so invalid level/parent/workspace/unique-PM cannot fail AFTER `session_rotate`.
     const currentRoster = host.store.team.superagents.list()
     let preflightNewId: string | undefined
+    let preflightExplicitCapabilities: SessionCapabilities | undefined
     if (existing) {
       const nextDirectory = !isAlice && directory && directory !== existing.directory ? directory : existing.directory
       const nextWorkspaceId = !isAlice && resolvedWorkspaceId && resolvedWorkspaceId !== existing.workspaceId
@@ -573,6 +576,7 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
       const explicitCapabilities = created.sessionCapabilities === undefined
         ? undefined
         : checkedSessionCapabilities(created.sessionCapabilities, layer)
+      preflightExplicitCapabilities = explicitCapabilities
       checkedCapabilityProjectRoot(directory, explicitCapabilities)
       if (created.parentSessionId !== undefined) {
         checkedParentSessionId(created.parentSessionId, resolvedId, currentRoster, {
@@ -752,6 +756,7 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
       ...created,
       id: resolvedId,
       ...(created.agentPreset !== undefined ? { agentPreset: targetPreset! } : {}),
+      ...(preflightExplicitCapabilities !== undefined ? { sessionCapabilities: preflightExplicitCapabilities } : {}),
     }
     const draftSuperagent: Superagent = {
       id: resolvedId,
@@ -761,10 +766,10 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
       createdAt: '',
       ...(created.layer !== undefined ? { layer: created.layer } : {}),
       ...(directory ? { directory } : {}),
-      ...(created.sessionCapabilities !== undefined ? { sessionCapabilities: created.sessionCapabilities } : {}),
+      ...(preflightExplicitCapabilities !== undefined ? { sessionCapabilities: preflightExplicitCapabilities } : {}),
     }
     const roleDir = sessionWorkingDirectory(draftSuperagent, host.machine.stateDir, existsSync)
-    const capabilities = created.sessionCapabilities ?? superagentSessionCapabilities(draftSuperagent, host.machine.stateDir)
+    const capabilities = superagentSessionCapabilities(draftSuperagent, host.machine.stateDir)
 
     // Stage 3: Mint clean shell in `roleDir` and verify no forward cycle.
     let newSessionId: string | undefined
