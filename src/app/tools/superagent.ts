@@ -364,8 +364,7 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
         model: SuperagentModelSchema.optional().describe('Native DSH model only; refused for external ACP presets.'),
         reason: z.string().trim().min(1).max(500).optional(),
         client_request_id: z.string().trim().min(1).max(200).optional(),
-        handoff_mode: z.enum(ROTATE_HANDOFF_MODES).optional()
-          .describe('Carryover: summary (default), work-only, or none.'),
+        handoff_mode: z.enum(ROTATE_HANDOFF_MODES).optional().describe('Context carryover: summary (default, ~8k handoff), work-only (drop old chat, keep 1ACP todos/work), or none (blank shell, 1ACP state still migrated).'),
       }).strict(),
       execute: async args => {
         if (!host.rotateSession) {

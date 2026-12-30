@@ -115,6 +115,9 @@ describe('superagent_workspace_tree', () => {
     mkdirSync(join(ws, '.aws'), { recursive: true })
     mkdirSync(join(ws, '.docker'), { recursive: true })
     mkdirSync(join(ws, '.GIT'), { recursive: true })
+    mkdirSync(join(ws, '.config', 'gh'), { recursive: true })
+    mkdirSync(join(ws, 'sub', '.config', 'gh'), { recursive: true })
+    mkdirSync(join(ws, 'sub2', '.CONFIG', 'GH'), { recursive: true })
     mkdirSync(join(ws, 'node_modules', 'pkg'), { recursive: true })
     mkdirSync(join(ws, 'dist'), { recursive: true })
     writeFileSync(join(ws, 'README.md'), '# hello\n', 'utf8')
@@ -125,6 +128,10 @@ describe('superagent_workspace_tree', () => {
     writeFileSync(join(ws, '.ssh', 'id_ed25519'), 'PRIVATE\n', 'utf8')
     writeFileSync(join(ws, '.aws', 'credentials'), 'AWS\n', 'utf8')
     writeFileSync(join(ws, '.docker', 'config.json'), '{}', 'utf8')
+    writeFileSync(join(ws, '.config', 'gh', 'hosts.yml'), 'github.com: {}\n', 'utf8')
+    writeFileSync(join(ws, '.config', 'app.json'), '{"ok":true}\n', 'utf8')
+    writeFileSync(join(ws, 'sub', '.config', 'gh', 'hosts.yml'), 'github.com: {}\n', 'utf8')
+    writeFileSync(join(ws, 'sub2', '.CONFIG', 'GH', 'config.yml'), 'git_protocol: https\n', 'utf8')
     writeFileSync(join(ws, 'node_modules', 'pkg', 'index.js'), 'module.exports = {}\n', 'utf8')
     symlinkSync(outside, join(ws, 'escape-link'))
 
@@ -143,13 +150,29 @@ describe('superagent_workspace_tree', () => {
     expect(counts.skipped).toBeGreaterThanOrEqual(1)
     expect(counts.ignored).toBeGreaterThanOrEqual(6)
 
-    // include_ignored shows node_modules/dist, still never restricted dirs (.git/.ssh/.aws/.docker/.GIT).
+    // include_ignored shows node_modules/dist, still never restricted dirs (.git/.ssh/.aws/.docker/.GIT/.config/gh).
     const ignoredTree = await run(tools, 'superagent_workspace_tree', { depth: 2, include_ignored: true })
     const ignoredNames = (ignoredTree.entries as { name: string }[]).map(entry => entry.name)
     expect(ignoredNames).toContain('node_modules')
     expect(ignoredNames).toContain('dist')
     for (const hidden of ['.git', '.GIT', '.ssh', '.aws', '.docker']) {
       expect(ignoredNames, hidden).not.toContain(hidden)
+    }
+
+    // Walking depth 3 keeps .config and .config/app.json while skipping .config/gh at every depth & case (both default and include_ignored).
+    const collectPaths = (entries: { path: string; children?: { path: string; children?: unknown[] }[] }[]): string[] =>
+      entries.flatMap(entry => [entry.path, ...(entry.children ? collectPaths(entry.children as never) : [])])
+    for (const includeIgnored of [false, true]) {
+      const deepTree = await run(tools, 'superagent_workspace_tree', { depth: 3, include_ignored: includeIgnored })
+      const paths = collectPaths(deepTree.entries as never)
+      expect(paths, `include_ignored=${includeIgnored} .config`).toContain('.config')
+      expect(paths, `include_ignored=${includeIgnored} .config/app.json`).toContain('.config/app.json')
+      expect(paths, `include_ignored=${includeIgnored} .config/gh`).not.toContain('.config/gh')
+      expect(paths, `include_ignored=${includeIgnored} sub/.config/gh`).not.toContain('sub/.config/gh')
+      expect(paths, `include_ignored=${includeIgnored} sub2/.CONFIG/GH`).not.toContain('sub2/.CONFIG/GH')
+      const deepCounts = deepTree.counts as { ignored: number }
+      // 4 top-level restricted dirs on case-insensitive FS (macOS, where .git/.GIT collapse) / 5 on case-sensitive FS (Linux) + 3 .config/gh variants (+ node_modules/dist when include_ignored=false).
+      expect(deepCounts.ignored, `include_ignored=${includeIgnored}`).toBeGreaterThanOrEqual(includeIgnored ? 7 : 9)
     }
 
     // Bob's lead_file_tree keeps exact original limit semantics (no `ignored` count field).
@@ -173,6 +196,8 @@ describe('superagent_workspace_tree', () => {
     await expect(run(tools, 'superagent_workspace_tree', { path: '.git' })).rejects.toThrow(/restricted/)
     await expect(run(tools, 'superagent_workspace_tree', { path: '.ssh' })).rejects.toThrow(/restricted/)
     await expect(run(tools, 'superagent_workspace_tree', { path: '.aws' })).rejects.toThrow(/restricted/)
+    await expect(run(tools, 'superagent_workspace_tree', { path: '.config/gh' })).rejects.toThrow(/restricted/)
+    await expect(run(tools, 'superagent_workspace_tree', { path: 'sub2/.CONFIG/GH' })).rejects.toThrow(/restricted/)
   })
 })
 
