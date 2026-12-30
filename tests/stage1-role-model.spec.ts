@@ -250,7 +250,8 @@ describe('stage 1 role fields at API and tool boundaries', () => {
       .toMatchObject({ status: 400, body: { code: 'invalidSessionCapabilities' } })
     const roster = await call('GET', 'superagents')
     expect(roster.body).toMatchObject({ superagents: expect.arrayContaining([
-      expect.objectContaining({ id: 'dev', layer: 'specialist', level: 3, sessionCapabilities: capabilities }),
+      expect.objectContaining({ id: 'dev', layer: 'specialist', level: 3,
+        sessionCapabilities: { ...capabilities, roleKind: 'specialist', roleId: 'dev' } }),
       expect.objectContaining({ id: 'dev2', layer: 'specialist', level: 2, sessionCapabilities: capabilities }),
     ]) })
     expect(await call('POST', 'superagents/promote', { sourceSessionId: 'session-source', id: 'promoted', name: 'Promoted',
@@ -271,9 +272,10 @@ describe('stage 1 role fields at API and tool boundaries', () => {
       session_capabilities: capabilities })
     const devId = created.superagent.id
     expect(devId).toBeTruthy()
-    expect(created.superagent).toMatchObject({ layer: 'specialist', level: 2, sessionCapabilities: capabilities })
+    expect(created.superagent).toMatchObject({ layer: 'specialist', level: 2,
+      sessionCapabilities: { ...capabilities, roleKind: 'specialist', roleId: devId } })
     const updated = await run(lead, 'lead_team_update_superagent', { id: devId, level: 3,
-      session_capabilities: { ...capabilities } })
+      session_capabilities: { ...capabilities, roleKind: 'specialist', roleId: devId } })
     expect(updated.superagent.level).toBe(3)
     engine.addSuperagent({ id: 'owner', name: 'Owner', role: 'specialist', createdAt: '' })
     engine.addTeam({ id: 'group', name: 'Group', kind: 'group', memberIds: ['owner'], leadId: 'owner', createdAt: '' })

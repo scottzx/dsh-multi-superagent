@@ -255,7 +255,7 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
             ...args.parent_session_id !== undefined ? { parentSessionId: args.parent_session_id } : {},
             ...triggers !== undefined ? { triggers } : {},
             ...args.join_all_hands !== undefined ? { joinAllHands: args.join_all_hands } : {},
-            ...explicitCapabilities ? { sessionCapabilities: explicitCapabilities } : {},
+            ...explicitCapabilities && capabilities ? { sessionCapabilities: capabilities } : {},
             ...args.capabilities ? { capabilities: args.capabilities } : {},
             ...args.persona ? { persona: args.persona } : {}, ...args.skills ? { skills: args.skills } : {},
             ...resolvedWorkspace.directory ? { directory: resolvedWorkspace.directory } : {},
@@ -357,7 +357,7 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
     }),
     tool({
       name: 'lead_team_rotate_session',
-      description: 'Rotate an active resident superagent onto a fresh Session shell (change agent_preset/model or start a new shift) while preserving its ID, memory, and in-flight 1ACP work.',
+      description: 'Rotate an active resident onto a fresh Session shell (change agent_preset/model or new shift), keeping its ID; handoff_mode controls summary/in-flight work carryover.',
       schema: z.object({
         superagent_id: MemberSchema.describe('Superagent id, legacyId, or current sessionId.'),
         agent_preset: AgentPresetSchema.optional().describe('Target preset from orchestrator_read presets; defaults to current preset.'),
@@ -365,7 +365,7 @@ export function leadTeamTools(host: LeadTeamToolsHost): Tool[] {
         reason: z.string().trim().min(1).max(500).optional(),
         client_request_id: z.string().trim().min(1).max(200).optional(),
         handoff_mode: z.enum(ROTATE_HANDOFF_MODES).optional()
-          .describe('Handoff carryover strategy: summary (default), work-only (active 1ACP work only), or none (clean shift).'),
+          .describe('Carryover: summary (default), work-only, or none.'),
       }).strict(),
       execute: async args => {
         if (!host.rotateSession) {

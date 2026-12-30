@@ -263,7 +263,8 @@ export interface SuperagentSessionRecord {
 {
   "agentPreset": "dsh-superagent-superagent",
   "reason": "switch_to_standard_shift",
-  "clientRequestId": "rot-optional-idempotency-key"
+  "clientRequestId": "rot-optional-idempotency-key",
+  "handoffMode": "summary"
 }
 ```
 
@@ -273,6 +274,7 @@ export interface SuperagentSessionRecord {
 | `model` | `{ provider: string; model: string; reasoningEffort?: string }` | 否 | 仅原生 DSH preset 可传的模型路由覆盖；外部 ACP preset（`oneagents-acp-*`）自行管理模型，传 `model` 时返回 `400 MODEL_NOT_ALLOWED_FOR_ACP_PRESET` |
 | `reason` | `string` | 否 | 写入 `session_rotate` 与 `sessionHistory[]` 的审计原因 |
 | `clientRequestId` | `string` | 否 | 幂等键；省略时由服务端生成；显式传入时在 HTTP 层（`KV.sessions.rotations`）与 1ACP 双边持久化幂等（同键同参零副作用返回原结果，同键异参返回 `409 IDEMPOTENCY_CONFLICT`） |
+| `handoffMode` / `handoff_mode` | `'summary' \| 'work-only' \| 'none'` | 否 | 换壳交接策略（默认 `'summary'`）：`'summary'` 携带历史摘要、交接文件与活跃 1ACP 工作；`'work-only'` 仅携带活跃 1ACP 工作且不写历史记忆文件；`'none'` 纯净开新班次（HTTP 使用 `handoffMode`，Bob 工具 `lead_team_rotate_session` 使用 `handoff_mode`） |
 
 **响应体（`200 OK`）**：
 
@@ -286,6 +288,7 @@ export interface SuperagentSessionRecord {
   "rotatedAt": "2026-12-23T17:00:00.000Z",
   "archived": true,
   "memoryFilePath": "<roleDir>/tdai-memory/rotated-from-session-old-uuid.md",
+  "handoffMode": "summary",
   "workbenchRotated": true,
   "sessionHistory": []
 }

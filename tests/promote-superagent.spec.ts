@@ -1210,7 +1210,7 @@ describe('promotion and always-on conversation forwarding on a running Runtime',
         status: 400,
         body: {
           code: 'PROMOTE_MERGE_FIELD_CONFLICT',
-          error: expect.stringMatching(/layer.*roleKind.*skills.*persona.*PATCH superagents\/alice/),
+          error: expect.stringMatching(/layer.*roleKind.*skills.*persona.*mode and atSeq.*PATCH superagents\/alice/),
         },
       })
       expect(agents.size).toBe(before)
@@ -1248,11 +1248,23 @@ describe('promotion and always-on conversation forwarding on a running Runtime',
         roleKind: 'specialist',
         roleId: String(created.body.id),
       })
+      // Local roster immediately persists completed roleKind/roleId so PATCH cannot diverge from 1ACP frozen state.
+      expect(runtime.engine.superagent(String(created.body.id))?.sessionCapabilities).toEqual({
+        pm: false,
+        resident: true,
+        homeCwd: projectDir,
+        roleKind: 'specialist',
+        roleId: String(created.body.id),
+      })
+      const conflictingPatch = await api('PATCH', `superagents/${String(created.body.id)}`, {
+        sessionCapabilities: { pm: false, resident: true, homeCwd: projectDir, roleKind: 'specialist', roleId: 'other-role' },
+      })
+      expect(conflictingPatch).toMatchObject({ status: 400, body: { code: 'sessionCapabilitiesFrozen' } })
       wbBind.mockRestore()
       wbDeclare.mockRestore()
       addSpy.mockRestore()
 
-      // First promotion with explicit sessionCapabilities omitting roleKind/roleId still declares unified roleKind & roleId before commit.
+      // First promotion with explicit sessionCapabilities omitting roleKind/roleId declares AND persists unified roleKind & roleId.
       const promoteDeclared: unknown[] = []
       const promoteDeclareSpy = vi.spyOn(runtime.workbench, 'sessionCapabilityDeclare').mockImplementation(async req => {
         promoteDeclared.push(req.capabilities)
@@ -1267,6 +1279,13 @@ describe('promotion and always-on conversation forwarding on a running Runtime',
       })
       expect(ok.status).toBe(200)
       expect(promoteDeclared[0]).toEqual({
+        pm: false,
+        resident: true,
+        homeCwd: projectDir,
+        roleKind: 'specialist',
+        roleId: 'writer',
+      })
+      expect(runtime.engine.superagent('writer')?.sessionCapabilities).toEqual({
         pm: false,
         resident: true,
         homeCwd: projectDir,

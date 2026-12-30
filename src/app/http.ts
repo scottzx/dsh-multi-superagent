@@ -1527,7 +1527,7 @@ function routes(runtime: HttpHost): Routes {
           ...args.parentSessionId !== undefined ? { parentSessionId: args.parentSessionId } : {},
           ...args.triggers !== undefined ? { triggers: args.triggers } : {},
           ...args.joinAllHands !== undefined ? { joinAllHands: args.joinAllHands } : {},
-          ...explicitCapabilities ? { sessionCapabilities: explicitCapabilities } : {},
+          ...explicitCapabilities && capabilities ? { sessionCapabilities: capabilities } : {},
           ...args.capabilities ? { capabilities: args.capabilities } : {}, ...args.persona ? { persona: args.persona } : {},
           ...args.skills ? { skills: args.skills } : {},
           ...resolvedWorkspace.directory ? { directory: resolvedWorkspace.directory } : {},
@@ -1585,7 +1585,7 @@ function routes(runtime: HttpHost): Routes {
         if (conflicting.length > 0) {
           throw new PromoteError(
             400,
-            `Cannot pass create-only field(s) (${conflicting.join(', ')}) with targetSuperagentId; merge accepts only sourceSessionId, targetSuperagentId, workspaceId, directory, and host. Use PATCH superagents/${args.targetSuperagentId} to update role attributes.`,
+            `Cannot pass create-only field(s) (${conflicting.join(', ')}) with targetSuperagentId; merge accepts only sourceSessionId, targetSuperagentId, workspaceId, directory, and host (plus compatibility fields mode and atSeq). Use PATCH superagents/${args.targetSuperagentId} to update role attributes.`,
             'PROMOTE_MERGE_FIELD_CONFLICT',
           )
         }

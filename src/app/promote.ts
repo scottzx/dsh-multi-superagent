@@ -752,12 +752,6 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
     // Case 1: New superagent with logical id (`sa-<uuid>` when omitted) and clean shell minted in `roleDir`.
     const created = target as PromoteNewSuperagent
     const resolvedId = preflightNewId ?? created.id?.trim() ?? newSuperagentId()
-    const resolvedCreated: PromoteNewSuperagent = {
-      ...created,
-      id: resolvedId,
-      ...(created.agentPreset !== undefined ? { agentPreset: targetPreset! } : {}),
-      ...(preflightExplicitCapabilities !== undefined ? { sessionCapabilities: preflightExplicitCapabilities } : {}),
-    }
     const draftSuperagent: Superagent = {
       id: resolvedId,
       name: created.name,
@@ -770,6 +764,12 @@ export async function promoteSuperagent(host: PromoteHost, request: PromoteReque
     }
     const roleDir = sessionWorkingDirectory(draftSuperagent, host.machine.stateDir, existsSync)
     const capabilities = superagentSessionCapabilities(draftSuperagent, host.machine.stateDir)
+    const resolvedCreated: PromoteNewSuperagent = {
+      ...created,
+      id: resolvedId,
+      ...(created.agentPreset !== undefined ? { agentPreset: targetPreset! } : {}),
+      ...(preflightExplicitCapabilities !== undefined ? { sessionCapabilities: capabilities } : {}),
+    }
 
     // Stage 3: Mint clean shell in `roleDir` and verify no forward cycle.
     let newSessionId: string | undefined

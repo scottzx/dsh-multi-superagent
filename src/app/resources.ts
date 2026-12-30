@@ -166,12 +166,30 @@ interface SessionQueryLike {
 
 interface SessionProjectionsLike {
   summaryKeys?: () => Iterable<string>
-  getProjections?: (session: unknown, keys: Iterable<string>) => { values?: Record<string, unknown> } | { error: unknown } | undefined
+  getProjections?: (session: unknown, keys: Iterable<string>) => {
+    values?: Record<string, unknown>
+    meta?: Record<string, { error?: boolean } | undefined>
+    error?: unknown
+  } | undefined
   getProjectionsFromCache?: (
     header: unknown,
     keys: Iterable<string>,
     options?: { acceptLowerFormatVersion?: boolean },
-  ) => { values?: Record<string, unknown> } | undefined
+  ) => {
+    values?: Record<string, unknown>
+    meta?: Record<string, { error?: boolean } | undefined>
+    error?: unknown
+  } | undefined
+}
+
+const PROMOTABLE_PROJECTION_KEYS = ['title', 'agentPreset', 'sessionListMetadata', 'workingDirectory'] as const
+
+function healthyProjectionValue(
+  snap: { values?: Record<string, unknown>; meta?: Record<string, { error?: boolean } | undefined> } | undefined,
+  key: (typeof PROMOTABLE_PROJECTION_KEYS)[number],
+): unknown {
+  if (!snap?.values || snap.meta?.[key]?.error === true) return undefined
+  return snap.values[key]
 }
 
 function optionalService<T>(context: Context | undefined, name: string): T | undefined {
@@ -264,6 +282,7 @@ export async function listPromotableSessions(options: {
   signal?: AbortSignal
 }): Promise<PromotableSessionRow[]> {
   const { context, store, masterId, personSeatSessionId, signal } = options
+  signal?.throwIfAborted()
   const hasWorkspaceWhitelist = options.localWorkspaces !== undefined
   const localWorkspaces = options.localWorkspaces ?? []
   const ownedSessionIds = new Set<string>()
@@ -319,12 +338,18 @@ export async function listPromotableSessions(options: {
   if (typeof sessionQuery?.listSessions === 'function') {
     try {
       const records = await sessionQuery.listSessions(signal)
+      signal?.throwIfAborted()
       const sessionsService = optionalService<{ get?: (id: string) => unknown }>(context, 'sessions')
       const projections = optionalService<SessionProjectionsLike>(context, 'sessionProjections')
       const liveAgents = collectLiveAgents(context)
-      let summaryKeys: Iterable<string> = ['title', 'agentPreset', 'sessionListMetadata']
+      let projectionKeys: readonly (typeof PROMOTABLE_PROJECTION_KEYS)[number][] = PROMOTABLE_PROJECTION_KEYS
+      let canFallbackTitleCache = true
       if (typeof projections?.summaryKeys === 'function') {
-        try { summaryKeys = projections.summaryKeys() } catch { /* ignore */ }
+        try {
+          const registered = new Set(projections.summaryKeys())
+          projectionKeys = PROMOTABLE_PROJECTION_KEYS.filter(key => registered.has(key))
+          canFallbackTitleCache = registered.has('title')
+        } catch { /* ignore */ }
       }
       for (const record of records ?? []) {
         const header = record?.header
@@ -339,7 +364,8 @@ export async function listPromotableSessions(options: {
         if (liveSession === undefined) liveSession = liveAgent?.session
 
         let title: string | undefined
-        let agentPreset = nonEmptyString(header?.agentPreset)
+        let projectedAgentPreset: string | undefined
+        let projectedCwd: string | undefined
         let lastPromptAt: number | undefined
 
         if (liveSession !== undefined) {
@@ -348,34 +374,36 @@ export async function listPromotableSessions(options: {
               lastPromptAt = parseTimestampMs(sessionQuery.getListMetadata(liveSession)?.lastPromptAt)
             } catch { /* ignore */ }
           }
-          if (typeof projections?.getProjections === 'function') {
+          if (projectionKeys.length > 0 && typeof projections?.getProjections === 'function') {
             try {
-              const snap = projections.getProjections(liveSession, summaryKeys)
-              if (snap && !('error' in snap) && snap.values) {
-                title = nonEmptyString(snap.values.title)
-                if (!agentPreset) agentPreset = nonEmptyString(snap.values.agentPreset)
-                if (lastPromptAt === undefined) {
-                  const meta = snap.values.sessionListMetadata as { lastPromptAt?: unknown } | undefined
-                  lastPromptAt = parseTimestampMs(meta?.lastPromptAt)
-                }
+              const snap = projections.getProjections(liveSession, projectionKeys)
+              title = nonEmptyString(healthyProjectionValue(snap, 'title'))
+              projectedAgentPreset = nonEmptyString(healthyProjectionValue(snap, 'agentPreset'))
+              projectedCwd = nonEmptyString(healthyProjectionValue(snap, 'workingDirectory'))
+              if (lastPromptAt === undefined) {
+                const meta = healthyProjectionValue(snap, 'sessionListMetadata') as { lastPromptAt?: unknown } | undefined
+                lastPromptAt = parseTimestampMs(meta?.lastPromptAt)
               }
             } catch { /* ignore */ }
           }
         } else if (typeof projections?.getProjectionsFromCache === 'function') {
           try {
-            const cached = projections.getProjectionsFromCache(header, summaryKeys)
-              ?? projections.getProjectionsFromCache(header, ['title'], { acceptLowerFormatVersion: true })
-            const values = cached?.values
-            if (values) {
-              title = nonEmptyString(values.title)
-              if (!agentPreset) agentPreset = nonEmptyString(values.agentPreset)
-              const meta = values.sessionListMetadata as { lastPromptAt?: unknown } | undefined
-              lastPromptAt = parseTimestampMs(meta?.lastPromptAt)
-            }
+            const cached = (projectionKeys.length > 0
+              ? projections.getProjectionsFromCache(header, projectionKeys)
+              : undefined)
+              ?? (canFallbackTitleCache
+                ? projections.getProjectionsFromCache(header, ['title'], { acceptLowerFormatVersion: true })
+                : undefined)
+            title = nonEmptyString(healthyProjectionValue(cached, 'title'))
+            projectedAgentPreset = nonEmptyString(healthyProjectionValue(cached, 'agentPreset'))
+            projectedCwd = nonEmptyString(healthyProjectionValue(cached, 'workingDirectory'))
+            const meta = healthyProjectionValue(cached, 'sessionListMetadata') as { lastPromptAt?: unknown } | undefined
+            lastPromptAt = parseTimestampMs(meta?.lastPromptAt)
           } catch { /* ignore */ }
         }
 
-        let cwd = nonEmptyString(header?.cwd)
+        const agentPreset = projectedAgentPreset ?? nonEmptyString(header?.agentPreset)
+        let cwd = projectedCwd ?? nonEmptyString(header?.cwd)
         if (!cwd && liveAgent?.session) {
           try { cwd = nonEmptyString(workingDirectory?.get?.(liveAgent.session)) } catch { /* ignore */ }
         }
@@ -417,13 +445,14 @@ export async function listPromotableSessions(options: {
     if (typeof controller?.list === 'function') {
       try {
         const { items } = await controller.list({}, signal ?? new AbortController().signal)
+        signal?.throwIfAborted()
         for (const item of items ?? []) {
           const sessionId = nonEmptyString(item.sessionId)
           if (!sessionId || candidates.has(sessionId)) continue
           const values = item.projections?.values
           const title = nonEmptyString(values?.title)
           const agentPreset = nonEmptyString(values?.agentPreset)
-          const cwd = nonEmptyString(item.cwd)
+          const cwd = nonEmptyString(values?.workingDirectory) ?? nonEmptyString(item.cwd)
           candidates.set(sessionId, {
             sessionId,
             ...title ? { title } : {},
@@ -453,6 +482,7 @@ export async function listPromotableSessions(options: {
     if (typeof persistence?.list === 'function') {
       try {
         const stored = await persistence.list(signal ? { signal } : undefined)
+        signal?.throwIfAborted()
         for (const snap of stored ?? []) {
           const header = snap?.header
           const sessionId = nonEmptyString(header?.id)
