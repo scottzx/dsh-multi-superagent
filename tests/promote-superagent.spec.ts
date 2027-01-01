@@ -1189,26 +1189,51 @@ describe('promotion and always-on conversation forwarding on a running Runtime',
       const both = await api('POST', 'superagents/promote', {
         sourceSessionId: 'session-ordinary', targetSuperagentId: 'alice', id: 'writer', name: 'Writer',
       })
-      expect(both.status).toBe(400)
+      expect(both).toMatchObject({ status: 400, body: { code: 'PROMOTE_MERGE_FIELD_CONFLICT' } })
       const mergeWithPreset = await api('POST', 'superagents/promote', {
         sourceSessionId: 'session-ordinary', targetSuperagentId: 'alice', agentPreset: 'oneagents-acp-agy2-pm',
       })
-      expect(mergeWithPreset.status).toBe(400)
+      expect(mergeWithPreset).toMatchObject({ status: 400, body: { code: 'PROMOTE_MERGE_FIELD_CONFLICT' } })
       const mergeWithModel = await api('POST', 'superagents/promote', {
         sourceSessionId: 'session-ordinary', targetSuperagentId: 'alice', model: { provider: 'openai', model: 'gpt-5' },
       })
-      expect(mergeWithModel.status).toBe(400)
+      expect(mergeWithModel).toMatchObject({ status: 400, body: { code: 'PROMOTE_MERGE_FIELD_CONFLICT' } })
+      const mergeWithRoleAttrs = await api('POST', 'superagents/promote', {
+        sourceSessionId: 'session-ordinary',
+        targetSuperagentId: 'alice',
+        persona: 'Should not be dropped silently',
+        roleKind: 'developer',
+        layer: 'specialist',
+        skills: ['review'],
+      })
+      expect(mergeWithRoleAttrs).toMatchObject({
+        status: 400,
+        body: {
+          code: 'PROMOTE_MERGE_FIELD_CONFLICT',
+          error: expect.stringMatching(/layer.*roleKind.*skills.*persona.*mode and atSeq.*PATCH superagents\/alice/),
+        },
+      })
       expect(agents.size).toBe(before)
 
-      // POST superagents supports one-step sa-<uuid> + agentPreset with strict pre-bind ordering.
+      // POST superagents supports one-step sa-<uuid> + agentPreset with strict pre-bind ordering and unified roleKind/roleId.
       const order: string[] = []
+      const declaredPayloads: unknown[] = []
       const wbBind = vi.spyOn(runtime.workbench, 'sessionBind').mockImplementation(async () => { order.push('sessionBind') })
-      const wbDeclare = vi.spyOn(runtime.workbench, 'sessionCapabilityDeclare').mockImplementation(async () => { order.push('sessionCapabilityDeclare') })
+      const wbDeclare = vi.spyOn(runtime.workbench, 'sessionCapabilityDeclare').mockImplementation(async req => {
+        order.push('sessionCapabilityDeclare')
+        declaredPayloads.push(req.capabilities)
+      })
       const addSpy = vi.spyOn(runtime.engine, 'addSuperagent').mockImplementationOnce(member => {
         order.push('addSuperagent')
         return Object.getPrototypeOf(runtime.engine).addSuperagent.call(runtime.engine, member)
       })
-      const created = await api('POST', 'superagents', { name: 'OneStep ACP', agentPreset: 'oneagents-acp-agy2-pm' })
+      const created = await api('POST', 'superagents', {
+        name: 'OneStep ACP',
+        layer: 'specialist',
+        directory: projectDir,
+        sessionCapabilities: { pm: false, resident: true, homeCwd: projectDir },
+        agentPreset: 'oneagents-acp-agy2-pm',
+      })
       expect(created.status).toBe(200)
       expect(String(created.body.id)).toMatch(/^sa-/)
       expect(created.body.agentPreset).toBe('oneagents-acp-agy2-pm')
@@ -1216,13 +1241,58 @@ describe('promotion and always-on conversation forwarding on a running Runtime',
       expect(order.indexOf('sessionBind')).toBeGreaterThanOrEqual(0)
       expect(order.indexOf('sessionCapabilityDeclare')).toBeGreaterThan(order.indexOf('sessionBind'))
       expect(order.indexOf('addSuperagent')).toBeGreaterThan(order.indexOf('sessionCapabilityDeclare'))
+      expect(declaredPayloads[0]).toEqual({
+        pm: false,
+        resident: true,
+        homeCwd: projectDir,
+        roleKind: 'specialist',
+        roleId: String(created.body.id),
+      })
+      // Local roster immediately persists completed roleKind/roleId so PATCH cannot diverge from 1ACP frozen state.
+      expect(runtime.engine.superagent(String(created.body.id))?.sessionCapabilities).toEqual({
+        pm: false,
+        resident: true,
+        homeCwd: projectDir,
+        roleKind: 'specialist',
+        roleId: String(created.body.id),
+      })
+      const conflictingPatch = await api('PATCH', `superagents/${String(created.body.id)}`, {
+        sessionCapabilities: { pm: false, resident: true, homeCwd: projectDir, roleKind: 'specialist', roleId: 'other-role' },
+      })
+      expect(conflictingPatch).toMatchObject({ status: 400, body: { code: 'sessionCapabilitiesFrozen' } })
       wbBind.mockRestore()
       wbDeclare.mockRestore()
       addSpy.mockRestore()
 
-      // First promotion succeeds; re-promoting the same source fails with 409 naming the existing target.
-      const ok = await api('POST', 'superagents/promote', { sourceSessionId: 'session-ordinary', id: 'writer', name: 'Writer' })
+      // First promotion with explicit sessionCapabilities omitting roleKind/roleId declares AND persists unified roleKind & roleId.
+      const promoteDeclared: unknown[] = []
+      const promoteDeclareSpy = vi.spyOn(runtime.workbench, 'sessionCapabilityDeclare').mockImplementation(async req => {
+        promoteDeclared.push(req.capabilities)
+      })
+      const ok = await api('POST', 'superagents/promote', {
+        sourceSessionId: 'session-ordinary',
+        id: 'writer',
+        name: 'Writer',
+        layer: 'specialist',
+        directory: projectDir,
+        sessionCapabilities: { pm: false, resident: true, homeCwd: projectDir },
+      })
       expect(ok.status).toBe(200)
+      expect(promoteDeclared[0]).toEqual({
+        pm: false,
+        resident: true,
+        homeCwd: projectDir,
+        roleKind: 'specialist',
+        roleId: 'writer',
+      })
+      expect(runtime.engine.superagent('writer')?.sessionCapabilities).toEqual({
+        pm: false,
+        resident: true,
+        homeCwd: projectDir,
+        roleKind: 'specialist',
+        roleId: 'writer',
+      })
+      promoteDeclareSpy.mockRestore()
       const dup = await api('POST', 'superagents/promote', { sourceSessionId: 'session-ordinary', id: 'writer2', name: 'Writer 2' })
       expect(dup.status).toBe(409)
       expect(String(dup.body.error)).toContain(String(ok.body.sessionId))

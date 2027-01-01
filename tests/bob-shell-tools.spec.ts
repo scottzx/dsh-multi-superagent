@@ -138,6 +138,79 @@ describe('lead_team_create_superagent preset, model, pre-flight, and pre-bind pa
     expect(releaseSession).toHaveBeenCalledWith('session-minted-2', { keepInbox: false })
     expect(archiveSession).toHaveBeenCalledWith('session-minted-2')
     expect(repo.team.superagents.list()).toHaveLength(countBefore)
+
+    // Explicit session_capabilities without roleKind/roleId declares AND persists unified roleKind & roleId immediately.
+    bindSession.mockClear()
+    const specialistDir = join(stateDir, 'proj-spec')
+    mkdirSync(specialistDir, { recursive: true })
+    const specCreated = await createWithToken.execute(createWithToken.schema.parse({
+      name: 'Explicit Cap Specialist',
+      layer: 'specialist',
+      directory: specialistDir,
+      session_capabilities: { pm: false, resident: true, homeCwd: specialistDir },
+    }), new AbortController().signal) as { superagent: Superagent }
+    const expectedSpecCaps = {
+      pm: false, resident: true, homeCwd: specialistDir, roleKind: 'specialist' as const, roleId: specCreated.superagent.id,
+    }
+    expect(bindSession).toHaveBeenCalledWith(specCreated.superagent.sessionId, expectedSpecCaps)
+    expect(specCreated.superagent.sessionCapabilities).toEqual(expectedSpecCaps)
+    expect(repo.team.superagents.get(specCreated.superagent.id)?.sessionCapabilities).toEqual(expectedSpecCaps)
+    // Because roleKind/roleId are already frozen locally, trying to overwrite roleId via update fails immediately.
+    const updateTool = leadTeamTools({
+      engine,
+      store: { team: repo.team },
+      rooms: { ensure: async team => team, postPerson: async () => { throw new Error('unused') } },
+      leadId: 'bob',
+    }).find(item => item.name === 'lead_team_update_superagent')!
+    await expect(updateTool.execute(updateTool.schema.parse({
+      id: specCreated.superagent.id,
+      session_capabilities: { pm: false, resident: true, homeCwd: specialistDir, roleKind: 'specialist', roleId: 'other-id' },
+    }), new AbortController().signal)).rejects.toMatchObject({ code: 'sessionCapabilitiesFrozen' })
+
+    // Even without host.stateDir, explicit session_capabilities declares AND persists unified roleKind & roleId.
+    const bindWithoutState = vi.fn(async () => {})
+    const createNoStateDir = leadTeamTools({
+      engine,
+      store: { team: repo.team },
+      rooms: { ensure: async team => team, postPerson: async () => { throw new Error('unused') } },
+      leadId: 'bob',
+      hasSuperAgentToken: true,
+      createNativeSession: vi.fn(async () => 'session-no-statedir-1'),
+      bindSession: bindWithoutState,
+    }).find(item => item.name === 'lead_team_create_superagent')!
+    const customDir = join(stateDir, 'proj-nostate')
+    mkdirSync(customDir, { recursive: true })
+    const noStateCreated = await createNoStateDir.execute(createNoStateDir.schema.parse({
+      name: 'No StateDir Specialist',
+      layer: 'specialist',
+      directory: customDir,
+      session_capabilities: { pm: false, resident: true, homeCwd: customDir },
+    }), new AbortController().signal) as { superagent: Superagent }
+    const expectedNoStateCaps = {
+      pm: false, resident: true, homeCwd: customDir, roleKind: 'specialist' as const, roleId: noStateCreated.superagent.id,
+    }
+    expect(bindWithoutState).toHaveBeenCalledWith('session-no-statedir-1', expectedNoStateCaps)
+    expect(noStateCreated.superagent.sessionCapabilities).toEqual(expectedNoStateCaps)
+
+    // NIT-4: lead_team_promote_session merge conflict rejects with 400 PROMOTE_MERGE_FIELD_CONFLICT before calling host.promote.
+    const promoteSpy = vi.fn()
+    const promoteTool = leadTeamTools({
+      engine,
+      store: { team: repo.team },
+      rooms: { ensure: async team => team, postPerson: async () => { throw new Error('unused') } },
+      leadId: 'bob',
+      promote: promoteSpy,
+    }).find(item => item.name === 'lead_team_promote_session')!
+    await expect(promoteTool.execute(promoteTool.schema.parse({
+      source_session_id: 'session-ordinary-1',
+      target_superagent_id: specCreated.superagent.id,
+      name: 'Conflicting Name',
+      agent_preset: SUPERAGENT_PRESET,
+    }), new AbortController().signal)).rejects.toMatchObject({
+      status: 400,
+      code: 'PROMOTE_MERGE_FIELD_CONFLICT',
+    })
+    expect(promoteSpy).not.toHaveBeenCalled()
     addSpy.mockRestore()
   })
 })
@@ -522,6 +595,256 @@ describe('Pure orchestrator_read presets & sessions helpers', () => {
     expect(superagentsPage.items.find(row => row.id === 'pm-acp')).toMatchObject({ agentPreset: 'oneagents-acp-agy2-pm' })
     expect(superagentsPage.items.find(row => row.id === 'pm-1')).not.toHaveProperty('agentPreset')
   })
+
+  it('prefers cold-safe sessionQuery over sessionController.list, respects latest projection preset/cwd & per-key fault tolerance, and falls back gracefully on exceptions', async () => {
+    const { repo } = engineHarness()
+    const controllerList = vi.fn(async () => ({
+      items: [{ sessionId: 'session-from-controller', cwd: '/repos/alpha', updatedAt: 5000, running: false }],
+    }))
+    const requestedLiveKeys: string[][] = []
+    const getProjections = vi.fn((session: { id: string }, keys: Iterable<string>) => {
+      requestedLiveKeys.push([...keys])
+      if (session.id === 'session-live-partial-err') {
+        return {
+          error: new Error('workingDirectory stopped'),
+          values: {
+            title: 'Partial Healthy Title',
+            agentPreset: 'oneagents-acp-agy2-pm',
+            workingDirectory: '/should-be-ignored-when-errored',
+          },
+          meta: {
+            title: { error: false },
+            agentPreset: { error: false },
+            workingDirectory: { error: true },
+          },
+        }
+      }
+      if (session.id === 'session-live-switched-reserved') {
+        return {
+          values: { title: 'Switched To Router', agentPreset: 'dsh-superagent-router' },
+          meta: { title: { error: false }, agentPreset: { error: false } },
+        }
+      }
+      return {
+        values: { title: 'Live Alpha Title', agentPreset: 'oneagents-acp-agy2-pm', workingDirectory: '/repos/beta' },
+        meta: { title: { error: false }, agentPreset: { error: false }, workingDirectory: { error: false } },
+      }
+    })
+    const requestedCacheKeys: string[][] = []
+    const getProjectionsFromCache = vi.fn((header: { id: string }, keys: Iterable<string>, opts?: { acceptLowerFormatVersion?: boolean }) => {
+      requestedCacheKeys.push([...keys])
+      if (header.id === 'session-cold-cached') {
+        return {
+          values: {
+            title: 'Cold Cached Title',
+            agentPreset: 'oneagents-acp-agy2-pm',
+            workingDirectory: '/repos/beta',
+            sessionListMetadata: { blank: false, lastPromptAt: Date.parse('2026-12-26T12:00:00.000Z') },
+          },
+          meta: {
+            title: { error: false },
+            agentPreset: { error: false },
+            workingDirectory: { error: false },
+            sessionListMetadata: { error: false },
+          },
+        }
+      }
+      if (header.id === 'session-cold-switched-reserved') {
+        return {
+          values: { agentPreset: 'dsh-superagent-worker' },
+          meta: { agentPreset: { error: false } },
+        }
+      }
+      if (header.id === 'session-cold-legacy' && opts?.acceptLowerFormatVersion && [...keys].includes('title')) {
+        return { values: { title: 'Legacy Title' } }
+      }
+      return undefined
+    })
+    const getListMetadata = vi.fn((session: { id: string }) =>
+      session.id === 'session-live-running'
+        ? { blank: false, lastPromptAt: Date.parse('2026-12-26T13:00:00.000Z') }
+        : { blank: true, lastPromptAt: null },
+    )
+    const liveSessionObj = { id: 'session-live-running' }
+    const partialErrSessionObj = { id: 'session-live-partial-err' }
+    const switchedReservedObj = { id: 'session-live-switched-reserved' }
+    const services = new Map<string, unknown>([
+      ['sessionQuery', {
+        listSessions: vi.fn(async () => [
+          // Blank session switched from header 'standard' to external ACP preset & moved cwd to /repos/beta.
+          { header: { id: 'session-cold-cached', cwd: '/repos/alpha', createdAt: Date.parse('2026-12-26T09:00:00.000Z'), agentPreset: 'standard' }, live: false },
+          // Blank session switched from header 'standard' to reserved worker preset -> MUST be filtered out!
+          { header: { id: 'session-cold-switched-reserved', cwd: '/repos/alpha', createdAt: Date.parse('2026-12-26T11:00:00.000Z'), agentPreset: 'standard' }, live: false },
+          { header: { id: 'session-cold-legacy', cwd: '/repos/alpha', createdAt: Date.parse('2026-12-26T10:00:00.000Z') }, live: false },
+          { header: { id: 'session-cold-sub', cwd: '/repos/alpha', origin: 'subagent', createdAt: 1000 }, live: false },
+          { header: { id: 'session-cold-router', cwd: '/repos/alpha', agentPreset: 'dsh-superagent-router', createdAt: 1000 }, live: false },
+          // Live blank session switched from header 'standard' to external ACP preset & moved cwd to /repos/beta.
+          { header: { id: 'session-live-running', cwd: '/repos/alpha', createdAt: Date.parse('2026-12-26T08:00:00.000Z'), agentPreset: 'standard' }, live: true },
+          // Live session switched from header 'standard' to reserved router preset -> MUST be filtered out!
+          { header: { id: 'session-live-switched-reserved', cwd: '/repos/alpha', createdAt: Date.parse('2026-12-26T08:30:00.000Z'), agentPreset: 'standard' }, live: true },
+          // Live session where one projection errored (workingDirectory) while title & agentPreset remain healthy.
+          { header: { id: 'session-live-partial-err', cwd: '/repos/alpha', createdAt: Date.parse('2026-12-26T07:00:00.000Z'), agentPreset: 'standard' }, live: true },
+        ]),
+        getListMetadata,
+      }],
+      ['sessions', {
+        get: (id: string) => id === 'session-live-running' ? liveSessionObj
+          : id === 'session-live-partial-err' ? partialErrSessionObj
+            : id === 'session-live-switched-reserved' ? switchedReservedObj : undefined,
+      }],
+      ['sessionProjections', {
+        // Includes an unrelated plugin projection key; listPromotableSessions must NOT request it.
+        summaryKeys: () => new Set(['title', 'agentPreset', 'sessionListMetadata', 'workingDirectory', 'unrelatedPlugin']),
+        getProjections,
+        getProjectionsFromCache,
+      }],
+      ['agents', new Map([
+        ['session-live-running', { id: 'session-live-running', status: 'running', session: liveSessionObj }],
+        ['session-live-partial-err', { id: 'session-live-partial-err', status: 'idle', session: partialErrSessionObj }],
+        ['session-live-switched-reserved', { id: 'session-live-switched-reserved', status: 'idle', session: switchedReservedObj }],
+      ])],
+      ['sessionController', { list: controllerList }],
+    ])
+    const cordisLikeCtx = { get: (name: string) => services.get(name) } as never
+
+    const queryRows = await listPromotableSessions({
+      context: cordisLikeCtx,
+      store: { team: repo.team, get: (() => ({})) as never },
+      masterId: 'orchestrator-main',
+      localWorkspaces: [
+        { id: 'ws-alpha', title: 'Alpha', path: '/repos/alpha' },
+        { id: 'ws-beta', title: 'Beta', path: '/repos/beta' },
+      ],
+    })
+    expect(controllerList).not.toHaveBeenCalled()
+    expect(getProjections).toHaveBeenCalledTimes(3)
+    expect(getProjectionsFromCache).toHaveBeenCalled()
+    // Only the 4 consumed keys are requested; unrelated plugin keys are never folded.
+    for (const keys of [...requestedLiveKeys, ...requestedCacheKeys]) {
+      expect(keys).not.toContain('unrelatedPlugin')
+    }
+    expect(queryRows).toEqual([
+      {
+        session_id: 'session-live-running',
+        title: 'Live Alpha Title',
+        cwd: '/repos/beta',
+        workspace_id: 'ws-beta',
+        agent_preset: 'oneagents-acp-agy2-pm',
+        running: true,
+        updated_at: '2026-12-26T13:00:00.000Z',
+      },
+      {
+        session_id: 'session-cold-cached',
+        title: 'Cold Cached Title',
+        cwd: '/repos/beta',
+        workspace_id: 'ws-beta',
+        agent_preset: 'oneagents-acp-agy2-pm',
+        running: false,
+        updated_at: '2026-12-26T12:00:00.000Z',
+      },
+      {
+        session_id: 'session-cold-legacy',
+        title: 'Legacy Title',
+        cwd: '/repos/alpha',
+        workspace_id: 'ws-alpha',
+        running: false,
+        updated_at: '2026-12-26T10:00:00.000Z',
+      },
+      {
+        session_id: 'session-live-partial-err',
+        title: 'Partial Healthy Title',
+        cwd: '/repos/alpha',
+        workspace_id: 'ws-alpha',
+        agent_preset: 'oneagents-acp-agy2-pm',
+        running: false,
+        updated_at: '2026-12-26T07:00:00.000Z',
+      },
+    ])
+
+    // Fallback 1: sessionQuery throws -> warns and falls back to sessionController.list.
+    const warn = vi.fn()
+    const fallback1Ctx = {
+      logger: { warn },
+      sessionQuery: { listSessions: vi.fn(async () => { throw new Error('query index offline') }) },
+      sessionController: { list: controllerList },
+    } as never
+    const fb1Rows = await listPromotableSessions({
+      context: fallback1Ctx,
+      store: { team: repo.team, get: (() => ({})) as never },
+      masterId: 'orchestrator-main',
+      localWorkspaces: [{ id: 'ws-alpha', title: 'Alpha', path: '/repos/alpha' }],
+    })
+    expect(controllerList).toHaveBeenCalledTimes(1)
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('listPromotableSessions failed'), 'sessionQuery.listSessions', expect.stringContaining('query index offline'))
+    expect(fb1Rows.map(r => r.session_id)).toEqual(['session-from-controller'])
+
+    // Fallback 2: sessionQuery + sessionController both throw -> falls back to sessionPersistence + ctx.agents.
+    const fallback2Ctx = {
+      logger: { warn },
+      sessionQuery: { listSessions: vi.fn(async () => { throw new Error('query boom') }) },
+      sessionController: { list: vi.fn(async () => { throw new Error('remoteAccess denied') }) },
+      sessionPersistence: {
+        list: vi.fn(async () => [{ header: { id: 'session-persisted-fb', cwd: '/repos/alpha', createdAt: 2000 } }]),
+      },
+      agents: new Map([
+        ['session-live-fb', { id: 'session-live-fb', status: 'running', session: { id: 'session-live-fb', header: { id: 'session-live-fb', cwd: '/repos/alpha' } } }],
+      ]),
+    } as never
+    const fb2Rows = await listPromotableSessions({
+      context: fallback2Ctx,
+      store: { team: repo.team, get: (() => ({})) as never },
+      masterId: 'orchestrator-main',
+      localWorkspaces: [{ id: 'ws-alpha', title: 'Alpha', path: '/repos/alpha' }],
+    })
+    expect(fb2Rows.map(r => r.session_id)).toEqual(['session-persisted-fb', 'session-live-fb'])
+
+    // Fallback 3: even if sessionPersistence.list also throws, live ctx.agents still succeeds without throwing.
+    const fallback3Ctx = {
+      logger: { warn },
+      sessionQuery: { listSessions: vi.fn(async () => { throw new Error('query boom') }) },
+      sessionController: { list: vi.fn(async () => { throw new Error('controller boom') }) },
+      sessionPersistence: { list: vi.fn(async () => { throw new Error('disk boom') }) },
+      agents: new Map([
+        ['session-live-only-fb', { id: 'session-live-only-fb', status: 'idle', session: { id: 'session-live-only-fb', header: { id: 'session-live-only-fb', cwd: '/repos/alpha' } } }],
+      ]),
+    } as never
+    const fb3Rows = await listPromotableSessions({
+      context: fallback3Ctx,
+      store: { team: repo.team, get: (() => ({})) as never },
+      masterId: 'orchestrator-main',
+      localWorkspaces: [{ id: 'ws-alpha', title: 'Alpha', path: '/repos/alpha' }],
+    })
+    expect(fb3Rows.map(r => r.session_id)).toEqual(['session-live-only-fb'])
+
+    // Aborted signal rejects immediately (even before querying) and never falls back.
+    const ac = new AbortController()
+    ac.abort(new Error('aborted'))
+    const abortedCtx = {
+      sessionQuery: { listSessions: vi.fn(async () => { throw ac.signal.reason }) },
+      sessionController: { list: vi.fn(async () => ({ items: [] })) },
+    } as never
+    await expect(listPromotableSessions({
+      context: abortedCtx,
+      store: { team: repo.team, get: (() => ({})) as never },
+      masterId: 'orchestrator-main',
+      signal: ac.signal,
+    })).rejects.toThrow('aborted')
+    expect((abortedCtx as { sessionQuery: { listSessions: ReturnType<typeof vi.fn> } }).sessionQuery.listSessions).not.toHaveBeenCalled()
+    expect((abortedCtx as { sessionController: { list: ReturnType<typeof vi.fn> } }).sessionController.list).not.toHaveBeenCalled()
+
+    // NIT-2: already-aborted signal also rejects on the synchronous live-agents-only path.
+    const syncOnlyCtx = {
+      agents: new Map([
+        ['session-sync-live', { id: 'session-sync-live', status: 'idle', session: { id: 'session-sync-live', header: { id: 'session-sync-live', cwd: '/repos/alpha' } } }],
+      ]),
+    } as never
+    await expect(listPromotableSessions({
+      context: syncOnlyCtx,
+      store: { team: repo.team, get: (() => ({})) as never },
+      masterId: 'orchestrator-main',
+      signal: ac.signal,
+    })).rejects.toThrow('aborted')
+  })
 })
 
 describe('Runtime end-to-end integration for Bob shell tools and orchestrator_read resources', () => {
@@ -676,8 +999,45 @@ describe('Runtime end-to-end integration for Bob shell tools and orchestrator_re
       model: { provider: 'openai', model: 'gpt-5' },
       reason: 'switch_back_to_native',
       client_request_id: 'rot-bob-1',
-    }) as { sessionId: string }
+    }) as { sessionId: string; handoffMode: string }
     expect(replayed.sessionId).toBe(rotated.sessionId)
+    expect(replayed.handoffMode).toBe('summary')
+
+    // 5b. lead_team_rotate_session supports handoff_mode ('work-only' & 'none'), validates enum, and includes it in idempotency digest.
+    await expect(h.runTool(h.runtime.masterId, 'lead_team_rotate_session', {
+      superagent_id: promoted.id,
+      handoff_mode: 'invalid-mode',
+    })).rejects.toThrow()
+    await expect(h.runTool(h.runtime.masterId, 'lead_team_rotate_session', {
+      superagent_id: promoted.id,
+      agent_preset: SUPERAGENT_PRESET,
+      model: { provider: 'openai', model: 'gpt-5' },
+      reason: 'switch_back_to_native',
+      client_request_id: 'rot-bob-1',
+      handoff_mode: 'none',
+    })).rejects.toMatchObject({ status: 409, code: 'IDEMPOTENCY_CONFLICT' })
+
+    const rotatedWorkOnly = await h.runTool(h.runtime.masterId, 'lead_team_rotate_session', {
+      superagent_id: promoted.id,
+      handoff_mode: 'work-only',
+      reason: 'work_only_shift',
+      client_request_id: 'rot-bob-work-only',
+    }) as { sessionId: string; handoffMode: string; memoryFilePath: string }
+    expect(rotatedWorkOnly).toMatchObject({
+      handoffMode: 'work-only',
+      memoryFilePath: '',
+    })
+    const rotatedNone = await h.runTool(h.runtime.masterId, 'lead_team_rotate_session', {
+      superagent_id: promoted.id,
+      handoff_mode: 'none',
+      reason: 'clean_shift',
+      client_request_id: 'rot-bob-none',
+    }) as { sessionId: string; handoffMode: string; memoryFilePath: string }
+    expect(rotatedNone).toMatchObject({
+      handoffMode: 'none',
+      memoryFilePath: '',
+    })
+    expect(rotatedNone.sessionId).not.toBe(rotatedWorkOnly.sessionId)
 
     // 6. Promote a workspace decision with optional agent_preset via organization_promote_workspace.
     const wsPromoted = await h.runTool(h.runtime.masterId, 'organization_promote_workspace', {
