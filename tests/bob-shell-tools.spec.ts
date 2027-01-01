@@ -3,7 +3,7 @@
  * `lead_team_promote_session`, `lead_team_rotate_session`, `organization_promote_workspace` optional preset/model)
  * and `orchestrator_read` (`presets`, `sessions`, and `superagents.agentPreset`).
  */
-import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, mkdirSync, readdirSync, realpathSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -11,6 +11,7 @@ import {
   Engine, MemoryRepositories, buildWorkspaceTree, type Assessor, type Executor, type Policy, type Superagent,
 } from '../src/core/index.ts'
 import { listPromotableSessions, listSelectablePresets, readResource, type MainResourceHost } from '../src/app/resources.ts'
+import { sessionWorkingDirectory } from '../src/core/index.ts'
 import { SUPERAGENT_PRESET } from '../src/app/sessions.ts'
 import { leadTeamTools } from '../src/app/tools/superagent.ts'
 import { WorkspaceRosterService } from '../src/app/workspace-roster.ts'
@@ -1207,5 +1208,93 @@ describe('Runtime end-to-end integration for Bob shell tools and orchestrator_re
       superagent_id: pmNoToken.superagent.id,
       agent_preset: SUPERAGENT_PRESET,
     })).rejects.toMatchObject({ status: 403, code: 'superagent_capability_auth_required' })
+  })
+
+  it('forwards handoff_mode (work-only, none), rejects invalid values, and enforces idempotency conflict across modes', async () => {
+    const extractHandoff = vi.fn(async (sourceSessionId: string) => ({
+      sourceSessionId,
+      extractor: 'fallback' as const,
+      totalTurns: 1,
+      includedTurns: 1,
+      charCount: 14,
+      markdown: '# Old chat log',
+    }))
+    h = await startRuntime(undefined, {
+      nativeSessions: true,
+      workbench: fakeWorkbench({ superAgentToken: 'test-superagent-token' }),
+      extractHandoff,
+    })
+
+    const pm = await h.runTool(h.runtime.masterId, 'lead_team_create_superagent', {
+      name: 'Shift PM',
+    }) as { superagent: Superagent }
+
+    // 1. Zod schema rejects an invalid handoff_mode.
+    const rotateDef = leadTeamTools({
+      engine: h.runtime.engine,
+      store: { team: h.runtime.store.team },
+      rooms: { ensure: async team => team, postPerson: async () => { throw new Error('unused') } },
+      leadId: 'bob',
+    }).find(item => item.name === 'lead_team_rotate_session')!
+    expect(() => rotateDef.schema.parse({
+      superagent_id: pm.superagent.id,
+      handoff_mode: 'invalid-mode',
+    })).toThrow()
+
+    // 2. work-only: skips extractHandoff, writes no rotated-from-*.md file, injects clean-shift banner.
+    const workOnly = await h.runTool(h.runtime.masterId, 'lead_team_rotate_session', {
+      superagent_id: pm.superagent.id,
+      handoff_mode: 'work-only',
+      reason: 'drop_stale_chat',
+      client_request_id: 'rot-mode-work-only',
+    }) as { id: string; sessionId: string; handoffMode: string; memoryFilePath: string; workbenchRotated: boolean }
+    expect(workOnly).toMatchObject({
+      id: pm.superagent.id,
+      handoffMode: 'work-only',
+      memoryFilePath: '',
+      workbenchRotated: true,
+    })
+    expect(extractHandoff).not.toHaveBeenCalled()
+    const roleDir = sessionWorkingDirectory(pm.superagent, h.directory, existsSync)
+    const memoryDir = join(roleDir, 'tdai-memory')
+    const rotatedFiles = existsSync(memoryDir)
+      ? readdirSync(memoryDir).filter(name => name.startsWith('rotated-from-'))
+      : []
+    expect(rotatedFiles).toEqual([])
+    const workOnlyInject = h.agents.get(workOnly.sessionId)!.inject as unknown as ReturnType<typeof vi.fn>
+    expect(workOnlyInject).toHaveBeenCalledTimes(1)
+    const injectedPayload = JSON.stringify(workOnlyInject.mock.calls[0])
+    expect(injectedPayload).toContain('[Session Rotated — Clean Shift (work-only)')
+    expect(injectedPayload).not.toContain('# Old chat log')
+
+    // 3. Idempotency conflict when replaying the same client_request_id with a different handoff_mode.
+    await expect(h.runTool(h.runtime.masterId, 'lead_team_rotate_session', {
+      superagent_id: pm.superagent.id,
+      handoff_mode: 'none',
+      reason: 'drop_stale_chat',
+      client_request_id: 'rot-mode-work-only',
+    })).rejects.toMatchObject({ status: 409, code: 'IDEMPOTENCY_CONFLICT' })
+
+    // 4. none: zero transcript extraction and zero context injection, while still migrating 1ACP state.
+    const blank = await h.runTool(h.runtime.masterId, 'lead_team_rotate_session', {
+      superagent_id: pm.superagent.id,
+      handoff_mode: 'none',
+      reason: 'blank_shell',
+      client_request_id: 'rot-mode-none',
+    }) as { id: string; sessionId: string; handoffMode: string; memoryFilePath: string; workbenchRotated: boolean }
+    expect(blank).toMatchObject({
+      id: pm.superagent.id,
+      handoffMode: 'none',
+      memoryFilePath: '',
+      workbenchRotated: true,
+    })
+    expect(blank.sessionId).not.toBe(workOnly.sessionId)
+    expect(extractHandoff).not.toHaveBeenCalled()
+    const blankInject = h.agents.get(blank.sessionId)!.inject as unknown as ReturnType<typeof vi.fn>
+    expect(blankInject).not.toHaveBeenCalled()
+    const rotatedFilesAfterNone = existsSync(memoryDir)
+      ? readdirSync(memoryDir).filter(name => name.startsWith('rotated-from-'))
+      : []
+    expect(rotatedFilesAfterNone).toEqual([])
   })
 })

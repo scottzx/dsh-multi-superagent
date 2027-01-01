@@ -56,7 +56,7 @@ interface TreeWalk {
   files: number
   /** The entries that were left out, such as symlinks, which are never followed. */
   skipped: number
-  /** The directories skipped because they matched `ignoreDirs` or `alwaysSkipDirs`. */
+  /** The entries skipped because they matched `ignoreDirs`, `alwaysSkipDirs`, or `alwaysSkipPath`. */
   ignored: number
 }
 
@@ -64,6 +64,7 @@ interface TreeWalk {
 interface WalkTreeOptions {
   ignoreDirs?: ReadonlySet<string>
   alwaysSkipDirs?: ReadonlySet<string>
+  alwaysSkipPath?: (fullPath: string) => boolean
 }
 
 /** The size of a file, or undefined when it cannot be read. */
@@ -95,7 +96,7 @@ function walkTree(root: string, depth: number, includeFiles: boolean, limit: num
       if (item.isSymbolicLink()) { walk.skipped++; continue }
       if (item.isDirectory()) {
         const lower = item.name.toLowerCase()
-        if (alwaysSkipLower?.has(lower) || ignoreLower?.has(lower)) { walk.ignored++; continue }
+        if (alwaysSkipLower?.has(lower) || ignoreLower?.has(lower) || options?.alwaysSkipPath?.(full)) { walk.ignored++; continue }
         if (options && walk.directories + walk.files >= limit) { walk.truncated = true; break }
         walk.directories++
         const entry: TreeEntry = { path: relative(root, full), name: item.name, type: 'directory' }
@@ -103,6 +104,7 @@ function walkTree(root: string, depth: number, includeFiles: boolean, limit: num
         entries.push(entry)
       } else if (item.isFile()) {
         if (!includeFiles) continue
+        if (options?.alwaysSkipPath?.(full)) { walk.ignored++; continue }
         if (options && walk.directories + walk.files >= limit) { walk.truncated = true; break }
         walk.files++
         const size = fileSize(full)
@@ -317,7 +319,7 @@ export function superagentWorkspaceFileTools(host: { superagent: Superagent; sta
         include_files: z.boolean().default(true)
           .describe('List files as well as folders.'),
         include_ignored: z.boolean().default(false)
-          .describe('Include normally skipped build/dependency dirs (never .git/.ssh/.aws/.docker/.kube/.gnupg/.azure/.gcloud).'),
+          .describe('Include normally skipped build/dependency dirs (never .git/.ssh/.aws/.docker/.kube/.gnupg/.azure/.gcloud/.config/gh).'),
         limit: z.number().int().min(1).max(500).default(200)
           .describe('Max entries to return (1-500, default 200).'),
       }).strict(),
@@ -333,6 +335,7 @@ export function superagentWorkspaceFileTools(host: { superagent: Superagent; sta
         const walk = walkTree(resolved, args.depth, args.include_files, args.limit, {
           ignoreDirs,
           alwaysSkipDirs: ALWAYS_SKIPPED_DIRS,
+          alwaysSkipPath: hasRestrictedDirSegment,
         })
         return {
           root,

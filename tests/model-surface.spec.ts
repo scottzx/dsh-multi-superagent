@@ -60,11 +60,13 @@ interface Skill { name: string; description: string; content: string }
  * on `lead_team_create_superagent` and `organization_promote_workspace`, and `orchestrator_read` `presets`/`sessions`
  * resources add about 4.9k characters of tool schema; the measured orchestrator surface is ~42,900, so 43,500 keeps
  * ~1.4% headroom.
+ * Adding `handoff_mode` to `lead_team_rotate_session` and documenting it in `prompts/orchestrator.md` raises the
+ * measured orchestrator surface to 43,536 (20,198 prompt + 23,338 tools); 44,100 keeps ~1.3% headroom.
  * The worker budget became the resident specialist's when the local executor was deleted: a specialist kept the orchestration,
  * delegation and coach tools that the lead and its temporary workers used to split, and has no execution tools of its own.
  * Its prompt and tool schema measure 37,151 characters (24,443 + 12,708), so 39,000 leaves the same ~5% headroom.
  */
-const BUDGET: Record<Role, number> = { orchestrator: 43_500, alice: 67_500, superagent: 39_000 }
+const BUDGET: Record<Role, number> = { orchestrator: 44_100, alice: 67_500, superagent: 39_000 }
 const PROMPTS = 'prompts/, skills/', TOOLS = 'src/app/tools/', SESSIONS = 'src/app/sessions.ts'
 const NOTICES = 'src/app/notices.ts', LINKS = 'src/app/links.ts'
 const EXECUTOR = 'src/executor/a2a.ts', ERRORS = 'src/core/errors.ts'
